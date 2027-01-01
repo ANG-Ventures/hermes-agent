@@ -1030,7 +1030,8 @@ def _now_iso() -> str:
 
 
 def _readonly(kb: Any, board: Optional[str]) -> Any:
-    conn = kb.connect_readonly(board=board)
+    with kb.pin_first_board_resolution():
+        conn = kb.connect_readonly(board=board)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -2155,7 +2156,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
                     "summary": summary, "surface": True, **finding}
     if action == "surface":
         return _surface_result(live, summary, finding)
-    conn = kb.connect(board=live.get("board"))
+    with kb.pin_first_board_resolution():
+        conn = kb.connect(board=live.get("board"))
     try:
         if _receipt_exists(conn, live["task_id"], live["delegation_id"]):
             state.update_claim(key, state=STATE_TERMINAL, outcome=action, reason=wake_queue.ON_BOARD,
@@ -2355,7 +2357,8 @@ def _breadcrumb(entry: dict, result: dict) -> None:
     row = entry.get("row") or entry.get("kind") or "wake"
     tag = f"(delegation {entry['delegation_id']})"
     try:
-        conn = kb.connect(board=entry.get("board"))
+        with kb.pin_first_board_resolution():
+            conn = kb.connect(board=entry.get("board"))
         try:
             comments = kb.list_comments(conn, entry["task_id"])
             if not _verdict_on_card(comments, summary, tag) and not any(
@@ -2398,7 +2401,8 @@ def _board_delivered(board: Optional[str], task_id: str, delegation_id: str) -> 
 def _mark_delivered(board: Optional[str], task_id: str, delegation_id: str, part: str) -> None:
     """The delivered marker; written from a send receipt and nowhere else."""
     from hermes_cli import kanban_db as kb
-    conn = kb.connect(board=board)
+    with kb.pin_first_board_resolution():
+        conn = kb.connect(board=board)
     try:
         with (kb.mutation_actor(session_ids=[], profile="default", surface="gateway"),
               kb.write_txn(conn, journals=True)):
@@ -2445,7 +2449,8 @@ _DISCORD_UNKNOWN_CHANNEL = re.compile(r"(?<!\d)404\D{1,20}?(?<!\d)10003(?!\d)")
 def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> Optional[Exception]:   # why it was not written
     from hermes_cli import kanban_db as kb
     try:
-        conn = kb.connect(board=row.get("board"))
+        with kb.pin_first_board_resolution():
+            conn = kb.connect(board=row.get("board"))
         try:
             if not any(c.author == AUTHOR and c.body == body for c in kb.list_comments(conn, row["task_id"])):
                 with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
@@ -3036,7 +3041,8 @@ def record_surface(entry: dict, summary: str, *, whole: bool = False) -> bool:
     said, so a mechanical wake's comment id goes to the ledger (t_b213fc7f, :mod:`gateway.kanban_wake_land_note`)."""
     from hermes_cli import kanban_db as kb
 
-    conn = kb.connect(board=entry.get("board"))
+    with kb.pin_first_board_resolution():
+        conn = kb.connect(board=entry.get("board"))
     try:
         if _surfaced_summary(kb, conn, entry["task_id"], entry["delegation_id"]) is not None:
             return False
@@ -3127,7 +3133,8 @@ def record_stale_read(entry: dict, result: dict) -> bool:
         logger.warning("kanban boomerang-wake: stale-read comment on %s not written: body outside the grammar",
                        entry.get("task_id"))
         return False
-    conn = kb.connect(board=entry.get("board"))
+    with kb.pin_first_board_resolution():
+        conn = kb.connect(board=entry.get("board"))
     try:
         for c in kb.list_comments(conn, entry["task_id"]):
             tag = _STALE_READ_TAG_RE.search(c.body) if (
@@ -3309,7 +3316,8 @@ def _card_status(entry: dict) -> str:
     from hermes_cli import kanban_db as kb
 
     try:
-        conn = kb.connect(board=entry.get("board"))
+        with kb.pin_first_board_resolution():
+            conn = kb.connect(board=entry.get("board"))
         try:
             return str(getattr(kb.get_task(conn, entry["task_id"]), "status", None) or "?")
         finally:
@@ -3890,7 +3898,8 @@ def _store_read_attachment(entry: dict, text: str) -> tuple:
     """``(filename, attachment id)`` of the child's read stored on its card."""
     from hermes_cli import kanban_db as kb
 
-    conn = kb.connect(board=entry.get("board"))
+    with kb.pin_first_board_resolution():
+        conn = kb.connect(board=entry.get("board"))
     try:
         with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
             aid = kb.store_attachment_bytes(conn, entry["task_id"], f"boomerang-read-{entry['delegation_id']}.md",

@@ -552,7 +552,8 @@ def record_suppressed(board: Optional[str], task_id: str, event: Any, reason: st
             # Whose hand-off was withheld: a later hand-off to someone else is another event (t_9fc68c9f).
             "reviewer": _s((getattr(event, "payload", None) or {}).get("reviewer")) or None,
         }
-        conn = kbc.connect(board=board)
+        with kb.pin_first_board_resolution():
+            conn = kbc.connect(board=board)
         try:
             with kbc.write_txn(conn):
                 dup = conn.execute(

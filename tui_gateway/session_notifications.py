@@ -497,16 +497,6 @@ def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[
     return f"{prefix}Kanban {task_id}{fmt(task, getattr(ev, 'payload', None) or {}, title)}"
 
 
-def _kb_board_key(_kb, board_meta) -> tuple[str, str]:
-    """(slug, resolved DB identity) — multiple slugs can point at one DB when HERMES_KANBAN_DB pins it."""
-    slug = (board_meta or {}).get("slug") or _kb.DEFAULT_BOARD
-    db_path = (board_meta or {}).get("db_path")
-    try:
-        return slug, str(Path(db_path).expanduser().resolve() if db_path else _kb.kanban_db_path(slug).resolve())
-    except Exception:
-        return slug, f"slug:{slug}"
-
-
 def _kb_stray_delegate_keys(session: dict, session_key: str) -> tuple:
     """This session's marked delegate subagent ids, looked up once per live session. Before the reserved child
     kept its ``_delegate_from`` marker, ``kanban_create`` resolved the parent's key to the unmarked child and
@@ -528,35 +518,35 @@ def _kb_stray_delegate_keys(session: dict, session_key: str) -> tuple:
     return keys
 
 
-def _kb_reclaim_stray_subs(_kbn, slug: str, session_key: str, stray: tuple) -> bool:
+def _kb_reclaim_stray_subs(_kbn, ref, session_key: str, stray: tuple) -> bool:
     """Re-key ``tui`` subscriptions bound to this session's own subagents back onto it. True when the board is
     clean afterwards (nothing to move, or moved); False on a DB error so the caller retries next poll."""
     import sqlite3
     from hermes_cli import kanban_db_connect as _kbc
     try:
-        if not any(_kbn.count_notify_subs(board=slug, platform="tui", chat_id=k) for k in stray):
+        if not any(_kbn.count_notify_subs(ref.db_path, platform="tui", chat_id=k) for k in stray):
             return True
-        with contextlib.closing(_kbc.connect(board=slug)) as conn:
+        with contextlib.closing(_kbc.connect(board=ref)) as conn:
             _kbn.retarget_notify_subs(conn, platform="tui", from_chat_ids=stray, to_chat_id=session_key)
         return True
     except sqlite3.Error as exc:  # busy/locked board: the caller retries next poll
-        _notif_log_failure(f"kanban stray-subscription reclaim failed on {slug}", exc)
+        _notif_log_failure(f"kanban stray-subscription reclaim failed on {ref.slug}", exc)
         return False
 
 
-def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclaimed: list | None = None) -> list:
+def _kb_poll_board(_kb, ref, session_key: str, stray: tuple = (), unreclaimed: list | None = None) -> list:
     """Claim + format this session's unseen events on one board. One poller per live session: the board is not opened
     writable unless it has a subscription owned by this exact session (a failed read-only probe — locked/corrupt DB —
     falls through so delivery is preserved). A board whose stray-subscription reclaim failed lands in ``unreclaimed``."""
     from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli import kanban_db_notify as _kbn
-    if stray and not _kb_reclaim_stray_subs(_kbn, slug, session_key, stray) and unreclaimed is not None:
-        unreclaimed.append(slug)
+    if stray and not _kb_reclaim_stray_subs(_kbn, ref, session_key, stray) and unreclaimed is not None:
+        unreclaimed.append(ref.slug)
     with contextlib.suppress(Exception):
-        if _kbn.count_notify_subs(board=slug, platform="tui", chat_id=session_key) == 0:
+        if _kbn.count_notify_subs(ref.db_path, platform="tui", chat_id=session_key) == 0:
             return []
     try:
-        conn = _kbc.connect(board=slug)
+        conn = _kbc.connect(board=ref)
     except Exception:
         return []
     texts: list = []
@@ -577,7 +567,7 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
             from gateway.kanban_watchers_notifier import diagnostic_event
             from gateway.warning_notifications import DiagnosticText
             for ev in events:
-                text = _format_kanban_event_text(sub, task, ev, slug)
+                text = _format_kanban_event_text(sub, task, ev, ref.slug)
                 if text:
                     texts.append(DiagnosticText(text) if diagnostic_event(ev) else text)
             # fork (t_6d6e9467): done/archived end notify-sub ownership once the claimed events are
@@ -603,15 +593,15 @@ def _collect_kanban_notifications(session: dict) -> list:
         return []
     try:
         from hermes_cli import kanban_db as _kb
+        from hermes_cli.kanban_board_ref import swept
     except Exception:
         return []
-    boards = _kb.sweep_boards()
-    # dict keyed by resolved DB identity: first slug per DB wins (a pinned HERMES_KANBAN_DB aliases slugs).
+    # dict keyed by resolved DB identity: first board per DB wins (a pinned HERMES_KANBAN_DB aliases slugs).
     unique = {}
-    for slug, resolved in (_kb_board_key(_kb, board_meta) for board_meta in boards):
-        unique.setdefault(resolved, slug)
+    for ref in swept(_kb.sweep_boards()):
+        unique.setdefault(ref.db_path.resolve(), ref)
     stray, unreclaimed = _kb_stray_delegate_keys(session, session_key), []
-    texts = [t for slug in unique.values() for t in _kb_poll_board(_kb, slug, session_key, stray, unreclaimed)]
+    texts = [t for ref in unique.values() for t in _kb_poll_board(_kb, ref, session_key, stray, unreclaimed)]
     if stray and not unreclaimed:
         session["_kanban_stray_keys"] = ()  # every board is clean; stop probing
     return texts

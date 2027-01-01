@@ -1797,8 +1797,10 @@ def _kanban_write_guard(_hermetic_environment, monkeypatch):
         return
 
     def _guarded_connect(db_path=None, *args, **kwargs):
-        if db_path is not None:
-            resolved = Path(db_path).expanduser().resolve()
+        # A board handle (kanban_board_ref.BoardRef) names its file, in either slot.
+        named = getattr(db_path if db_path is not None else kwargs.get("board"), "db_path", db_path)
+        if named is not None:
+            resolved = Path(named).expanduser().resolve()
         else:
             resolved = (
                 _kdb.kanban_db_path(board=kwargs.get("board"))

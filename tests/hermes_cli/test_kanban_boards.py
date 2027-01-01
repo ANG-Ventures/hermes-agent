@@ -462,7 +462,7 @@ class TestBoardResurrection:
         assert kb.read_board_metadata("racy")["archived"] is True
         assert not db.exists()
 
-    def test_enumerating_boards_leaves_a_tombstone_without_a_db(self, fresh_home):
+    def test_a_sweep_leaves_a_tombstone_without_a_db(self, fresh_home):
         from plugins.kanban.dashboard import plugin_api
         from hermes_cli import kanban_board_anchor, kanban_identity, kanban_work_obligations
 

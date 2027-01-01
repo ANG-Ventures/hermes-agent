@@ -271,3 +271,129 @@ def test_gateway_dispatcher_tick(boards, monkeypatch):
     files = ONE * 3 if boards.pinned else LIVE
     named = list(zip(LIVE, files))
     assert swept == {"decompose": named, "demand": files, "dispatch": named, "ready": files}
+
+
+def test_gate_build_outside_the_gateway_tick(boards, tmp_path):
+    """The standalone daemon and the one-shot dispatch build the gate with no pin-first scope around it."""
+    from gateway import kanban_gate_tick as kgt
+    from hermes_cli import kanban_headroom as kh
+
+    builder = kgt.standalone_builder(SimpleNamespace(enabled=True, record_spawns=lambda *a, **k: None), dict)
+    once = ONE if boards.pinned else LIVE
+    for read in (lambda: kgt.any_ready(kgt.live_boards(), builder._connect),
+                 lambda: kgt.out_of_tick_local_starts(kgt.live_boards(), builder._tick_connect, 0, "me"),
+                 lambda: builder.publish_demand(kgt.live_boards()),
+                 lambda: kh.renew_running(kgt.live_boards(), builder._connect, tmp_path / "ledger.json")):
+        with boards.visits() as seen:
+            read()
+        assert seen == once
+        assert builder._unopenable == set()
+
+
+def test_tui_session_notifications(boards):
+    from tui_gateway import server
+
+    slug = "second" if boards.pinned else "default"
+    with kb.connect_closing(boards.paths[slug]) as conn:
+        for chat in ("parent", "child"):
+            card = kb.create_task(conn, title=f"card for {chat}", assignee="default")
+            kbn.add_notify_sub(conn, task_id=card, platform="tui", chat_id=chat)
+            kb.complete_task(conn, card, result="done")
+    session = {"session_key": "parent", "_kanban_stray_keys": ("child",)}
+    texts = server._collect_kanban_notifications(session)
+    assert sorted(t.rsplit("card for ", 1)[1].split()[0] for t in map(str, texts)) == ["child", "parent"]
+    assert session["_kanban_stray_keys"] == ()      # no board was left unreclaimed
+
+
+def test_idle_exit(boards):
+    from gateway.run_idle_exit import _kanban_busy
+
+    with boards.visits() as seen:
+        assert _kanban_busy() is None
+    assert seen == (ONE if boards.pinned else ["default", "second"])
+    with kb.connect_closing(boards.paths["second"]) as conn:
+        kb.create_task(conn, title="due", assignee="default")
+    assert _kanban_busy() == f"kanban work on board {'default' if boards.pinned else 'second'}"
+
+
+@pytest.mark.parametrize("listing", ["listed", "fallback"])
+def test_what_the_dispatcher_opens_after_its_tick(boards, monkeypatch, listing):
+    """The probes after the tick, and the refusal pages, open the tick's boards by name, outside its pin-first scope.
+    A listing that fails leaves the default board (:func:`kanban_db.sweep_boards`)."""
+    from gateway import kanban_watchers as kw
+    from hermes_cli.kanban_board_ref import swept
+
+    if listing == "fallback":
+        def unreadable(**_kw):
+            raise OSError("boards/ unreadable")
+        monkeypatch.setattr(kb, "list_boards", unreadable)
+    slugs = ["default"] if listing == "fallback" else LIVE
+    results = [(ref.slug, kb.DispatchResult()) for ref in swept(kb.sweep_boards())]
+    once = ONE if boards.pinned else slugs
+    for probe in (kw._guard_stuck_cards, kw._needs_input_cards):
+        with boards.visits() as seen:
+            assert probe(results) == ([], set(slugs))
+        assert seen == once
+    for pages in (lambda slug: kw._claim_refusal_pages(slug, []), lambda slug: kw._release_refusal_pages(slug, [])):
+        with boards.visits() as seen:
+            for slug, _result in results:
+                pages(slug)
+        assert seen == once
+
+
+def _delivery_opens():
+    """What a claimed delivery's wake opens by the board name the notifier put on it: ``(id, open(board, card))``."""
+    from gateway import kanban_boomerang_wake as bw
+    from gateway import kanban_notify_suppress as ns
+    from gateway import kanban_wake_defer as wd
+    from gateway import kanban_wake_freshness as fresh
+    from hermes_cli import kanban_wakes
+
+    def entry(board, card):
+        return {"board": board, "task_id": card, "delegation_id": "del-1", "key": f"{board}|{card}|1"}
+
+    event = SimpleNamespace(id=1, kind="completed", payload={}, actor_profile=None, actor_session_id=None)
+    return {
+        "read_status": lambda b, c: fresh.read_status(b, c),
+        "session_acted": lambda b, c: fresh._session_acted(b, c, "sid", 0.0),
+        "drop_reason": lambda b, c: wd._read_drop_reason(kb, {"board": b, "task_id": c, "kinds": ["completed"]}),
+        "verified_home_sid": lambda b, c: wd.read_verified_home_sid(kb, b, "owner", "sid"),
+        "suppressed": lambda b, c: ns.record_suppressed(b, c, event, "why", "path"),
+        "wake_card": lambda b, c: kbn.read_wake_card(c, 0, board=b),
+        "helper_answer": lambda b, c: kbn.write_helper_answer(c, 1, "helper_answer", {}, board=b),
+        "op_card": lambda b, c: kanban_wakes.gateway_op("card", b, task_id=c),
+        "op_delivered": lambda b, c: kanban_wakes.gateway_op("delivered", b, task_id=c),
+        "card_snapshot": lambda b, c: bw.card_snapshot(b, c),
+        "card_status": lambda b, c: bw._card_status(entry(b, c)),
+        "record_surface": lambda b, c: bw.record_surface(entry(b, c), "a summary"),
+        "breadcrumb": lambda b, c: bw._breadcrumb(entry(b, c), {"action": "handled", "summary": "a summary"}),
+        "mark_delivered": lambda b, c: bw._mark_delivered(b, c, "del-1", "turn"),
+        "dead_letter": lambda b, c: bw._dead_letter_comment(entry(b, c), "del-1", "a body"),
+    }
+
+
+@pytest.mark.parametrize("name", list(_delivery_opens()))
+def test_a_delivery_opens_the_board_it_was_claimed_on(boards, name):
+    """The notifier claims on the first listed board of each file; under a pin that name is not the pinned board's."""
+    from hermes_cli.kanban_board_ref import swept
+
+    first = next(swept(kb.sweep_boards()))
+    with kb.connect_closing(board=first, readonly=True) as conn:
+        card = conn.execute("SELECT id FROM tasks").fetchone()[0]
+    with boards.visits() as seen:
+        _delivery_opens()[name](first.slug, card)
+    assert seen == (ONE if boards.pinned else ["default"])
+
+
+def test_the_owner_wake_and_dead_home_sweeps(boards):
+    """Both open each board by its file, so they never needed an exemption."""
+    from gateway import dead_home_wake, kanban_owner_wake
+
+    assert [(s, boards.name(str(p))) for s, p in dead_home_wake.board_stores()] == list(
+        zip(LIVE, ONE * 3 if boards.pinned else LIVE))
+    with boards.visits() as seen:
+        dead_home_wake.open_cards_for_channel("c1", state_db=boards.home / "state.db")
+    assert seen == (ONE if boards.pinned else ["default", "second"])
+    with boards.visits() as seen:
+        kanban_owner_wake.scan(kanban_owner_wake.WakeState(boards.home / "wake.json"), 0.0, None)
+    assert seen == (ONE if boards.pinned else ["default", "second"])

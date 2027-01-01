@@ -20,6 +20,8 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
+from hermes_cli.kanban_board_ref import swept
+from hermes_cli.kanban_db_boards import listed_db_path
 import unittest.mock
 
 
@@ -1431,8 +1433,8 @@ def test_no_board_enumerator_trips_the_refusal(_pin_contradiction_env):
     path internally with no flag to thread through.
 
     Now that the guard RAISES, an unscoped enumerator is not a noise bug — it
-    is an outage. This gate is what proves the ``enumerating_boards`` extent
-    covers them all.
+    is an outage. This gate is what proves they all open boards by handle or
+    by file.
 
     DOES NOT COVER: enumerators that are nested closures inside a running
     coroutine (``gateway/kanban_watchers.py``'s ``_board_db_fingerprint``) are
@@ -1447,13 +1449,12 @@ def test_no_board_enumerator_trips_the_refusal(_pin_contradiction_env):
 
     # The pinned DB must actually EXIST, or every enumerator short-circuits on
     # its `path.exists()` guard and never reaches the `connect()` leg — the gate
-    # would then pass against a half-applied extent (resolve scoped, open not),
-    # which is exactly the defect that shipped. Under the pin every slug
-    # resolves to this one file, so creating it makes the open leg reachable
+    # would then pass against a half-converted sweep (resolve by handle, open by
+    # name), which is exactly the defect that shipped. Under the pin every listed
+    # board opens this one file, so creating it makes the open leg reachable
     # for all of them, matching the live worker shape.
-    with kb.enumerating_boards():
-        kb.connect(board="pinned-board").close()
-        assert kb.kanban_db_path("alpha-board").exists()
+    kb.connect(board="pinned-board").close()
+    assert listed_db_path("alpha-board").exists()
 
     from hermes_cli import kanban_boards as kbo  # upstream moved _board_task_counts here
 
@@ -1472,9 +1473,8 @@ def test_no_board_enumerator_trips_the_refusal(_pin_contradiction_env):
         "dashboard GET /boards/_board_counts": (
             lambda: [plugin_api._board_counts(s) for s in _slugs()]
         ),
-        # The enrich loops themselves, driven end-to-end. These are the
-        # body-spanning extents; a half-applied one (resolve scoped, open not)
-        # shows up here as a refusal.
+        # The enrich loops themselves, driven end-to-end. A half-converted one
+        # (resolve by handle, open by name) shows up here as a refusal.
         "dashboard GET /boards (enrich loop)": (
             lambda: plugin_api.list_boards(include_archived=False)
         ),
@@ -1504,7 +1504,7 @@ def test_unscoped_sweep_refuses_on_the_FIRST_board_not_the_eightieth(
         reached = 0
         for i in range(n):
             try:
-                kb.kanban_db_path(f"sweep{n}-board-{i}")  # no enumerating_boards()
+                kb.kanban_db_path(f"sweep{n}-board-{i}")  # by name, not by handle
             except kb.KanbanPinDivergenceError:
                 break
             reached += 1
@@ -1519,10 +1519,10 @@ def test_enumeration_cannot_exhaust_a_later_addressing_refusal(
 ):
     """The refusal must not be spendable by prior enumeration.
 
-    With a per-call-site WARNING budget, any per-board loop that forgot the
-    extent burned the budget and the genuine single-board misreading the guard
+    With a per-call-site WARNING budget, any per-board loop that opened boards
+    by name burned the budget and the genuine single-board misreading the guard
     exists to surface went SILENT afterwards. A refusal has to survive an
-    arbitrary amount of prior enumeration, scoped or not.
+    arbitrary amount of prior enumeration, by handle or by name.
     """
     def _addressing_refuses(slug: str) -> bool:
         try:
@@ -1531,79 +1531,63 @@ def test_enumeration_cannot_exhaust_a_later_addressing_refusal(
             return True
         return False
 
-    # (a) a correctly SCOPED sweep of many boards must not spend anything.
-    for i in range(40):
-        with kb.enumerating_boards():
-            kb.kanban_db_path(f"scoped-sweep-board-{i}")
-    assert _addressing_refuses("addressed-after-scoped")
+    # (a) a correct sweep of many boards, by handle, must not spend anything.
+    for ref in swept([{"slug": f"handle-sweep-board-{i}"} for i in range(40)]):
+        assert ref.db_path == _pin_contradiction_env
+    assert _addressing_refuses("addressed-after-handles")
 
-    # (b) repeated refusals from unscoped calls must not become permissive.
+    # (b) repeated refusals from calls by name must not become permissive.
     for i in range(40):
         assert _addressing_refuses(f"noisy-sweep-board-{i}")
-    assert _addressing_refuses("addressed-after-unscoped")
+    assert _addressing_refuses("addressed-after-names")
 
 
-def test_enumerated_slug_survives_the_extent_exiting_and_a_thread_hop(
-    _pin_contradiction_env,
-):
-    """The extent is scoped to a THREAD and a MOMENT; enumerated slugs are not.
+def test_a_board_handle_opens_later_and_from_another_thread(_pin_contradiction_env):
+    """A sweep that collects its boards and opens them later must not refuse.
 
-    Round-1 review of this card found the notifier's board-scoped
-    ``asyncio.to_thread`` offloads landing outside the extent. Reproducing it
-    showed a second, wider axis the thread framing missed: the notifier's
-    ``_collect()`` sweeps boards, stores ``{"board": slug}`` in a delivery dict
-    and RETURNS — so the extent has already exited before the delivery leg
-    addresses that slug, even single-threaded.
-
-    Measured on the pre-fix commit, both refused; under a raising guard that is
-    an outage on the notifier, not noise. Provenance therefore rides on the
-    slug VALUE, which is the thing that actually travels.
+    The notifier's ``_collect()`` sweeps boards and RETURNS; the delivery leg
+    opens them afterwards, through ``asyncio.to_thread``. An exemption scoped to
+    a thread and a moment reached neither axis (measured: both refused, which
+    under a raising guard is an outage). A handle names its file, so there is
+    nothing to refuse, in any thread and at any later time.
     """
-    collected = [
-        meta["slug"] for meta in kb.enumerating_each(kb.list_boards(include_archived=False))
-    ]
+    collected = list(swept(kb.list_boards(include_archived=False)))
     assert collected, "fixture must expose at least the default board"
-    # The extent is gone here. This is the notifier's delivery leg.
-    assert kb._enumeration_depth() == 0
 
-    for slug in collected:
+    for ref in collected:
         # (a) same thread, later in time.
-        kb.kanban_db_path(board=slug)
-        # (b) another thread entirely — no extent could have propagated.
+        assert ref.db_path == _pin_contradiction_env
+        kb.connect(board=ref).close()
+        # (b) another thread entirely.
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            pool.submit(kb.kanban_db_path, slug).result()
-            # The nested internal re-resolve inside connect() too.
-            pool.submit(lambda s=slug: kb.connect(board=s).close()).result()
+            pool.submit(lambda r=ref: kb.connect(board=r).close()).result()
 
 
-def test_enumerated_provenance_does_not_weaken_the_addressing_refusal(
+def test_a_listed_board_still_refuses_when_it_is_opened_by_name(
     _pin_contradiction_env,
 ):
-    """The mark must exempt ENUMERATORS without disarming the guard.
+    """Listing a board must not exempt its NAME.
 
-    A slug that merely looks the same is still a caller naming a board, so it
-    must refuse. In particular the mark must not survive serialization: a slug
-    that round-trips through JSON comes back a plain ``str`` and re-arms the
-    guard, which is the fail-CLOSED direction.
+    A slug taken from ``list_boards()`` is a caller naming a board like any
+    other, before and after a round trip through JSON: only the handle opens.
     """
-    enumerated = [
-        meta["slug"]
-        for meta in kb.enumerating_each(kb.list_boards(include_archived=False))
-    ]
-    # An unmarked slug naming a different board than the pin: still refused.
+    listed = list(swept(kb.list_boards(include_archived=False)))
     with pytest.raises(kb.KanbanPinDivergenceError):
         kb.kanban_db_path(board="other-board")
 
-    # Same VALUE as an enumerated slug, but stripped of provenance.
-    for slug in enumerated:
-        plain = json.loads(json.dumps(slug))
-        assert not isinstance(plain, kb.EnumeratedBoardSlug)
-        if kb.kanban_db_path(board=kb.enumerated_slug(slug)) == _pin_contradiction_env:
+    refused = 0
+    for ref in listed:
+        if kb._board_db_path_ignoring_pin(ref.slug) == _pin_contradiction_env:
             # This slug genuinely agrees with the pin; it cannot demonstrate
             # the refusal either way. Skip rather than assert a false positive.
             continue
-        with pytest.raises(kb.KanbanPinDivergenceError):
-            kb.kanban_db_path(board=plain)
+        for name in (ref.slug, json.loads(json.dumps(ref.slug))):
+            with pytest.raises(kb.KanbanPinDivergenceError):
+                kb.kanban_db_path(board=name)
+            with pytest.raises(kb.KanbanPinDivergenceError):
+                kb.connect(board=name)
+        refused += 1
+    assert refused, "fixture must list a board the pin contradicts"
 
 
 def test_the_discovery_FALLBACK_also_survives_the_refusal(_pin_contradiction_env):
@@ -1618,11 +1602,8 @@ def test_the_discovery_FALLBACK_also_survives_the_refusal(_pin_contradiction_env
         except Exception:
             boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
 
-    (``gateway/kanban_watchers.py`` x4, ``tui_gateway/server.py``,
-    ``plugins/kanban/dashboard/plugin_api.py``.) That branch is evaluated
-    BEFORE ``enumerating_each()`` gets a chance to stamp anything, so neither
-    the extent nor the value-provenance mark covered it — and
-    ``read_board_metadata`` documents "Never raises", which the refusal broke.
+    (now :func:`kanban_db.sweep_boards`.) ``read_board_metadata`` documents
+    "Never raises", which the refusal broke.
     It is also precisely the already-degraded path, where a second failure is
     least survivable.
 
@@ -1634,10 +1615,9 @@ def test_the_discovery_FALLBACK_also_survives_the_refusal(_pin_contradiction_env
     assert meta["db_path"]
 
     # The fallback LIST driven through the sweep, exactly as the callers do.
-    for board_meta in kb.enumerating_each([kb.read_board_metadata(kb.DEFAULT_BOARD)]):
-        slug = board_meta.get("slug") or kb.DEFAULT_BOARD
-        kb.kanban_db_path(slug)
-        kb.connect(board=slug).close()
+    (ref,) = swept([kb.read_board_metadata(kb.DEFAULT_BOARD)])
+    assert (ref.slug, ref.db_path) == (kb.DEFAULT_BOARD, _pin_contradiction_env)
+    kb.connect(board=ref).close()
 
     # The guard is still armed for a caller that NAMES a board: reporting a
     # board's db_path is not permission to address it.
@@ -1645,16 +1625,15 @@ def test_the_discovery_FALLBACK_also_survives_the_refusal(_pin_contradiction_env
         kb.kanban_db_path(board="other-board")
 
 
-def test_collected_slugs_survive_an_asyncio_to_thread_offload(_pin_contradiction_env):
+def test_collected_handles_survive_an_asyncio_to_thread_offload(_pin_contradiction_env):
     """The notifier's real shape: collect in the loop, write from a worker thread.
 
     ``gateway/kanban_watchers.py`` offloads every board-scoped write through
     ``_to_thread_process_service`` -> ``asyncio.to_thread(Context().run, ...)``,
     which crosses BOTH a thread boundary and a fresh-``Context`` boundary
     (``_run_in_fresh_context`` deliberately drops the caller's ContextVars).
-    Ten call sites do this. A ``threading.local()`` extent reaches none of
-    them, and a ``ContextVar`` would not have survived the Context scrub
-    either — which is why provenance rides on the slug VALUE.
+    Ten call sites do this. Neither a ``threading.local()`` nor a ``ContextVar``
+    reaches them, so what they open must be in the value itself: the handle.
 
     This is the cross-thread arm the round-1 review asked for; without it the
     enumerator gate is single-threaded and structurally cannot see this axis.
@@ -1667,29 +1646,22 @@ def test_collected_slugs_survive_an_asyncio_to_thread_offload(_pin_contradiction
         return contextvars.Context().run(func, *args)
 
     def _collect():
-        # The notifier's _collect(): sweep, stash slugs, RETURN (extent exits).
-        return [
-            {"board": m.get("slug") or kb.DEFAULT_BOARD}
-            for m in kb.enumerating_each(kb.list_boards(include_archived=False))
-        ]
+        # The notifier's _collect(): sweep, stash handles, RETURN.
+        return [{"board": ref} for ref in swept(kb.list_boards(include_archived=False))]
 
     async def _tick():
         deliveries = await asyncio.to_thread(_collect)
         assert deliveries, "fixture must expose at least the default board"
-        # The extent is gone by here — this is the delivery leg.
-        assert kb._enumeration_depth() == 0
         for d in deliveries:
-            slug = d["board"]
             # The write leg, offloaded exactly as the notifier offloads it.
-            await asyncio.to_thread(_run_in_fresh_context, kb.kanban_db_path, slug)
             await asyncio.to_thread(
-                _run_in_fresh_context, lambda s=slug: kb.connect(board=s).close()
+                _run_in_fresh_context, lambda ref=d["board"]: kb.connect(board=ref).close()
             )
 
     asyncio.run(_tick())
 
     # Same offload, but a caller-NAMED slug: must still refuse. A thread hop
-    # is not a way to launder provenance.
+    # does not exempt a name.
     async def _named():
         return await asyncio.to_thread(
             _run_in_fresh_context, kb.kanban_db_path, "other-board"
@@ -1699,84 +1671,40 @@ def test_collected_slugs_survive_an_asyncio_to_thread_offload(_pin_contradiction
         asyncio.run(_named())
 
 
-def test_list_boards_stamps_at_the_SOURCE_for_consumers_that_skip_the_helper(
-    _pin_contradiction_env,
-):
-    """``list_boards()`` must stamp its own entries, not rely on the iterator.
+def test_a_sweep_by_handle_covers_the_open_and_not_just_the_path(_pin_contradiction_env):
+    """Every board of a sweep completes its probe AND its open.
 
-    Not every consumer goes through :func:`enumerating_each`. Two real ones
-    take the list and index it directly::
-
-        hermes_cli/kanban.py:2032                  all_boards = kb.list_boards(...)
-        plugins/kanban/dashboard/plugin_api.py:2521 boards = kanban_db.list_boards(...)
-
-    Those never enter the extent and never get stamped by the iterator, so the
-    stamp has to happen at the SOURCE. Without this arm, removing the
-    ``list_boards`` stamp is a surviving mutant: the ``enumerating_each`` tests
-    all still pass because the helper re-stamps on the way past.
+    A per-board loop that resolves the path one way and then opens by name
+    half-applies: ``connect(board=slug)`` re-resolves internally and refuses.
+    That is what the dispatcher tick shipped as. One handle serves both.
     """
-    boards = kb.list_boards(include_archived=False)
-    assert boards, "fixture must expose at least the default board"
-    for meta in boards:
-        assert isinstance(meta["slug"], kb.EnumeratedBoardSlug), (
-            f"list_boards() returned an unstamped slug {meta['slug']!r}; a "
-            f"consumer that skips enumerating_each() would refuse on it"
-        )
-
-    # Consumed raw, with no extent anywhere: must resolve and open.
-    for meta in boards:
-        kb.kanban_db_path(meta["slug"])
-        kb.connect(board=meta["slug"]).close()
-
-    # Still armed for a caller-named board.
-    with pytest.raises(kb.KanbanPinDivergenceError):
-        kb.kanban_db_path(board="other-board")
-
-
-def test_enumerating_each_scopes_the_whole_loop_body(_pin_contradiction_env):
-    """The extent must cover the OPEN, not just the path resolve.
-
-    Wrapping only ``kanban_db_path`` inside a per-board loop half-applies: the
-    body then calls ``connect(board=slug)`` / ``count_notify_subs(board=slug)``,
-    which re-resolve internally and land outside the extent. That is what the
-    dispatcher tick shipped as. ``enumerating_each`` wraps the body, which
-    cannot half-apply.
-    """
+    kb.connect(board="pinned-board").close()
     slugs = [f"body-board-{i}" for i in range(6)]
 
-    def _sweep(iterator) -> int:
+    def _sweep(boards, path) -> int:
         """Return how many boards completed a resolve AND an open."""
         kb._CHECKED_PIN_BOARD_CONTRADICTIONS.clear()
         completed = 0
-        for slug in iterator:
+        for board in boards:
             # A resolve AND an open, the real per-board loop shape.
-            kb.kanban_db_path(slug)
-            kbn.count_notify_subs(board=slug)
+            kbn.count_notify_subs(path(board))
+            kb.connect(board=board).close()
             completed += 1
         return completed
 
-    # control: unscoped really does refuse.
+    # control: by name really does refuse.
     with pytest.raises(kb.KanbanPinDivergenceError):
-        _sweep(iter(slugs))
-    assert _sweep(kb.enumerating_each(slugs)) == len(slugs)
-
-    # `break` must not leak the extent past the loop.
-    for slug in kb.enumerating_each(slugs):
-        break
-    assert kb._enumeration_depth() == 0
-
-    # Nor must an exception raised from the body.
-    with pytest.raises(RuntimeError):
-        for slug in kb.enumerating_each(slugs):
-            raise RuntimeError("body blew up")
-    assert kb._enumeration_depth() == 0
+        _sweep(slugs, kb.kanban_db_path)
+    with pytest.raises(kb.KanbanPinDivergenceError):
+        _sweep(slugs, listed_db_path)   # half-applied: the path is right, the open is by name
+    assert _sweep(swept([{"slug": s} for s in slugs]), lambda ref: ref.db_path) == len(slugs)
 
 
-def test_enumerating_boards_extent_is_thread_local(_pin_contradiction_env):
+def test_pin_first_resolution_does_not_reach_another_thread(_pin_contradiction_env):
     """One thread's sweep must not silence another thread's real contradiction.
 
     The dispatcher ticks boards in parallel through ``asyncio.to_thread``
-    (``_tick_once_for_board``), so a module-global suppression counter would let
+    (``_tick_once_for_board``), so a module-global suppression would let
     a sweep on one thread hide a genuine single-board misreading on another —
     the exact silence this card exists to remove, reintroduced by the fix.
     """
@@ -1787,8 +1715,8 @@ def test_enumerating_boards_extent_is_thread_local(_pin_contradiction_env):
     release = threading.Event()
 
     def _holder():
-        with kb.enumerating_boards():
-            seen["inside_holder"] = kb._enumeration_depth()
+        with kb.pin_first_board_resolution():
+            seen["inside_holder"] = kb.kanban_db_path("other-board")
             started.set()
             release.wait(timeout=5)
 
@@ -1796,38 +1724,44 @@ def test_enumerating_boards_extent_is_thread_local(_pin_contradiction_env):
     t.start()
     assert started.wait(timeout=5)
     try:
-        # The other thread is mid-enumeration; this thread must be unaffected.
-        seen["other_thread"] = kb._enumeration_depth()
+        # The other thread is mid-sweep; this thread must be unaffected.
+        with pytest.raises(kb.KanbanPinDivergenceError):
+            kb.kanban_db_path("other-board")
     finally:
         release.set()
         t.join(timeout=5)
 
-    assert seen["inside_holder"] == 1
-    assert seen["other_thread"] == 0
+    assert seen["inside_holder"] == _pin_contradiction_env
 
 
-def test_enumerating_boards_is_reentrant_and_restores_depth(_pin_contradiction_env):
-    """Nested extents must not leak depth, or the guard silently dies.
+def test_pin_first_resolution_is_reentrant_and_ends_with_its_block(_pin_contradiction_env):
+    """Nested blocks must not leak, or the guard silently dies.
 
-    ``list_boards()`` opens an extent and enumerators wrap it in their own, so
-    nesting is the normal case. A depth that failed to unwind would leave the
+    The gateway tick holds one and what it calls opens its own, so nesting is
+    the normal case. A block that failed to unwind would leave the
     whole process permanently silent.
     """
-    assert kb._enumeration_depth() == 0
-    with kb.enumerating_boards():
-        assert kb._enumeration_depth() == 1
-        with kb.enumerating_boards():
-            assert kb._enumeration_depth() == 2
-        assert kb._enumeration_depth() == 1
-    assert kb._enumeration_depth() == 0
+    def _refuses() -> bool:
+        try:
+            return kb.kanban_db_path("other-board") != _pin_contradiction_env
+        except kb.KanbanPinDivergenceError:
+            return True
+
+    assert _refuses()
+    with kb.pin_first_board_resolution():
+        assert not _refuses()
+        with kb.pin_first_board_resolution():
+            assert not _refuses()
+        assert not _refuses()
+    assert _refuses()
 
     # And it unwinds through an exception.
     import contextlib
 
     with contextlib.suppress(RuntimeError):
-        with kb.enumerating_boards():
+        with kb.pin_first_board_resolution():
             raise RuntimeError("boom")
-    assert kb._enumeration_depth() == 0
+    assert _refuses()
 
 
 def test_dispatcher_worker_pin_handoff_still_wins_when_the_board_AGREES(

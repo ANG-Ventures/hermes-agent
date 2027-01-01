@@ -215,7 +215,8 @@ def read_status(board: Optional[str], task_id: str) -> Optional[str]:
     from hermes_cli import kanban_db as kb
 
     _refuse_the_copy_left_behind()
-    conn = kb.connect_readonly(board=board or None)
+    with kb.pin_first_board_resolution():
+        conn = kb.connect_readonly(board=board or None)
     try:
         return current_status(conn, task_id)
     finally:
@@ -497,7 +498,8 @@ def _session_acted(board: Optional[str], task_id: str, session_id: str, since: f
 
     marks = ",".join("?" * len(_DECIDING_KINDS))
     _refuse_the_copy_left_behind()
-    conn = kb.connect_readonly(board=board or None)
+    with kb.pin_first_board_resolution():
+        conn = kb.connect_readonly(board=board or None)
     try:
         if timer:
             conn.row_factory = sqlite3.Row   # the store readers address columns by name

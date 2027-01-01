@@ -7233,9 +7233,8 @@ def _dispatch_once_locked(
         try:
             from hermes_cli import kanban_budget as _kbudget
 
-            # Single-board addressing, NOT enumeration — do not wrap in
-            # enumerating_boards(); that would suppress exactly the pin-vs-board
-            # contradiction warning this lookup should surface.
+            # Single-board addressing, NOT a sweep: this lookup should surface a
+            # pin-vs-board contradiction, so it passes the board's name.
             if _kbudget.evaluate_board_budget(
                 board,
                 _kb.kanban_db_path(board=board),
