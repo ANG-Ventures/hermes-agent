@@ -2395,11 +2395,11 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
     async def _stop_impl(self) -> None:
         """Run every ``_stop_*`` phase under the thread-based shutdown watchdog."""
         from gateway.run import GatewayRunner
-        # Thread-based watchdog (asyncio timeouts cannot recover a frozen loop): dumps stacks and
-        # os._exit past drain+grace so the service manager revives us. Skipped under pytest.
-        # Arm a plain OS thread at the start of stop(); if teardown never finishes within drain+grace it
-        # dumps faulthandler stacks and os._exit so KeepAlive/systemd can revive. Skip under pytest so
-        # stop()-driving unit tests don't get a delayed hard-exit in the worker. See #66892.
+        # Every read, write and thread hop of the stop waits this long for the GIL per busy thread (the
+        # turns are still running), 5 ms by default. Not put back: the process exits.
+        sys.setswitchinterval(0.0005)
+        # Plain OS thread (asyncio timeouts cannot recover a frozen loop): past drain+grace it dumps stacks and
+        # os._exits so the service manager revives us. Not under pytest: no delayed hard exit there. See #66892.
         _watchdog_done = threading.Event()
         self._shutdown_watchdog_done = _watchdog_done
         # Shutdown-path doubles may lack the deferred-worker counter.
