@@ -178,20 +178,32 @@ def release(home: Path, session_id: str, owners: Any) -> None:
         os.replace(fresh, path)
 
 
-def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], persist: Optional[dict]) -> Optional[dict]:
+def _revision(inbound_message_id: Optional[str]) -> Optional[str]:
+    """The platform's name of the edit this turn's message is (``MessageEvent.edit_revision``: the same when the
+    platform delivers the edit again); None for a message as it was first sent."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    event = _SESSION_TURN_EVENT.get()
+    if not inbound_message_id or str(getattr(event, "message_id", None)) != inbound_message_id:
+        return None
+    return getattr(event, "edit_revision", None)
+
+
+def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], persist: Optional[dict],
+           revision: Optional[str] = None) -> Optional[dict]:
     """What is kept of a turn's message while it waits: the row the gateway's record gets when it is sent (the row
     a turn that runs here writes at its start, and the mark by which every later writer knows it is written), and
     the text the computer is sent. None for a turn with no text of its own. The mark is the platform's id of the
     message where it has one: the platform delivers a message again when the gateway died before it answered,
-    and that is the same message, not a second one. Both are masked as the agent of a turn that runs here masks them
+    and that is the same message, not a second one. An edit of a message (*revision*) is a message of its own,
+    with its own mark: its own row, its own wait, its own run on the computer. Both are masked as the agent of a turn that runs here masks them
     (the setting of the profile in scope: the chat's)."""
     if not message:
         return None
     persist = persist or {}
     shown = message if persist.get("message") is None else persist["message"]
     content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
-    owner = "placed-" + (hashlib.sha256(f"{session_id}\n{inbound_message_id}".encode()).hexdigest()[:32]
-                         if inbound_message_id else uuid.uuid4().hex)
+    named = f"{session_id}\n{inbound_message_id}" + (f"\n{revision}" if revision else "")
+    owner = "placed-" + (hashlib.sha256(named.encode()).hexdigest()[:32] if inbound_message_id else uuid.uuid4().hex)
     row = {"role": "user", "content": content,
            "timestamp": persist.get("timestamp") or time.time(),
            "display_metadata": {**(persist.get("display_metadata") or {}), "gateway_input_owner": owner}}
@@ -200,6 +212,14 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     if inbound_message_id:
         row["message_id"] = str(inbound_message_id)
     return {"owner": owner, "message": message, "row": row}
+
+
+def _delivery(entry: dict) -> dict[str, str]:
+    """How the pool computer is told of a waiting message: its text, and an id that a restart of this gateway
+    gives it again (the mark it waits under is on disk; an edit has a mark of its own, ``_entry``). The text is
+    part of the id: a message that waits under one mark with another text is not the same one again."""
+    return {"id": f"{entry['owner']}-{hashlib.sha256(entry['message'].encode()).hexdigest()[:16]}",
+            "message": entry["message"]}
 
 
 def _stamp_event(owner: str) -> None:
@@ -420,6 +440,14 @@ def _verdict(result: Any) -> dict[str, Any]:
 
 def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_id: str, recorded: dict) -> dict[str, Any]:
     """The gateway's result of a turn a pool computer ran; *reply*: its reply with any owed line before it."""
+    if result.get("already_ran"):
+        # Sent before (by a gateway that was killed before it wrote so, or delivered twice): not run twice.
+        # ``already_ran`` keeps the failed turn's "send it again" off this reply (``run_turn``).
+        return {**runner._proxy_error_result(
+            f"This message had reached {result['host']} before, and its turn began there: it was not run a second "
+            "time. Tools may already have run, and the turn may not have finished. Ask what was done before you "
+            "ask for it again."),
+            "failed": True, "completed": False, "error": "already ran", "already_ran": True, **recorded}
     if not reply and result.get("stopped"):
         # The lease ended the turn, not the user: said, and never recorded as an empty answer.
         return {**runner._proxy_error_result(
@@ -564,7 +592,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # On disk before the wait for the computer, which can take minutes: a gateway killed in it has the
             # message nowhere else. With it go the ones an earlier kill left unsent, in one turn, as waiting
             # messages are joined for a turn that runs here.
-            own = await inbound_record.off_loop_if_long(message, None, None, _entry, session_id, message, inbound_message_id, persist)
+            own = await inbound_record.off_loop_if_long(message, None, None, _entry, session_id, message, inbound_message_id, persist,
+                                                        _revision(inbound_message_id))
             message = own["message"] if own is not None else message
             try:
                 held[:] = await asyncio.to_thread(hold, home, session_id, own)
@@ -584,7 +613,15 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             token=await asyncio.to_thread(coordinator_token, config) if pinned else "",     # only a placed turn asks
             cancelled=lambda: not still_current(), has_history=has_history,
             pin=pinned or "", grew=grew,    # the pin the checks above saw: one set since waits for the next turn
-            show=_shows(runner, source, still_current), on_sent=sent)
+            show=_shows(runner, source, still_current), on_sent=sent,
+            # By the mark each message waits under, which a restart reads back from disk: the computer runs a
+            # message once, whatever this gateway knows of an earlier send (it was killed before it wrote).
+            deliveries=[_delivery(entry) for entry in held])
+        if result is not None and result.get("left_out") and recorded.get("input_owners"):
+            # A message the computer left out was run by an earlier turn: this turn's verdict (a refusal
+            # takes its input out of the record) is not of it.
+            recorded["input_owners"] = [entry["owner"] for entry in held
+                                        if _delivery(entry)["id"] not in result["left_out"]]
         if result is None:      # it runs here: what the chat is owed goes out before its reply
             await refused_own()
             # A message an earlier kill left unsent is a row of the record this chat now runs on.
