@@ -73,6 +73,7 @@ class RoutingFile:
     loaded: Optional[str] = None  # the version the routing load read
     on_disk: Optional[str] = None  # the version last read or written here; None when not known
     finished: Optional[str] = None  # the version state.db is recorded to have replaced (``_finish_routing_file``)
+    only_here: frozenset[str] = frozenset()  # the routes the load found in the file and not in state.db
 
 
 def authority_persistence(authority):
@@ -487,11 +488,11 @@ class ConversationWriter:
     def _rename(self, rename: conversations.Rename, own: bool = False,
                 first: Mapping[str, tuple[str, float]] = MappingProxyType({})) -> None:
         """A row that this store wrote under the old name meanwhile moves too: any one when the rename is its *own*,
-        else that of a route it had before (*first*)."""
+        else that of a route it had before (*first*). A repair says itself which rows are its profile's."""
         from gateway.session import named_profile_key_prefix
         old, new = named_profile_key_prefix(rename.old), named_profile_key_prefix(rename.new)
         late = {key: row[0] for key, row in self._written.items()
-                if key.startswith(old) and (own or key in first and first[key][1] < rename.at)}
+                if key.startswith(old) and (own or rename.only is None and key in first and first[key][1] < rename.at)}
         for loser, survivor in conversations.rename_profile(rename, old, new, late):
             logger.info("gateway.session: conversation %s merged into %s (profile %s is now %s)",
                         loser, survivor, rename.old, rename.new)
@@ -514,18 +515,16 @@ class ConversationWriter:
         """*was* is the key this route has here, when another gateway has renamed it to *key* since: the chat has run
         its session, and what it runs now is what state.db says, whoever ended before it wrote that down."""
         profile, store = self._profile_of(key), self._store
-        also_ran = functools.partial(
-            conversations.also_ran, key, route.session_id, profile=profile,
-            current=lambda: conversations.saved_session(store._routing_persistence, store._routing_scope(), key, was or key))
-        if was is None or not also_ran():
+        current = None if was is None else functools.partial(
+            conversations.saved_session, store._routing_persistence, store._routing_scope(), key, was)
+        if current is None or not conversations.also_ran(key, route.session_id, profile=profile, current=current):
             upsert = functools.partial(conversations.upsert, route.origin, profile=profile, session_key=key,
-                                       session_id=route.session_id, transport_profile=route.transport_profile)
+                                       session_id=route.session_id, transport_profile=route.transport_profile,
+                                       current=current)
             try:
                 upsert()
             except conversations.ConversationConflict as exc:
                 self._settle_conflict(key, exc, upsert, routes)
-            if was is not None:
-                also_ran()
             self._found.discard(key)
         if was is None or (live := routes.get(key)) and live.row() == route.row():
             self._written[key] = route.row()
@@ -573,7 +572,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._conversations.saved()
 
     def _conversation_moved(self, new_key: str, routes: Iterable[tuple[str, SessionEntry]]) -> None:
-        routes = list(routes)
+        routes = sorted(routes, key=lambda item: item[1].updated_at.timestamp(), reverse=True)  # the newest survives
         self._state.route_moved_locked(new_key, [key for key, _ in routes])
         if self._conversations is not None:
             self._conversations.moved(new_key, routes)
@@ -867,6 +866,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         replace or fence write-back, or a reconciled /stop). Caller holds ``_load_lock``."""
         if self._routing_persistence is None:
             return
+        self._give_back_claimed_sessions()
         try:
             self._save_entries()
         except Exception as exc:
@@ -1003,14 +1003,8 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return
-        parsed: list[tuple[str, Any, str]] = []
-        parsed_entries = []
-        for key, entry_json in durable.items():
-            durable_entry = self._routing_entry_from_json(key, entry_json)
-            parsed.append((key, durable_entry, entry_json))
-            if durable_entry is not None:
-                parsed_entries.append(durable_entry)
-        self._heal_missing_origins(parsed_entries)
+        parsed = self._parsed_durable_routes(durable)
+        self._heal_missing_origins([entry for _, entry, _ in parsed if entry is not None])
         durable_rows = self._parsed_routing_rows(durable)
         finished_file = self._loaded_a_finished_file()
         with self._lock:
@@ -1031,6 +1025,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._promote_held_routes_locked()
             if merged and self._owes_save_after_merge_locked(durable_rows):
                 save = self._routing_save_locked()
+        self._give_back_claimed_sessions()
         if save is not None:
             # Local changes kept over the recovered rows (a /stop during the outage) reached only the
             # mirror: write them to state.db, or the next start loads the older rows back. A failed
@@ -1098,10 +1093,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             elif key not in baseline or key in held:
                 self._entries[key] = durable_entry
                 held.pop(key, None)
-        if finished_file:
-            dropped = baseline.keys() - {key for key, _, _ in parsed}
-            state.drop_routes_locked([key for key in dropped if current.get(key) == baseline[key]
-                                      and not getattr(self._entries.get(key), "touched", None)])
+        state.drop_file_routes_locked({key for key, _, _ in parsed}, current, finished_file=finished_file)
         for entry in self._entries.values():
             entry.stop_tracking()
         retired_ids.clear()
@@ -1245,6 +1237,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             if owes_save:
                 self._save()
             elif self._state.db_retry_due() and self._routing_persistence is not None:
+                self._give_back_claimed_sessions()
                 try:
                     self._save()
                 except Exception as exc:
@@ -1312,11 +1305,11 @@ class SessionPersistenceMixin(SessionStoreHost):
             if entry.origin is None:
                 entry.origin = self._stored_origin(entry)
 
-    def _stored_origin(self, entry: SessionEntry) -> Optional[SessionSource]:
+    def _stored_origin(self, entry: SessionEntry, *, slack_route: bool = False) -> Optional[SessionSource]:
         """*entry*'s messaging source rebuilt from its conversation row, if it still routes to the
         entry's key. A routing entry persisted without an origin (#146696) otherwise leaves restart
         resume, route recovery and wakes nothing to route by until the chat speaks again. Local and
-        API routes are left alone: their receipts, not the row, name their owner."""
+        API routes are left alone: their receipts, not the row, name their owner. *slack_route*: as ``_slack_source_of_key``."""
         import sqlite3
 
         from gateway.session_route_recovery import _messaging_platform, _row_source
@@ -1326,20 +1319,22 @@ class SessionPersistenceMixin(SessionStoreHost):
             row = store.sessions.get(entry.session_id) if store is not None else None
             platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
             source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
-            same = source is not None and source.platform == platform
-            return source if same and self._generate_session_key(source) == entry.session_key else None
+            if source is None or source.platform != platform:
+                return None
+            same = self._generate_session_key(source) == entry.session_key
+            return source if same else self._slack_source_of_key(source, entry.session_key) if slack_route else None
         except (sqlite3.Error, conversations.ConversationStoreUnavailable, *STORE_FAILURES):
             return None
 
     def _import_legacy_sessions_json_into(
         self, entries: dict[str, Any], held: dict[str, Any], db_had_entries: bool, *, db_loaded: bool = True,
     ) -> int:
-        """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many
-        mirror entries it skipped as retired routes. A finished file (``_finish_routing_file``) is
-        not imported again, unless state.db could not be read (*db_loaded* false). A ``/yolo`` ON in the file
-        always reads as OFF: the file may be older than the OFF that revoked it, and a state.db that cannot be
-        read, or that was deleted and made new, cannot say so. ``write_sessions_json`` proves nothing here: it
-        may have been off until this start."""
+        """Legacy import: sessions.json fills only keys *entries*/*held* lack. Returns how many mirror entries it
+        skipped as retired routes. A finished file (``_finish_routing_file``) is not imported again, unless state.db
+        could not be read (*db_loaded* false). A ``/yolo`` ON in the file always reads as OFF, and so does no choice (a
+        ``--yolo`` launch is ON then) unless the file is the only copy: it may be older than the OFF that revoked it, and
+        a state.db that cannot be read, or has no such route (made new, or it lost the route), cannot say so. That holds
+        for a route not imported or pruned again too (``RoutingFile.only_here``). ``write_sessions_json`` proves nothing."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
         retired = 0
@@ -1349,9 +1344,10 @@ class SessionPersistenceMixin(SessionStoreHost):
             raw = sessions_file.read_bytes()
             file = self._routing_file
             file.loaded = file.on_disk = file_version(raw)
+            data = json.loads(raw.decode("utf-8-sig"))
+            file.only_here = frozenset() if self._routing_file_is_only_copy else frozenset(data) - {*entries, *held}
             if db_loaded and self._loaded_a_finished_file():
                 return retired
-            data = json.loads(raw.decode("utf-8-sig"))
             imported = 0
             for key, entry_data in data.items():
                 # "_"-prefixed keys are sentinels (e.g. "_README"), not entries.
@@ -1359,11 +1355,9 @@ class SessionPersistenceMixin(SessionStoreHost):
                 if key.startswith("_") or key in entries or key in held:
                     continue
                 if not isinstance(entry_data, dict):  # corrupt file must not abort the whole load
-                    logger.warning(
-                        "Skipping invalid session entry %r: expected dict, got %s", key,
-                        type(entry_data).__name__)
+                    logger.warning("Skipping invalid session entry %r: expected dict, got %s", key, type(entry_data).__name__)
                     continue
-                if entry_data.get("yolo_toggle") or entry_data.get("yolo"):
+                if not self._routing_file_is_only_copy or entry_data.get("yolo_toggle") or entry_data.get("yolo"):
                     entry_data = {**entry_data, "yolo": False, "yolo_toggle": False}
                 try:
                     store = self._routing_persistence
@@ -1371,7 +1365,10 @@ class SessionPersistenceMixin(SessionStoreHost):
                             {'session_id': entry_data['session_id']})):
                         retired += 1
                         continue
-                    entries[key] = SessionEntry.from_dict(entry_data)
+                    entry = SessionEntry.from_dict(entry_data)
+                    if self._disputed_file_route(key, entry) and db_loaded:
+                        continue
+                    entries[key] = entry
                     imported += 1
                 except (ValueError, KeyError, TypeError) as e:
                     logger.warning("Skipping invalid session entry %r: %s", key, e)
@@ -1559,9 +1556,10 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception as exc:  # health: allow BLE001 -- say_unread logs it; the cold load logged the traceback
             self._state.say_unread(exc)
             return False
-        parsed = [(key, self._routing_entry_from_json(key, entry_json), entry_json) for key, entry_json in durable.items()]
+        parsed = self._parsed_durable_routes(durable)
         if not self._merge_recovered_routing_locked(parsed, finished_file=self._loaded_a_finished_file()):
             return False
+        self._give_back_claimed_sessions()
         self._heal_missing_origins(self._entries.values())
         return self._owes_save_after_merge_locked(self._parsed_routing_rows(durable))
 

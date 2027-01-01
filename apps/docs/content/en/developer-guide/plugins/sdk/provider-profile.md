@@ -228,6 +228,14 @@ Optional CostResult from canonical usage; distinguish estimates from invoices.
 ProviderProfile.get_usage_cost(model: str, usage: Any) -> Any | None
 ```
 
+### ProviderProfile.owns_transcript_for [#provider-profile-owns-transcript-for]
+
+Whether *model* on this provider is served by a lane that owns its transcript.
+
+```python
+ProviderProfile.owns_transcript_for(model: str | None) -> bool
+```
+
 ### ProviderProfile.get_max_tokens [#provider-profile-get-max-tokens]
 
 Return the default max_tokens cap for *model*.

@@ -450,9 +450,11 @@ def _log(msg: str) -> None:
 
 def import_transcript(data: bytes) -> tuple[int, int, int]:
     """Import a per-run store into this profile's store: (sessions added, already present, in the sent store). A
-    session already here is left as it is; one that could not be exported counts only in the last number. The file is
+    session already here is left as it is; one that could not be exported counts only in the last number. An empty
+    session the gateway's ledger references is in none of them: it cannot move, and holds nothing to keep. The file is
     checked and read whole before the first write. This is the store-to-store move, not the session-file import, which
     refuses a session over 5 MiB and drops its usage rows."""
+    from persistence import SessionLedgered
     from persistence.conversation.sessions import SessionWindow
     from persistence_assembly import (
         AdminUnsupported, open_persistence_reader, open_profile_repair, open_store_admin, profile_scope)
@@ -471,9 +473,17 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
             raise ValueError(check["message"])
         with open_persistence_reader(path) as store:
             ids = [e.session.session_id for e in store.sessions.search_sessions(window=SessionWindow(limit=None))]
-        sent = _parents_first([p for p in map(source.export_session_for_move, ids) if p is not None])
+        payloads = []
+        for sid in ids:
+            try:
+                payloads.append(source.export_session_for_move(sid))
+            except SessionLedgered:
+                if source.count_messages_all(sid):
+                    raise
+                _log(f"transcript: {sid} is ledgered and empty, left out")
+        sent = _parents_first([p for p in payloads if p is not None])
     landed = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
-    return landed.count("imported"), landed.count("present"), len(ids)
+    return landed.count("imported"), landed.count("present"), len(payloads)
 
 
 class Stub:
@@ -910,7 +920,7 @@ def main() -> int:
     from hermes_cli.kanban_db_graph import fences_let_go
     from hermes_cli.env_loader import load_hermes_dotenv
     from hermes_cli.kanban_provider_health import _usage_registry_path
-    from hermes_cli.model_registry import model_meta_view, slot_view
+    from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
     from hermes_cli.process_env_files import apply_process_env_files
     from hermes_constants import hermes_home_key
     env, secret_names = loop_env(home)  # before this process loads the profile's .env for its own handlers
@@ -946,6 +956,7 @@ def main() -> int:
              "beside": fences_let_go(stub.task, SENT, ENDED),
              "slots": slot_view(),      # a file of the root, not the profile; a bare ``opus`` gets no cache markers
              "meta": model_meta_view(),  # this process is new: it knows no tier the file has lost
+             "plugin_views": plugin_views_to_send(),
              "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else ""}
     def connect() -> subprocess.Popen:
         pipe = subprocess.PIPE

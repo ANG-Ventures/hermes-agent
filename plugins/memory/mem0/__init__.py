@@ -220,6 +220,9 @@ class _RequestDeadline:
         with self._lock:
             self._finished = True
             socks, self._socks = self._socks, []
+            # The timer's callback holds this object: without this the two keep each other, and the
+            # ended thread its 8 MB stack, until the cycle collector runs.
+            del self._timer
         for s in socks:
             try:
                 s.close()

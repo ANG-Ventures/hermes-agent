@@ -663,13 +663,23 @@ def _guard_exports(store, session_ids: list[str]) -> None:
         raise ConsoleCommandError(str(exc)) from exc
 
 
+@contextlib.contextmanager
+def _refusals_told():
+    """A session that is in a file of its own is not exported, and the console says why."""
+    from persistence.core.errors import SessionFileRefused
+    try:
+        yield
+    except SessionFileRefused as exc:
+        raise ConsoleCommandError(str(exc)) from exc
+
+
 @_captured
 def _sessions_export(_engine: HermesConsoleEngine, args: list[str]) -> None:
     from hermes_cli.session_export import export_projection, to_legacy_export_dict
     from persistence.conversation.sessions import SessionWindow
 
     ns = _parse("sessions export", args, "output", "--source", "--session-id")
-    with _session_db() as store:
+    with _session_db() as store, _refusals_told():
         if ns.session_id:
             resolved_session_id = store.sessions.resolve_id(ns.session_id)
             if not resolved_session_id:

@@ -39,12 +39,13 @@ def test_refuse_export_with_open_slot(store, monkeypatch, caplog, mode, path):
     definitions = directory / "jobs.json"
     before = definitions.read_bytes()
     expected = runtime_state.merged_jobs(definitions, strict=True)
-    refused = mode in ("on", "on-pending-off")
+    with runtime_state.transaction(directory) as conn:
+        rows = [list(vars(row).values()) for row in occurrence_store.open_for(conn, jid)]
+    staged = path in ("profile-export", "scrub")  # the slot goes with them (test_occurrence_portable.py)
+    refused = mode in ("on", "on-pending-off") and not staged
     reason = "open occurrences under row authority.*off.*scan once on each owning host.*export"
     caplog.clear()
     errors = {
-        "profile-export": runtime_state.OpenOccurrencesNotPortable,
-        "scrub": store_pair.PairRefused,
         "retire": jobs.OpenOccurrencesRefused,
     }
     with pytest.raises(errors[path], match=reason) if refused and path in errors else nullcontext():
@@ -69,7 +70,9 @@ def test_refuse_export_with_open_slot(store, monkeypatch, caplog, mode, path):
             assert len(occurrence_store.open_for(conn, jid)) == 1
     else:
         assert not runtime_state.db_path(directory).exists()
-        assert json.loads((directory / "jobs.json").read_text())["jobs"] == expected
+        data = json.loads((directory / "jobs.json").read_text())
+        assert data["jobs"] == expected
+        assert data.get(occurrence_store.SNAPSHOT_KEY, {}).get("rows", []) == (rows if staged else [])
 
 
 def test_shadow_gap_repaired_before_first_on_scan(store, monkeypatch):

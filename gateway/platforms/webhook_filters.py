@@ -42,14 +42,19 @@ def _resolve_script_path(script_value: Any) -> tuple[Optional[Path], Optional[st
     if not isinstance(script_value, str) or not script_value.strip():
         return None, "script path is empty"
     from hermes_constants import get_hermes_home
-    scripts_root = (get_hermes_home() / "scripts").resolve()
+    scripts_dir = get_hermes_home() / "scripts"
+    # A deploy moves the link behind ``scripts`` at any moment, so the dir is resolved ONCE and an
+    # entry under it is resolved from that result (as cron.scheduler._judge_script_path does).
+    scripts_root = scripts_dir.resolve()
     raw_text = os.path.expandvars(script_value.strip())
     if raw_text == "~/.hermes" or raw_text.startswith("~/.hermes/"):
-        mapped = _resolve_profile_path(raw_text)
-        candidate = mapped.resolve() if mapped is not None else scripts_root
+        raw = _resolve_profile_path(raw_text) or scripts_dir
     else:
         raw = Path(raw_text).expanduser()
-        candidate = raw.resolve() if raw.is_absolute() else (scripts_root / raw).resolve()
+    entry = scripts_dir / raw  # an absolute raw replaces scripts_dir
+    if entry.is_relative_to(scripts_dir):
+        entry = scripts_root / entry.relative_to(scripts_dir)
+    candidate = entry.resolve()
     if not candidate.is_relative_to(scripts_root):
         return None, f"script path resolves outside {scripts_root}"
     if not candidate.exists():

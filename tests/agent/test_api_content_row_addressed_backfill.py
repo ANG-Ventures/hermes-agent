@@ -300,7 +300,7 @@ class TestMidTurnCompactionWireBackfill:
         import threading
 
         return types.SimpleNamespace(
-            api_mode="chat_completions",
+            api_mode="chat_completions", provider="custom",
             ephemeral_system_prompt=None,
             _compression_warning=None,
             _current_turn_timestamp=10_000.0,

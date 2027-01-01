@@ -138,6 +138,29 @@ def _conflict(conn, task_id: str, pr: str, holder: str, source: str, run_id: Opt
     kb._append_event(conn, task_id, "card_pr_conflict", {"pr": pr, "held_by": holder, "source": source}, run_id=run_id)
 
 
+def _take_from_a_later_card(conn: sqlite3.Connection, task_id: str, ref, since: tuple[int, int]) -> None:
+    """A shadow row is written after the board's commit, and another card may have got its row for the PR in between. The
+    card that handed the PR back first implements it, as with the switch on: a later one works on it. ``since``: the
+    board's newest event and the time inside the hand-back's own transaction. A correction by hand stands, and so does a
+    row that is not surely later."""
+    repo, number = _key(ref.repo, ref.number)
+    row = conn.execute("SELECT id, task_id, source, run_id, created_at FROM card_prs WHERE repo = ? AND number = ? "
+                       "AND role = 'implements' AND ended_at IS NULL", (repo, number)).fetchone()
+    if row is None or row[1] == task_id or _open_row(conn, task_id, repo, number)[1] == "verb":
+        return
+    later = row[2] == "opened" and row[4] > since[1]
+    if row[2] == "handback":
+        # ``+kind``: by the index on kind SQLite reads every event of the board of that kind.
+        # A row with no run (a card completed outside one) is of the newest hand-back.
+        event = conn.execute(f"SELECT {'max' if row[3] is None else 'min'}(id) FROM task_events WHERE task_id = ? AND "
+                             "COALESCE(?, run_id) IS run_id AND +kind IN ('completed', 'review_requested')",
+                             (row[1], row[3])).fetchone()[0]
+        later = event is not None and event > since[0] and row[4] >= since[1]
+    if later:
+        conn.execute("UPDATE card_prs SET role = ? WHERE id = ?", (WORKS_ON, row[0]))
+        _conflict(conn, row[1], f"{repo}#{number}", task_id, row[2], row[3])
+
+
 def _link_declared(conn: sqlite3.Connection, task_id: str) -> None:
     from hermes_cli.kanban_records_pr_state import link_declared   # it imports this module
 
@@ -149,6 +172,8 @@ def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[d
     """The hand-back's own PRs, by the one rule that fills ``own_prs``. ``superseded``: PRs the hand-back replaced."""
     if not metadata and not survivor_pr:
         return
+    since = rec.prepare("prs", lambda: (   # board tables only: no record table is read in the board's transaction
+        conn.execute("SELECT COALESCE(max(id), 0) FROM task_events").fetchone()[0], int(time.time())))
 
     def rows() -> None:
         from hermes_cli.kanban_open_pr import extract_pr_refs, own_pr_slugs
@@ -158,9 +183,46 @@ def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[d
                          "WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
                          (int(time.time()), task_id, *_key(ref.repo, ref.number)))
         for ref in extract_pr_refs(*own_pr_slugs(metadata, survivor_pr=survivor_pr)):
+            if since:
+                _take_from_a_later_card(conn, task_id, ref, since)
             _link(conn, task_id, ref, role=IMPLEMENTS, source="handback", run_id=run_id)
     rec.write(conn, "prs", rows)
     _link_declared(conn, task_id)
+
+
+def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], metadata: Optional[dict], *,
+                  run_id: int) -> None:
+    """An operator replaced the metadata ``was`` of the finished run. A PR that only it named was never the card's: its
+    row ends as a mistake, and the card that had claimed the PR after this one implements it. A row that a correction by
+    hand, the PR's own branch or another run stands behind stays."""
+    if metadata is None:
+        return
+    from hermes_cli import kanban_db as kb
+
+    given: list[str] = []
+
+    def rows() -> None:
+        from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs
+
+        def named(said) -> set:
+            return {_key(ref.repo, ref.number) for ref in extract_pr_refs(*recorded_pr_refs(said))}
+
+        for repo, number in named(was) - {key for run in kb.list_runs(conn, task_id) for key in named(run.metadata)}:
+            conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'mistake' WHERE task_id = ? AND repo = ? AND number = ? "
+                         "AND source IN ('handback', 'rebuilt') AND (run_id IS NULL OR run_id = ?) "
+                         "AND (ended_at IS NULL OR end_reason = 'merged')", (int(time.time()), task_id, repo, number, run_id))
+            # Only a claim that lost to another card's is a hand-back or an opened PR with the role works_on.
+            heir = _implementer(conn, repo, number) is None and conn.execute(
+                "SELECT id, task_id FROM card_prs WHERE repo = ? AND number = ? AND role = 'works_on' AND ended_at IS NULL "
+                "AND task_id != ? AND source IN ('handback', 'opened') ORDER BY id LIMIT 1", (repo, number, task_id)).fetchone()
+            if heir:
+                conn.execute("UPDATE card_prs SET role = 'implements', created_at = ? WHERE id = ?", (int(time.time()), heir[0]))
+                given.append(heir[1])
+
+    rec.write(conn, "prs", rows)
+    for card in given:
+        _link_declared(conn, card)
+    record_handback(conn, task_id, metadata, run_id=run_id)
 
 
 def record_comment(conn: sqlite3.Connection, task_id: str, body: str, *, run_id: Optional[int]) -> None:
@@ -273,6 +335,7 @@ def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, 
         if taken:
             conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
                          "AND number = ? AND ended_at IS NULL", (int(time.time()), taken, repo, number))
+            _link_declared(conn, taken)   # its line can pass to a PR it already has
     if have == IMPLEMENTS and role == WORKS_ON:
         # The ended row stays: whoever implemented the PR once may not sign for it later.
         now = int(time.time())

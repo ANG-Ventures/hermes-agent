@@ -15,20 +15,20 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import Any, Collection, Optional, Sequence
+from typing import Any, Callable, Collection, Optional, Sequence
 
 from persistence.sqlite._schema_ddl import NOT_DELETED_ROW_SQL, names_archive_sql
 from session_rules.media import retirement_candidates_in_text
 from storage_errors import is_sqlite_lock_error
 
-__all__ = ["archives_named", "begin_if_empty", "index_archives", "read_down"]
+__all__ = ["archives_named", "begin_if_empty", "index_archives", "run_steps", "write_step"]
 
 #: Seconds one read of ``messages`` stays open.
 READ_S = 0.5
 #: Seconds one write reads the names of noted messages for.
-_STEP_S = 0.05
+STEP_S = 0.05
 #: Seconds a write waits for the lock before the rest is left for the next call.
-_PATIENCE_S = 5.0
+PATIENCE_S = 5.0
 #: Under this name, which no file has: minus the id of the message the reading of an older store is at, 0 when it is
 #: through. Negative, so that no message's own rows are meant by it.
 _PROGRESS = "*"
@@ -71,9 +71,9 @@ def read_down(holder, select: str, params: Sequence[Any], from_id: int) -> tuple
 
 
 def _read_noted(conn) -> None:
-    """The names in noted messages, for ``_STEP_S`` seconds, inside the caller's write: a text that changes gets its note
+    """The names in noted messages, for ``STEP_S`` seconds, inside the caller's write: a text that changes gets its note
     in the write that changes it, so none is missed."""
-    deadline = time.monotonic() + _STEP_S
+    deadline = time.monotonic() + STEP_S
     while (noted := conn.execute("SELECT message_id FROM message_archives WHERE name='' LIMIT 1").fetchone()) is not None:
         texts = conn.execute("SELECT CAST(content AS BLOB), CAST(api_content AS BLOB) FROM messages WHERE id=?", noted).fetchone()
         conn.execute("DELETE FROM message_archives WHERE name='' AND message_id=?", noted)
@@ -99,30 +99,43 @@ def _read_older(holder, at: Optional[int]) -> None:
         _add(conn, pairs)
         conn.execute("DELETE FROM message_archives WHERE name=?", (_PROGRESS,))
         conn.execute("INSERT INTO message_archives(name, message_id) VALUES(?,?)", (_PROGRESS, -left))
-    holder._execute_write(_do, patience_s=_PATIENCE_S)
+    holder._execute_write(_do, patience_s=PATIENCE_S)
 
 
-def index_archives(holder, budget_s: float) -> bool:
-    """Read the names that are not read yet for about *budget_s* seconds -> whether none is left. A read when so."""
-    deadline = time.monotonic() + budget_s
+def write_step(holder, step: Callable[[sqlite3.Connection], None]) -> None:
+    """One write of about ``STEP_S`` seconds, then as long off the write lock."""
+    holder._execute_write(step, patience_s=PATIENCE_S)
+    time.sleep(STEP_S)
+
+
+def run_steps(step: Callable[[], bool], deadline: float) -> bool:
+    """*step* until it finds nothing to do -> True, or until *deadline* or a lock that is held too long -> False."""
     while True:
-        with holder._read_ctx() as conn:
-            noted = conn.execute("SELECT 1 FROM message_archives WHERE name='' LIMIT 1").fetchone() is not None
-            at = _at(conn)
-        if not noted and at == 0:
-            return True
         try:
-            if noted:
-                holder._execute_write(_read_noted, patience_s=_PATIENCE_S)
-                time.sleep(_STEP_S)  # off the write lock for as long as it was held
-            else:
-                _read_older(holder, at)
+            if not step():
+                return True
         except sqlite3.OperationalError as exc:
             if is_sqlite_lock_error(exc):
                 return False
             raise
         if time.monotonic() >= deadline:
             return False
+
+
+def _step(holder) -> bool:
+    with holder._read_ctx() as conn:
+        noted = conn.execute("SELECT 1 FROM message_archives WHERE name='' LIMIT 1").fetchone() is not None
+        at = _at(conn)
+    if noted:
+        write_step(holder, _read_noted)
+    elif at != 0:
+        _read_older(holder, at)
+    return noted or at != 0
+
+
+def index_archives(holder, deadline: float) -> bool:
+    """Read the names that are not read yet until about *deadline* -> whether none is left. A read when so."""
+    return run_steps(lambda: _step(holder), deadline)
 
 
 def archives_named(holder, names: Collection[str]) -> Optional[frozenset[str]]:

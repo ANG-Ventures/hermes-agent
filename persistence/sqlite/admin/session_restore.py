@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import stat
 from contextlib import closing
-from itertools import chain
 from pathlib import Path
 from typing import Optional
 
@@ -25,19 +23,9 @@ from ._base import AdminFile
 from .moved_session import _put_moved_row, _session_row_payload
 
 
-def _refuse_links(home: Path) -> None:
-    """Refuse a home whose ``sessions/``, a shard, ``.trash`` or a file in one is a symbolic link, wherever it leads:
-    the file behind it may be another profile's, and a restore would write to it and move it away."""
-    sessions, shard = home / "sessions", "[0-9a-f][0-9a-f]"
-    for path in chain((sessions, sessions / ".trash"), sessions.glob(shard), sessions.glob(f"{shard}/*.db"), sessions.glob(".trash/*")):
-        if session_file._itself(path, stat.S_ISLNK):
-            raise SessionFileRefused("linked", f"{path} is a symbolic link: session files must live inside the home; "
-                                               "nothing was changed. Put the folder or file itself there")
-
-
 def _candidates(home: Path) -> list[tuple[Path, str]]:
     """``(path, session id)`` of each file set aside in ``sessions/.trash``, and of each at a session's place."""
-    _refuse_links(home)
+    session_file.refuse_links(home, broken=True)
     trash, found = home / "sessions" / ".trash", []
     if session_file.made(trash):
         found += [(path, session_id) for path, session_id, _why in session_move._set_aside(trash) if session_id]

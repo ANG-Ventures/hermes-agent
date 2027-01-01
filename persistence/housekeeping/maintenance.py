@@ -464,7 +464,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def index_archives(self, *, budget_s: float) -> bool:
-        """Get the store ready to answer ``messages.archives_named`` at once -> whether it is. A store from before the verb has all its messages read for that, once: in short reads, for about ``budget_s`` seconds, and the next call, of any process, carries on."""
+        """Get the store ready to answer ``messages.archives_named`` and ``admissions.history_mentions`` at once -> whether it is. A store from before one of them has all its messages read for that, once: in short reads, for about ``budget_s`` seconds, and the next call, of any process, carries on."""
         ...
 
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
@@ -560,7 +560,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def assert_export_safe(self, session_id: SessionId, max_messages: int) -> int:
-        """The session's stored message rows (every visibility) counted up to ``max_messages + 1``; above ``max_messages`` raises ``ExportTooLarge(session_id, message_count, limit)``. ``max_messages == 0`` returns 0 without a read; a negative value raises ``ValueError``."""
+        """The session's stored message rows (every visibility) counted up to ``max_messages + 1``; above ``max_messages`` raises ``ExportTooLarge(session_id, message_count, limit)``. ``max_messages == 0`` returns 0 without a read; a negative value raises ``ValueError``. A session in a file of its own is refused here and by every export verb (``SessionFileRefused``, ``state``): the store lacks the turns since."""
         ...
 
     def find_foreign_import(self, origin: ForeignOrigin) -> Optional[SessionId]:

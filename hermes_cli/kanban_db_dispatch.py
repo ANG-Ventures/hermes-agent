@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 from agent.route_reasons import failover_phrase
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
-from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
+from hermes_cli import kanban_headroom as _khr, kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli import kanban_studio_allowlist as _ksallow
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
@@ -3724,8 +3724,7 @@ def _set_worker_pid(
         _krw.started(conn, task_id, run_id, spawn_payload, recorded_by="launcher")
         _kb._append_event(conn, task_id, "spawned", spawn_payload, run_id=run_id)
         _write_placement(conn, task_id, run_id, placement)
-    from hermes_cli.kanban_headroom import report_started
-    report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
+    _khr.report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
     return True
 
 
@@ -3835,6 +3834,7 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
         _kb._log.warning("kanban: worker %s lost run %s of %s; its registration record was not written",
                          pid, run_id, task_id, exc_info=True)
         return False
+    _khr.report_self_registered(conn, task_id, int(run_id))
     return True
 
 

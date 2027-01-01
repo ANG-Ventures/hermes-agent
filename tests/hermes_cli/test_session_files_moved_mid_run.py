@@ -233,8 +233,10 @@ def test_the_next_run_removes_what_a_killed_run_staged_and_nothing_else(command,
     _heated(home, "in the file")
     out = tmp_path / "run"
     out.mkdir()
+    theirs_home = tmp_path / "user"  # a pack lists the command wrappers in the user's ``~/.local/bin``
+    theirs_home.mkdir()
     killed = subprocess.run([sys.executable, "-c", KILLED, command, str(home), str(out)], cwd=REPO,
-                            env={**_child_env(), "TMPDIR": str(out)}, timeout=300)
+                            env={**_child_env(), "TMPDIR": str(out), "HOME": str(theirs_home)}, timeout=300)
     assert killed.returncode == -signal.SIGKILL and _staged(home, out)
     theirs = [out / "hermes-export-notours", out / ".transfer-pack-abcdefgh"]
     for folder in theirs:

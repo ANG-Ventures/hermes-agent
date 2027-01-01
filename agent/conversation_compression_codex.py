@@ -14,6 +14,7 @@ from typing import Any, Optional
 
 from agent.conversation_compression_telemetry import _emit_bypassed_attempt_telemetry
 from agent.session_activity import compaction_persists_session_activity
+from agent.stream_diag import note_model_call_started
 
 logger = logging.getLogger("agent.conversation_compression")
 
@@ -100,6 +101,7 @@ def _compress_context_via_codex_app_server(
         persist_activity=compaction_persists_session_activity(agent, attempt_seed.get("trigger_source")),
     ).start()
     try:
+        note_model_call_started(agent)
         result = codex_session.compact_thread()
     except BaseException as exc:
         _activity_heartbeat.stop("context compression failed")

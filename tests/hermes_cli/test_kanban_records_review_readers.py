@@ -56,6 +56,28 @@ def test_claim_role_and_switch(conn, tmp_path, caplog):
         kb._review_handoff_implementer(conn, tid)
 
 
+@pytest.mark.parametrize("verb", ["unblock", "request_changes", "request_sendback"])
+def test_unreadable_cycles_change_no_verb_in_shadow_and_refuse_it_in_on(conn, tmp_path, caplog, verb):
+    def run():
+        if verb == "unblock":
+            return kb.unblock_task(conn, tid)
+        if verb == "request_sendback":
+            return kb.request_sendback(conn, tid, payload={"reason": "redo", "source": "ci-red", "summary": "fix"})[0]
+        return kb.request_changes(conn, tid, reason="redo", claimer="reviewer", coverage=json.dumps(board.LENSES))[0]
+    home, tid = tmp_path / ".hermes", board._in_review(conn)
+    assert verb != "unblock" or kb.block_task(conn, tid, kind="needs_input", reason="x")
+    conn.execute("DROP TABLE review_cycles")
+    before = tuple(kb.get_task(conn, tid).__dict__.items())
+    rec.switch(home, reviews="on")
+    with pytest.raises(sqlite3.Error):
+        run()
+    assert tuple(kb.get_task(conn, tid).__dict__.items()) == before
+    rec.switch(home, reviews="shadow")
+    assert run() and "new=unreadable" in caplog.text
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.assignee) == (("review", "human:one") if verb == "unblock" else ("ready", "worker"))
+
+
 def test_unknown_implementer_refuses_both_sendbacks(conn):
     tid = board._in_review(conn)
     conn.execute("UPDATE review_cycles SET implementer=NULL")

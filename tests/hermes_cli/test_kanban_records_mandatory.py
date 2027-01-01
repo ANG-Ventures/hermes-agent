@@ -279,6 +279,86 @@ def test_an_edited_handback_links_its_pr(home, conn):
     assert [(r.repo + "#" + str(r.number), r.role) for r in krp.prs_for_card(tid)] == [(PR, "implements")]
 
 
+def _prs(conn, tid):
+    return {f"{r.repo}#{r.number}": r.role for r in krp.prs_for_card(tid, conn=conn)}
+
+
+def _done(conn, pr):
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    assert kb.claim_task(conn, tid) and kb.complete_task(conn, tid, summary="ok", metadata={"pr_url": pr}, force=True)
+    return tid
+
+
+def test_an_edit_that_replaces_a_pr_ends_the_link_of_the_old_one(home, conn):
+    """Prism bb8f1c80f6f5. The card that had claimed the PR after the mistaken one implements it from then on."""
+    tid, other = _done(conn, PR), _done(conn, PR)
+    assert _prs(conn, other) == {PR: "works_on"}
+    assert kb.edit_task(conn, tid, result="ok")   # no new metadata: nothing is replaced
+    assert _prs(conn, tid) == {PR: "implements"}
+    assert kb.edit_task(conn, tid, result="ok", metadata={"pr_url": OTHER})
+    assert _prs(conn, tid) == {OTHER: "implements"} and _prs(conn, other) == {PR: "implements"}
+    said = [set(kb._card_recorded_pr_refs(conn, t)) for t in (tid, other)]
+    _switch(home, {"prs": "on"})
+    assert [set(kb._card_recorded_pr_refs(conn, t)) for t in (tid, other)] == said
+    assert _cli("--board", "default", "records", "rebuild", "--check") == 0
+
+
+@pytest.mark.parametrize("backed", ["another run", "by hand"])
+def test_an_edit_keeps_a_link_that_something_else_stands_behind(home, conn, backed):
+    if backed == "another run":
+        tid = _card(conn)
+        assert kb.complete_task(conn, tid, summary="ok", metadata={"pr_url": PR}, force=True)
+    else:
+        tid = _done(conn, PR)
+        conn.execute("UPDATE card_prs SET source = 'verb' WHERE task_id = ?", (tid,))
+    assert kb.edit_task(conn, tid, result="ok", metadata={"pr_url": OTHER})
+    assert _prs(conn, tid) == {PR: "implements", OTHER: "implements"}
+
+
+@pytest.mark.parametrize("met", ["a review", "a ready card"])
+def test_a_rebuild_restores_the_verdict_of_a_producers_send_back(home, conn, met):
+    """Prism 27b0387f2e37."""
+    red = {**RED, "repo": "ang-ventures/hermes-home", "pr": 11, "head": "a" * 40}
+    with rec.older_writers():
+        tid = _card(conn) if met == "a review" else kb.create_task(conn, title="t", assignee="worker")
+        assert kb.request_sendback(conn, tid, payload=red) == (True, "requeued")
+    base = ("--board", "default", "records", "rebuild")
+    assert _cli(*base, "--check") == 1
+    for _ in range(2):
+        assert _cli(*base, "--apply") == 0 and _cli(*base, "--check") == 0
+        (verdict,) = krv.verdicts("ang-ventures/hermes-home", 11)
+        assert (verdict.verdict, verdict.head_sha, verdict.proof) == ("changes_requested", "a" * 40, "rebuilt")
+        assert (verdict.cycle_id is None) == (met == "a ready card")
+    assert _cli(*base, "--undo", "--apply") == 0
+    assert _counts(conn)["pr_verdicts"] == _counts(conn)["review_cycles"] == 0
+
+
+def test_a_journal_line_that_fails_does_not_fail_the_board_write(home, conn, monkeypatch, caplog):
+    def refused(*a, **kw):
+        raise OSError("disk full")
+    tid = _card(conn)
+    monkeypatch.setattr("hermes_cli.kanban_lock_time.append_journal_line", refused)
+    assert kb.complete_task(conn, tid, summary="ok", force=True)
+    assert kb.get_task(conn, tid).status == "done" and "disk full" in caplog.text
+
+
+@pytest.mark.parametrize("glass", ["on", "shadow"])
+def test_only_the_break_glass_lets_a_recorder_fail_outside_its_write(home, conn, monkeypatch, caplog, glass):
+    """``records.reviews`` chooses the readers, so it does not say what a failed writer costs."""
+    def refused(*a):
+        raise RuntimeError("boom")
+    _switch(home, {"reviews": "shadow" if glass == "on" else "off", "mandatory_writes": glass})
+    tid = _card(conn)
+    monkeypatch.setattr(kr, "end_named", refused)
+    if glass == "on":
+        with pytest.raises(RuntimeError) as failed:
+            kb.complete_task(conn, tid, summary="ok", force=True)
+        assert failed.value.kanban_record == "reviews"
+    else:
+        assert kb.complete_task(conn, tid, summary="ok", force=True) and "boom" in caplog.text
+    assert kb.get_task(conn, tid).status == ("review" if glass == "on" else "done")
+
+
 def _reviews_refused(monkeypatch):
     def refused(*a, **kw):
         raise sqlite3.OperationalError("boom")
@@ -354,7 +434,7 @@ def test_a_board_is_complete_after_a_send_back_with_its_own_coverage(home, conn,
     ok, why = kb.request_changes(conn, _card(conn), reason="fix", claimer="reviewer",
                                  coverage=json.dumps({**LENSES, "items": [item]}), **how)
     assert ok, why
-    assert _counts(conn)["pr_verdicts"] == 1
+    assert _counts(conn)["pr_verdicts"] == 2   # the comment's, and the one the review ended with
     assert _cli("--board", "default", "records", "rebuild", "--check") == 0
 
 

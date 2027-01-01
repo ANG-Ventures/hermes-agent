@@ -54,6 +54,7 @@ from hermes_cli import provider_seam
 from hermes_cli.plugin_sdk import publish_profiles
 from hermes_cli.plugins import get_bundled_plugins_dir
 from hermes_cli.provider_seam import GuardedDict
+from hermes_cli.shared_reads import already_read, record_read
 from providers.base import ProviderProfile
 from providers.model import ApiEndpoint, ExternalProcess, ModelProvider
 
@@ -660,6 +661,10 @@ def _refresh_home_layer(layer: _HomeLayer, home: Path | None, key: str, *, force
     # each of those reads scanned and synced again, inside the first sync (338 nested syncs, 60 s; t_37b02caa).
     if getattr(_SCANNING_HOME, "syncing", None) is layer:
         return False
+    # Fork: one picker listing checks the config and plugin dirs once, not ~350 times per provider (t_84b088a6).
+    checked = ("provider_home_layer", key)
+    if already_read(checked) and not force:
+        return False
     config_stamp = _config_stamp(home) if layer.gates is not None else None
     if not (
         force
@@ -667,6 +672,7 @@ def _refresh_home_layer(layer: _HomeLayer, home: Path | None, key: str, *, force
         or layer.stamp_checked_at is None
         or now - layer.stamp_checked_at >= _PLUGIN_DIR_STAMP_TTL_SECONDS
     ):
+        record_read(checked)
         return False
     stamps = _plugin_dir_stamps(home)
     layer.config_stamp = config_stamp
@@ -699,6 +705,7 @@ def _refresh_home_layer(layer: _HomeLayer, home: Path | None, key: str, *, force
             finally:
                 _SCANNING_HOME.syncing = None
     layer.stamp_checked_at = now
+    record_read(checked)
     return True
 
 

@@ -199,3 +199,54 @@ def test_a_lost_run_does_not_take_an_id_of_another_card(board, taken_by):
     run, = kb.list_runs(conn, tid)
     assert run.id != lost and kb.get_task(conn, tid).current_run_id == run.id
     assert kb.heartbeat_claim(conn, tid, claimer=run.claim_lock)
+
+
+def _before_claim_mirror(conn):
+    """A board from a backup that has no claim triggers yet."""
+    for name in ('trg_runs_claim_open', 'trg_runs_claim_change', 'trg_tasks_orphan_claim'):
+        conn.execute(f'DROP TRIGGER {name}')
+
+
+def _unended_blocked_run(conn, tid):
+    conn.execute("INSERT INTO task_runs (task_id, status, started_at) VALUES (?, 'blocked', 1)", (tid,))
+
+
+@pytest.mark.parametrize('board_state', ['no triggers', 'no triggers, unended run of its own', 'unended run of another card'])
+def test_a_lost_run_keeps_its_id_when_the_cleanup_clears_pointers(board, board_state):
+    conn, tid = board
+    other = kb.create_task(conn, title='other', assignee='worker')
+    lost = _lose_run(conn, tid)
+    if 'no triggers' in board_state:
+        _before_claim_mirror(conn)
+    if 'unended' in board_state:
+        _unended_blocked_run(conn, tid if 'own' in board_state else other)
+    kb.init_db()
+    assert dispatch.heartbeat_worker(conn, tid, expected_run_id=lost)
+    assert kb.block_task(conn, tid, reason="unblock_when: after:+6h", expected_run_id=lost)
+
+
+@pytest.mark.parametrize('status', ['running', 'ready'])
+@pytest.mark.parametrize('board_state', ['no triggers', 'unended run'])
+def test_a_pointer_the_cleanup_clears_still_keeps_its_id_from_another_card(board, board_state, status):
+    conn, tid = board
+    other, third = (kb.create_task(conn, title=t, assignee='worker') for t in ('other', 'third'))
+    lost = _lose_run(conn, tid)
+    conn.execute("UPDATE sqlite_sequence SET seq=? WHERE name='task_runs'", (lost + 10,))
+    conn.execute("UPDATE tasks SET status=?, claim_lock='x', current_run_id=? WHERE id=?", (status, lost, other))
+    if board_state == 'no triggers':
+        _before_claim_mirror(conn)
+    else:
+        _unended_blocked_run(conn, third)
+    kb.init_db()
+    run, = kb.list_runs(conn, tid)
+    assert run.id != lost and kb.get_task(conn, tid).current_run_id == run.id
+
+
+def test_a_pointer_that_is_no_number_gets_a_new_run(board):
+    conn, tid = board
+    _lose_run(conn, tid)
+    conn.execute("UPDATE tasks SET current_run_id='r-1' WHERE id=?", (tid,))
+    _before_claim_mirror(conn)
+    kb.init_db()
+    run, = kb.list_runs(conn, tid)
+    assert dispatch.heartbeat_worker(conn, tid, expected_run_id=run.id)

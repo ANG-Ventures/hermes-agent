@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import json
 import logging
 import os
@@ -187,10 +188,11 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
         return
 
     def shadow() -> None:
-        path = _main_db_file(conn)
-        if path in _DAMAGED:
-            return
+        path = None
         try:
+            path = _main_db_file(conn)
+            if path in _DAMAGED:
+                return
             if when is not None and not when():
                 return
             if in_statement and not deferred:
@@ -223,9 +225,28 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
         return None
 
 
+def guarded(name: str) -> Callable[[Callable[..., None]], Callable[..., None]]:
+    """For a function a board verb calls inside its transaction to record something. In ``shadow`` nothing it does can
+    fail the verb, also not a line outside :func:`prepare` and :func:`write`: the record is lost and logged."""
+    def wrap(record: Callable[..., None]) -> Callable[..., None]:
+        @functools.wraps(record)
+        def call(*args: Any, **kwargs: Any) -> None:
+            try:
+                with _named(name):
+                    record(*args, **kwargs)
+            except Exception as exc:
+                if _replay_proof.get() or record_switch.write_mode(name) != "shadow":
+                    raise
+                failed(name, exc)
+        return call
+    return wrap
+
+
 # The kanban journal is a file: a rollback does not take its lines back. A refused mandatory record rolls back a whole
-# board write, so a verb that journals before its record holds its lines until every write has succeeded. They go out
-# under the writer lock: after it, another process's lines could overtake them. True: only once the commit is done.
+# board write, so a verb that journals before its record holds its lines until every write has succeeded. They are queued
+# under the writer lock, which gives them their place in the commit order, and written right after COMMIT
+# (``kanban_lock_time.append_journal_line``, also for a board that is not in WAL mode).
+# True: queued only once the commit is done.
 _AT_COMMIT: contextvars.ContextVar[Any] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
 _LAST = "last"
 _LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("kanban_records_left_review", default=None)
@@ -243,9 +264,10 @@ def _was_handed_over(conn: sqlite3.Connection, task_id: str) -> bool:
 
 @contextlib.contextmanager
 def journal_at_commit(conn: sqlite3.Connection, task_id: Optional[str] = None, ahead: Any = None) -> Iterator[None]:
-    """Put it around the ``write_txn`` of a verb that writes records: its journal lines wait until just before the
-    commit. Inside a caller's transaction it does what the caller does: lines it held alone would be overtaken by the
-    caller's later ones, and lines it let through would outlive the caller's refusal.
+    """Put it around the ``write_txn`` of a verb that writes records: its journal lines are queued as the last step
+    under the writer lock and written right after COMMIT. A refused write leaves none, and a line that cannot be written
+    is logged: the board write stands. Inside a caller's transaction it does what the caller does: lines it held alone
+    would be overtaken by the caller's later ones, and lines it let through would outlive the caller's refusal.
 
     Such a verb names the end of a review itself. The cards it took out of review (:func:`left_review`) are looked at
     once more after its commit, so that a verb which forgot leaves a record too.
@@ -311,7 +333,7 @@ def end_named(task_id: str) -> None:
 
 
 def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
-    """Write a journal line now, or at the end of the transaction (:func:`journal_at_commit`), in the same order."""
+    """Take a journal line now, or at the end of the transaction (:func:`journal_at_commit`), in the same order."""
     when = _AT_COMMIT.get()
     if not when:
         line()

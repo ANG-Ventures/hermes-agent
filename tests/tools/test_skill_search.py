@@ -1139,3 +1139,45 @@ def test_redirect_to_same_skill_seen_through_symlink_still_routes(home):
     assert _names(ss.skill_search("kumquat", limit=1)) == ["current-procedure"]
     _warm()
     assert ss.build_skill_hints("kumquat orchard procedure")[1] == ["current-procedure"]
+
+
+# ── the term cache is written rarely (t_89934a89): 21 MB for each changed skill ──
+
+def test_one_changed_skill_rewrites_the_term_cache_only_when_it_is_old(home):
+    import os
+    root = home / "skills"
+    for i in range(20):
+        _write_skill(root, "misc", f"filler-{i}", "filler entry")
+    cache = home / "cache" / ss._DISK_MEMO_NAME
+
+    def change(*numbers, body):
+        for i in numbers:
+            _write_skill(root, "misc", f"filler-{i}", "filler entry", body=body)
+        st._SKILLS_CACHE.clear()
+        assert len(_names(ss.skill_search(body))) == min(len(numbers), ss.DEFAULT_LIMIT)
+        return cache.stat().st_ino, cache.stat().st_mtime_ns
+
+    assert _names(ss.skill_search("filler")) and cache.is_file()
+    first = cache.stat().st_ino, cache.stat().st_mtime_ns
+    assert change(1, body="kumquat") == first
+    many = change(2, 3, body="quince")  # a tenth of them
+    assert many != first
+    old = time.time() - ss._DISK_MEMO_MAX_AGE_S - 60
+    os.utime(cache, (old, old))
+    assert change(4, body="medlar")[1] > many[1]
+    cache.unlink()
+    change(5, body="loquat")
+    assert cache.is_file()
+
+
+def test_a_term_cache_write_removes_what_killed_writers_left(home, corpus):
+    import os
+    folder = home / "cache"
+    folder.mkdir(exist_ok=True)
+    old, young = (folder / f".{ss._DISK_MEMO_NAME}.{name}.tmp" for name in ("old", "young"))
+    for left in (old, young):
+        left.write_text("half a file")
+    day = time.time() - 25 * 3600
+    os.utime(old, (day, day))
+    assert _names(ss.skill_search("zebrafish")) == ["obsidian"]
+    assert young.exists() and not old.exists()

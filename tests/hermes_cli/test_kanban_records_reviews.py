@@ -1,9 +1,14 @@
 """``review_cycles`` and ``pr_verdicts`` (ontology D1, slice A2): which writes leave which row, and what the reads answer."""
 from __future__ import annotations
 
+import ast
+import collections
 import contextlib
 import json
+import os
 import sqlite3
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -576,7 +581,7 @@ def test_a_record_costs_the_write_lock_no_scan_of_the_board(conn, monkeypatch):
     kb.add_comment(conn, again, "worker", APPROVE)
     _send_back(conn, again)
     assert locked and not any(locked)
-    assert _verdicts(conn, "verdict") == [("approve",), ("changes_requested",)]
+    assert _verdicts(conn, "verdict") == [("approve",), ("no_verdict",), ("changes_requested",)]
 
 
 @pytest.mark.usefixtures("older_writers")
@@ -641,8 +646,8 @@ def test_an_approval_is_a_row_with_what_its_record_says(conn, operator):
 
 
 @pytest.mark.parametrize("body", [
-    "`" + APPROVE + "`", "> " + APPROVE, "- " + APPROVE, "he wrote " + APPROVE, "```\n" + APPROVE + "\n```", "~~~\n" + APPROVE, "    " + APPROVE,
-    " \t" + APPROVE, "- ```\n" + APPROVE + "\n  ```", "1. ```json\n   " + APPROVE + "\n   ```", "> ```\n" + APPROVE,
+    "`" + APPROVE + "`", "> " + APPROVE, "- " + APPROVE, "he wrote " + APPROVE, "```\n" + APPROVE + "\n```", "~~~\n" + APPROVE, "x\n    " + APPROVE,
+    "x\n \t" + APPROVE, "- ```\n" + APPROVE + "\n  ```", "1. ```json\n   " + APPROVE + "\n   ```", "> ```\n" + APPROVE,
     " ```\nx\n ```\n" + APPROVE, "```\nx\n  ```\n```\n" + APPROVE,
     "review_coverage: {broken", "review_coverage: [1]", "approved"])
 def test_a_quoted_approval_writes_nothing(conn, operator, body, caplog):
@@ -733,9 +738,9 @@ def test_an_operator_s_prose_send_back_holds_and_names_no_head(conn, operator, a
     ([OWN, OTHER], {}, None, (None, HEAD)),
     ([], {}, None, (None, HEAD)),
     ([OWN], {"pr": OTHER}, None, (12, HEAD)),
-    ([OWN], {"head_sha": "n/a: the card has no PR"}, (BASE, OWN), (11, BASE)),
+    ([OWN], {"head_sha": "n/a: the card has no PR"}, (BASE, OWN), (11, None)),
     ([OWN], {"pr": OTHER, "head_sha": HEAD[:9]}, (BASE, OWN), (12, None)),
-    ([], {"head_sha": "n/a: not read"}, (BASE, OWN), (11, BASE)),
+    ([], {"head_sha": "n/a: not read"}, (BASE, OWN), (11, None)),
     ([], {}, (HEAD, OWN), (11, HEAD)),
     ([], {}, (None, OWN), (None, HEAD)),
     ([], {}, (BASE, OWN), (None, HEAD)),
@@ -751,11 +756,11 @@ def test_a_send_back_names_the_card_s_one_pr(home, conn, monkeypatch, prs, extra
     with handed_over:
         tid = _in_review(conn, metadata={"pr_urls": list(prs)} if prs else None)
     _send_back(conn, tid, {**extra, "verdict": "approve"})   # the act decides, not the word in the record
-    assert _verdicts(conn, "verdict", "number", "head_sha") == [("changes_requested", *want)]
+    assert [e[:3] for e in _ends(conn)] == [("changes_requested", *want)]
     (event,) = [e.id for e in kb.list_events(conn, tid) if e.kind == "changes_requested"]
     (comment,) = [c.id for c in kb.list_comments(conn, tid)]
     cycle = conn.execute("SELECT id FROM review_cycles").fetchone()[0]
-    assert _verdicts(conn, "event_id", "comment_id", "cycle_id") == [(event, comment, cycle)]
+    assert _verdicts(conn, "event_id", "comment_id", "cycle_id") == [(None, comment, cycle), (event, comment, cycle)]
 
 
 def test_a_send_back_names_the_pr_and_head_of_the_record_its_run_posted_before(conn):
@@ -845,7 +850,8 @@ def test_every_way_out_of_review_closes_the_cycle_and_writes_one_verdict_with_th
     assert end[0] and (end[1] == "changes_requested") == (verdict == "changes_requested")
     head = BASE if way == "request_sendback" else HEAD if way == "request_changes" or "run" in way or way == "breaker" else None
     assert _verdicts(conn, "verdict", "cycle_id", "number", "head_sha")[-1] == (verdict, 1, 11, head)
-    assert len(_verdicts(conn, "id")) == 1 + ("run" in way or way == "breaker")   # and the record its run posted
+    # and the record its run posted, before the send-back or with it
+    assert len(_verdicts(conn, "id")) == 1 + ("run" in way or way in ("breaker", "request_changes"))
 
 
 def test_a_producer_s_sendback_is_a_machine_s(conn, monkeypatch, operator):
@@ -864,6 +870,611 @@ def test_an_operator_s_send_back_without_a_record(conn, monkeypatch, operator, k
                                  operator_kind=kind)
     assert ok, why
     assert _verdicts(conn, "verdict", "kind", "proof", "record") == [("changes_requested", *want, "{}")]
+
+
+# --- the faults to fix before the switch leaves off (t_9b787c18) -----------------------------------
+
+def _ends(conn):
+    """The verdicts that ended a review or sent a card back, without those of posted records."""
+    return [tuple(r) for r in conn.execute("SELECT verdict, number, head_sha, base_sha, cycle_id FROM pr_verdicts "
+                                           "WHERE event_id IS NOT NULL ORDER BY id")]
+
+
+def test_a_review_unblocked_with_a_comment_is_the_same_review(conn):
+    tid = _in_review(conn)
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    assert kb.unblock_task(conn, tid, comment=("apollo", "UNBLOCK: answered", None, None))
+    assert kb.complete_task(conn, tid, summary="approved")
+    assert _cycles(conn) == [("worker", "human:one", "approved")]
+    assert [e[4] for e in _ends(conn)] == [1, 1]   # the block's, and the approval's
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_comment_inside_a_verb_leaves_the_end_of_the_review_to_the_verb(home, conn, mode):
+    from hermes_cli import kanban_status_move as move
+
+    rec.switch(home, reviews=mode)
+    tid, triaged = _in_review(conn), _in_review(conn)
+    assert kb.claim_review_task(conn, tid)
+    assert kb.complete_task(conn, tid, summary="ok", metadata={"head_sha": HEAD},
+                            expected_run_id=kb.get_task(conn, tid).current_run_id)
+    assert _cycles(conn, tid) == [("worker", "human:one", "approved")]
+    assert _verdicts(conn, "verdict", "cycle_id", "head_sha") == [("approve", 1, HEAD), ("no_verdict", 1, HEAD)]
+    assert kb.block_task(conn, triaged, kind="deferred", reason="wait", until=int(kb.time.time()) + 3600)
+    assert move._set_status_direct(conn, triaged, "triage")
+    ok, why = kb.triage_resolve_task(conn, triaged, to="done", reason="ok\n" + APPROVE, actor="worker")
+    assert ok, why
+    assert _verdicts(conn, "verdict", "cycle_id")[2:] == [("approve", 2), ("no_verdict", 2)]
+
+
+@pytest.mark.parametrize("record", [{}, {"verdict": "approve", "pr": OTHER}, {"verdict": "CHANGES_REQUESTED", "pr": OWN}])
+def test_a_record_posted_with_the_send_back_leaves_the_rows_of_one_posted_before_it(conn, record):
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    line = json.dumps({**LENSES, **record})
+    rows = []
+    for inline in (True, False):
+        conn.execute("DELETE FROM card_prs")   # or the second card would only work on the PR of the first
+        tid = _in_review(conn, metadata={"pr_urls": [OWN]})
+        assert kb.claim_review_task(conn, tid, claimer="reviewer")
+        assert kbd._set_worker_pid(conn, tid, os.getpid())
+        run = kb.get_task(conn, tid).current_run_id
+        if not inline:
+            kb.add_comment(conn, tid, "reviewer", f"review_coverage: {line}", run_id=run)
+        ok, why = kb.request_changes(conn, tid, reason="fix x", expected_run_id=run, claimer="reviewer",
+                                     coverage=line if inline else None)
+        assert ok, why
+        rows.append([tuple(r) for r in conn.execute(
+            "SELECT verdict, repo, number, head_sha, kind, by_actor, proof, record, comment_id IS NOT NULL, "
+            "event_id IS NOT NULL, run_id IS NOT NULL, cycle_id IS NOT NULL FROM pr_verdicts WHERE task_id = ? ORDER BY id",
+            (tid,))])
+    assert rows[0] == rows[1] and [r[0] for r in rows[0]] == [
+        {"approve": "approve", "CHANGES_REQUESTED": "changes_requested"}.get(record.get("verdict"), "no_verdict"),
+        "changes_requested"]
+
+
+@pytest.mark.parametrize("payload, want", [
+    ({"pr": 12, "head": BASE}, (12, BASE)), ({"pr": 12}, (12, None)),   # the head of #11 is not #12's
+    ({"pr": 11}, (11, HEAD)), ({"pr": 11, "head": BASE}, (11, BASE)),
+])
+def test_a_send_back_s_own_target_wins_over_an_earlier_record(conn, payload, want):
+    tid = _in_review(conn)
+    run = _held(conn, tid)
+    conn.execute("UPDATE task_comments SET body = replace(body, '\"head_sha\"', '\"base_sha\": \"%s\", \"head_sha\"')"
+                 % ("c" * 40))
+    _review(conn, tid, expected_run_id=run)
+    ok, why = kb.request_sendback(conn, tid, payload={**{k: SENDBACK[k] for k in ("source", "reason", "summary", "repo")},
+                                                      **payload})
+    assert ok, why
+    (end,) = _ends(conn)
+    assert end == ("changes_requested", *want, "c" * 40 if want == (11, HEAD) else None, 1)   # a base goes with its head
+
+
+@pytest.mark.parametrize("pr", [None, False, 0, "", [], 11, "hermes-home#11", f"{OWN} {OTHER}"])
+def test_an_approval_with_a_pr_nobody_can_read_has_no_head(conn, pr):
+    kb.add_comment(conn, _in_review(conn), "worker", _coverage(verdict="approve", head_sha=HEAD, pr=pr))
+    assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", None, None)]
+
+
+def test_an_approval_with_no_pr_key_is_for_the_card(conn):
+    kb.add_comment(conn, _in_review(conn), "worker", _coverage(verdict="approve", head_sha=HEAD))
+    assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", None, HEAD)]
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+@pytest.mark.parametrize("state", ["ready", "todo", "running"])
+def test_a_producer_s_send_back_of_a_card_in_no_review_is_a_verdict_with_no_cycle(conn, state, reviewed):
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    if reviewed:   # its record was about another head
+        assert kb.claim_task(conn, tid)
+        _review(conn, tid)
+        run = _held(conn, tid)
+        ok, why = kb.request_changes(conn, tid, reason="x", expected_run_id=run)
+        assert ok, why
+        assert kb.claim_task(conn, tid)
+        _raw(conn, tid, "ready")
+        conn.execute("UPDATE tasks SET claim_lock = NULL, current_run_id = NULL WHERE id = ?", (tid,))
+    if state == "running":
+        assert kb.claim_task(conn, tid)
+    elif state == "todo":
+        kb.link_tasks(conn, kb.create_task(conn, title="p", assignee="worker"), tid)
+    assert kb.get_task(conn, tid).status == state
+    before = len(_ends(conn))
+    want = {k: v for k, v in SENDBACK.items() if k != "head"}
+    assert kb.request_sendback(conn, tid, payload=dict(SENDBACK)) == (True, "in_flight" if state == "running" else "requeued")
+    assert kb.request_sendback(conn, tid, payload=want)[0]
+    assert _ends(conn)[before:] == [("changes_requested", 11, BASE, None, None), ("changes_requested", 11, None, None, None)]
+    assert [v.head_sha for v in krv.verdicts(REPO, 11)[:2]] == [None, BASE]
+
+
+@pytest.mark.parametrize("landed", ["ready", "todo"])
+def test_a_producer_s_send_back_right_after_a_reviewer_s_takes_nothing_from_it(conn, landed):
+    """The card's last move is still the one out of review, and this send-back did not make it."""
+    tid = _in_review(conn)
+    if landed == "todo":
+        kb.link_tasks(conn, kb.create_task(conn, title="p", assignee="worker"), tid)
+        _raw(conn, tid, "review")
+    _send_back(conn, tid, {"pr": OWN})
+    assert kb.get_task(conn, tid).status == landed
+    assert kb.request_sendback(conn, tid, payload={k: v for k, v in SENDBACK.items() if k != "head"}) == (True, "requeued")
+    assert conn.execute("SELECT number, head_sha, comment_id, run_id, cycle_id, record FROM pr_verdicts "
+                        "ORDER BY id DESC LIMIT 1").fetchone()[:] == (11, None, None, None, None, "{}")
+
+
+def _again_blocked(conn, tid):
+    _breaker(conn, tid)
+    return tid
+
+
+RECORDS = {   # each record function: the card before, and the verb that calls it
+    "record_entry": (_card, lambda c, t: _raw(c, t, "review")),
+    "record_exit": (_in_review, lambda c, t: _raw(c, t, "done")),
+    "record_review": (_card, _review),
+    "record_assigned": (_in_review, lambda c, t: kb.assign_task(c, t, "human:two")),
+    "record_blocked_again": (lambda c: _again_blocked(c, _in_review(c)),
+                             lambda c, t: kb.block_task(c, t, kind="needs_input", reason="x")),
+    "record_end": (_in_review, lambda c, t: kb.complete_task(c, t, summary="ok")),
+    "record_resume": (lambda c: _parked_card(c), lambda c, t: kb.unblock_task(c, t)),
+    "record_reopened": (lambda c: _done(c), lambda c, t: kb.reopen_task(c, t, actor="apollo", reason="x", to_status="review")),
+    "record_comment": (_in_review, lambda c, t: kb.add_comment(c, t, "worker", APPROVE) > 0),
+}
+
+
+def _parked_card(conn):
+    tid = _in_review(conn)
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    return tid
+
+
+def _done(conn):
+    tid = _in_review(conn)
+    assert kb.complete_task(conn, tid, summary="ok")
+    return tid
+
+
+def test_every_record_function_has_a_fault_drill():
+    assert set(RECORDS) == {name for name in vars(krv) if name.startswith("record_")}
+
+
+@pytest.mark.parametrize("name", RECORDS)
+def test_no_line_of_a_record_function_can_fail_a_board_verb_in_shadow(home, conn, caplog, name):
+    """Every line, in turn, raises: in the function itself, and in what it hands to ``prepare`` and ``write``."""
+    before, verb = RECORDS[name]
+
+    def result(tid, answer):
+        task = kb.get_task(conn, tid)
+        return answer, task.status, task.assignee, [e.kind for e in kb.list_events(conn, tid)]
+
+    rec.switch(home, reviews="off")
+    tid = before(conn)
+    want = result(tid, verb(conn, tid))
+    rec.switch(home, reviews="shadow")
+    codes, lines = set(), []
+
+    def mine(frame, event, _arg):
+        code = frame.f_code
+        if code.co_filename == krv.__file__ and code.co_qualname.split(".")[0] == name:
+            return line
+        return None
+
+    def line(frame, event, _arg):
+        if event == "line":
+            lines.append(frame.f_lineno)
+            if len(lines) == at:
+                codes.add(frame.f_code.co_qualname)
+                raise RuntimeError("boom")
+        return line
+
+    at = 0
+    while True:
+        at += 1
+        tid = before(conn)
+        caplog.clear()
+        lines.clear()
+        old = sys.gettrace()
+        sys.settrace(mine)
+        try:
+            answer = verb(conn, tid)
+        finally:
+            sys.settrace(old)
+        assert result(tid, answer) == want, lines[-1:]
+        if len(lines) < at:
+            break
+        assert caplog.text.count("failed in shadow") == 1, lines[-1:]
+    assert at > 3 and name in codes and f"{name}.<locals>.rows" in codes
+
+
+@pytest.mark.parametrize("name", ["reviews", "prs"])
+def test_prepare_never_calls_its_function_with_the_switch_off(home, name):
+    called = []
+    rec.switch(home, reviews="off", prs="off")
+    assert kr.prepare(name, lambda: called.append(1) or "read") is None and called == []
+    rec.switch(home, **{name: "shadow"})
+    assert kr.prepare(name, lambda: called.append(1) or "read") == "read" and called == [1]
+
+
+def test_a_connection_older_than_the_switch_leaves_a_raw_move_to_the_next_verb(home):
+    """``install_session`` decides as the connection opens. An end is found by any later verb; a raw entry is not a
+    review of its own until a verb hands the card over, which is why the switch needs a restart of every writer."""
+    rec.switch(home, reviews="off")
+    with kb.connect_closing() as old:
+        rec.switch(home, reviews="shadow")
+        with kb.connect_closing() as new:
+            ended, entered = _in_review(new), _card(new)
+            _raw(old, ended, "ready")
+            _raw(old, entered, "review")
+            assert _cycles(new) == [("worker", "human:one", None)]   # the gap: nobody was told
+            kb.add_comment(new, ended, "worker", APPROVE)
+            kb.add_comment(new, entered, "worker", APPROVE)
+            assert _cycles(new) == [("worker", "human:one", "withdrawn")]
+            assert _verdicts(new, "verdict", "cycle_id") == [("no_verdict", 1), ("approve", None), ("approve", None)]
+            assert kb.assign_task(old, entered, "human:two")
+            assert _cycles(new, entered) == [(None, "human:two", None)]
+
+
+@pytest.mark.parametrize("table, verb", [("pr_verdicts", "INSERT"), ("review_cycles", "UPDATE")])
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+@pytest.mark.parametrize("how", ["raw", "raw in a transaction", "after a verb"])
+def test_a_cycle_closes_with_its_verdict_or_not_at_all(home, conn, caplog, mode, how, table, verb):
+    tid = _in_review(conn)
+    conn.execute(f"CREATE TRIGGER no BEFORE {verb} ON {table} BEGIN SELECT RAISE(ABORT, 'no'); END")
+    rec.switch(home, reviews=mode)
+
+    def leave():
+        if how == "raw":
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
+        elif how == "raw in a transaction":
+            _raw(conn, tid, "blocked")
+        else:
+            _forgetful_verb(conn, tid)
+    stands = mode == "shadow" or how == "after a verb"   # a second look comes after the commit
+    with contextlib.nullcontext() if stands else pytest.raises(sqlite3.Error):
+        leave()
+    assert (kb.get_task(conn, tid).status == "review") != stands
+    assert _cycles(conn) == [("worker", "human:one", None)] and _verdicts(conn, "id") == []
+    assert caplog.text.count("its rows are rolled back") == stands
+    conn.execute("DROP TRIGGER no")
+    if stands:   # it is still open, so the next look ends it
+        kb.add_comment(conn, tid, "worker", APPROVE)
+        assert _cycles(conn) == [("worker", "human:one", "withdrawn")]
+        assert _verdicts(conn, "verdict", "cycle_id") == [("no_verdict", 1), ("approve", None)]
+
+
+def test_a_cycle_does_not_close_without_the_verdict_table(conn):
+    tid = _in_review(conn)
+    conn.execute("DROP TABLE pr_verdicts")
+    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
+    assert kb.get_task(conn, tid).status == "blocked" and _cycles(conn) == [("worker", "human:one", None)]
+
+
+def test_on_gives_a_record_outside_any_transaction_one_of_its_own(home, conn):
+    rec.switch(home, reviews="on")
+    inside = []
+    kr.write(conn, "reviews", lambda: inside.append(conn.in_transaction))
+    with kb.write_txn(conn):
+        kr.write(conn, "reviews", lambda: inside.append(conn.in_transaction))
+    assert inside == [True, True] and not conn.in_transaction
+
+
+def test_a_verdict_is_read_from_the_comment_as_it_is_stored(conn, operator):
+    tid = _in_review(conn)
+    kb.add_comment(conn, tid, "apollo", "    " + APPROVE)
+    assert kb.list_comments(conn, tid)[0].body == APPROVE
+    assert _verdicts(conn, "verdict", "number", "head_sha") == [("approve", 11, HEAD)]
+
+
+# Which PR a send-back judged. GitHub is asked for a head its record does not give in full.
+
+@pytest.fixture
+def github(monkeypatch):
+    from hermes_cli import kanban_handback_head as hh
+
+    reads = []
+
+    def gh(args):
+        assert not reads.append(args[0])
+        number = int(args[0].rsplit("/", 1)[1])
+        return json.dumps({"head": {"sha": f"{number:040x}"}, "base": {"sha": BASE}}), ""
+    monkeypatch.setattr(hh, "_default_reader", lambda: hh.read_pr)
+    monkeypatch.setattr(hh, "_gh", gh)
+    return reads
+
+
+THIRD = f"{REPO}#13"
+ELSEWHERE = "ANG-Ventures/hermes-agent"
+LIVE = f"{11:040x}"   # the head of #11 on GitHub now
+
+
+@pytest.mark.parametrize("handed, extra, reason, want", [
+    ([[OWN]], {}, "fix x", 11),
+    ([[OWN], [OTHER]], {}, "fix x", 12),             # the newest hand-back, not the first PR of the card
+    ([[OWN, OTHER]], {"pr": OTHER}, "fix x", 12),
+    ([[OWN, OTHER]], {}, "#12: fix x", 12),
+    ([[OWN]], {"pr": THIRD}, "fix x", 13),
+    ([[OWN, OTHER]], {}, f"https://github.com/{REPO}/pull/12: fix x", 12),
+    ([[OWN, OTHER]], {}, f"PR#12, not {ELSEWHERE}#11 or other#11: fix x", 12),
+    ([[OWN, f"{ELSEWHERE}#11"]], {}, "hermes-agent#11: fix x", f"{ELSEWHERE}#11"),
+    ([[OWN]], {}, f"Regression in https://github.com/{ELSEWHERE}/pull/11", None),
+    ([[OWN]], {}, f"Regression in {ELSEWHERE}#11", None),
+    ([[OWN]], {}, "Regression in PR#12", None),
+    ([[OWN]], {}, "Regression in pull/12", None),
+    ([[OWN]], {}, "PR #11 broke what PR #12 fixed", 11),
+    ([[OWN]], {}, "finding #2: land it after hermes-home#12", 11),   # a related PR, as reasons name one
+])
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_a_send_back_s_event_names_the_diff_it_judged(home, conn, github, mode, handed, extra, reason, want):
+    rec.switch(home, reviews=mode)
+    tid = _card(conn)
+    for i, prs in enumerate(handed):
+        if i:
+            _send_back(conn, tid)
+            assert kb.claim_task(conn, tid)
+        _review(conn, tid, metadata={"pr_urls": prs})
+    github.clear()
+    ok, why = kb.request_changes(conn, tid, reason=reason, claimer="reviewer", coverage=json.dumps({**LENSES, **extra}))
+    assert ok, why
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    if want is None:
+        assert "pr" not in said
+        return
+    repo, number = want.split("#") if isinstance(want, str) else (REPO, want)
+    # GitHub has another head by now: the event keeps the one the record says was read
+    assert (said["pr"], said["head_sha"], said.get("base_sha")) == (f"{repo}#{number}", HEAD, None)
+    assert github == []
+    if mode == "shadow":
+        assert _ends(conn)[-1][:4] == ("changes_requested", int(number), HEAD, None)
+
+
+@pytest.mark.parametrize("reason, over, want", [
+    ("#12: fix CI", {}, (12, 12)),
+    (f"https://github.com/{REPO}/pull/12 is red", {}, (12, 12)),
+    ("fix CI", {}, (11, 11)),
+    ("land it after hermes-home#99", {}, (11, 11)),
+    ("Operator read, 10:00. One push, then hand back. " + "x " * 30 + "Land order: hermes-home#12 second", {}, (11, 11)),
+    ("x" * 96 + " #123", {}, (11, 11)),                         # cut inside the number it is no #12
+    ("#12: rebase on #11", {}, (11, 11)),                       # names no one PR: the routed one, as before
+    ("#12: fix CI", {"pr": OWN}, (11, 11)),                     # explicit keys win
+    ("#12: fix CI", {"head_sha": HEAD}, (12, HEAD)),
+    ("fix CI", {"pr": OTHER}, (12, 12)),                        # with the head of the PR they name
+    ("fix CI", {"pr": OTHER, "head_sha": HEAD}, (12, HEAD)),
+])
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_the_flat_form_records_the_pr_its_reason_names(home, conn, github, monkeypatch, mode, reason, over, want):
+    """Prism 83eda94b6e35: the card's first PR was filled in before the reason was read."""
+    from tests.hermes_cli.test_kanban_records_prs import _cli
+
+    rec.switch(home, reviews=mode)
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    flags = ["--json", json.dumps(over)] if over else []
+    assert _cli("request-changes", tid, "--body", reason, "--finding", "fix CI", "--lens", "all=done", *flags,
+                "--operator", "apollo: reader") == 0
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    number, head = want
+    assert (said["pr"], said["head_sha"]) == (f"{REPO}#{number}", head if isinstance(head, str) else f"{head:040x}")
+
+
+@pytest.mark.parametrize("reason, finding, want", [
+    # live send-backs 4944673 and 5187814: the opening PR is approved or merged, the fault is in the routed one
+    ("Apollo's call. (1) hermes-home#12 read whole. Sound. Stamping.\n" + "x " * 50 + "(2) hermes-home#11: drop your row.",
+     "hermes-home#11 adds a key main already has", 11),
+    ("half in. hermes-home#12 merged and live. " + "x " * 50 + "One round on #11", "#11 red in setup", 11),
+    ("hermes-home#12 lands as it is, " + "x " * 50 + "but only after #11: fix its P1", "a false confirmation", 11),   # nobody says which
+    ("hermes-home#12 and " + "x " * 50 + "#11", "#12 and #11 are both red", 11),
+    ("hermes-home#12 is sound, stamping. One fault left.", "hermes-home#11 adds a key main already has", 11),
+    # 4587965: the PR left alone is named too; the finding says which one is sent back
+    ("hermes-home#12 only: its lint is red. " + "x " * 50 + "Do NOT push to hermes-home#11.", "hermes-home#12 lint red", 12),
+])
+def test_a_reason_that_names_several_prs_moves_the_record_only_to_the_one_its_finding_names(
+        home, conn, github, reason, finding, want):
+    from tests.hermes_cli.test_kanban_records_prs import _cli
+
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    assert _cli("request-changes", tid, "--body", reason, "--finding", finding, "--lens", "all=done",
+                "--operator", "apollo: reader") == 0
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    assert (said["pr"], said["head_sha"]) == (f"{REPO}#{want}", f"{want:040x}")
+
+
+@pytest.mark.parametrize("record, head, base", [
+    # GitHub's base is not the base the reviewer saw: with none in the record there is none
+    ({"head_sha": "n/a: not read"}, None, None),                         # nor is GitHub's head the one he read
+    ({"head_sha": "n/a: not read", "base_sha": "c" * 40}, None, None),   # a base alone is of no known diff
+    ({"head_sha": LIVE}, LIVE, None),
+    ({"head_sha": LIVE[:39]}, LIVE, None),
+    ({"head_sha": LIVE[:39], "base_sha": "c" * 40}, LIVE, "c" * 40),
+    ({"head_sha": "DEADBEE"}, None, None),                               # pushed since: nobody read the head of now
+    ({"head_sha": "deadbee", "base_sha": "c" * 40}, None, None),
+    ({"head_sha": LIVE, "base_sha": "c" * 40}, LIVE, "c" * 40),          # the base branch has moved on since
+    ({"head_sha": HEAD, "base_sha": "c" * 40}, HEAD, "c" * 40),
+    ({"head_sha": HEAD}, HEAD, None),                                    # and the PR too
+])
+@pytest.mark.parametrize("inline", [True, False])
+def test_a_send_back_records_the_diff_its_reviewer_read(conn, github, record, head, base, inline):
+    tid = _in_review(conn)
+    assert kb.claim_review_task(conn, tid)
+    run = kb.get_task(conn, tid).current_run_id
+    said = {**LENSES, "pr": OWN, **record}
+    if not inline:
+        kb.add_comment(conn, tid, "reviewer", _coverage(**said), run_id=run)
+    ok, why = kb.request_changes(conn, tid, reason="fix x", expected_run_id=run, coverage=json.dumps(said) if inline else None)
+    assert ok, why
+    event = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    assert (event["pr"], event.get("head_sha"), event.get("base_sha")) == (OWN, head, base)
+    assert _ends(conn) == [("changes_requested", 11, head, base, 1)]
+
+
+@pytest.mark.parametrize("reason, want", [("fix CI", 12), ("fix CI of #11", 11)])
+def test_a_send_back_that_names_no_pr_is_not_about_a_merged_one(home, conn, github, reason, want):
+    """The newest hand-back names #11, which has merged since; #12 is still open."""
+    rec.switch(home, reviews="shadow", prs="on")
+    tid = _in_review(conn, metadata={"pr_urls": [OTHER]})
+    _send_back(conn, tid, {"pr": OTHER})
+    assert kb.claim_task(conn, tid)
+    _review(conn, tid, metadata={"pr_urls": [OWN]})
+    conn.execute("UPDATE card_prs SET ended_at = 1, end_reason = 'merged' WHERE number = 11")
+    assert conn.execute("SELECT count(*) FROM card_prs WHERE ended_at IS NULL AND role = 'implements'").fetchone()[0] == 1
+    ok, why = kb.request_changes(conn, tid, reason=reason, claimer="reviewer", coverage=json.dumps(LENSES))
+    assert ok, why
+    assert [e.payload["pr"] for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1].lower() == f"{REPO}#{want}".lower()
+
+
+@pytest.mark.parametrize("read, want", [(HEAD, None), ("deadbee", None), (LIVE[:39], LIVE), ("n/a: not read", None)])
+def test_a_head_of_a_pr_nobody_named_does_not_replace_the_one_that_was_read(conn, github, monkeypatch, read, want):
+    monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: LIVE)
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    _send_back(conn, tid, {"head_sha": read})
+    assert [e.payload.get("head_sha") for e in kb.list_events(conn, tid) if e.kind == "changes_requested"] == [want]
+
+
+@pytest.mark.parametrize("claimer, how, proof", [
+    ("default", "nobody", "unverified"), ("apollo", "nobody", "unverified"), ("reviewer", "nobody", "worker_run"),
+    ("apollo", "session", "operator"), ("reviewer", "session", "machine"), ("default", "bare claim", "unverified"),
+    ("reviewer", "worker", "worker_run"), ("apollo", "typed in chat", "unverified"),
+])
+def test_an_inline_record_is_proven_as_its_comment_is(conn, monkeypatch, operator, claimer, how, proof):
+    """The link to the run it closes proves nothing: a parked send-back opens that run itself (test_actor_stamp.py)."""
+    from hermes_cli import kanban_actors as actors
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    tid, extra = _in_review(conn), {}
+    if how in ("bare claim", "worker"):
+        extra["expected_run_id"] = kb.claim_review_task(conn, tid).current_run_id
+        assert how == "bare claim" or kbd._set_worker_pid(conn, tid, os.getpid())
+    elif how != "nobody":
+        extra["session_ref"] = "0123456789ab"
+        monkeypatch.setattr(actors, "_typed_in_chat", lambda: how == "typed in chat")
+    said = {**LENSES, "items": ["CHANGES REQUESTED: one finding"]}   # an operator's words hold; nobody else's do
+    ok, why = kb.request_changes(conn, tid, reason="fix", claimer=claimer, coverage=json.dumps(said), **extra)
+    assert ok, why
+    run = conn.execute("SELECT max(id) FROM task_runs WHERE task_id = ?", (tid,)).fetchone()[0]
+    rows = conn.execute("SELECT proof, by_actor, run_id FROM pr_verdicts WHERE event_id IS NULL").fetchall()
+    assert [tuple(r) for r in rows] == [(proof, claimer, run)] * (2 if proof == "operator" else 1)
+
+
+def test_a_send_back_names_the_pr_of_the_record_its_run_posted(conn, github):
+    tid = _in_review(conn, metadata={"pr_urls": [OTHER, THIRD]})
+    run = _held(conn, tid)
+    ok, why = kb.request_changes(conn, tid, reason="fix x", expected_run_id=run)
+    assert ok, why
+    assert [e.payload["pr"] for e in kb.list_events(conn, tid) if e.kind == "changes_requested"] == [OWN]
+
+
+@pytest.mark.parametrize("fault", ["several PRs", "gh down", "not a PR", "raises"])
+def test_a_send_back_names_only_what_is_known_of_its_diff(conn, github, monkeypatch, fault):
+    from hermes_cli import kanban_handback_head as hh
+
+    monkeypatch.setattr(kb, "_send_back_routed_head", lambda conn, tid: HEAD)
+    if fault != "several PRs":
+        def gh(args):
+            if fault == "raises":
+                raise OSError("no gh")
+            return ("", "gh rc=1") if fault == "gh down" else ("[1]", "")
+        monkeypatch.setattr(hh, "_gh", gh)
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER] if fault == "several PRs" else [OWN]})
+    _send_back(conn, tid, {"head_sha": HEAD if fault == "several PRs" else LIVE[:9]})
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    assert (said.get("pr"), said.get("head_sha"), said.get("base_sha")) == (
+        (None, HEAD, None) if fault == "several PRs" else (OWN, None, None))
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+@pytest.mark.parametrize("base", ["c" * 40, None])
+def test_a_send_back_whose_record_names_the_head_does_not_ask_github(home, conn, github, mode, base):
+    rec.switch(home, reviews=mode)
+    tid = _in_review(conn, metadata={"pr_urls": [OWN, OTHER]})
+    github.clear()
+    _send_back(conn, tid, {"pr": OTHER, **({"base_sha": base} if base else {})})
+    said = [e.payload for e in kb.list_events(conn, tid) if e.kind == "changes_requested"][-1]
+    assert (said.get("pr"), said.get("head_sha"), said.get("base_sha")) == (OTHER, HEAD, base)
+    assert github == []
+
+
+@pytest.mark.parametrize("kind, want", [("human", ("operator", "operator")), ("machine", ("review", "machine"))])
+@pytest.mark.parametrize("record", [{"verdict": "CHANGES_REQUESTED"}, {"items": ["CHANGES REQUESTED: one finding"]}])
+def test_a_machine_s_send_back_with_a_record_is_no_operator_s_hold(conn, monkeypatch, operator, kind, want, record):
+    monkeypatch.setattr(kb, "_operator_send_back_refusal", lambda *a: None)
+    tid = _in_review(conn)
+    ok, why = kb.request_changes(conn, tid, reason="CI red", claimer="apollo", operator="apollo: CI red",
+                                 operator_kind=kind, session_ref="0123456789ab", coverage=json.dumps({**LENSES, **record}))
+    assert ok, why
+    rows = _verdicts(conn, "kind", "proof")
+    assert len(rows) > 1 and set(rows) == {want}
+
+
+def _stalled(conn, tid, monkeypatch):
+    for name, answer in (("_worker_cpu_active", False), ("_terminate_reclaimed_worker", {"terminated": True}),
+                         ("_worker_survived_termination", False), ("_dead_claim_release_voided", False)):
+        monkeypatch.setattr(kb, name, lambda *a, answer=answer, **kw: answer)
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    now = int(kb.time.time())
+    for _ in range(3):   # the third stall blocks the card
+        assert kb.claim_review_task(conn, tid)
+        run = kb.get_task(conn, tid).current_run_id
+        conn.execute("UPDATE task_runs SET started_at = ?, worker_pid = 99999750 WHERE id = ?", (now - 2000, run))
+        conn.execute("UPDATE tasks SET worker_pid = 99999750, started_at = ? WHERE id = ?", (now - 2000, tid))
+        assert kbd.heartbeat_worker(conn, tid, expected_run_id=run, progress_at=now - 2000)
+        assert kb.detect_progress_stalls(conn, stall_seconds=900, reclaim_seconds=1500) == [tid]
+
+
+def _dispatcher_comment(conn, tid):
+    with kb.write_txn(conn):
+        kb._insert_dispatcher_comment(conn, tid, "no worker for this card")
+
+
+def _inserted(conn, tid):
+    with kb.write_txn(conn):
+        kb._insert_comment(conn, tid, "worker", APPROVE, 1)
+
+
+def _approve_run(conn, tid):
+    assert kb.claim_review_task(conn, tid)
+    assert kb.complete_task(conn, tid, summary="ok", metadata={"head_sha": HEAD})
+
+
+_DONE, _NO, _BACK = ("approve", True), ("no_verdict", True), ("changes_requested", True)
+# Every function of kanban_db.py that inserts a comment or names the end of a review, how often it does each, and the
+# rows it leaves: ``(verdict, has a cycle)``.
+SITES = {
+    "_add_comment_txn": ({"insert": 2}, [(lambda c, t, m: kb.add_comment(c, t, "worker", APPROVE), [_DONE])]),
+    "_insert_comment": ({"insert": 1}, [(lambda c, t, m: _inserted(c, t), [_DONE])]),
+    "_insert_dispatcher_comment": ({"insert": 1}, [(lambda c, t, m: _dispatcher_comment(c, t), [])]),   # never a verdict
+    "complete_task": ({"end": 1}, [(lambda c, t, m: _approve_run(c, t), [_DONE, _NO])]),
+    "block_task": ({"end": 1}, [(lambda c, t, m: kb.block_task(c, t, kind="needs_input", reason="x"), [_NO])]),
+    "request_changes": ({"end": 1, "insert": 1}, [(lambda c, t, m: _send_back(c, t, {"verdict": "approve"}), [_DONE, _BACK])]),
+    "request_sendback": ({"end": 3}, [
+        (lambda c, t, m: kb.request_sendback(c, t, payload=dict(SENDBACK)), [_BACK]),
+        (lambda c, t, m: [kb.request_sendback(c, t, payload=dict(SENDBACK)) for _ in range(2)],
+         [_BACK, ("changes_requested", False)]),
+        (lambda c, t, m: [kb.request_sendback(c, t, payload=dict(SENDBACK)), kb.claim_task(c, t),
+                          kb.request_sendback(c, t, payload=dict(SENDBACK))], [_BACK, ("changes_requested", False)])]),
+    "triage_resolve_task": ({"end": 1, "insert": 1}, [
+        (lambda c, t, m: [_drag_to_triage(c, t), kb.triage_resolve_task(c, t, to="done", reason="ok\n" + APPROVE,
+                                                                       actor="worker")], [_DONE, _NO])]),
+    "archive_task": ({"end": 1}, [(lambda c, t, m: kb.archive_task(c, t), [_NO])]),
+    "detect_progress_stalls": ({"end": 1}, [(_stalled, [_NO])]),
+}
+
+
+def test_every_comment_insert_and_every_end_of_a_review_leaves_its_rows(conn, monkeypatch):
+    found = {}
+    for fn in ast.parse(Path(kb.__file__).read_text(encoding="utf-8")).body:
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        counts = collections.Counter(
+            "end" if isinstance(n, ast.Call) else "insert" for n in ast.walk(fn)
+            if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "record_end"
+            or isinstance(n, ast.Constant) and "INSERT INTO task_comments" in str(n.value))
+        if counts:
+            found[fn.name] = dict(counts)
+    assert found == {name: counts for name, (counts, _drives) in SITES.items()}
+    for name, (_counts, drives) in SITES.items():
+        for drive, want in drives:
+            tid = _in_review(conn)
+            with monkeypatch.context() as m:
+                drive(conn, tid, m)
+            rows = conn.execute("SELECT verdict, cycle_id IS NOT NULL FROM pr_verdicts WHERE task_id = ? ORDER BY id", (tid,))
+            assert (name, [(v, bool(c)) for v, c in rows]) == (name, want)
 
 
 # --- reads ----------------------------------------------------------------------------------------
@@ -933,7 +1544,7 @@ def test_a_board_rebuilt_from_linear_has_a_person_s_verdict_and_not_the_rows_wit
     local, rebuilt = _verdicts(a, *cols), _verdicts(b, *cols)
     assert rebuilt == local[:1] == [("approve", REPO.lower(), 11, HEAD, "review", "machine", APPROVE.partition(": ")[2],
                                      None, None)]
-    assert [v[0] for v in local[1:]] == ["approve", "changes_requested"]
+    assert [v[0] for v in local[1:]] == ["approve", "no_verdict", "changes_requested"]
     assert _cycles(a) == [("worker", "human:one", "changes_requested")] and _cycles(b) == []
     for c in (a, b):
         with contextlib.suppress(sqlite3.Error):

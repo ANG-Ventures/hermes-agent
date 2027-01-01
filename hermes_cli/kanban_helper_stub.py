@@ -218,7 +218,7 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's."""
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.kanban_provider_health import _usage_registry_path
-    from hermes_cli.model_registry import model_meta_view, slot_view
+    from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
     from hermes_constants import hermes_home_key
     secrets = loop.profile_env(home) | loop.memory_env(home)
     own = {"HERMES_PROFILE": req["profile"], "HERMES_SESSION_SOURCE": "kanban", "HERMES_GATEWAY_INSTALL_DISABLED": "1",
@@ -230,7 +230,7 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     return {"commit": stub.commit, "task": req["task_id"], "env": secrets | own,
             "secret_names": sorted(secrets.keys() - own.keys()), "masks": masks_for_loop(hermes_home_key(home)),
             "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over)).decode(),
-            "slots": slot_view(), "meta": model_meta_view(),
+            "slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send(),
             "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
             "helper": {"goal": req["goal"], "model": first["model"], "provider": first["provider"],
                        "effort": req.get("effort"), "seconds": LIMIT_SECONDS}}

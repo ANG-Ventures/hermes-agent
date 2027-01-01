@@ -2286,28 +2286,31 @@ def _shared_scripts_dir(home: Path) -> Optional[Path]:
         return None
 
 
-def _script_path_admitted(
-    path: Path, lexical: Path, scripts_dir: Path, home: Path
-) -> bool:
-    """Whether a resolved cron script path passes the scripts-dir guard.
+def _judge_script_path(raw: Path, scripts_dir: Path, home: Path) -> tuple[Path, Path, bool]:
+    """``(path, resolved scripts dir, admitted)``: the scripts-dir guard for *raw*.
 
-    *path* is the fully resolved target, *lexical* the absolute, ``..``
-    normalised but NOT symlink-resolved path. Admitted when the realpath is
-    inside the profile's own scripts dir, or when the entry sits lexically in
-    that dir and resolves (via symlink) into the fleet-shared
-    ``<root>/scripts``. ``..`` traversal, absolute paths and symlinks
-    pointing anywhere else stay refused.
+    Admitted when the realpath is inside the profile's own scripts dir, or when
+    the entry sits lexically in that dir and resolves (via symlink) into the
+    fleet-shared ``<root>/scripts``. ``..`` traversal, absolute paths and
+    symlinks pointing anywhere else stay refused.
+
+    A deploy moves the link behind ``scripts`` at any moment (t_c3ac8fde), so the
+    dir is resolved ONCE and an entry under it is resolved from that result. A
+    profile's symlink goes through the shared link by itself, so that link is
+    read before and after: the entry went through one of the two.
     """
-    scripts_dir_resolved = scripts_dir.resolve()
-    if _path_within(path, scripts_dir_resolved):
-        return True
-    shared = _shared_scripts_dir(home)
-    if shared is None or shared == scripts_dir_resolved:
-        return False
-    lexically_in_profile = _path_within(
-        lexical, Path(os.path.abspath(scripts_dir))
-    ) or _path_within(lexical, scripts_dir_resolved)
-    return lexically_in_profile and _path_within(path, shared)
+    resolved_dir = scripts_dir.resolve()
+    shared_before = _shared_scripts_dir(home)
+    entry = scripts_dir / raw  # an absolute raw replaces scripts_dir
+    under_dir = _path_within(entry, scripts_dir)
+    path = (resolved_dir / entry.relative_to(scripts_dir) if under_dir else entry).resolve()
+    if _path_within(path, resolved_dir):
+        return path, resolved_dir, True
+    lexical = Path(os.path.abspath(entry))  # ``..`` normalised, symlinks kept
+    in_profile = _path_within(lexical, Path(os.path.abspath(scripts_dir))) or _path_within(lexical, resolved_dir)
+    admitted = in_profile and any(
+        shared is not None and _path_within(path, shared) for shared in (shared_before, _shared_scripts_dir(home)))
+    return path, resolved_dir, admitted
 
 
 # Fleet default GitHub lane for cron script children (t_f0780685). A plain script

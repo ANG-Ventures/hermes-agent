@@ -1343,6 +1343,8 @@ def _unwrap_ref(db_path, board):
     if board is not None and db_path is not None:
         raise ValueError('pass a board handle alone')
     ref = board if isinstance(board, BoardRef) else db_path
+    if ref.board_id is None:    # from a sweep: its file may not exist yet, so the open needs the name too
+        return ref.db_path, ref.slug
     if not ref.db_path.exists():
         raise FileNotFoundError(ref.db_path)
     return ref.db_path, None
@@ -1366,7 +1368,8 @@ def connect(
 
     Path resolution:
 
-    * A BoardRef in either slot names its existing file without another slug lookup.
+    * A BoardRef in either slot names its file without another slug lookup. The file must exist, unless the
+      handle came from a sweep (``kanban_board_ref.swept``).
     * ``db_path`` explicit → used as-is (legacy callers, tests).
     * ``board`` explicit → resolves to that board's DB.
     * Neither → :func:`kanban_db_path` resolves via
@@ -1961,25 +1964,20 @@ def backfill_workspace_of(conn: sqlite3.Connection) -> int:
 def _settle_open_runs(conn: sqlite3.Connection) -> None:
     if _table_exists(conn, "task_runs"):   # not on a partial board
         from hermes_cli import kanban_records_schema as _krs
+        lost = _krs.lost_run_ids(conn)   # before the cleanup clears pointers
         _krs.end_finished_runs(conn)
         # A restored board may have lost a run without losing its worker. Preserve
-        # ownership until the normal process checks prove it safe to reclaim. The worker
-        # goes on under the id it was started with: the run gets that id back, unless
-        # anything of another card has it. Those go in first, so that no new id takes one.
+        # ownership until the normal process checks prove it safe to reclaim. The runs
+        # that get their old id back go in first, so that no new id takes one.
         conn.execute("""INSERT INTO task_runs (id, task_id, profile, status, started_at, max_runtime_seconds,
                                               claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at)
-                        SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM task_runs WHERE id = tasks.current_run_id)
-                                    AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.current_run_id = tasks.current_run_id
-                                                    AND o.id <> tasks.id)
-                                    AND NOT EXISTS (SELECT 1 FROM task_events WHERE run_id = tasks.current_run_id
-                                                    AND task_id <> tasks.id)
-                                    THEN current_run_id END AS lost_id,
+                        SELECT (SELECT value FROM json_each(?) WHERE key = tasks.id) AS lost_id,
                                id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
                                claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at
                         FROM tasks WHERE status = 'running' AND claim_lock IS NOT NULL
                         AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)
                         ORDER BY lost_id IS NULL""",
-                     (int(time.time()),))
+                     (json.dumps(lost), int(time.time())))
         conn.execute("UPDATE tasks SET current_run_id = (SELECT MAX(id) FROM task_runs "
                      "WHERE task_id = tasks.id AND ended_at IS NULL) "
                      "WHERE status IN ('running') AND NOT EXISTS "
@@ -2215,7 +2213,8 @@ def on_commit(conn: sqlite3.Connection, fn) -> None:
 
 def before_commit(conn: sqlite3.Connection, fn) -> None:
     """Like :func:`on_commit`, but ``fn()`` is the transaction's last step: every write in it has succeeded and the
-    writer lock is still held, so what it appends to a file is in commit order across processes."""
+    writer lock is still held, so a journal line it queues has its place in the commit order across processes. COMMIT
+    comes next, and only then is the line written. ``fn`` is no gate: when it fails, that is logged and the write stands."""
     entry = _POST_COMMIT.get(id(conn))
     if conn.in_transaction and entry is not None and entry[0] is conn:
         entry[1].append(_Last(fn))
@@ -2232,7 +2231,10 @@ def _run_last(conn) -> None:
     last = [a.fn for a in actions if isinstance(a, _Last)]
     actions[:] = [a for a in actions if not isinstance(a, _Last)]
     for fn in last:
-        fn()
+        try:
+            fn()
+        except Exception as exc:  # health: allow BLE001 -- the journal is a net, never a gate; logged
+            _kb._log.warning("kanban: a journal line was not taken: %s", exc)
 
 
 def _post_commit_open(conn) -> None:
