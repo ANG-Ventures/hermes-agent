@@ -18,7 +18,7 @@ from hermes_cli.providers import (
     determine_api_mode, get_label, host_mandated_api_mode, is_aggregator, normalize_provider, overlay_profile_id, resolve_provider_full)
 from agent.fork_ext.relay_headers import LoopbackLaneRefused, require_loopback_lane
 from hermes_cli import provider_seam
-from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
+from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider, split_version_suffix
 from agent.models_dev import (
     ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
 from utils import base_url_host_matches, base_url_hostname, base_url_origin, is_unrouted_base_url, same_base_url_origin
@@ -940,7 +940,7 @@ def _model_sort_key(model_id: str, prefix: str) -> tuple:
     ``mimo-v2-omni`` -> (-2.0, 1, 'omni')."""
     # Strip the prefix (and optional "/" separator for aggregator slugs)
     rest = model_id[len(prefix):].removeprefix("/").lstrip("-").strip()
-    nums, suffix_buf = _split_version_suffix(rest)
+    nums, suffix_buf = split_version_suffix(rest)
     suffix = suffix_buf.lower().strip("-_.").strip()
 
     # YYYYMMDD date stamps (claude-opus-4-20250514) are snapshot markers, not version components,
@@ -957,43 +957,6 @@ def _model_sort_key(model_id: str, prefix: str) -> tuple:
     # the alphabetical tiebreak lands on astra, so `/model gpt` still resolves to the flagship.
     suffix_rank = 0 if suffix in ("pro", "max", "plus", "turbo", "sol", "astra") else 1
     return version_key + (suffix_rank, suffix) + date_key
-
-
-def _split_version_suffix(rest: str) -> tuple[list[float], str]:
-    """``"v2.5-pro"`` -> ``([2.5], "pro")``; ``"-omni"`` -> ``([], "omni")``.
-
-    Version tokens are ``v``-optional digit/dot runs separated by ``-``/``_``; a second dot inside
-    a run starts a new component; the first character that is neither starts the suffix."""
-    nums: list[float] = []
-    run, pos = "", 0
-
-    def _flush() -> None:
-        nonlocal run
-        try:
-            nums.append(float(run.rstrip(".")))
-        except ValueError:
-            pass
-        run = ""
-
-    while pos < len(rest):
-        ch = rest[pos]
-        if ch in "-_.":
-            pos += 1
-            continue
-        if not (ch in "vV" or ch.isdigit()):
-            break
-        if ch in "vV":
-            pos += 1
-        while pos < len(rest) and (rest[pos].isdigit() or rest[pos] == "."):
-            if rest[pos] == "." and "." in run:
-                _flush()
-            else:
-                run += rest[pos]
-            pos += 1
-        _flush()
-        if pos < len(rest) and rest[pos] not in "-_":
-            break
-    return nums, rest[pos:]
 
 
 class AmbiguousAliasError(Exception):

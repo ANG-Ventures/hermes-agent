@@ -1537,7 +1537,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
         try:
             runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
         except AuthError as exc:
-            if refusal is provider_seam.UNANSWERED and (requested or "").strip() and exc.code == "invalid_provider":
+            if refusal is provider_seam.UNANSWERED and requested and requested.strip() and exc.code == "invalid_provider":
                 # Its refusal may only be late: same ValueError as above, no fallback chain (t_ad106364).
                 raise ValueError(f"Unknown provider '{requested.strip()}': {refusal}. No fallback was tried. Try again.") from exc
             raise
