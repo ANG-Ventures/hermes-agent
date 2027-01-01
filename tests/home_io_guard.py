@@ -207,6 +207,8 @@ class HomeIOGuard:
                 return original(*args, **kwargs)
 
             monkeypatch.setattr(module, name, guarded)
+            if original in os.supports_follow_symlinks:  # callers look the function up here to pick their no-follow branch
+                monkeypatch.setattr(os, "supports_follow_symlinks", os.supports_follow_symlinks | {guarded})
 
         def open_writes(args, kwargs):
             mode = args[1] if len(args) > 1 else kwargs.get("mode", "r")
