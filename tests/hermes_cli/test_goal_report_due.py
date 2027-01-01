@@ -215,7 +215,7 @@ def test_cli_and_tui_keep_a_quiet_made_in_the_turn_they_just_ran(mgr, monkeypatc
 @pytest.mark.parametrize("surface", ["cli", "tui"])
 def test_a_quality_gate_retry_is_the_loops_own_turn(mgr, monkeypatch, surface):
     """Prism 44332e22d7bb: the retry prompt has its own header; as a real event it ended the quiet."""
-    monkeypatch.setattr(goals, "_gate_workspace", lambda: (None, None))
+    monkeypatch.setattr(goals, "gate_workspace", lambda: (None, None))
     monkeypatch.setattr(goals, "run_gate", lambda gate, cwd=None: (False, 1, "red"))
     mgr.add_gate("make test")
     mgr.quiet_reports()

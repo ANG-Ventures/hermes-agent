@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 
@@ -67,6 +68,25 @@ def test_archive_terminates_live_worker(board):
         assert child.wait(timeout=10) is not None  # the worker is gone
     finally:
         if child is not None and child.poll() is None:
+            child.kill()
+
+
+@pytest.mark.parametrize("flags", ["", " --release-children"])
+def test_a_chat_member_cannot_stop_a_worker_by_archiving_its_card(board, flags):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        with kb.connect_closing() as conn:
+            idle = kb.create_task(conn, title="idle")
+            tid = _running_card_with_worker(conn, lambda: child.pid)
+        out = kc.run_slash(f"archive {tid} {idle}{flags}", host_paths=False)
+        assert "admin-only" in out and f"Archived {idle}" in out  # a card without a worker still goes
+        assert child.poll() is None
+        with kb.connect_closing() as conn:
+            assert kb.get_task(conn, tid).status == "running"
+        assert f"Archived {tid}" in kc.run_slash(f"archive {tid}{flags}")  # an admin, or no admin list
+        assert child.wait(timeout=10) is not None
+    finally:
+        if child.poll() is None:
             child.kill()
 
 
