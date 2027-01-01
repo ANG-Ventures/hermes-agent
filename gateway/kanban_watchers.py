@@ -1136,8 +1136,8 @@ def _land_verb(pr_url: str, card=None) -> Optional[str]:
     parsed = _github_pr(pr_url)
     if parsed is None:
         return None
-    return "python3 ~/.hermes/scripts/lib/operator_approve.py " + shlex.join(
-        ["--card", str(card or "<card>"), "--head", "<head sha>", "--pr", f"{parsed[0]}#{parsed[1]}", "--by", "apollo/operator"])
+    return "python3 ~/.hermes/scripts/lib/operator_approve.py " + shlex.join(["--card", str(card or "<card>"), "--head",
+        "<head sha>", "--pr", f"{parsed[0]}#{parsed[1]}", "--by", "apollo/operator", "--caught", "<nothing|what your read caught>"])
 
 
 def _active_pr_detail(board: str, item: dict) -> str:
