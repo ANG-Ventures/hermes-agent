@@ -1297,6 +1297,8 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
     def process_command(self, command: str, *, redispatch: bool = False) -> bool:
         """Dispatch a slash command; returns False to exit the REPL. ``redispatch`` marks an internal
         re-entry (quick-command alias, prefix expansion) so the user's command is counted once."""
+        from agent.redact_cards import mask_user_message_content
+        command = mask_user_message_content(command)  # before a command stores or sends its arguments
         cmd_lower = command.lower().strip()  # lowercase only for matching; args keep their case
         cmd_original = command.strip()
 
@@ -1320,13 +1322,11 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             return True
 
         # A bare `/resume` prompt is one-shot: any other command disarms it so a later
-        # number isn't swallowed as a stale selection.
-        # See #34584.
+        # number isn't swallowed as a stale selection (#34584).
         if canonical != "resume":
             # Armed when a bare `/resume` prints the recent-sessions list so the very next bare numeric
             # input (e.g. `3`) resolves to that session. Holds the exact list used for index resolution;
             # one-shot (cleared on the next submitted input, whether it's the selection or anything else).
-            # See #34584.
             self._pending_resume_sessions = None
 
         entry = self._slash_handler(canonical)

@@ -13,6 +13,7 @@ import hashlib
 import re
 from typing import Any, Callable, Iterable, Optional
 
+from agent.i18n import t
 from gateway.kanban_wake_freshness import _FOLD_NOTE, META_KEY
 
 #: Event metadata: the line a digest shows for this wake instead of the first line of its text.
@@ -91,6 +92,34 @@ def line_text(event: Any) -> str:
     """The text of *event*'s card line in a digest."""
     meta = getattr(event, "metadata", None) or {}
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
+
+
+def whole_line(event: Any) -> dict:
+    """Metadata: all that *event* says, as one line. Its handoff, review reason, red PR and unblocked children stand
+    below its first line, and a combined message is the only turn that carries them (Prism 2af0fa818d3f). A line its
+    producer built (PR first) leads. A child's read stands whole below the card lines: its first line is enough."""
+    if is_child_read(event.metadata):
+        return {DIGEST_LINE_KEY: _clip(_first_line(event.text), _ACTION_LINE_MAX)}
+    text = event.text or ""
+    # The paragraph the notifier ends every wake with; a deferred wake has a line below it. A quote of it stays.
+    before, guidance, after = text.rpartition("\n\n" + t("gateway.kanban.wake.guidance"))
+    if guidance and after[:1] in ("", "\n"):
+        text = before + after
+    said = " · ".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    built = event.metadata.get(DIGEST_LINE_KEY)
+    return {DIGEST_LINE_KEY: f"{built} · {said}" if built else said}
+
+
+def set_line(line: dict, event: Any, *, keep_older: Any) -> None:
+    """*event* becomes the card's *line*. *keep_older*: the one it replaces is listed after it, newest first."""
+    if keep_older and line["text"]:
+        line["also"] = [line["text"], *line.get("also", ())]
+    line["text"] = line_text(event)
+
+
+def why_combined(state: dict) -> str:
+    return ("These wakes waited a short time to reach you as one message" if state.get("waited")
+            else "These wakes arrived past the session's wake budget")
 
 
 def as_reads(stored: Any) -> list:
@@ -218,6 +247,8 @@ def merge_card_line(cards: dict, card: str, line: dict) -> None:
     copies: the merge never replaces one (Prism 4fbb1ac36284)."""
     mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
     mine["kinds"].extend(line["kinds"])
+    if line.get("also"):
+        mine["also"] = [*line["also"], *mine.get("also", ())]
     if line.get("full"):
         if not mine.get("full"):
             mine["text"] = line["text"]

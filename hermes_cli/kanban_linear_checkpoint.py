@@ -613,10 +613,10 @@ def _drop_guard(conn):
 
 
 def detach(conn):
-    """Only the explicitly detached dry-run SQLite backup, never the board."""
+    """Only the explicitly detached dry-run SQLite backup, never the board. The receipts stay, to read: by them a moved
+    comment comes back there as it does on the board (:func:`proven_comments`). Nothing writes one without the guard."""
     if _present(conn):
         _drop_guard(conn)
-        conn.execute(f"DROP TABLE {PROOF}")
         conn.execute(f"DROP TABLE IF EXISTS {REMOVALS}")
 
 
@@ -712,13 +712,35 @@ _SPENT = re.compile(rf"(?:{PROOF}|{REMOVALS})_[0-9a-f]{{32}}|kanban_linear_out_u
 def drop_spent(conn):
     """Drop what no code reads of the earlier enrollments once this one is active: their exact proofs, of which
     :func:`prepare` took the removals it could prove in the transaction that activated this one, and their exclusions,
-    which each enrollment works out anew. Caller holds the write lock. Returns the names."""
+    which each enrollment works out anew. Of the proofs the receipts of sent comments this enrollment has yet to read back
+    stay (t_89ff1ee3), the newest of each, in one table: after a roll back only they say whose such a comment is
+    (:func:`proven_before`). That this one leaves the card out or refuses the text ends none: the next enrollment works
+    both out anew. Caller holds the write lock. Returns the names."""
     if not _present(conn):   # an unenrolled board: the next activation reads the newest ones
         return []
-    spent = sorted(name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'") if _SPENT.fullmatch(name))
-    for name in spent:
+
+    def enrolled(name):
+        meta = f"kanban_capture_unenrolled_{name[-32:]}_meta"
+        return (conn.execute(f'SELECT MAX(enrolled_at) FROM "{meta}"').fetchone()[0] or 0) if _has_table(conn, meta) else 0
+
+    # A table keeps its rowid when it is renamed: of two enrollments in one second the later one has the higher.
+    spent = [name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY rowid DESC")
+             if _SPENT.fullmatch(name)]
+    proofs = sorted((name for name in spent if name.startswith(f"{PROOF}_")), key=enrolled, reverse=True)
+    needed = ("kind = 'comment' AND EXISTS (SELECT 1 FROM kanban_linear_out_sent s WHERE s.kind = 'comment' AND s.key = old.key) "
+              f"AND NOT EXISTS (SELECT 1 FROM {PROOF} p WHERE p.kind = 'comment' AND p.key = old.key)")
+    kept = None
+    for name in proofs:
+        if kept:
+            conn.execute(f'INSERT OR IGNORE INTO "{kept}" (kind, key, generation, digest) '
+                         f'SELECT kind, key, generation, digest FROM "{name}" AS old WHERE {needed}')
+        elif conn.execute(f'SELECT 1 FROM "{name}" AS old WHERE {needed} LIMIT 1').fetchone():
+            conn.execute(f'DELETE FROM "{name}" AS old WHERE NOT ({needed})')
+            kept = name
+    dropped = sorted(name for name in spent if name != kept)
+    for name in dropped:
         conn.execute(f'DROP TABLE "{name}"')
-    return spent
+    return dropped
 
 
 def invalidate(conn):
@@ -801,6 +823,43 @@ def put_back(conn, taken, rev, remote):
 
 def projection_proof(record):
     return hashlib.sha256(_json([DOMAIN, "readback", record])).hexdigest()
+
+
+def _receipt_of(row, remote_id, values, *, attributed=False):
+    """One of the receipts ``values`` is of comment ``row``: its card, id and exact text, and with ``attributed`` also its
+    author and time."""
+    from hermes_cli import kanban_linear_transport as lt
+
+    label = (row["author"], row["created_at"])
+    return isinstance(row["body"], str) and any(
+        projection_proof(lt.comment_record(row["task_id"], row["id"], lt.linear_id(remote_id), row["body"], attr)) in values
+        for attr in ((label,) if attributed else (None, label)))
+
+
+def proven_comments(conn, rows, *, attributed=False):
+    """The ids of those comment ``rows`` whose text is exactly what the last read-back found in Linear; ``attributed``:
+    with author and time."""
+    if not _has_table(conn, PROOF):
+        return set()
+    have = {key: (rid, value) for key, rid, value in conn.execute(
+        f"SELECT p.key, s.remote_id, p.digest FROM {PROOF} p JOIN kanban_linear_out_sent s USING (kind, key) "
+        "JOIN kanban_linear_out_confirmed c USING (kind, key) WHERE p.kind = 'comment' AND p.generation = c.generation "
+        "AND p.key IN (SELECT CAST(value AS TEXT) FROM json_each(?))", (json.dumps([r["id"] for r in rows]),))}
+    return {r["id"] for r in rows if (got := have.get(str(r["id"]))) and _receipt_of(r, got[0], {got[1]}, attributed=attributed)}
+
+
+def proven_before(conn, rows):
+    """The ids of those comment ``rows`` that a receipt of an earlier, rolled-back enrollment is of. A receipt names the
+    card, so it says whose a comment is that the board has no row of any more."""
+    ids = json.dumps([r["id"] for r in rows])
+    only = "kind = 'comment' AND key IN (SELECT CAST(value AS TEXT) FROM json_each(?))"
+    rid = dict(conn.execute(f"SELECT key, remote_id FROM kanban_linear_out_sent WHERE {only}", (ids,)).fetchall())
+    values = {}
+    for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+        if re.fullmatch(rf"{PROOF}_[0-9a-f]{{32}}", name):
+            for key, value in conn.execute(f'SELECT key, digest FROM "{name}" WHERE {only}', (ids,)):
+                values.setdefault(key, set()).add(value)
+    return {r["id"] for r in rows if (key := str(r["id"])) in rid and _receipt_of(r, rid[key], values.get(key, ()))}
 
 
 def confirm(conn, kind, key, generation, record, remote=None):
@@ -1088,8 +1147,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
             except lt.TransportRefused as exc:
                 raise CheckpointError(f"comment {key}: unsupported attribution") from exc
         yield exact(record, "comment", key)
-    _require(all(kind != "comment" or key in comments for kind, key in sent),
-             "a mapped comment is missing or excluded")
+    _require(all(kind != "comment" or key in comments for kind, key in sent), _comment_missing(conn))
 
     stamps = dict((key, (generation, stamp)) for key, generation, stamp in conn.execute(
         f"SELECT * FROM {LINK_STAMPS}")) if _has_table(conn, LINK_STAMPS) else {}
@@ -1134,6 +1192,15 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
             (mode == "active" and active.get(key) == (parent, child, link_kind))
             or (mode == "deleted" and key not in active)), f"link {key}: unsupported or changed link projection")
         yield exact(["active" if mode == "active" else "removed", parent, child, link_kind], "link", key)
+
+
+def _comment_missing(conn):
+    from hermes_cli import kanban_comment_archive as ca
+
+    n = len(ca.moved(conn))
+    return "a mapped comment is missing or excluded" + (
+        f"; the comments of {n} card(s) are in {ca.ARCHIVE_NAME}, and this compares their text: run `hermes kanban "
+        "comment-archive restore --all`, then again" if n else "")
 
 
 def _left_behind(conn):

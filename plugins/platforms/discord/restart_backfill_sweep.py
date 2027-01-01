@@ -29,13 +29,15 @@ row (a command, a typed answer to a question, a typed approval, one a gate refus
 consumed, refused or dropped it, not when it was parked, queued or handed to a turn. Within one process a message
 it heard or ran is not given again.
 
-Accepted: a command typed while the gateway was away is written down and handed over while the gateway is still
-restoring, where it waits in memory (1 to 3 s measured); a second kill in that time drops it. A command that cannot
-be written down (the state folder is not writable) is not run.
+A command, heard live or typed while away, is unfinished until it begins (``note_command_starts``): parked while the
+gateway starts or queued behind a turn when the process died, it is run by the next start. It is written down as
+finished before it acts, so it never runs twice; a kill between the two drops it. One a sweep gives is not run when
+the state cannot be written (the folder is not writable), neither here nor when it begins (``command_starts``).
 
 Cost at start, one request in flight at a time through discord.py's rate limiter: a guild chat costs a request
-(one per 100 messages to read) only when it has a message newer than the last one heard there, or a span left
-unread by an earlier start; a known DM costs two (open the channel, read it); each message heard and not finished
+(one per 100 messages to read) only when it has a message newer than the last one heard there, a span left
+unread by an earlier start, or a message heard in the last ``UNFINISHED_WITHIN_S`` (Discord can skip an event, and
+only a read shows it); a known DM costs two (open the channel, read it); each message heard and not finished
 costs one, unless the transcript has it by then; an allowlisted user with no known DM costs two, once; and when nothing was heard for an hour, each known
 guild chat that is not in the cache (an archived thread) costs one to look at; and when nothing was heard for
 ``RUN_WITHIN_S``, each chat read costs one more, to count what is left out. The transcript stays the authority on
@@ -127,9 +129,8 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
         state.settled([msg.id])
         return _SETTLED
     if adapter._typed_command(msg):
-        # No transcript will say it ran, and it may end this process (``/restart``): on disk before it runs, so no
-        # later start runs it again. One that cannot be written down is not run; one whose dispatch raises is
-        # not retried.
+        # No transcript will say it ran, and it may end this process (``/restart``): the gateway has it written down
+        # as finished before it acts (``note_command_starts``). With a state that cannot be written it is not run.
         state.note_read(msg, sweep.after)
         if not await asyncio.to_thread(state.flush):
             sweep.reinject_failed += 1
@@ -145,12 +146,42 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
         sweep.reinject_attempts += 1
     except Exception:
         sweep.reinject_failed += 1
-        state.unfinished(msg.channel.id, msg.id)  # the next sweep finds it (INV-8)
+        if state.unfinished_of([msg.id]):  # not a command that had begun
+            state.unfinished(msg.channel.id, msg.id)  # the next sweep finds it (INV-8)
         logger.debug("[%s] backfill: re-inject failed for msg %s", adapter.name, msg_id, exc_info=True)
         return _SETTLED
     if admitted is not True:
         state.settled([msg.id])
     return _SETTLED
+
+
+def event_ids(state: Any, event: Any) -> list[Any]:
+    """The id of every message ``event`` stands for. One stored over a restart names only its first; the others were
+    written down when it was stored (``joined``)."""
+    ids = [getattr(getattr(event, "raw_message", None), "id", None), getattr(event, "message_id", None),
+           *(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
+    return ids + state.joined_into(ids)
+
+
+async def command_starts(adapter: Any, event: Any) -> bool:
+    """A typed command is about to act and no transcript will say it ran: on disk first, so no later start runs it.
+    Until here it is unfinished like any message, so one killed while it waited runs at the next start. False when a
+    sweep gave it and that write failed: the disk still says unfinished, so it would run now and again at the next
+    start. It stays unfinished and does not run. One typed live runs all the same: a full disk never blocks /stop."""
+    state, swept, written = adapter._restart_recovery, {}, False
+    try:
+        ids = event_ids(state, event)
+        swept = state.swept(ids)
+        written = not state.settled(ids) or await asyncio.to_thread(state.flush)
+    except Exception:
+        logger.debug("[%s] could not record a command", adapter.name, exc_info=True)
+    if written or not swept:
+        return True
+    for mid, cid in swept.items():
+        state.take(cid, mid)
+    logger.warning("[%s] backfill: the command in message %s was not run: the restart-recovery state could not be "
+                   "written", adapter.name, ", ".join(map(str, swept)))
+    return False
 
 
 async def settle_turn(adapter: Any, event: Any) -> None:
@@ -162,9 +193,7 @@ async def settle_turn(adapter: Any, event: Any) -> None:
     state, store, turn_id = adapter._restart_recovery, getattr(adapter, "_session_store", None), getattr(event, "message_id", None)
     if turn_id is None or store is None:
         return
-    done = state.unfinished_of([
-        getattr(getattr(event, "raw_message", None), "id", None), turn_id,
-        *(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())])
+    done = state.unfinished_of(event_ids(state, event))
     if done and await asyncio.to_thread(already_taken, adapter, None, str(turn_id)) != (True, True):
         done = []
     joined = len(done) > 1  # no row names a message the turn was joined from: on disk at once
@@ -191,65 +220,127 @@ async def _count_left_out(sweep: _Sweep, channel: Any, after: int, upto: int) ->
         await _recover(sweep, msg)
 
 
-async def _recover_unfinished(sweep: _Sweep, channel: Any, unfinished: list[int]) -> bool:
-    """Run each message an earlier process heard in ``channel`` and did not finish. False when the transcript
-    could not answer for one: nothing more of this chat until it can (INV-9)."""
+async def _recover_unfinished(sweep: _Sweep, channel: Any, mid: int, msg: Any = None) -> bool:
+    """Run ``mid``, which an earlier process heard in ``channel`` and did not finish; ``msg`` when a read just gave
+    it. False when the transcript could not answer: nothing more of this chat until it can (INV-9)."""
     sweep.after = 0
-    for mid in unfinished:
-        answered, present = already_taken(sweep.adapter, None, str(mid))
-        if answered and not present and (turn := sweep.state.turn_of(mid)):
-            answered, present = already_taken(sweep.adapter, None, str(turn))  # it ran inside that turn
-        if answered and (present or mid <= sweep.stale):
-            sweep.left_out += not present and mid <= sweep.oldest
-            sweep.given_up += not present and mid > sweep.oldest
-            sweep.state.settled([mid])
-            continue
-        found = [msg async for msg in channel.history(after=_After(mid - 1), oldest_first=True, limit=1)]
+    turn = sweep.state.turn_of(mid)
+    if turn and sweep.adapter.platform_message_is_held(turn):
+        sweep.skipped_held += 1
+        return True  # its turn was stored over the restart and runs from there, with this message in it
+    answered, present = already_taken(sweep.adapter, None, str(mid))
+    if answered and not present and turn:
+        answered, present = already_taken(sweep.adapter, None, str(turn))  # it ran inside that turn
+    if answered and (present or mid <= sweep.stale):
+        sweep.left_out += not present and mid <= sweep.oldest
+        sweep.given_up += not present and mid > sweep.oldest
+        sweep.state.settled([mid])
+        return True
+    if msg is None:
+        found = [one async for one in channel.history(after=_After(mid - 1), oldest_first=True, limit=1)]
         if not found or int(found[0].id) != mid:
             sweep.state.settled([mid])  # deleted since
-        elif await _recover(sweep, found[0]) == _UNANSWERABLE:
-            return False
-    return True
+            return True
+        msg = found[0]
+    if turn:  # a steer's row names its message only in its text, which the chat's own session is asked for
+        answered, present = already_taken(sweep.adapter, sweep.adapter._resolve_session_id_for_message(msg), str(turn))
+        if present:
+            sweep.state.settled([mid])
+        if present or not answered:
+            return answered
+    return await _recover(sweep, msg) != _UNANSWERABLE
 
 
-async def _read_span(sweep: _Sweep, channel: Any, after: int, upto: int, who: dict[str, Any]) -> bool:
+async def _read_span(sweep: _Sweep, channel: Any, after: int, upto: int, who: dict[str, Any]) -> int:
     """Every message after ``after``, oldest first, up to ``upto`` (the first one heard live again; 0: to the
-    present). Each is recorded as read once it was dealt with. False when the transcript could not answer for
-    one: nothing more of this chat until it can (INV-9)."""
+    present). Each is recorded as read once it was dealt with. Returns the id it got to; 0 when the transcript could
+    not answer for one: nothing more of this chat until it can (INV-9)."""
     if sweep.floor < sweep.oldest and after < sweep.oldest:
         await _count_left_out(sweep, channel, after, upto)
     if upto and upto <= sweep.oldest:
-        return True  # all of it too old to run: no request
+        return upto  # all of it too old to run: no request
     if not upto and getattr(channel, "guild", None) is not None and 0 < _newest_id(channel) <= after:
-        return True  # nothing newer
-    sweep.after = after
+        return after  # nothing newer
+    sweep.after, through = after, after
     # A read only ever stands at a message's own id: a wrong clock never becomes the place to read from. What was
     # left out as too old at the end of a chat is read again at the next start, and left out again.
     async for msg in channel.history(after=_After(max(after, sweep.oldest)), oldest_first=True, limit=None):
         if upto and int(msg.id) >= upto:
             break
         if await _recover(sweep, msg) == _UNANSWERABLE:
-            return False  # fail toward no-dup
-        sweep.state.read(channel.id, after, int(msg.id), **who)
-    return True
+            return 0  # fail toward no-dup
+        through = int(msg.id)
+        sweep.state.read(channel.id, after, through, **who)
+    return through
 
 
-async def _read_chat(sweep: _Sweep, channel: Any, holes: list[tuple[int, int]], unfinished: Iterable[int] = ()) -> None:
+async def _read_tail(sweep: _Sweep, channel: Any, begin: int, holes: list[tuple[int, int]], pending: list[int],
+                     heard: Iterable[int], who: dict[str, Any]) -> int:
+    """The last minutes of a chat, from ``begin`` on, in one read and in the order typed: the unread spans, the
+    ``pending`` messages, and one Discord skipped between two ``heard`` ones, which is in no span. Only what lies in
+    a span is recorded as read: recorded beside the known part, it would make the rest of that an unread span, with
+    the commands that finished there. Returns as ``_read_span`` does."""
+    through, known = begin, set(heard)
+    end = 0 if any(not upto for _after, upto in holes) else max(known)
+    async for msg in channel.history(after=_After(max(begin, sweep.oldest)), oldest_first=True, limit=None):
+        mid = int(msg.id)
+        if end and mid > end:
+            break
+        after = next((first for first, upto in holes if first < mid and (not upto or mid < upto)), 0)
+        if mid in pending:
+            pending.remove(mid)
+            if not await _recover_unfinished(sweep, channel, mid, msg):
+                return 0
+        elif mid not in known and (after or mid > sweep.stale):
+            sweep.after = after
+            if await _recover(sweep, msg) == _UNANSWERABLE:
+                return 0
+        if after:
+            sweep.state.read(channel.id, after, mid, **who)
+        through = mid
+    return through
+
+
+async def _read_chat(sweep: _Sweep, channel: Any, holes: list[tuple[int, int]], unfinished: Iterable[int] = (),
+                     heard: Iterable[int] = ()) -> None:
     """The unread spans of ``channel`` and the messages an earlier process left unfinished there, oldest first."""
     sweep.channels += 1
     guild = getattr(channel, "guild", None)
     who = {"dm_user": getattr(getattr(channel, "recipient", None), "id", None), "guild_id": getattr(guild, "id", None)}
     pending, state = sorted(unfinished), sweep.state
-    for after, upto in holes:
-        due, pending = [mid for mid in pending if mid <= after], [mid for mid in pending if mid > after]
-        if not (await _recover_unfinished(sweep, channel, due) and await _read_span(sweep, channel, after, upto, who)):
-            sweep.unanswerable_channels += 1
-            return
+    if heard and max(heard) > sweep.stale:
+        begin = max(min(heard), sweep.stale)
+        tail = [hole for hole in holes if not hole[1] or hole[1] > begin]
+        begin = min([begin, *(after for after, _upto in tail)])
+    else:
+        begin, tail = 0, []
+
+    async def due(before: int) -> bool:
+        while pending and (not before or pending[0] <= before):
+            if not await _recover_unfinished(sweep, channel, pending.pop(0)):
+                return False
+        return True
+
+    def done(after: int, upto: int, through: int) -> None:
         if upto:
             state.read(channel.id, after, upto, **who)
         else:
-            state.read_to_present(channel.id, sweep.generation, after, **who)
-    if not await _recover_unfinished(sweep, channel, pending):
+            state.read_to_present(channel.id, sweep.generation, after, through=through, **who)
+
+    for after, upto in holes:
+        if (after, upto) in tail:
+            continue
+        if not (await due(after) and (through := await _read_span(sweep, channel, after, upto, who))):
+            sweep.unanswerable_channels += 1
+            return
+        done(after, upto, through)
+    if begin:
+        if not (await due(begin) and (through := await _read_tail(sweep, channel, begin, tail, pending, heard, who))):
+            sweep.unanswerable_channels += 1
+            return
+        for after, upto in tail:
+            done(after, upto, through)
+    if not await due(0):
         sweep.unanswerable_channels += 1
 
 
@@ -280,7 +371,8 @@ async def _seen_channel(sweep: _Sweep, cid: str, rec: dict[str, Any]) -> Optiona
     """The channel object to read for a chat with an entry, or None when there is nothing to read there."""
     client = sweep.adapter._client
     channel = client.get_channel(int(cid))
-    only_newer = rec["holes"] == [(rec["c"], 0)]  # nothing between two stretches of listening is unread
+    # Nothing between two stretches of listening is unread, and no message was heard in the last minutes.
+    only_newer = rec["holes"] == [(rec["c"], 0)] and not (rec["l"] and rec["c"] > sweep.stale)
     if channel is None:
         if only_newer and not (rec.get("u") or rec["o"] or sweep.long_away):
             guild = client.get_guild(int(rec["gid"])) if rec.get("gid") and hasattr(client, "get_guild") else None
@@ -304,7 +396,7 @@ async def _sweep_seen(sweep: _Sweep, chats: list[tuple[str, dict[str, Any]]]) ->
         try:
             channel = await _seen_channel(sweep, cid, rec)
             if channel is not None and _served(sweep.adapter, channel):
-                await _read_chat(sweep, channel, rec["holes"], rec["o"])
+                await _read_chat(sweep, channel, rec["holes"], rec["o"], rec["l"])
         except Exception as exc:
             if _gone(exc):
                 sweep.state.settled(rec["o"])

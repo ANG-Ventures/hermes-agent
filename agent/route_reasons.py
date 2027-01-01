@@ -171,6 +171,20 @@ def refusal_phrase(row: Mapping[str, Any]) -> Optional[str]:
     return f"pinned credit key {state}" if state else None
 
 
+_PIN_REFUSED_TEXT_RE = re.compile(r"pinned sub unavailable:\s*([\w:]+)", re.IGNORECASE)
+
+
+def failure_phrase(reason: Any, text: Any = None) -> Optional[str]:
+    """Why a call that ended with ``reason`` failed: what the relay said of the pinned seat or credit key when the
+    failure's ``text`` holds it, else the phrase of ``reason``. None when ``reason`` is no provider failure."""
+    phrase = failover_phrase(reason)
+    if phrase != FAILOVER_PHRASES[_R.pin_refused]:
+        return phrase
+    seat, key = (rx.search(str(text or "")) for rx in (_PIN_REFUSED_TEXT_RE, _CREDIT_PIN_RE))
+    return refusal_phrase({"pin_refusal": seat and seat.group(1),
+                           "credit_pin_state": key and key.group(1).lower()}) or phrase
+
+
 # The phrases of this module the model-facing note may carry (``route_identity`` adds the fixed labels of the
 # error-code tables): raw provider text never enters it.
 NOTE_REASONS = frozenset((

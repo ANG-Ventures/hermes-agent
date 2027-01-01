@@ -7,8 +7,8 @@ import threading
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state import gc_hold
-from persistence.sqlite._state.gc_hold import automatic_collection_held
+from utils import gc_hold
+from utils.gc_hold import automatic_collection_held
 
 
 @pytest.fixture

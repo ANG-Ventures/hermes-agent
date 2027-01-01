@@ -20,7 +20,7 @@ def _patch_pipeline(monkeypatch, *, success=True, final_response="done", output=
     """Patch the scheduler's execute/save/deliver/mark seams and record calls."""
     calls = {"run_job": 0, "save": 0, "deliver": [], "deliver_success": [], "mark": []}
 
-    def fake_run_job(j):
+    def fake_run_job(j, **_kw):
         calls["run_job"] += 1
         return success, output, final_response, error
 

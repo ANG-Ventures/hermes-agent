@@ -18,7 +18,7 @@ def _live_claimed_job(tmp_path):
 
 def test_manual_run_beside_live_claim_defers_and_keeps_claim(tmp_path, monkeypatch):
     ran = []
-    monkeypatch.setattr(scheduler, "run_job", lambda j: ran.append(j["id"]) or (True, "o", "r", None))
+    monkeypatch.setattr(scheduler, "run_job", lambda j, **_kw: ran.append(j["id"]) or (True, "o", "r", None))
     monkeypatch.setattr(scheduler, "_deliver_result", lambda *a, **k: None)
     with jobs.use_cron_store(tmp_path / "cron"):
         job_id, owner_a = _live_claimed_job(tmp_path)
@@ -38,7 +38,7 @@ def test_manual_run_whose_sibling_claims_mid_run_does_not_clear_claim(tmp_path, 
     """B starts unclaimed; A claims while B runs. B's terminal write must not clear A's claim."""
     owners = []
 
-    def run_while_a_claims(j):
+    def run_while_a_claims(j, **_kw):
         claimed = jobs.claim_job_for_fire(j["id"], return_job=True)
         owners.append(claimed["fire_claim"]["by"])
         return True, "o", "r", None
@@ -56,7 +56,7 @@ def test_manual_run_whose_sibling_claims_mid_run_does_not_clear_claim(tmp_path, 
 
 def test_manual_run_with_no_live_claim_still_runs(tmp_path, monkeypatch):
     ran = []
-    monkeypatch.setattr(scheduler, "run_job", lambda j: ran.append(j["id"]) or (True, "o", "r", None))
+    monkeypatch.setattr(scheduler, "run_job", lambda j, **_kw: ran.append(j["id"]) or (True, "o", "r", None))
     monkeypatch.setattr(scheduler, "_deliver_result", lambda *a, **k: None)
     with jobs.use_cron_store(tmp_path / "cron"):
         job = jobs.create_job(prompt="brief", schedule="every 1h", name="x-feed-brief")

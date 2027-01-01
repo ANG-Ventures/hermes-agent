@@ -207,7 +207,7 @@ def _parse_api_mode(raw: Any) -> Optional[str]:
     return normalized if normalized in _VALID_API_MODES or normalized in registered_api_modes() else None
 
 
-def _fallback_api_mode(provider: str, base_url: str, model: str = "") -> str:
+def _fallback_api_mode(provider: str, base_url: str, model: str = "", *, allow_network: bool = True) -> str:
     """api_mode when no explicit/persisted mode applies: URL detection (host-mandated wire shapes)
     first, then the transport the provider overlay declares via ``providers.determine_api_mode``
     (``openai-api`` pointed at us.api.openai.com 400'd on every tool call without it), then
@@ -218,7 +218,7 @@ def _fallback_api_mode(provider: str, base_url: str, model: str = "") -> str:
     detected = _detect_api_mode_for_url(base_url)
     if detected:
         return detected
-    declared = determine_api_mode(provider, base_url, model)
+    declared = determine_api_mode(provider, base_url, model, allow_network=allow_network)
     if declared == "anthropic_messages" and not _on_declared_anthropic_endpoint(provider, base_url):
         # The declared Anthropic transport describes the provider's own endpoint. A base_url
         # override at a foreign host (OpenAI-compatible relay, LiteLLM, egress proxy) or at the
@@ -336,7 +336,7 @@ def _azure_inferred_api_mode(effective_model: str, api_mode: str) -> str:
 
 
 def _configured_or_fallback_api_mode(provider: str, model_cfg: dict[str, Any], base_url: str, effective_model: Any, *,
-                                     opencode_by_model: bool) -> str:
+                                     opencode_by_model: bool, allow_network: bool = True) -> str:
     """Persisted ``model.api_mode`` when it belongs to this provider, else URL/transport fallback.
     OpenCode Zen/Go serve both anthropic_messages and chat_completions models, so (when
     ``opencode_by_model``) their mode is always re-derived from the effective model."""
@@ -347,7 +347,8 @@ def _configured_or_fallback_api_mode(provider: str, model_cfg: dict[str, Any], b
         return "chat_completions"
     if opencode_by_model and _models.opencode_provider_family(provider) is not None:
         return _models.opencode_model_api_mode(provider, effective_model)
-    return _configured_api_mode(provider, model_cfg) or _fallback_api_mode(provider, base_url, effective_model)
+    return _configured_api_mode(provider, model_cfg) or _fallback_api_mode(
+        provider, base_url, effective_model, allow_network=allow_network)
 
 
 def _api_key_provider_api_mode(provider: str, model_cfg: dict[str, Any], api_key: str, base_url: str, effective_model: Any, *,
@@ -753,7 +754,7 @@ _POOL_ENTRY_SIMPLE_MODES: dict[str, tuple] = {
 }
 
 
-def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_url) -> tuple:
+def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_url, *, allow_network=True) -> tuple:
     """(api_mode, base_url) for a pool entry of ``provider``."""
     pconfig = PROVIDER_REGISTRY.get(provider)
     if (isinstance(entry, PooledCredential) and pconfig and pconfig.auth_type == "api_key"
@@ -804,7 +805,8 @@ def _pool_entry_mode_and_url(provider, entry, model_cfg, effective_model, base_u
     # An explicit per-credential endpoint remains authoritative.
     if pconfig and (not base_url or base_url.rstrip("/") == pconfig.inference_base_url.rstrip("/")):
         base_url = _config_base_url_for_provider(model_cfg, provider) or base_url or pconfig.inference_base_url
-    return _configured_or_fallback_api_mode(provider, model_cfg, base_url, effective_model, opencode_by_model=True), base_url
+    return _configured_or_fallback_api_mode(provider, model_cfg, base_url, effective_model, opencode_by_model=True,
+                                            allow_network=allow_network), base_url
 
 
 def _resolve_runtime_from_pool_entry(*, provider: str, entry: PooledCredential, requested_provider: str,
@@ -1274,8 +1276,9 @@ def _turn_pool_row(provider: str, key: str = "") -> tuple[Any, str]:
 
 
 def _pool_row_url(provider: str, row: Any, model_cfg: dict[str, Any]) -> str:
+    """The row's URL alone, so without the network: its protocol, which this drops, may need the models.dev catalog."""
     return _pool_entry_mode_and_url(provider, row, model_cfg, _effective_model(model_cfg, None),
-                                    _pool_entry_base_url(row).rstrip("/"))[1]
+                                    _pool_entry_base_url(row).rstrip("/"), allow_network=False)[1]
 
 
 def listing_credentials(provider: str, model_cfg: dict[str, Any]) -> tuple[str, str]:
@@ -1507,7 +1510,7 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     OpenCode Zen/Go where different models route through different API surfaces)."""
     # Hot registration: publish the requested provider (only) if newly configured.
     refusal = provider_seam.refresh("request", (requested or "").strip() or None)
-    if refusal:
+    if refusal and refusal is not provider_seam.UNANSWERED:
         # t_5d8a357f: a plugin recognised the requested name as its own provider grammar and will not
         # serve it (an unserved seat pin). ValueError, not AuthError: misconfiguration, so no caller's
         # fallback chain reroutes it onto a provider the operator did not ask for.
@@ -1531,7 +1534,13 @@ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_ke
     else:
         requested_provider, explicit_base_url = expand_direct_api_alias(requested_provider, explicit_base_url)
         _raise_if_local_alias_missing_endpoint(requested_provider, explicit_base_url)
-        runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+        try:
+            runtime = next(r for r in _ladder_rungs(requested_provider, explicit_api_key, explicit_base_url, target_model) if r)
+        except AuthError as exc:
+            if refusal is provider_seam.UNANSWERED and requested and requested.strip() and exc.code == "invalid_provider":
+                # Its refusal may only be late: same ValueError as above, no fallback chain (t_ad106364).
+                raise ValueError(f"Unknown provider '{requested.strip()}': {refusal}. No fallback was tried. Try again.") from exc
+            raise
     from agent.fork_ext.relay_headers import require_loopback_lane
     require_loopback_lane(runtime.get("base_url"), runtime.get("provider"), requested_provider, just_resolved=True)
     _raise_for_credentialless_bare_custom(requested_provider, runtime)

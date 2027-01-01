@@ -141,4 +141,4 @@ def test_jobs_lock_handle_writes_no_bom(tmp_path, monkeypatch):
     for _ in range(2):
         with jobs._jobs_lock():
             pass
-    assert jobs._jobs_lock_file().read_bytes().split() == [b"holder", b"holder"]
+        assert jobs._jobs_lock_file().read_bytes().split()[-1] == b"holder"

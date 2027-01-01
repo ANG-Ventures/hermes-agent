@@ -135,7 +135,7 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
                 raise HomeLeased("alerts home wake already leased")
             if recorded and not held:
                 return
-    card = {"board": board, "task_id": task_id, "title": title,
+    card = {"board": board, "task_id": task_id, "title": title, "event_ids": [i for i, _ in events if not held or str(i) in held],
             "items": [{"kind": k, "trigger": k, "event_ts": event_ts} for k in kinds]}
     try:
         taken = await _ow.deliver_turn(runner, entry, text, [card])
@@ -151,7 +151,7 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
     if recorded:
         if held:
             await asyncio.to_thread(kanban_wakes.gateway_op, "finish", board,
-                                    refs=list(held.values()), state="delivered")
+                                    refs=list(held.values()), state="delivered", outcome=kanban_wakes.MOVED)
         return
     origin = entry.origin
     try:

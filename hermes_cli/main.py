@@ -2609,12 +2609,14 @@ def _prepare_agent_startup(args) -> None:
     if not (_is_tui_chat_launch(args) or _chat_runs_at_gateway(args)):
         # The TUI backend and the gateway (chat turns, plugin commands, pre_command) discover their own.
         try:
-            from hermes_cli.plugins import start_background_plugin_discovery
+            from hermes_cli.plugins import discover_plugins, start_background_plugin_discovery
 
-            # Daemon thread: ~150ms of manifest scanning overlaps the rest of
-            # startup. Every synchronous reader goes through discover_plugins(),
-            # which joins this thread first (incl. model_tools at import time).
+            # Its own thread, so a hung plugin costs startup a bounded wait; discover_plugins() joins it here, before
+            # this thread imports anything else. Both sides import the same packages, and two threads that enter one
+            # package from different modules deadlock (_DeadlockError): `hermes acp` died so in 4 of 144 starts beside
+            # 11 others on 4 cores, and its editor waited forever (t_4e6d8eba).
             start_background_plugin_discovery()
+            discover_plugins()
         except Exception:
             logger.warning("plugin discovery failed at CLI startup", exc_info=True)
     # -t/--toolsets narrows which configured MCP servers get spawned, on

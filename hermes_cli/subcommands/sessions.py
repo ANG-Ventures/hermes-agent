@@ -92,6 +92,13 @@ def _add_session_files(sessions_subparsers) -> None:
                                           "it, and for a file state.db has no record of that heat refuses: prints "
                                           "what each side holds; the file is kept in sessions/.trash")
     any_provider = " Runs under any persistence.provider."
+    restore = sessions_subparsers.add_parser(
+        "restore-file", help="Restore a session from its own file when state.db does not have the session",
+        description="An import or a snapshot restore keeps a session file its state.db does not name in sessions/.trash. "
+            "This puts that session back into state.db (its row, messages, tool attempts and usage) and prints what it "
+            "restored. With no argument it lists the files it can restore. Refused when state.db has the session. It "
+            "needs the gateway stopped." + any_provider)
+    restore.add_argument("which", nargs="?", default=None, help="Session id, or the file's path when several are kept")
     sessions_subparsers.add_parser(
         "status", help="Session files: how many sessions are in one, and what is set aside and never deleted",
         description="Print the number of sessions in a file of their own, the count and size of the files set aside "

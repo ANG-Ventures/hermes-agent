@@ -31,7 +31,7 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import redact_phone
-from gateway.platforms.helpers import cancel_task, authorization_ready
+from gateway.platforms.helpers import cancel_task, authorization_ready, loggable_text
 from gateway.platforms.media_cache import mime_for_ext
 from speech.audio_container import CONTAINER_TO_EXT, sniff_container
 from plugins.platforms.signal.signal_format import markdown_to_signal
@@ -505,7 +505,8 @@ class SignalAdapter(BasePlatformAdapter):
             reply_to_author_name=quote_data.get("authorName") or quote_data.get("authorProfileName"),
             reply_to_is_own_message=self._quote_references_own_message(reply_to_id, reply_to_author),
         )
-        logger.debug("Signal: message from %s in %s: %s", redact_phone(sender), chat_id[:20], (text or "")[:50])
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Signal: message from %s in %s: %s", redact_phone(sender), chat_id[:20], loggable_text(self, event, 50))
         await self.handle_message(event)
 
     def _group_allowed(self, group_id: str) -> bool:

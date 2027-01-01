@@ -116,9 +116,10 @@ def _link(conn: sqlite3.Connection, task_id: str, ref, *, role: str, source: str
         conn.execute("INSERT INTO card_prs (task_id, repo, number, role, source, run_id, created_at) "
                      "VALUES (?, ?, ?, ?, ?, ?, ?)", (task_id, repo, number, role, source, run_id, int(time.time())))
     elif have == WORKS_ON and role == IMPLEMENTS and (source == "verb" or set_by != "verb"):
-        conn.execute("UPDATE card_prs SET role = ?, source = ?, run_id = ? "
+        # ``created_at``: a line read again asks since when the card implements the PR.
+        conn.execute("UPDATE card_prs SET role = ?, source = ?, run_id = ?, created_at = ? "
                      "WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
-                     (role, source, run_id, task_id, repo, number))
+                     (role, source, run_id, int(time.time()), task_id, repo, number))
     else:
         role = have
     if holder:

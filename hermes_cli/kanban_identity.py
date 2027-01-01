@@ -531,6 +531,19 @@ def is_operator_label(name: Optional[str]) -> bool:
     return v in RULING_AUTHORS or v in OPERATOR_PROFILES or v.startswith("human:")
 
 
+def needs_operator_proof(name: Optional[str]) -> bool:
+    """A name that is stored as an author only with proof: an operator label, bare ``human``, and every name with a
+    slash (``apollo/operator``) that the actor registry does not list as automation. No profile name has a slash, so
+    such a name was typed, and the landing gates in hermes-home count several of them as the operator (t_023b87f7).
+
+    For writers only. A reader that asked this instead of :func:`is_operator_label` would start to trust the old
+    ``apollo/operator`` rows, which nothing proved."""
+    if is_operator_label(name):
+        return True
+    v = (name or "").strip().lower()
+    return v == "human" or ("/" in v and kanban_actors.resolve(v).kind != "automation")
+
+
 # Prefix on an operator label the caller could not prove it holds (t_3b9dbdb1).
 # A PREFIX, so the result can never match an operator label: a suffix left
 # ``human:apollo-unverified`` inside the ``human:`` namespace (Prism
@@ -675,7 +688,7 @@ def operator_label_proven(name: str) -> bool:
 def verified_profile_author(name: str) -> str:
     """The author label to persist for env-derived profile identity ``name``.
 
-    Only operator labels (``is_operator_label``) are checked, so a worker's
+    Only names that :func:`needs_operator_proof` are checked, so a worker's
     ordinary identity costs nothing:
 
     * inside a dispatched worker: that worker's own profile (Prism 41fd439722e6);
@@ -684,7 +697,7 @@ def verified_profile_author(name: str) -> str:
       worker in its ancestry and could otherwise write ``apollo`` by setting
       ``HERMES_PROFILE`` (Prism e8be54683982 / 05c79d97284b, t_3b9dbdb1).
     """
-    if not is_operator_label(name):
+    if not needs_operator_proof(name):
         return name
     worker = worker_ancestor_profile()
     if worker:
