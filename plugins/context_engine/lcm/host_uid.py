@@ -25,6 +25,8 @@ from itertools import accumulate, islice, pairwise
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Unpack, cast
 
 from .config import REPLAY_IDENTITY_MODES as MODES
+from .ingest_protection import protect_message_for_ingest
+from .message_content import normalize_content_value
 from .sqlite_util import GuardedConnection, StoreClosed, _temporary_sqlite_busy_timeout
 from .store import MessageStore
 
@@ -46,6 +48,8 @@ _BIND_ROWS = 20_000  # a session with more rows no summary has replaced is not b
 #                      to be read and compared (about 40 us), or a second copy of a text would go unseen
 _BIND_BUSY_MS = 250  # how long the binding of a resume waits for another process's write. The first message waits with it,
 #                      and a binding that gave up costs nothing: the next resume tries again
+
+_NOTE = "[Orphan recovery: "  # the host's resume shows this under the id of a tool result whose call was interrupted
 
 _reported: set[tuple[str, ...]] = set()
 _reported_lock = threading.Lock()
@@ -630,6 +634,26 @@ class HostUidMixin:
         logger.info("LCM bound stored rows to host ids: session=%s bound=%d unproven=%d",
                     self._session_id, bound, len(wanted) - bound)
         return bound
+
+    def _put_results_over_notes(
+        self: LCMEngine, messages: List[Dict[str, Any]], hits: Mapping[int, Optional[Known]],
+        stored: Mapping[int, Dict[str, Any]],
+    ) -> None:
+        """``uid``: the first text of an id stays, unless it is the host's note that a result is missing and the host
+        has the result now. By id the message is stored, so nothing else would ever save the result."""
+        if self._config.replay_identity != "uid":
+            return
+        for idx, hit in hits.items():
+            old, new = stored.get(hit.store_id) if hit else None, messages[idx]
+            if (not hit or not old or not old["role"] == new.get("role") == "tool"
+                    or not str(old["content"]).startswith(_NOTE)
+                    or (normalize_content_value(new.get("content")) or _NOTE).startswith(_NOTE)):
+                continue
+            kept = protect_message_for_ingest(new, config=self._config, hermes_home=self._hermes_home,
+                                              session_id=str(old["session_id"]))
+            self._store.gc_externalized_tool_result(
+                hit.store_id, normalize_content_value(kept.get("content")) or "",
+                before_commit=lambda conn, store_id: self._archive_chunks_for_messages([store_id], connection=conn))
 
     def _payloads_from(self: LCMEngine, scan_start: int, count: int) -> int:
         """The first of ``count`` rows whose broken output an ingest saves to a file of its own."""

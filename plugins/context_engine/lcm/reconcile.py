@@ -1305,6 +1305,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
             return
         with self._comparison_guard("text comparison"):  # only the count is lost, never a new row
             stored = self._store.get_batch([hit.store_id for hit in hits.values() if hit and hit.via == "uid"])
+            self._put_results_over_notes(replay_messages, hits, stored)
             with self._replay_identity_memo_scope():
                 for idx, hit in hits.items():
                     self._count_changed_text(replay_messages, idx, hit, stored)

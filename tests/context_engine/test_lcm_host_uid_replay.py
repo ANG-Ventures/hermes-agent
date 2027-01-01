@@ -13,10 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.replay_cleanup import _INTERRUPTED_NOTICES
 from persistence_assembly import open_persistence, profile_scope
 from plugins.context_engine.lcm import command, engine as lcm_engine, reconcile
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
+from session_rules.recovery import DANGLING_NOTICES
 from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, record_absorbed_message
 
 SID = "s"
@@ -441,6 +443,19 @@ def test_a_changed_text_keeps_the_first_and_is_counted_once(rig, caplog):
     assert [c for _, c in r.rows()] == [m["content"] for m in stored]
     lines = [m for m in caplog.messages if "uid_text_changed" in m]
     assert len(lines) == 1 and "key=u3" in lines[0] and "secret" not in lines[0]
+
+
+@pytest.mark.parametrize("note", [*_INTERRUPTED_NOTICES, *DANGLING_NOTICES])
+def test_the_result_takes_the_place_of_the_note_that_stood_in_for_it(rig, note):
+    """A restart shows the engine a recovery note under the id of a tool result; the next one shows the result."""
+    def history(text):
+        return [row("u1", "go"), row("a1", "", "assistant", tool_calls=[{"id": "c1", "function": {"name": "terminal"}}]),
+                row("t1", text, "tool", tool_call_id="c1"), row("u2", "and now?")]
+    r = rig().start().send(history(note)).start().send(history("42 files copied"))
+    assert r.rows() == [("u1", "go"), ("a1", ""), ("t1", "42 files copied"), ("u2", "and now?")]
+    assert [hit["store_id"] for hit in r.engine._store.search("copied", session_id=SID)] == [3]
+    r.start().send(history(note))  # a note never replaces a result
+    assert r.rows()[2] == ("t1", "42 files copied") and len(r.rows()) == 4
 
 
 def test_two_rows_with_one_id_in_one_batch(rig):
