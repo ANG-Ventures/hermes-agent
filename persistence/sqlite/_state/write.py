@@ -118,22 +118,36 @@ class WriterConnection(sqlite3.Connection):
         super().commit()
 
 
+def restore_setting(conn, pragma):
+    """Undo a connection setting a write changed. A signal the lift kept is raised after it, not instead of it: the
+    connection serves every later write."""
+    lift = getattr(conn, "lock_lift", None)
+    if lift is None:
+        conn.execute(pragma)
+        return
+    try:
+        sqlite3.Connection.execute(conn, pragma)
+    finally:
+        lift.raise_caught()
+
+
 @contextmanager
 def _released_at_full_speed(lock, conn):
     """Release ``lock``, which the caller holds, at the end of the block. Until then a thread of a macOS process in the
     Utility tier runs at normal speed (``kanban_lock_priority``): a background delegation unit paused here keeps every
     other writer of the store waiting (t_45dbc53f)."""
-    lift = Lift(conn if isinstance(conn, WriterConnection) else None)
+    writer = conn if isinstance(conn, WriterConnection) else None
+    lift = Lift(writer)
     try:
         try:
             lift.start()
-            if lift.applied:
-                conn.lock_lift = lift
+            if writer is not None and lift.applied:
+                writer.lock_lift = lift
             yield
         finally:
-            if lift.applied:
-                conn.lock_lift = None
             try:
+                if writer is not None and lift.applied:
+                    writer.lock_lift = None
                 with suppress(sqlite3.ProgrammingError):  # closed inside the block
                     lift.detach()  # before the release: the next writer sets its own handler
             finally:

@@ -58,7 +58,8 @@ from persistence.sqlite._state.lockowners import (
     log_write_lock_holders, log_write_lock_waiter, mutex_holder_detail, note_refused_write,
     write_caller_name,
 )
-from persistence.sqlite._state.write import WriterConnection, WriterMutexTimeout, read_site, write_site, writer_mutex_until
+from persistence.sqlite._state.write import (
+    WriterConnection, WriterMutexTimeout, read_site, restore_setting, write_site, writer_mutex_until)
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -1133,11 +1134,10 @@ class StoreHolder:
                     conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
                     hold = None
                     if not foreign_keys:  # the pragma does nothing inside a transaction
-                        after.callback(conn.execute, "PRAGMA foreign_keys=ON")
+                        after.callback(restore_setting, conn, "PRAGMA foreign_keys=ON")
                         conn.execute("PRAGMA foreign_keys=OFF")
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        # In the rollback try: nothing between BEGIN and fn may leave the transaction open (a backstop).
+                    try:  # BEGIN too: it may raise a signal kept while it ran, with the transaction open
+                        conn.execute("BEGIN IMMEDIATE")
                         hold = hold_started(self.db_path, write_caller_name(), defer=True,  # no file I/O here
                                             lifted=getattr(conn, "lock_lift", None) is not None)
                         fn_started = True

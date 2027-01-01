@@ -7,14 +7,17 @@ macOS's Utility tier: on a busy Mac their long holds lasted 706 s in one hour on
 import ctypes
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from contextlib import nullcontext
 
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._state import lockowners
+from persistence.sqlite._state import lockowners, write
 from hermes_cli import kanban_lock_priority as klp
 
 UTILITY, LIFTED = 1, 2
@@ -122,6 +125,56 @@ def test_a_signal_kept_while_rows_were_fetched_rolls_the_write_back(db, kernel):
     with pytest.raises(KeyboardInterrupt):
         db._execute_write(body)
     assert kernel.policy == UTILITY and db.get_meta("k") is None
+
+
+def _keep_a_signal_during(conn, statement):
+    """A Ctrl-C that the progress handler catches while ``statement`` runs."""
+    def trace(sql):
+        if sql.startswith(statement):
+            conn.set_trace_callback(None)
+            conn.lock_lift._caught = KeyboardInterrupt()
+
+    conn.set_trace_callback(trace)
+
+
+def test_a_signal_kept_during_commit_does_not_leave_foreign_keys_off(db, kernel):
+    _keep_a_signal_during(db._conn, "COMMIT")
+    with pytest.raises(KeyboardInterrupt):
+        db._execute_write(lambda conn: conn.execute("INSERT INTO state_meta (key, value) VALUES ('k', 'v')"),
+                          foreign_keys=False)
+    assert db._conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert db.get_meta("k") == "v"
+
+
+def test_a_signal_kept_during_begin_does_not_leave_the_transaction_open(db, kernel):
+    _keep_a_signal_during(db._conn, "BEGIN")
+    with pytest.raises(KeyboardInterrupt):
+        db._execute_write(lambda _conn: pytest.fail("the write ran"))
+    assert not db._conn.in_transaction and not db._lock.locked()
+    db.set_meta("k", "v")
+    assert db.get_meta("k") == "v"
+
+
+class _RefusesTheLift(write.WriterConnection):
+    @property
+    def lock_lift(self):
+        return None
+
+    @lock_lift.setter
+    def lock_lift(self, _lift):
+        raise KeyError
+
+
+@pytest.mark.parametrize("connect, error", [(sqlite3.Connection, None), (_RefusesTheLift, KeyError)])
+def test_the_mutex_is_freed_whatever_the_connection_does_with_the_lift(kernel, monkeypatch, connect, error):
+    """``Lift`` lifts no thread without a writer connection; the release does not depend on that."""
+    monkeypatch.setattr(write.Lift, "applied", True)
+    lock, conn = threading.Lock(), connect(":memory:")
+    lock.acquire()
+    with pytest.raises(error) if error else nullcontext(), write._released_at_full_speed(lock, conn):
+        pass
+    assert not lock.locked()
+    conn.close()
 
 
 def test_a_connection_closed_inside_the_block_frees_the_mutex_and_keeps_the_error(db, kernel):

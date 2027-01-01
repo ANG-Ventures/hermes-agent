@@ -13,6 +13,7 @@ import re
 from typing import Any, Mapping, Optional
 
 from agent.error_classifier import FailoverReason
+from agent.kanban_turn_recovery import STORAGE_BUSY_REASON
 
 _R = FailoverReason
 FAILOVER_PHRASES: Mapping[FailoverReason, str] = {
@@ -173,7 +174,6 @@ def refusal_phrase(row: Mapping[str, Any]) -> Optional[str]:
 
 # A child whose turn ended because its step could not be saved (``turn_finalizer``): no provider failed, and the
 # child's own text names a process and a write.
-STORAGE_BUSY = "session_persistence_failed:locked"
 STORAGE_BUSY_PHRASE = "the session database stayed busy, so its last step could not be saved"
 
 _PIN_REFUSED_TEXT_RE = re.compile(r"pinned sub unavailable:\s*([\w:]+)", re.IGNORECASE)
@@ -183,7 +183,7 @@ def failure_phrase(reason: Any, text: Any = None) -> Optional[str]:
     """Why a call that ended with ``reason`` failed: what the relay said of the pinned seat or credit key when the
     failure's ``text`` holds it, else the phrase of ``reason``. None when ``reason`` is neither a provider failure
     nor a busy session database."""
-    if reason == STORAGE_BUSY:
+    if reason == STORAGE_BUSY_REASON:
         return STORAGE_BUSY_PHRASE
     phrase = failover_phrase(reason)
     if phrase != FAILOVER_PHRASES[_R.pin_refused]:
