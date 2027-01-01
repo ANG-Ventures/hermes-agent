@@ -14,13 +14,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.context_compressor import _TOOL_RESULT_SUMMARIZERS, _summarize_tool_result
 from agent.replay_cleanup import _INTERRUPTED_NOTICES
+from agent.tool_dispatch_helpers import make_tool_result_message
 from persistence_assembly import open_persistence, profile_scope
 from plugins.context_engine.lcm import command, engine as lcm_engine, reconcile
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from session_rules.recovery import DANGLING_NOTICES
 from session_rules.turns import ABSORBED_MESSAGE_UIDS, MESSAGE_UID, record_absorbed_message
+from tools.results import maybe_persist_tool_result
 
 SID = "s"
 SUMMARY = "[Recent Summary (d0, node 1)] foo [Expand for details: bar]"
@@ -470,9 +473,9 @@ def test_a_result_that_only_begins_like_a_note_is_kept(rig, before):
     assert r.rows()[2] == ("t1", printed) and len(r.rows()) == 4
 
 
-def noted_call(*results):
+def noted_call(*results, tool="terminal"):
     """One tool call and the rows the host shows for its result, all under the id ``t1``."""
-    call = row("a1", "", "assistant", tool_calls=[{"id": "c1", "function": {"name": "terminal"}}])
+    call = row("a1", "", "assistant", tool_calls=[{"id": "c1", "function": {"name": tool}}])
     return [row("u1", "go"), call, *(row("t1", text, "tool", tool_call_id="c1") for text in results), row("u2", "next")]
 
 
@@ -489,6 +492,42 @@ def test_what_the_host_leaves_for_a_cleared_result_does_not_replace_a_note(rig, 
     assert r.rows()[2] == ("t1", DANGLING_NOTICES[0])
     r.start().send(noted_call("42 files copied"))
     assert r.rows()[2] == ("t1", "42 files copied") and len(r.rows()) == 4
+
+
+@pytest.mark.parametrize("tool", [*_TOOL_RESULT_SUMMARIZERS, "some_plugin_tool"])
+def test_no_summary_the_host_writes_for_a_cleared_result_replaces_a_note(rig, tool):
+    result = json.dumps({"output": "42 files\ncopied", "exit_code": 0})
+    summary = _summarize_tool_result(tool, '{"command": "cp -v"}', result)
+    r = rig().start().send(noted_call(DANGLING_NOTICES[0], tool=tool)).start().send(noted_call(summary, tool=tool))
+    assert r.rows()[2] == ("t1", DANGLING_NOTICES[0])
+    r.start().send(noted_call(result, tool=tool))
+    assert r.rows()[2] == ("t1", result) and len(r.rows()) == 4
+
+
+def test_a_result_that_starts_with_another_name_in_brackets_replaces_a_note(rig):
+    r = rig().start().send(noted_call(DANGLING_NOTICES[0])).start().send(noted_call("[term] 42 files copied"))
+    assert r.rows()[2] == ("t1", "[term] 42 files copied")
+
+
+@pytest.mark.parametrize("externalized", [False, True])
+@pytest.mark.parametrize("shape", ["bare", "untrusted", "with a hint", "with an image"])
+def test_the_preview_of_a_spilled_result_does_not_replace_a_note(rig, monkeypatch, shape, externalized):
+    """The local host writes the file under the profile, where LCM does not look for it: it would save the preview."""
+    r, config = rig(), {"large_output_externalization_enabled": externalized,
+                        "large_output_externalization_threshold_chars": 1000}
+    monkeypatch.setenv("HERMES_HOME", str(r.home))
+    full = "a line of the result\n" * 9000
+    shown = maybe_persist_tool_result(full, "web_extract", "c1", threshold=1000)
+    spill, = (r.home / "cache" / "spillover").iterdir()
+    assert str(spill) in shown and spill.read_text() == full
+    shown = {"bare": shown, "untrusted": make_tool_result_message("web_extract", shown, "c1")["content"],
+             "with a hint": shown + "\n\n[Subdirectory context discovered: AGENTS.md]\nread this",
+             "with an image": [{"type": "text", "text": shown}, {"type": "image_url", "image_url": {"url": "https://x/y.png"}}],
+             }[shape]
+    r.start(**config).send(noted_call(DANGLING_NOTICES[0])).start(**config).send(noted_call(shown))
+    assert r.rows()[2] == ("t1", DANGLING_NOTICES[0])
+    r.start().send(noted_call("the whole result"))
+    assert r.rows()[2] == ("t1", "the whole result") and len(r.rows()) == 4
 
 
 @pytest.mark.parametrize("ignored", [False, True])
