@@ -228,6 +228,8 @@ class MessageEvent:
     # A person's leftover steer (requeued at turn end or held by /stop): it runs with its text as-is.
     # Carried across a restart in the spool record (restart_followups.CARRIED_FLAGS, t_1eb0a176).
     _leftover_steer: bool = field(default=False, init=False, repr=False, compare=False)
+    # The internal wakes whose text that steer also holds: their release rows say so when the event is dropped.
+    _steered_wakes: tuple = field(default=(), init=False, repr=False, compare=False)
     # An internal item that absorbed a person's message (goal_chain.note_absorbed_person_input):
     # a person item for pick, hold and release (queue_mgmt.is_person_item). Carried like _leftover_steer.
     _absorbed_person_input: bool = field(default=False, init=False, repr=False, compare=False)
@@ -545,6 +547,12 @@ def idle_command_word(text: Optional[str], allow_gateway_control: bool = True) -
     starts a turn with this text. A word: it does not; it runs, replies or rewrites (built-in, alias, quick command,
     plugin, skill, unknown-command reply). Queue-side code asks this one function; the word is for the log."""
     return MessageEvent(text=text or "", allow_gateway_control=allow_gateway_control).get_command() or None
+
+
+class TextReply(str):
+    """Handler reply sent as the text it is: the send path attaches no file or image it names. For a
+    reply quoting text whose writer may not have files of this machine sent. A ``str``, like
+    ``EphemeralReply``, so everything that treats handler results as text still does."""
 
 
 def shared_sender_suffix(event: MessageEvent) -> str:

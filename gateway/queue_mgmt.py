@@ -39,6 +39,7 @@ from typing import Any, List, Optional, Tuple
 
 from agent.i18n import t
 from gateway import inbound_record, inbox_log
+from gateway.kanban_wake_freshness import log_steer_dropped
 from gateway.platforms.base_delivery_ledger import reply_still_sending
 from gateway.platforms.event import MessageType
 from gateway.platforms.helpers import note_inbound_settled
@@ -229,6 +230,7 @@ def drop_items(runner: Any, op: str, key: str, items: Any) -> None:
     items = list(items or ())
     log_items(runner, op, key, items)
     for event in items:
+        log_steer_dropped(event, f"the message it was joined to was dropped: {op}")
         try:
             if getattr(event, "message_id", None) is None and (steered := steer_origin_ids(getattr(event, "text", None))):
                 event.merged_message_ids = tuple(steered)

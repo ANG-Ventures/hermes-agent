@@ -13,6 +13,7 @@ from tests.gateway import test_kanban_notifier_conversation as conversation_boar
 from tests.gateway.test_kanban_boomerang_wake_dispatch import REPO, _card, _claimed_entry, _handback, env  # noqa: F401
 from tests.gateway.test_kanban_owed_wakes_switch import MODES, chat, gateway, helpers, tick, turns  # noqa: F401
 from tests.gateway.test_kanban_wake_defer import FakeDispatcher
+from tests.gateway import test_person_first_stop_hold_matrix as stop
 from tests.gateway.test_steer_command import _make_runner, _make_source, _session_entry
 from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
@@ -61,6 +62,68 @@ async def test_a_wake_that_is_not_steered_has_no_row_yet(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "_try_agent_verb", lambda *a, **kw: False)
     assert await runner._steer_busy_followup(wake(7), key, agent) == "unsteerable"
     assert not fresh.release_log_dir().exists()
+
+
+async def steered_turn(monkeypatch, tmp_path, *first, **rig_options):
+    """A running turn of the real gateway with the *first* messages and then a card wake in its steer buffer, unread."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    rig = stop._steer_rig(monkeypatch, tmp_path, "per_item", **rig_options)
+    await stop._start(rig)
+    for text in first:
+        assert await stop._steer(rig, text)
+    event = wake(7)
+    event.source = stop._source()
+    assert (await rig.runner._resolve_busy_steer_or_redirect(event, stop.KEY, "steer", stop._agent(rig))).steered
+    assert outcomes() == [("delivered", None)]
+    return rig
+
+
+def outcomes():
+    return [(r["action"], r.get("reason")) for r in rows(7)]
+
+
+@pytest.mark.parametrize("command, reason", (("/stop", "unread at stop_command"), ("/new", "unread at new_command")))
+@pytest.mark.asyncio
+async def test_a_steered_wake_that_a_stop_discards_unread_ends_as_dropped(tmp_path, monkeypatch, command, reason):
+    """Prism 0a04efab3593: the wake never reached a model, but its last row said delivered (t_379c0175)."""
+    rig = await steered_turn(monkeypatch, tmp_path)
+    await (stop._stop(rig) if command == "/stop" else stop._reset(rig))
+    await rig.settle(expect=1)
+    assert rig.calls == ["ping"]
+    assert outcomes() == [("delivered", None), ("dropped", reason)]
+    last = rows(7)[-1]
+    assert (last["class"], last["stage"], last["revises"]) == (fresh.UNREAD, "steer", "delivered")
+
+
+@pytest.mark.asyncio
+async def test_a_steered_wake_the_turn_had_read_stays_delivered_after_a_stop(tmp_path, monkeypatch):
+    rig = await steered_turn(monkeypatch, tmp_path)
+    assert "t_1 completed" in stop._agent(rig)._drain_pending_steer()   # a tool batch ended: the turn has the text
+    await stop._stop(rig)
+    await rig.settle(expect=1)
+    assert outcomes() == [("delivered", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_hard_cancel_that_wipes_the_buffer_says_so(tmp_path, monkeypatch):
+    rig = await steered_turn(monkeypatch, tmp_path)
+    stop._abort_wipe(stop._agent(rig))
+    await stop._stop(rig)
+    await rig.settle(expect=1)
+    assert outcomes() == [("delivered", None), ("dropped", "the turn was stopped before it read the wake")]
+
+
+@pytest.mark.parametrize("then, last", (("/queue run", "delivered"), ("/queue clear", "dropped")))
+@pytest.mark.asyncio
+async def test_a_wake_joined_to_a_persons_held_message_shares_its_end(tmp_path, monkeypatch, then, last):
+    rig = await steered_turn(monkeypatch, tmp_path, "xsteer")
+    await stop._stop(rig)
+    await rig.settle(expect=1)
+    assert stop._held_tokens(rig) == ["xsteer"] and outcomes() == [("delivered", None)]
+    await rig.adapter.handle_message(stop._msg(then))
+    await rig.settle(expect=2 if last == "delivered" else 1)
+    assert not stop._held_tokens(rig) and outcomes()[-1][0] == last
+    assert any("t_1 completed" in call for call in rig.calls) is (last == "delivered")
 
 
 # --- a helper's report refused as stale --------------------------------------

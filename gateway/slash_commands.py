@@ -26,7 +26,7 @@ from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_re
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_still_sending
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, TextReply
 from gateway.run_runtime import note_running_stop
 from gateway.session import AsyncSessionStore, SessionSource, is_single_principal_session
 from gateway.session_detached import chat_running_key
@@ -601,12 +601,8 @@ class GatewaySlashCommandsMixin(
             _entry = await self.async_session_store.entry_for(route_key)
             invoking_session_id = getattr(_entry, "session_id", None) or None
         except Exception as exc:
-            logger.warning(
-                "/kanban: could not resolve invoking session (%s); "
-                "running sessionless -- home-session guard skipped, create "
-                "leaves the card unstamped",
-                exc,
-            )
+            logger.warning("/kanban: could not resolve invoking session (%s); running sessionless -- home-session guard "
+                           "skipped, create leaves the card unstamped", exc)
             invoking_session_id = None
 
         # Fail CLOSED: without the invoking session a mutation would skip the
@@ -631,18 +627,19 @@ class GatewaySlashCommandsMixin(
             link = await asyncio.to_thread(dashboard_link, invoking_session_id)
             return link or "Dashboard link unavailable: configure dashboard.public_url."
 
-        # Chat sets/lifts the dispatch pause only for a sender on the scope's admin list; with no
-        # list configured nobody qualifies (fail closed, t_af2197c9). run_slash checks the parsed verb.
+        # Chat sets/lifts the dispatch pause only for a sender on the scope's admin list; with no list configured
+        # nobody qualifies (fail closed, t_af2197c9). run_slash checks the parsed verb. host_paths: the forms that act
+        # on this machine, and files attached to the reply, are kept from a member only where there is a list.
         try:
             from gateway.slash_access import policy_for_runner_source
 
             _policy = policy_for_runner_source(self, event.source)
-            _uid = getattr(event.source, "user_id", None)
-            chat_admin = bool(_policy.enabled and _uid and _policy.is_admin(str(_uid)))
+            host_paths = _policy.is_admin(event.source.user_id)
+            chat_admin = bool(_policy.enabled and host_paths)
             admin_key = _policy.admin_key  # the refusal names the list for the sender's scope (DM vs group)
         except Exception as exc:
             logger.warning("/kanban: slash policy unresolved (%s); treating sender as non-admin", exc)
-            chat_admin, admin_key = False, "allow_admin_from"
+            chat_admin, host_paths, admin_key = False, False, "allow_admin_from"
 
         try:
             from gateway.session_context import scoped_session_key
@@ -650,10 +647,10 @@ class GatewaySlashCommandsMixin(
             with scoped_session_key(route_key if invoking_session_id else ""):
                 output, task_id = await asyncio.to_thread(
                     run_slash_created, text, session_id=invoking_session_id, chat_admin=chat_admin,
-                    chat_admin_key=admin_key,
-                )
+                    chat_admin_key=admin_key, host_paths=host_paths)
         except Exception as exc:  # pragma: no cover - defensive
-            return t("gateway.kanban.error_prefix", error=exc)
+            failure = t("gateway.kanban.error_prefix", error=exc)
+            return failure if host_paths else TextReply(failure)
 
         # Auto-subscribe on create, from the id the create itself reports, never from the reply's text: a refusal
         # can repeat what was typed. With --json nothing is reported, so a scripting user gets no subscription
@@ -668,7 +665,8 @@ class GatewaySlashCommandsMixin(
         # Gateway messages have practical length caps; truncate long listings.
         if len(output) > 3800:
             output = output[:3800] + "\n" + t("gateway.kanban.truncated_suffix")
-        return output or t("gateway.kanban.no_output")
+        output = output or t("gateway.kanban.no_output")
+        return output if host_paths else TextReply(output)
 
     async def _kanban_auto_subscribe(self, event: MessageEvent, task_id: str, requested_board) -> bool:
         """Subscribe the event's chat to *task_id* notifications (notify+wake). False when the
