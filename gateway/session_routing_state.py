@@ -31,6 +31,11 @@ logger = logging.getLogger("gateway.session")
 ROUTING_DB_RETRY_INTERVAL_S = 5.0
 ROUTING_UNREAD_SAY_S = 300.0
 
+# What a route's resume mark is made of, unset.
+RESUME_RESET: dict[str, Any] = dict(
+    resume_pending=False, resume_reason=None, last_resume_marked_at=None, resume_turn_started_at=None,
+    resume_kind=None, resume_handoff=None, resume_request_id=None)
+
 
 def file_version(raw: bytes) -> str:
     """The version of a sessions.json with the bytes *raw*."""
@@ -54,6 +59,37 @@ def moved_route(entry: SessionEntry, key: str, origin: Optional[SessionSource]) 
     if entry.touched is not None:
         moved.track_changes(*entry.touched)
     return moved
+
+
+def reconciled_route(live: SessionEntry, durable: SessionEntry, loaded: dict[str, Any]) -> SessionEntry:
+    """*live*, its key's route, after an outage start, now that state.db answers with *durable*. *loaded*: the row
+    that start took from sessions.json (empty: it had none)."""
+    touched = live.touched
+    if touched is None:
+        if live.yolo_unconfirmed:
+            live.yolo = durable.yolo
+        return live  # a /new, /resume or the like made here: the user's newest word on this chat
+    same_start = durable.session_id == loaded.get("session_id")
+    moved_on = "session_id" in touched and same_start  # compressed here: still that conversation
+    if live.session_id != durable.session_id and not moved_on:
+        if same_start:
+            return live  # the session both name had ended, and routing replaced it here
+        # The start knew no route, or an older one, only because it could not read state.db.
+        if "updated_at" in touched:
+            durable.updated_at = live.updated_at
+        if "yolo" in touched and durable.yolo and not live.yolo:
+            durable.yolo = live.yolo  # an OFF holds for the chat; an ON was given to the other session
+        if "user_stopped_at" in touched and live.user_stopped_at is not None:
+            for name in ("user_stopped_at", "user_stopped_boot_id", "user_stopped_message_id", *RESUME_RESET):
+                setattr(durable, name, getattr(live, name))
+        return durable
+    known = loaded.get("metadata") or {}
+    mine = {name: value for name, value in live.metadata.items() if name not in known or known[name] != value}
+    for item in fields(live):
+        if item.name not in touched:
+            setattr(live, item.name, getattr(durable, item.name))  # in place: a running turn holds this entry
+    live.metadata = {**durable.metadata, **mine}  # written key by key, so *touched* does not name them
+    return live
 
 
 def _json_object(raw: str) -> Optional[dict[str, Any]]:

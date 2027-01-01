@@ -276,7 +276,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             # route's explicit ``/yolo`` toggle (an OFF over a ``--yolo`` launch must survive a
             # cold restore). An untoggled entry stays None and keeps following the launch policy.
             if current is not None:
-                entry.yolo = current.yolo
+                entry.yolo, entry.yolo_unconfirmed = current.yolo, current.yolo_unconfirmed
             entry.origin = source
             _publish_local_route_locked(store, entry)
         adapter.policies[chat_id] = policy

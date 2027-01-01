@@ -5,6 +5,66 @@ import pytest
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('chosen', [None, False, True])
+async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_path, monkeypatch, chosen):
+    """The start restores a ``--yolo`` session while state.db's routing index cannot be read: off until it answers,
+    then what state.db says, also at the next start. None: nobody switched it, so the launch decides."""
+    from gateway import run
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+    from gateway.session_local_recovery import local_adapter
+    from gateway.session_managed_worker import _session_yolo
+    from approval.gate import clear_session
+
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {'platform_toolsets': {'cli': []}})
+    actor = SessionActor('owner', 'fixture', frozenset({'session:create', 'session:read'}), 'socket')
+    params = {'source': 'cli', 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': [], 'yolo': True,
+              'request_id': 'launched'}
+
+    def unreadable(**_kwargs):
+        raise OSError('state.db cannot be read')
+
+    async def start(instance, *, outage=None, **config):
+        store = SessionStore(tmp_path / 'sessions', GatewayConfig(**config))
+        if outage is not None:
+            outage.setattr(store._routing_persistence.routing, 'load_routing_entries', unreadable)
+        runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
+        return store, await initialize_session_authority(runner, profile_id='fixture', instance_id=instance)
+
+    def enabled(authority):
+        clear_session(route)  # what a new process starts with
+        policy = local_adapter(authority).policies[authority.sessions[sid].source.chat_id]
+        assert policy.yolo is True
+        return _session_yolo(authority, route, policy)
+
+    first, authority = await start('first', write_sessions_json=True)
+    sid = create_local_session(authority, actor, params).session_id
+    route = authority.sessions[sid].route
+    first.flush()
+    first.close_all_db_handles()
+    try:
+        second, _ = await start('second')
+        second.set_session_yolo(route, chosen)
+        second.close_all_db_handles()
+
+        with monkeypatch.context() as outage:
+            broken, authority = await start('broken', outage=outage)
+            assert enabled(authority) is False
+        assert broken.lookup_by_session_key(route).yolo is chosen
+        broken.close_all_db_handles()
+
+        again, authority = await start('again')
+        assert again.lookup_by_session_key(route).yolo is chosen
+        assert enabled(authority) is (chosen is not False)
+        again.close_all_db_handles()
+    finally:
+        clear_session(route)
+
+
+@pytest.mark.asyncio
 async def test_cold_restore_keeps_the_persisted_yolo_toggle_and_untoggled_follows_launch(tmp_path, monkeypatch):
     from gateway import run
     from gateway.config import GatewayConfig

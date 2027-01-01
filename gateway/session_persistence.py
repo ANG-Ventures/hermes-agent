@@ -17,7 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
 from utils import file_signature
 
-from gateway.session_routing_state import SessionStoreHost, file_version, write_routing_file
+from gateway.session_routing_state import RESUME_RESET, SessionStoreHost, file_version, reconciled_route, write_routing_file
 from hermes_cli import conversations, record_switch
 from hermes_cli.conversations import Installed, Moved, Renamed, Route, Transition
 from hermes_constants import profile_name_for_home
@@ -34,9 +34,6 @@ _DB_UNPINNED = object()
 
 # Turn state a delegate route drops when it is handed back to its chat session (``_owner_route_entry``),
 # and every field that hand-back rewrites.
-RESUME_RESET: dict[str, Any] = dict(
-    resume_pending=False, resume_reason=None, last_resume_marked_at=None, resume_turn_started_at=None,
-    resume_kind=None, resume_handoff=None, resume_request_id=None)
 OWNER_HAND_BACK_RESET: dict[str, Any] = dict(
     active_turn_token=None, active_turn_started_at=None, **RESUME_RESET, suspended=False)
 _HAND_BACK_FIELDS = ("session_id", *OWNER_HAND_BACK_RESET)
@@ -1092,7 +1089,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 continue
             live = self._entries.get(key)
             if live is not None:
-                self._entries[key] = kept = live.reconciled(durable_entry, baseline.get(key) or {})
+                self._entries[key] = kept = reconciled_route(live, durable_entry, baseline.get(key) or {})
                 if kept is not live:  # a turn may still be writing to the session that gave way
                     self.hint_session_owner(live.session_id, key)
             elif key not in baseline or key in held:
