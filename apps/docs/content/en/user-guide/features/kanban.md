@@ -2462,7 +2462,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `assigned` | `{assignee}` | Assignee changed (including unassignment). |
 | `edited` | `{fields}` | Title or body updated. |
 | `reprioritized` | `{priority}` | Priority changed. |
-| `attachment_read` | `{attachment_id, by, session}` | `kanban_attachment_read` returned an attachment's bytes (one event per call, so one per range). `by` is the reader's profile, `session` its session id or `null`. A refused read writes none, and neither does a download from the dashboard. |
+| `attachment_read` | `{attachment_id, by, session, user?}` | An attachment's bytes were handed out: `kanban_attachment_read` (one event per call, so one per range) or a dashboard download. `by` is the reader's profile, or `dashboard` for a download; `session` is the session id of the writing process or `null`; `user` is the name of the person signed in to the dashboard, present only when one is. A refused or missing read writes none. |
 | `status` | `{status}` | Dashboard drag-drop wrote a status directly (e.g. `todo → ready`). Carries the `run_id` of the run that was reclaimed when dragging off `running`; otherwise `run_id` is NULL. |
 
 **Worker telemetry** (about the execution process, not the logical task):
