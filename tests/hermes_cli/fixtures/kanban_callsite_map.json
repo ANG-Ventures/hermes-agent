@@ -80,7 +80,6 @@
    "hermes_cli.kanban_db.list_lane_model_overrides",
    "hermes_cli.kanban_db.own_cards",
    "hermes_cli.kanban_db.pin_flagship_reason",
-   "hermes_cli.kanban_db.record_attachment_read",
    "hermes_cli.kanban_db.reset_stranded_workspace",
    "hermes_cli.kanban_db.review_awaiting_human",
    "hermes_cli.kanban_db.review_claim_run_for_session",
@@ -115,7 +114,8 @@
    "hermes_cli.kanban_resources.mark",
    "hermes_cli.kanban_resources.outstanding",
    "hermes_cli.kanban_resources.release_finished",
-   "hermes_cli.kanban_studio_browser_pin.record_override"
+   "hermes_cli.kanban_studio_browser_pin.record_override",
+   "hermes_cli.kanban_task_actors.record_attachment_read"
   ],
   "local_policy": [
    "hermes_cli.goals.kanban_handoff_rejection",
@@ -302,7 +302,6 @@
   "hermes_cli.kanban_db.reassign_task": "record",
   "hermes_cli.kanban_db.reclaim_task": "claim_liveness",
   "hermes_cli.kanban_db.recompute_ready": "record",
-  "hermes_cli.kanban_db.record_attachment_read": "local_only",
   "hermes_cli.kanban_db.release_unbound_review_claim": "claim_liveness",
   "hermes_cli.kanban_db.reopen_review_task": "record",
   "hermes_cli.kanban_db.reopen_task": "record",
@@ -415,6 +414,7 @@
   "hermes_cli.kanban_resources.release_finished": "local_only",
   "hermes_cli.kanban_studio_browser_pin.record_override": "local_only",
   "hermes_cli.kanban_swarm.create_swarm": "admin",
+  "hermes_cli.kanban_task_actors.record_attachment_read": "local_only",
   "hermes_cli.kanban_verb_input.build_coverage": "local_policy",
   "hermes_cli.kanban_verb_input.why_report": "local_policy",
   "tools.kanban_tools._existing_task": "surface_helper",
@@ -2724,7 +2724,7 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_db.record_attachment_read",
+     "callee": "hermes_cli.kanban_task_actors.record_attachment_read",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

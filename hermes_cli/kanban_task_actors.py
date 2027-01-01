@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import sqlite3
 from typing import Optional
@@ -37,6 +37,18 @@ def event_writer(kind: str) -> tuple[Optional[str], Optional[str]]:
         if served or name not in ("default", "custom"):
             profile = name
     return profile, session_id
+
+
+def record_attachment_read(conn: sqlite3.Connection, task_id: str, attachment_id: int, *, by: str) -> None:
+    """One ``attachment_read`` event: who was handed the bytes, never what they are or where they lie (t_4948f32a).
+    A delegate child may read, so it may also leave this row: fixed payload, no card state."""
+    from hermes_cli import kanban_db as kb
+
+    _, session_id = event_writer("attachment_read")
+    lift = kb.delegated_child_write(conn) if kb._is_delegated_child() else nullcontext()
+    with lift, kb.write_txn(conn, journals=True):
+        kb._append_event(conn, task_id, "attachment_read",
+                         {"attachment_id": attachment_id, "by": by, "session": session_id})
 
 
 def _actor_id(label) -> Optional[str]:
