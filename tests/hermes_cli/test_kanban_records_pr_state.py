@@ -3,12 +3,13 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec
-from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
+from hermes_cli import kanban_journal_replay, kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
@@ -868,6 +869,30 @@ def test_the_operators_other_name_holds_a_card_when_the_token_proves_it(home, mo
         assert bool(held()) is holds
         kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: release')
         assert not held()
+
+
+@pytest.mark.parametrize('token', ['ok', 'absent'])
+def test_a_release_under_the_operators_other_name_survives_a_restore(home, tmp_path, monkeypatch, token):
+    """53ea10456030: the live release lifted the hold, and the restored board held the PR again. Without the token the
+    gateway's proof is not one for this name: the hold stands on both boards."""
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: token)
+    stands = 'SELECT reason FROM pr_holds WHERE lifted_at IS NULL'
+    snapshot, target = tmp_path / 'before', tmp_path / 'after'
+    with kb.connect_closing() as c, closing(sqlite3.connect(snapshot)) as before:
+        tid = kb.create_task(c, title='alias')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: read first')
+        c.backup(before)
+        assert before.execute(stands).fetchall() == [('read first',)]
+        kb.add_comment(c, tid, 'apollo/operator', 'merge-hold: release')
+        live = [tuple(r) for r in c.execute(stands)]
+    assert live == ([] if token == 'ok' else [('read first',)])
+    assert kanban_journal_replay.replay_into(None, snapshot, target, since=0).comments_restored == 1
+    with closing(sqlite3.connect(target)) as restored:
+        assert restored.execute(stands).fetchall() == live
 
 
 def _live(c):
