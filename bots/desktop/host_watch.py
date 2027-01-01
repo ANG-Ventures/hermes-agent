@@ -8,13 +8,15 @@ Runs ON the host, standard library only: :func:`command` starts it with this fil
 word from the gateway, so a screen whose gateway died stops too. argv: ``NAME ROOT WORKSPACES ENDED [GRACE_S TICK_S]``.
 
 * Desktops under ROOT: one is in use while any process outside it has its display or X cookie (the bot's browser,
-  agent-browser, cua-driver), relays its RFB socket (a viewer), or is a browser opened from its dock. Unused for GRACE_S
-  = stopped. A desktop that a systemd service runs is never touched. One watcher per ROOT (flock on the directory).
-  GRACE_S ``inf`` leaves the desktops alone.
+  agent-browser, cua-driver), relays its RFB socket (a viewer), or is an app opened from its dock. Unused for GRACE_S
+  = stopped. A desktop that a systemd service runs is never touched, nor one with a KEEP_UP file: its profile has
+  ``idle_stop_minutes: 0``. One watcher per ROOT (flock on the directory), whichever profile started it.
 * Helpers, only with WORKSPACES: an ``agent-browser`` daemon of a finished delegation is ended. Its run is RUN_ENV in its
   environment; one from before that was set belongs to the runs its login scope is registered to
   (``~/.hermes-run/scopes``, terminal_backends.ssh). One that a job still running in its scope may be using is kept; the
   watcher started for that run (ENDED) stays until the job is gone.
+
+Linux hosts only: it reads ``/proc``. On a macOS host there is no such desktop, and a helper left there is not ended.
 """
 import glob
 import os
@@ -28,12 +30,14 @@ GRACE_S, TICK_S = 120.0, 5.0
 HELPER_TICK_S = 30.0  # a watcher that waits only for a helper's job
 ABSENT_AGE_S = 86400.0
 KEEP_SUFFIX = ".keep.json"  # tools.delegate_pool_placement.KEEP_SUFFIX: its hand_back writes it once a child ended
+KEEP_UP = "keep-up"  # in a desktop's directory, written by sandbox_host
+DOCK_APPS = {"thunar", "mousepad"}  # launcher.sh's dock; a terminal's shell has a session of its own, so it counts anyway
 RUN_ENV = "HERMES_BROWSER_RUN"  # the run (ssh control scope) that started an agent-browser: tools.browser_tool_session
 
 
-def command(root, workspaces="", ended="", keep_desktops=False):
+def command(root, workspaces="", ended=""):
     """Shell command for the host; this file's text goes on its stdin."""
-    return shlex.join(["python3", "-", NAME, root, workspaces, ended] + ["inf"] * keep_desktops)
+    return shlex.join(["python3", "-", NAME, root, workspaces, ended])
 
 
 def source():
@@ -55,7 +59,8 @@ class Proc:
         stat = _read(f"/proc/{pid}/stat")
         self.comm = stat[stat.find("(") + 1:stat.rfind(")")]
         rest = stat[stat.rfind(")") + 2:].split()
-        self.ppid, self.sid, self.born = (int(rest[1]), int(rest[3]), rest[19]) if len(rest) > 19 else (0, 0, "")
+        there = len(rest) > 19 and rest[0] != "Z"  # a zombie has ended: only its parent still has to notice
+        self.ppid, self.sid, self.born = (int(rest[1]), int(rest[3]), rest[19]) if there else (0, 0, "")
         self.argv = _read(f"/proc/{pid}/cmdline").split("\0")
         self.env = dict(x.split("=", 1) for x in _read(f"/proc/{pid}/environ").split("\0") if "=" in x)
         self.cgroup = _read(f"/proc/{pid}/cgroup").strip().rpartition("::")[2]
@@ -128,7 +133,7 @@ def split_users(directory, launcher, procs):
         # xfsettingsd --daemon leaves the launcher's session; everything else the desktop starts stays in it
         if p.sid == launcher.pid or (shown and p.comm == "xfsettingsd"):
             own.append(p)
-            if any(a.startswith("--user-data-dir=") for a in p.argv):
+            if p.comm.lower() in DOCK_APPS or any(a.startswith("--user-data-dir=") for a in p.argv):
                 users.append(p)
         elif shown or f"{directory}/rfb.sock" in p.argv:
             users.append(p)
@@ -142,7 +147,7 @@ class Desktops:
     def tick(self):
         """Stop what is unused for the grace; True while a desktop is left to watch."""
         procs = own_processes()
-        live = desktops(self.root, procs)
+        live = {d: p for d, p in desktops(self.root, procs).items() if not os.path.exists(f"{d}/{KEEP_UP}")}
         for directory, launcher in live.items():
             own, users = split_users(directory, launcher, procs)
             if users:
@@ -246,7 +251,7 @@ def _lock(root):
 
 
 def watch(root, workspaces, ended="", grace=GRACE_S, tick=TICK_S):
-    screens, tries = None, 4 if grace == float("inf") else 0
+    screens, tries = None, 0
     while True:
         helpers = bool(workspaces) and end_helpers(workspaces, root, ended)
         if screens is None and tries < 4:
@@ -261,7 +266,7 @@ def watch(root, workspaces, ended="", grace=GRACE_S, tick=TICK_S):
 
 def main(argv):
     if not os.path.isdir("/proc/self"):
-        return  # not Linux: no Xvnc desktop here
+        return  # not Linux
     if os.fork():  # windows-footgun: ok — Linux ssh host
         return
     os.setsid()  # windows-footgun: ok — Linux ssh host  detached-spawn: ok — ends with the last desktop it watches

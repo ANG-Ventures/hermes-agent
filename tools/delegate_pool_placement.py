@@ -959,9 +959,7 @@ def _end_browser_leftovers(lease: PoolLease) -> None:
     login, at, _host = lease.pool_host.target.rpartition("@")  # ty: ignore[unresolved-attribute] -- a PoolHost
     # no-tmp: ok -- sandbox_host.remote_root on the pool host, whose ssh environment's temp dir is /tmp
     root = "/tmp/hermes-bot-desktop" + (f"-{login}" if at else "")
-    from bots.desktop.runtime import idle_stop_seconds  # health: allow PLC0415 -- loads only when a child was placed
-    cmd = host_watch.command(root, os.path.dirname(lease.workspace), lease.values["TERMINAL_SSH_CONTROL_SCOPE"],
-                             keep_desktops=idle_stop_seconds() <= 0)
+    cmd = host_watch.command(root, os.path.dirname(lease.workspace), lease.values["TERMINAL_SSH_CONTROL_SCOPE"])
     try:
         _on_host(lease, cmd, host_watch.source())
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:

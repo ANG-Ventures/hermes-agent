@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import contextlib
 import os
-import shlex
 import signal
 import subprocess
 import sys
@@ -39,6 +38,9 @@ def host(tmp_path, monkeypatch):
     for name, body in _STUBS.items():
         (stubs / name).write_text(body, encoding="utf-8")
         (stubs / name).chmod(0o755)
+    for name, body in {"xfdesktop": '[ -z "$OPEN_EDITOR" ] || exec mousepad\n', "mousepad": "sleep 600; :\n"}.items():
+        (stubs / name).write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        (stubs / name).chmod(0o755)
     started: list[subprocess.Popen] = []
 
     class Host:
@@ -51,13 +53,13 @@ def host(tmp_path, monkeypatch):
             threading.Thread(target=proc.wait, daemon=True).start()  # reaped at once, as init does on the host
             return proc
 
-        def desktop(self, profile="default", num=4711) -> tuple[Path, subprocess.Popen]:
+        def desktop(self, profile="default", num=4711, **env) -> tuple[Path, subprocess.Popen]:
             d = self.root / profile
             d.mkdir()
             (d / "launcher.sh").write_bytes(Path(sandbox_host.__file__).with_name("launcher.sh").read_bytes())
             proc = self.spawn(["bash", "launcher.sh"], cwd=d, PATH=f"{stubs}:{os.environ['PATH']}",
                               HERMES_BD_PROFILE=profile, HERMES_BD_DISPLAY_NUM=str(num), HERMES_BD_SOCKET=f"{d}/rfb.sock",
-                              HERMES_BD_XAUTH=f"{d}/Xauthority", HERMES_BD_ENV_FILE=f"{d}/env", HERMES_BD_CONFIG_HOME=f"{d}/xdg")
+                              HERMES_BD_XAUTH=f"{d}/Xauthority", HERMES_BD_ENV_FILE=f"{d}/env", HERMES_BD_CONFIG_HOME=f"{d}/xdg", **env)
             (d / "launcher.pid").write_text(f"{proc.pid}\n", encoding="utf-8")
             wait_until((d / "env").exists, timeout=20, what="the desktop to publish its display")
             return d, proc
@@ -75,18 +77,27 @@ def host(tmp_path, monkeypatch):
             os.killpg(proc.pid, signal.SIGKILL)  # windows-footgun: ok — Linux-only test
 
 
-@pytest.mark.parametrize("user", ["browser", "viewer"])
+@pytest.mark.parametrize("user", ["browser", "viewer", "editor from the dock"])
 def test_a_desktop_stays_up_for_its_user_and_stops_after_the_last_one(host, user):
-    d, desktop = host.desktop()
-    if user == "browser":
+    d, desktop = host.desktop(OPEN_EDITOR="1" if user.startswith("editor") else "")
+
+    def editors():
+        return [p.pid for p in host_watch.own_processes().values() if p.comm == "mousepad" and p.sid == desktop.pid]
+    if user.startswith("editor"):
+        wait_until(editors, timeout=10, what="the editor to open")
+        last = None
+    elif user == "browser":
         last = host.spawn(["sleep", "600"], XAUTHORITY=f"{d}/Xauthority", DISPLAY=":4711")
     else:
         last = host.spawn(["bash", "-c", "sleep 600; :", f"{d}/rfb.sock"])
-    _unused_dir, unused = host.desktop("other", num=4712)
     host.watch()
+    _unused_dir, unused = host.desktop("other", num=4712)  # its grace starts later: a wrong stop comes first
     wait_until(lambda: not _running(unused), timeout=30, what="the desktop nobody uses to stop")
     assert _running(desktop), "stopped under a live user"
-    os.killpg(last.pid, signal.SIGKILL)  # windows-footgun: ok — Linux-only test
+    if last is None:
+        os.kill(editors()[0], signal.SIGKILL)  # windows-footgun: ok — Linux-only test
+    else:
+        os.killpg(last.pid, signal.SIGKILL)  # windows-footgun: ok — Linux-only test
     wait_until(lambda: not _running(desktop) and not (d / "launcher.pid").exists(), timeout=30,
                what="the unused desktop to stop")
     assert sandbox_host.parse_published((d / "env").read_text() if (d / "env").exists() else "") == {}
@@ -189,23 +200,25 @@ def test_a_desktop_started_again_while_the_old_one_stops_keeps_its_files(host, m
     assert not _running(desktop) and (d / "launcher.pid").exists() and (d / "env").exists()
 
 
-def test_a_watcher_told_to_keep_the_desktops_ends_only_the_helper(host, monkeypatch):
-    _d, desktop = host.desktop()
+def test_a_desktop_marked_to_stay_up_outlives_every_watcher(host, monkeypatch):
+    """The mark is its profile's ``idle_stop_minutes: 0``; another profile's watcher, or a hand-back's, honours it."""
+    d, marked = host.desktop()
+    (d / host_watch.KEEP_UP).touch()
+    _d, other = host.desktop("other", num=4712)
     daemon = host.spawn(["sleep", "600"], AGENT_BROWSER_DAEMON="1", **{host_watch.RUN_ENV: "dlg-sa-0-a"})
     _in_scope(monkeypatch, daemon)
-    argv = shlex.split(host_watch.command(str(host.root), str(host.workspaces), "dlg-sa-0-a", keep_desktops=True))[3:]
-    monkeypatch.setattr(host_watch, "Desktops", None)  # used = TypeError
-    host_watch.watch(*argv[:3], float(argv[3]), 0.1)  # returns: nothing left to wait for
-    assert not _running(daemon) and _running(desktop)
+    host_watch.watch(str(host.root), str(host.workspaces), "dlg-sa-0-a", 0.2, 0.1)  # returns: nothing left to wait for
+    assert not _running(daemon) and not _running(other)
+    assert _running(marked)
 
 
-@pytest.mark.parametrize(("ssh", "idle_s", "watched"), [(True, 1800.0, True), (False, 1800.0, False), (True, 0.0, False)])
-def test_a_desktop_started_or_adopted_over_ssh_gets_a_watcher(monkeypatch, tmp_path, ssh, idle_s, watched):
+@pytest.mark.parametrize(("ssh", "idle_s", "does"), [(True, 1800.0, "watch"), (False, 1800.0, None), (True, 0.0, "mark")])
+def test_a_desktop_started_or_adopted_over_ssh_gets_a_watcher_or_the_mark(monkeypatch, ssh, idle_s, does):
     sent = []
 
     def run_in(env, argv, *, stdin=None, **_kw):
-        if stdin is not None:
-            sent.append((shlex.split(argv[-1]), stdin))
+        if host_watch.KEEP_UP in argv[-1]:
+            sent.append((argv[-1], stdin))
         return subprocess.CompletedProcess(argv, 0, b"", b"")
     monkeypatch.setattr(streams, "run_in", run_in)
     monkeypatch.setattr(streams, "shell_joined", lambda env: ssh)
@@ -213,5 +226,7 @@ def test_a_desktop_started_or_adopted_over_ssh_gets_a_watcher(monkeypatch, tmp_p
     monkeypatch.setattr(sandbox_host, "_published", lambda env, rdir: {"DISPLAY": ":20"})
     env = type("Env", (), {"user": "ace", "get_temp_dir": lambda self: "/t"})()
     sandbox_host.start(env, "default", geometry="1x1")
-    root = ["python3", "-", host_watch.NAME, "/t/hermes-bot-desktop-ace", "", ""]
-    assert sent == ([(root, host_watch.source().encode())] if watched else [])
+    root = "/t/hermes-bot-desktop-ace"
+    mark = f"{root}/default/{host_watch.KEEP_UP}"
+    assert sent == {"watch": [(f"rm -f {mark}; {host_watch.command(root)}", host_watch.source().encode())],
+                    "mark": [(f"touch {mark}", None)], None: []}[does]
