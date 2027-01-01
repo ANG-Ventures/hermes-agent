@@ -13,11 +13,11 @@ from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
     CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS,
-    XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, _slot_bare, clamp_effort, is_astra_model, is_gpt62_model,
+    XAI_OVERRIDES, _slot_bare, clamp_effort, grok_supports_reasoning_effort, is_astra_model, is_gpt62_model,
     is_gpt63_astra_model, is_no_disable_model, route_supports_persistent_reasoning,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
-    codex_supported_efforts,
+    codex_supported_efforts, xai_supported_efforts,
 )
 from agent.message_metadata import data_use_requirement
 from agent.transports.base import ProviderTransport
@@ -384,11 +384,9 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
     # supported level, never escalate, never invert the ladder) replaces the per-backend hand maps that
     # repeatedly leaked internal levels like "ultra" to the wire (#89503 class) or clamped one rung below a
     # model's real ceiling (#87279).
+    overrides = None
     if params.get("is_xai_responses", False):
-        from agent.model_metadata import is_grok_46_family
-
-        # Grok 4.6 accepts xhigh; older Grok tops out at high.
-        supported = XAI_GROK46_EFFORTS if is_grok_46_family(model) else XAI_LEGACY_EFFORTS
+        supported, overrides = xai_supported_efforts(model), XAI_OVERRIDES
     else:
         base_url = params.get("base_url")
         is_codex_backend = params.get("is_codex_backend") is True
@@ -413,7 +411,7 @@ def _resolve_reasoning(model: str, params: dict[str, Any]) -> tuple[Any, bool]:
                 model, ", ".join(str(level) for level in supported),
             )
         return ("none" if has_none else None), False
-    return clamp_effort(reasoning_effort, supported), reasoning_enabled
+    return clamp_effort(reasoning_effort, supported, overrides), reasoning_enabled
 
 
 _EXTENDED_PROMPT_CACHE_MODELS = (
@@ -792,8 +790,6 @@ def _reasoning_fields(
     include = ["reasoning.encrypted_content"] if replay_encrypted_reasoning else []
     fields: dict[str, Any] = {}
     if enabled and is_xai_responses:
-        from agent.model_metadata import grok_supports_reasoning_effort
-
         fields["include"] = include
         if grok_supports_reasoning_effort(model):
             fields["reasoning"] = {"effort": effort}
