@@ -153,8 +153,8 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
         # now: the first delivery's can be gone from the cache.
         before = waiting(home, session_id)
         path = _waiting_file(home, session_id)
-        again = [kept for kept in before if entry is not None and _part_ids(kept) <= _part_ids(entry)]
-        if again:
+        again = [kept for kept in before if _part_ids(kept) <= _part_ids(entry)] if entry is not None else []
+        if entry is not None and again:
             _rewrite(path, [entry if kept is again[0] else kept for kept in before if kept is again[0] or kept not in again])
         elif entry is not None:
             path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -244,7 +244,7 @@ def _parts(session_id: str, one: inbound_record.Sent, what: str = "its text", ar
     can be in another message. *around*: the turn's text, by which a file's name is masked. Blocking."""
     named = (f"{session_id}\n{one.message_id or ''}\n{one.revision or ''}\n{one.delivery_id or ''}"
              if one.message_id or one.delivery_id else uuid.uuid4().hex)
-    words, files = inbound_record.row_content(one.words or ""), []
+    words, files = inbound_record.words_to_name(one.words or ""), []
     for path in one.files:
         try:
             with open(path, "rb") as file:

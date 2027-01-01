@@ -422,6 +422,13 @@ def row_content(content: Any, runner: Any = None, source: Any = None, turn: Any 
     return mask_said_content(content, around, numbers)
 
 
+def words_to_name(words: str) -> str:
+    """The *words* of a message as its name holds them (``fabric_turn._parts``): the same whether they come from the
+    platform, from a joined turn or from a store, which hides a CVC by the card number of another message."""
+    from agent.redact_cards import mask_every_value
+    return mask_every_value(row_content(words)) if masking_on() else words
+
+
 def log_preview(words: Any, runner: Any = None, source: Any = None) -> str:
     """The start of a person's *words* for a log line, on one line. Masked before it is cut: a cut number is none."""
     shown = row_content((words or "")[:_LONG], runner, source).replace("\n", " ")

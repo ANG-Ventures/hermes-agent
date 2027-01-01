@@ -485,6 +485,26 @@ def test_an_edit_of_a_hidden_number_has_the_name_its_stored_copy_has():
         assert ids(stored) == ids(event)
 
 
+def test_a_hidden_number_gives_a_message_one_name_alone_joined_and_stored():
+    """Prism 378039b56a66: the restart spool hides a CVC by the card in the message it was joined with. Live, and when
+    it comes again alone, no card is near it: the same message had another name, and ran again."""
+    from gateway.fork_ext.restart_followups import event_fields, event_kwargs
+    from tests.gateway.test_card_mask_stores import VISA, _setting
+    words = (f"Card: {VISA}", "CVC: 817\nSubmit the purchase")
+    with _setting(True):
+        joined = adapter_batch(*texts(*words))
+        alone = set().union(*(ids(event) for event in texts(*words)))
+        fields, refused = event_fields(joined)
+        text, stored = inbound_record.spooled(None, fields, DM, joined.text)
+        assert refused is None and "817" not in json.dumps(stored["_made_of"]) and "817" not in text
+        again = MessageEvent(text=text, source=DM, **{name: value for name, value in event_kwargs(
+            json.loads(json.dumps(stored))).items() if name not in ("text", "source")})
+        assert ids(again) == ids(joined) == alone
+        assert not ids(texts("x", "CVC: 817\nCancel the purchase")[1]) & alone
+    with _setting(False):       # nothing is hidden, so nothing is left out of the name
+        assert ids(texts("CVC: 817")[0]) != ids(texts("CVC: 818")[0])
+
+
 def test_a_transcribed_clip_still_names_its_message_beside_a_photo(tmp_path, monkeypatch):
     """Prism 800940ba2850: the clip has left ``media_urls`` once it is transcribed; the replay dropped its name."""
     from gateway.run_inbound_media import rehome_inbound_media
