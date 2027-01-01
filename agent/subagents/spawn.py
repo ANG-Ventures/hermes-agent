@@ -1440,8 +1440,8 @@ def _apply_output_schema(
     schema_valid, schema_errors = validate_output(first_text, output_schema)
     retries = 0
     # A turn stopped because its rows could not be saved gets no correction: its text is the failure's explanation,
-    # and the correction would take those rows as history, which marks them saved without writing them.
-    unsaved = str(result.get("failure_reason") or "").startswith("session_persistence_failed")
+    # and the correction would take those rows as history, which marks them saved without writing them. Nor does a host block.
+    unsaved = str(result.get("failure_reason") or "").startswith(("session_persistence_failed", "host_blocked"))
     if (
         not schema_valid
         and not unsaved
@@ -3299,7 +3299,7 @@ def _run_single_child(
         _output_schema = getattr(child, "_delegate_output_schema", None)
         _schema_valid, _schema_errors, _schema_retries = _apply_output_schema(
             child,
-            result,
+            result := _dpp.mark_blocked(_pool_lease, result),  # first: a correction would replace the words it reads
             task_index=task_index,
             child_task_id=child_task_id,
             stream_callback=_relay_child_text,
@@ -3329,7 +3329,7 @@ def _run_single_child(
         # it instead of silently accepting zero-content "success". A returned
         # failed=True (non-retryable API error) is failed/error, not
         # completed/max_iterations; see _classify_child_outcome.
-        status, exit_reason = _classify_child_outcome(result := _dpp.mark_blocked(_pool_lease, result))
+        status, exit_reason = _classify_child_outcome(result)
         # Upstream: an interrupted child reports what it had so far; the loop's placeholder becomes the error.
         interrupt_note = ""
         if status == "interrupted" and (_partial := _child_run._interrupted_partial(child, result)):

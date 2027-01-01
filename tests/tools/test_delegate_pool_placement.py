@@ -998,3 +998,19 @@ def test_an_answer_that_the_host_blocked_the_task_is_a_failure(answer, status):
     entry = dt._run_single_child(0, "g", child, parent)
     assert entry["status"] == status and entry["summary"] == answer
     assert ("error" in entry) == (status == "failed")
+
+
+@pytest.mark.usefixtures("fleet_home", "by_default")
+def test_a_host_block_is_not_sent_back_for_schema_correction():
+    """The correction's JSON would replace the words that say the host blocked the task (Prism 98351dc35972)."""
+    import agent.subagents.spawn as dt
+
+    answers = iter(["Blocked on ace-ai: no mount", '{"blocked": true}'])
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-sch", parent=parent, behavior=lambda *_a, **_k: {
+        "final_response": next(answers), "completed": True, "api_calls": 1, "messages": []})
+    child._delegate_output_schema = {"type": "object"}
+    dt._attach_placement(child, {"goal": "g"})
+    entry = dt._run_single_child(0, "g", child, parent)
+    assert entry["status"] == "failed" and entry["failure_reason"] == "host_blocked"
+    assert "no mount" in entry["error"] and next(answers) == '{"blocked": true}'

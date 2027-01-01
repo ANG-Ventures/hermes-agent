@@ -366,7 +366,7 @@ def mark_blocked(lease: object, result: Dict[str, Any]) -> Dict[str, Any]:
         return result
     if not re.match(rf"[\W_]*blocked on[\W_]+{re.escape(lease.host)}(?![\w-])", text, re.I):
         return result
-    return {**result, "failed": True, "error": " ".join(text.split())[:400]}
+    return {**result, "failed": True, "failure_reason": "host_blocked", "error": " ".join(text.split())[:400]}
 
 
 def _workspace_for(slug: str) -> str:
