@@ -96,6 +96,12 @@ def mark_owner_told(state: Any) -> None:
         state.owner_told = state.waiting_on_owner
 
 
+def owner_status_line(state: Any) -> str:
+    """What the status wake of a goal that waits on its owner adds; asked for once per list."""
+    mark_owner_told(state)
+    return GOAL_OWNER_STATUS_LINE.format(items=state.waiting_on_owner) if state.waiting_on_owner else ""
+
+
 def extra_report_s(state: Any) -> float:
     """How much longer than ``report_minutes`` this goal's interval is after status reads that found no change."""
     if not state.report_unchanged or not adaptive():

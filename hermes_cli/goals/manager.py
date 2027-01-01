@@ -2847,9 +2847,7 @@ class GoalManager:
                 or (s.idle_wake_attempt or "").startswith("retry:")):
             return self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins)
         s.idle_wake_attempt, s.woken_from, s.last_report_at = "idle:" + uuid4().hex, None, now  # ty: ignore[invalid-assignment]
-        status_due.mark_owner_told(s)
-        prompt = GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal) + (
-            status_due.GOAL_OWNER_STATUS_LINE.format(items=s.waiting_on_owner) if s.waiting_on_owner else "")
+        prompt = GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal) + status_due.owner_status_line(s)
         return prompt if self._claim_wake() else None
 
     def _claim_wake(self) -> bool:
