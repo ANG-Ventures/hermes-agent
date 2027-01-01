@@ -98,7 +98,8 @@ def _publish(authority, bundle, before, adapter, previous_closes, viewers, sched
             or (adapter is not None and current_adapter is not adapter)
             or (current_adapter is not None and getattr(current_adapter, 'authority', None) is not authority)):
         return True
-    from gateway.session_local_recovery import _route_snapshot
+    from gateway.session_local_recovery import _route_snapshot, recovered_off
+    from gateway.session_runtime_workers import track_mutation
     prepared, pending, closes, delays, _ = bundle
     store = authority.runner.session_store
     if not store._lock.acquire(blocking=False):
@@ -109,6 +110,9 @@ def _publish(authority, bundle, before, adapter, previous_closes, viewers, sched
         published = _publish_sessions(authority, prepared, before)
     finally:
         store._lock.release()
+    for sid in published:
+        if recovered_off(store, route := prepared[sid][0][2]):
+            track_mutation(authority, asyncio.to_thread(store._save_entry_durably, route))
     if schedule:
         _publish_closes(authority, published, pending, closes, delays, previous_closes, viewers)
     return True
