@@ -1098,10 +1098,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             elif key not in baseline or key in held:
                 self._entries[key] = durable_entry
                 held.pop(key, None)
-        if finished_file:
-            dropped = baseline.keys() - {key for key, _, _ in parsed}
-            state.drop_routes_locked([key for key in dropped if current.get(key) == baseline[key]
-                                      and not getattr(self._entries.get(key), "touched", None)])
+        state.drop_file_routes_locked({key for key, _, _ in parsed}, current, finished_file=finished_file)
         for entry in self._entries.values():
             entry.stop_tracking()
         retired_ids.clear()
@@ -1371,7 +1368,10 @@ class SessionPersistenceMixin(SessionStoreHost):
                             {'session_id': entry_data['session_id']})):
                         retired += 1
                         continue
-                    entries[key] = SessionEntry.from_dict(entry_data)
+                    entry = SessionEntry.from_dict(entry_data)
+                    if self._disputed_file_route(key, entry) and db_loaded:
+                        continue
+                    entries[key] = entry
                     imported += 1
                 except (ValueError, KeyError, TypeError) as e:
                     logger.warning("Skipping invalid session entry %r: %s", key, e)

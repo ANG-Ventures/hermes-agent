@@ -451,6 +451,16 @@ class SessionRecoveryMixin(SessionStoreHost):
         origin = (row.origin if row is not None else None) or {}
         return (origin.get("scope_id") or origin.get("guild_id")) not in (None, source.scope_id)
 
+    def _disputed_file_route(self, key: str, entry: SessionEntry) -> bool:
+        """Whether sessions.json gives a Slack session to another workspace than the session's own row does. Noted for
+        the reconcile: a start that cannot read state.db's index keeps the route until then."""
+        origin = entry.origin
+        disputed = bool(origin is not None and origin.platform == Platform.SLACK and origin.scope_id
+                        and self._names_another_workspace(key, entry.session_id, origin))
+        if disputed:
+            self._state.disputed_file_routes.add(key)
+        return disputed
+
     def _adopt_legacy_slack_entry(self, source: SessionSource, session_key: str) -> None:
         """One-time migration of pre-workspace-scope Slack keys: MOVE (not copy) the legacy entry so
         a second workspace with identical Slack ids cannot attach to the same transcript. Adopt when
@@ -465,10 +475,9 @@ class SessionRecoveryMixin(SessionStoreHost):
         with self._lock:
             legacy_entry = self._entries.get(legacy_key) if session_key not in self._entries else None
             legacy_id = legacy_entry.session_id if legacy_entry is not None else None
-            # A route that names its workspace is proof once state.db's index is read, unless another route has the
-            # session too: then this one may be an old file's.
-            proven = (self._routing_db_loaded and getattr(getattr(legacy_entry, "origin", None), "scope_id", None) is not None
-                      and self._state.route_keys_for_sessions_locked({legacy_id}) == [legacy_key])
+            # A route that names its workspace is proof once state.db's index is read: an undone claim may have
+            # rewritten the row, and a file's route that the row disputes is gone by then (``_disputed_file_route``).
+            proven = self._routing_db_loaded and getattr(getattr(legacy_entry, "origin", None), "scope_id", None) is not None
         # Before the claim, which rewrites the session's row to name the claimer, and off the lock.
         if legacy_id is None or (not proven and self._names_another_workspace(legacy_key, legacy_id, source)):
             return

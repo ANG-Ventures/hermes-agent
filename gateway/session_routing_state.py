@@ -114,6 +114,7 @@ class RoutingIndexState:
     # key -> the keys its route's row may be under, first the one the surviving route was loaded under
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
+    disputed_file_routes: set[str] = field(default_factory=set)  # the session's own row names another workspace
     reconcile_in_progress: bool = False
     retired_during_load: set[str] = field(default_factory=set)
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
@@ -144,6 +145,18 @@ class RoutingIndexState:
         for key in keys:
             for index in (self.entries, self.unparsed_routes, self.key_revisions, self.key_persistence_fences):
                 index.pop(key, None)
+
+    def drop_file_routes_locked(self, durable: set[str], current: dict[str, Any], *, finished_file: bool) -> None:
+        """Drop the routes of the fallback baseline that state.db (the keys *durable*) does not have and that only an old
+        file vouches for: a *finished_file*'s if unchanged here, and one whose session is another workspace's."""
+        baseline = self.routing_fallback_baseline or {}
+        only_file = [key for key in baseline.keys() - durable if key in current]
+        disputed = [key for key in only_file if key in self.disputed_file_routes
+                    and current[key]["session_id"] == baseline[key]["session_id"]]
+        unchanged = [key for key in only_file if finished_file and current[key] == baseline[key]
+                     and not getattr(self.entries.get(key), "touched", None)]
+        self.drop_routes_locked(disputed + unchanged)
+        self.disputed_file_routes.clear()
 
     def route_moved_locked(self, key: str, old_keys: Iterable[str]) -> None:
         """The route of *old_keys* (the surviving one's first) is now *key*'s. Noted while state.db's index is unread:

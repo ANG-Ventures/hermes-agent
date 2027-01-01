@@ -910,6 +910,43 @@ def test_an_old_files_slack_route_is_no_proof_when_the_index_can_be_read(open_st
     session = _slack_dm_of_t2(open_store, scoped=True)
     old, later = MOVES["slack workspace"][0], open_store()
     _file(later).write_text(json.dumps({old: _row(old, _slack("T1"), session, datetime.now())}))
-    assert _routes(later) == {old: session, "agent:main:slack:dm:T2:D1": session}
+    assert _routes(later) == {"agent:main:slack:dm:T2:D1": session}
     assert later.get_or_create_session(_slack("T1")).session_id != session
     assert later.get_or_create_session(_slack("T2")).session_id == session
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("outage", [False, True])
+def test_an_old_files_slack_route_does_not_outrank_the_session_row(open_store, unread, outage, restarted):
+    """Only the unfinished file has a route, and it says T1. The session's own row says T2. A save in between must not
+    make the file's word state.db's."""
+    session = _slack_dm_of_t2(open_store, scoped=True)
+    pruned, old = open_store(), MOVES["slack workspace"][0]
+    _routes(pruned)
+    _expire(pruned, "agent:main:slack:dm:T2:D1")
+    pruned.close_all_db_handles()
+    _file(pruned).write_text(json.dumps({old: _row(old, _slack("T1"), session, datetime.now())}))
+    store = open_store()
+    if outage:
+        recover = unread(store)
+        _routes(store)
+        recover()
+    _routes(store)
+    if restarted:
+        store.flush()
+        store.close_all_db_handles()
+        store = open_store()
+    assert store.get_or_create_session(_slack("T1")).session_id != session
+    assert store.get_or_create_session(_slack("T2")).session_id == session
+
+
+def test_a_new_session_under_a_disputed_slack_route_survives_the_outage(open_store, unread):
+    """The file gives T1's own key a session of T2. T1 starts a new one in the outage: only the old one is disputed."""
+    session, key = _slack_dm_of_t2(open_store, scoped=True), "agent:main:slack:dm:T1:D1"
+    store = open_store()
+    _file(store).write_text(json.dumps({key: _row(key, _slack("T1"), session, datetime.now())}))
+    recover = unread(store)
+    _routes(store)
+    new = store.reset_session(key).session_id
+    recover()
+    assert _routes(store) == {key: new, "agent:main:slack:dm:T2:D1": session}
