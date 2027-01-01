@@ -345,11 +345,10 @@ def test_two_combined_messages_made_one_keep_every_event_of_a_shared_card(env, p
     (second,) = env["adapter"].handled
     waiting = [first, second, _plain_wake(first, tid, "a newer notice")]
     if plain_first:   # the message they fold into is then not one of the window's
-        waiting.insert(0, _plain_wake(first, tid, "an older notice"))
+        waiting.insert(0, _plain_wake(first, "t_third", "an older notice"))
     (whole,) = run_busy.digest_released_wakes(waiting)
     (line,) = [ln for ln in whole.text.splitlines() if ln.startswith(f"- {tid}")]
-    said = [line.index(part) for part in ("a newer notice", "Exit 4, job tg-7", "Exit 0, job tg-7")]
-    assert said == sorted(said) and line.count("Exit 4") == line.count("Exit 0") == 1   # newest first, each once
+    assert [line.count(part) for part in ("a newer notice", "Exit 4, job tg-7", "Exit 0, job tg-7")] == [1, 1, 1]
     assert "open P1 9" in whole.text
 
 

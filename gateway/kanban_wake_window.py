@@ -29,6 +29,7 @@ import json
 import logging
 import math
 import time
+from types import SimpleNamespace
 from typing import Any, Iterator, Optional
 
 from gateway.dead_home_wake import wake_cards
@@ -44,6 +45,7 @@ GIVE_UP_S = 24 * 3600.0     # from a wake's first refusal; as a boomerang handba
 _BLOCKED_KINDS = frozenset({"blocked", "block_loop_detected"})
 _PIN = "gateway_session_id"
 REFUSED_AT = "refused_at"   # a row's first failed delivery
+TRIED_AT = "tried_at"       # and its last one: the chat is asked again ``RETRY_S`` later, also after a restart
 
 
 @dataclasses.dataclass(frozen=True)
@@ -193,12 +195,14 @@ def resume(runner: Any) -> None:
 
 
 async def _watch(runner: Any, store: Any) -> None:
+    writing = None
     while _open(store) and not getattr(runner, "_draining", False):
         await asyncio.sleep(POLL_S)
         try:
             await release_due(runner)
-            if store.unsaved:   # the file still holds wakes that left
-                await asyncio.to_thread(store.write)
+            # The file still holds wakes that left. Not awaited: a stalled write holds up no release.
+            if store.unsaved and (writing is None or writing.done()):
+                writing = asyncio.ensure_future(_save(store))
         except Exception as exc:  # health: allow BLE001 -- the rows are on disk; the next pass tries again
             logger.warning("kanban wake window: pass failed: %s", exc, exc_info=True)
 
@@ -215,9 +219,9 @@ async def release_due(runner: Any) -> list[asyncio.Future]:
     sends = []
     for key, rows in chats.items():
         at, rule = cfg.due(rows[0]["at"], rows[-1]["at"], len(rows) > 1)
-        if any(REFUSED_AT in row for row in rows):   # it had its release; only ``window_retry`` holds it
-            at, rule = 0, "retry"
-        if now >= at and now >= store.window_retry.get(key, 0) and key not in store.window_sends:
+        if tried := max(row.get(TRIED_AT, row.get(REFUSED_AT, 0)) for row in rows):   # it had its release
+            at, rule = tried + RETRY_S, "retry"
+        if now >= at and key not in store.window_sends:
             sends.append(asyncio.ensure_future(_send(runner, store, key, cfg, rule)))
     return sends
 
@@ -231,8 +235,8 @@ async def _send(runner: Any, store: Any, key: str, cfg: Settings, rule: str) -> 
         await asyncio.wait({send})
         send.result()
     except Exception as exc:  # health: allow BLE001 -- the wakes stay and are tried again
-        store.window_retry[key] = time.time() + RETRY_S
         logger.warning("kanban wake window: release for %s failed: %s", key, exc, exc_info=True)
+        await _refused(store, key, [row for row in store.window if row["key"] == key], exc)
     finally:
         if store.window_sends.get(key) is send:
             del store.window_sends[key]
@@ -243,24 +247,37 @@ async def _release(runner: Any, store: Any, key: str, cfg: Settings, rule: str) 
 
     if getattr(runner, "_draining", False):
         return   # they are on disk: the next gateway process sends them
-    pairs = [(row, _event(runner, row)) for row in store.window if row["key"] == key]
-    # A card may have closed while its wake waited: the check a queued wake gets before its turn.
-    dropped = [await asyncio.to_thread(filter_event, event, stage="window") for _row, event in pairs]
-    await _forget(store, [row for (row, _e), gone in zip(pairs, dropped) if gone])
-    store.window_retry.pop(key, None)
+    pairs, dropped, failed = [], [], []
+    for row in [r for r in store.window if r["key"] == key]:
+        try:
+            event = _event(runner, row)
+            # A card may have closed while its wake waited: the check a queued wake gets before its turn.
+            gone = await asyncio.to_thread(filter_event, event, stage="window")
+        except Exception as exc:  # health: allow BLE001 -- one wake that cannot be checked stops no other
+            failed.append((row, exc))
+            continue
+        if gone:
+            dropped.append(row)
+        else:
+            pairs.append((row, event))
+    try:
+        current = await asyncio.to_thread(runner.session_store.peek_session_id, key)
+    except Exception as exc:  # health: allow BLE001 -- unknown: a wake with no pin leaves in a message of its own
+        logger.warning("kanban wake window: conversation of %s not read: %s", key, exc)
+        current = None
     # Blocked first across the conversations too, and one that refuses its message stops no other's.
-    for batch in sorted(_batches([pair for pair, gone in zip(pairs, dropped) if not gone], cfg.max_cards),
+    for batch in sorted(_batches(pairs, cfg.max_cards, current),
                         key=lambda batch: not any(_is_blocked(event) for _row, event in batch)):
         rows, events, now = [r for r, _e in batch], [e for _r, e in batch], time.time()
-        event = _combined(events) if len(events) > 1 else events[0]
-        event._left_wake_window = True
         try:
+            event = _combined(events) if len(events) > 1 else events[0]
+            event._left_wake_window = True
             adapter = runner._adapter_for_source(event.source)
             if adapter is None:
                 raise RuntimeError("no live adapter")
             await admit_internal_event(adapter, event)
         except Exception as exc:  # health: allow BLE001 -- whatever refused it, the wakes stay and are tried again
-            await _refused(store, key, rows, events, exc)
+            await _refused(store, key, rows, exc)
             continue
         store.window_sent[key] = now
         logger.info("kanban_wake_window release chat=%s events=%d cards=%d oldest_s=%.0f rule=%s "
@@ -268,25 +285,30 @@ async def _release(runner: Any, store: Any, key: str, cfg: Settings, rule: str) 
                     len({c for e in events for c in wake_cards(e)}), now - min(r["at"] for r in rows), rule,
                     cfg.min_wait, cfg.per_event, cfg.max_wait, cfg.quiet_first, cfg.max_cards)
         await _forget(store, rows)
+    # Last, because each writes the file, and a stalled write must not hold up what goes to the chat.
+    await _forget(store, dropped)
+    for row, exc in failed:
+        await _refused(store, key, [row], exc)
 
 
-async def _refused(store: Any, key: str, rows: list, events: list, exc: Exception) -> None:
-    """The producers count these wakes as delivered, so one given up is paged like any admitted wake that is lost."""
+async def _refused(store: Any, key: str, rows: list, exc: Exception) -> None:
+    """The producers count these wakes as delivered, so one given up is paged like any admitted wake that is lost: from
+    its row, since the event may be what cannot be built (Prism a900f1036acb)."""
     from gateway import turn_error_pager
 
     now = time.time()   # of the refusal: the chat may have taken long to give it
-    store.window_retry[key] = now + RETRY_S
     logger.warning("kanban wake window: %d wake(s) for %s not taken (%s); kept for retry", len(rows), key, exc)
-    first = [r for r in rows if REFUSED_AT not in r]
-    for row in first:
-        row[REFUSED_AT] = now
-    if first:
-        await _save(store)
-    old = [(r, e) for r, e in zip(rows, events) if now - r[REFUSED_AT] > GIVE_UP_S]
-    for _r, event in old:
+    for row in rows:
+        row.setdefault(REFUSED_AT, now)
+        row[TRIED_AT] = now
+    await _save(store)
+    old = [row for row in rows if now - row[REFUSED_AT] > GIVE_UP_S]
+    for row in old:
+        event = SimpleNamespace(text=row["text"], source=SimpleNamespace(**row["source"]),
+                                metadata=row["event"].get("metadata"))
         logger.error("KANBAN_WAKE_DROPPED card=%s key=%s: %s", ",".join(wake_cards(event)) or "?", key, exc)
         turn_error_pager.page_dropped_wake(event, f"not taken for 24 h: {exc}", key)
-    await _forget(store, [r for r, _e in old])
+    await _forget(store, old)
 
 
 async def _forget(store: Any, rows: list) -> None:
@@ -303,16 +325,16 @@ async def _save(store: Any) -> None:
         store.unsaved = True   # logged there; the watch writes it
 
 
-def _batches(pairs: list, max_cards: int) -> Iterator[list]:
+def _batches(pairs: list, max_cards: int, current: Optional[str]) -> Iterator[list]:
     """The messages of one release. Wakes pinned to different conversations never share one (Prism 77c8e2481627); a
-    wake with no pin goes with the newest. A card's wakes stay together, and blocked cards come first: a second
+    wake with no pin goes with those of the chat's *current* one, never with a closed one's, whose message is dropped
+    at its turn (Prism 11314b3c5ea3). A card's wakes stay together, and blocked cards come first: a second
     message can wait behind the first one's turn."""
     pins = [(event.metadata or {}).get(_PIN) or "" for _row, event in pairs]
-    newest = next((pin for pin in reversed(pins) if pin), "")
     messages: dict[str, dict] = {}
     for n, (pin, pair) in enumerate(zip(pins, pairs)):
         cards = wake_cards(pair[1])
-        messages.setdefault(pin or newest, {}).setdefault(cards[0] if len(cards) == 1 else n, []).append(pair)
+        messages.setdefault(pin or current or "", {}).setdefault(cards[0] if len(cards) == 1 else n, []).append(pair)
     for by_card in messages.values():
         batch, size = [], 0
         for wakes in sorted(by_card.values(), key=lambda wakes: not any(_is_blocked(e) for _r, e in wakes)):

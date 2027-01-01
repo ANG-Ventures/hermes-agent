@@ -2011,9 +2011,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
     def _redacted_output_tail(session, limit: int) -> str:
         """Last ``limit`` chars of process output through the secret redactors (unconditional floor)."""
         from gateway.run import _redact_gateway_user_facing_secrets
-        from utils.text import strip_ansi
         from terminal_backends.process_registry import transform_process_output
-        new_output = strip_ansi(session.output_buffer[-limit:]) if session.output_buffer else ""
+        from terminal_backends.process_registry_results import output_tail
+        new_output = output_tail(session, limit)
         if new_output:
             from agent.redact import redact_terminal_output
             _command = getattr(session, "command", "") or ""

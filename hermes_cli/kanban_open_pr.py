@@ -518,6 +518,16 @@ class ClosedUnmergedPrError(ValueError):
         super().__init__(" ".join(parts))
 
 
+class SupersederUncheckedError(ClosedUnmergedPrError):
+    """A superseder sha this close would rely on or record, but whose content was not checked (t_8af97ea0)."""
+
+    def __init__(self, task_id: str, prs: list, shas: list, why: str, verb: str = "done"):
+        super().__init__(task_id, prs, verb=verb)
+        self.shas = list(shas)
+        state = "still in-flight" if verb == "done" else "not archived"
+        self.args = (f"{verb} refused: {why} {task_id} is {state} (no state change).",)
+
+
 def sha_on_default(repo: str, sha: str) -> Optional[bool]:
     """True iff ``sha`` is reachable from ``repo``'s default branch; None when GitHub cannot tell."""
     def _get(path):

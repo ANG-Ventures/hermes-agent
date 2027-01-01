@@ -1813,7 +1813,7 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
                 if isinstance(exc, UnlistedOwner):
-                    _rows.expire_held(runner, state, key, now)
+                    await _rows.expire_held(runner, state, key, now, mode)
                 return None
             held = {}
         if mode == "on":
@@ -1887,7 +1887,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
         if mode != "on":
-            _rows.expire_held(runner, state, key, now)
+            await _rows.expire_held(runner, state, key, now, mode)
         if not card.get("items"):
             state.pending.pop(key, None)
             continue
@@ -1904,19 +1904,19 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if current is None or wake_off(current.get("body")):
             state.pending.pop(key, None)  # card gone, or opted out while held
             continue
-        card["items"] = await _rows.live_items(runner, card, current, now)
+        card["items"] = await _rows.live_items(runner, card, current, now, mode)
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
         card["title"] = next((x for x in (current.get("title"), card.get("title")) if x and isinstance(x, str)), "")  # no BLOB
         if not card["items"] or await _posted_as_lines(runner, state, key, card, current, now):
-            _rows.expire_held(runner, state, key, now)
+            await _rows.expire_held(runner, state, key, now, mode)
             continue
         try:
             entry = await asyncio.to_thread(_owner_of_items, kb, runner, card, current, _hr.read_session_row, mode)
             cid = None if card.get("recipient") else current.get("home_conversation_id")
             if cid and entry is None and await asyncio.to_thread(
                     _hr.owner_unsettled, getattr(runner, "session_store", None), cid, hosted, card, mode):
-                _rows.expire_held(runner, state, key, now)
+                await _rows.expire_held(runner, state, key, now, mode)
                 continue
         except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)

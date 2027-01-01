@@ -67,6 +67,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "temporal_overfetch": _NUM,
     "owner_rule_label": _BOOL + _STR,  # default true; false = uncited owner rules are recalled without a label
     "show_learned_date": _BOOL + _STR,  # default false; README "When a fact was learned"
+    "show_source_message": _BOOL + _STR,  # default false; README "Which message a fact came from"
     "retrieval_kill": _DICT,
     "hindsight_kill": _DICT,
     "prefetch_relevance_floor": _DICT,

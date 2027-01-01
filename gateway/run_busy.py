@@ -173,9 +173,10 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             digest = digests[binding] = _new_wake_digest(e)
             out.append(digest)
         if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
-            waited = digest._wake_digest["waited"] = digest._wake_digest.get("waited") or e._wake_digest.get("waited")
+            if e._wake_digest.get("waited"):   # its lines are the only full text: a later wake replaces none
+                digest._wake_digest["waited"] = True
             for card, line in e._wake_digest["cards"].items():
-                wake_digest.merge_card_line(digest._wake_digest["cards"], card, line, keep_older=waited)
+                wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
             kanban_wake_freshness.carry_cards(digest, e)["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:
@@ -3009,7 +3010,7 @@ class GatewayBusySessionMixin:
             auto_skill=event.auto_skill, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
             internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None), metadata=inbound_record.display_metadata(event),
-            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _said_apart=event._said_apart, _senders=event._senders, _written=written.of_command(event, text),
+            inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _said_apart=event._said_apart, _senders=event._senders, _one_message=event._one_message, _written=written.of_command(event, text),
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):
@@ -3052,7 +3053,7 @@ class GatewayBusySessionMixin:
                 # object such as a Discord interaction is no chat message, so the turn gets none.
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
                 message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
-                metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply, _written=written.of_command(event, steer_text),
+                metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply, _one_message=event._one_message, _written=written.of_command(event, steer_text),
                 reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
                 reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
                 reply_to_is_own_message=event.reply_to_is_own_message), adapter, reply):
