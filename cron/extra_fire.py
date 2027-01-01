@@ -197,6 +197,19 @@ def keep_run_now(job: dict[str, Any], attempt: dict[str, Any], error: Optional[s
     return True
 
 
+def record_under_run_now(job_id: str, attempt: dict[str, Any], success: bool, error: Optional[str]) -> bool:
+    """``keep_run_now`` on the stored job, for a lost run whose real outcome is known. False: nothing written."""
+    from cron.jobs import _under_fire_fence, _with_job, save_jobs
+
+    def apply(jobs, _i, job):
+        kept = keep_run_now(job, attempt, error, success=success, status=None)
+        if kept:
+            save_jobs(jobs)
+        return kept
+
+    return _under_fire_fence(job_id, lambda: _with_job(job_id, apply, False))
+
+
 def slot_used_or_release(job_id: str, attempt: dict[str, Any], lost: str = "") -> bool:
     """True, and nothing written: the lost run took the job's slot. Else the pending slot of a one-shot is not the one
     it was for: like a hand run's, its ledger row stays and the job only loses the dead claims, as a ``last_run_at``

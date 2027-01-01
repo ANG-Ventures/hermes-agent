@@ -256,6 +256,42 @@ def test_a_killed_hand_run_leaves_the_queued_run_now(env):
     assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
 
 
+@pytest.mark.parametrize("rc, status", [(0, "ok"), (3, "error")])
+@pytest.mark.parametrize("boot", [True, False], ids=["the-next-boot", "a-reap-tick"])
+def test_a_fresh_run_now_outlives_the_settled_run_of_the_slot(env, boot, rc, status):
+    """The script ran for the one-shot's own slot and ended before recovery: its outcome is recorded, and the run-now
+    asked for since still runs, once, with its own prompt. The spent slot does not come back."""
+    from datetime import timedelta
+
+    from cron.executions import finish_execution, latest_execution
+    from cron.jobs import claim_dispatch, get_due_jobs, get_job, mark_job_run, trigger_job, update_job
+    from cron.scheduler_provider import InProcessCronScheduler
+    from hermes_time import now
+
+    job, started, release = _make_job(env, rc)
+    update_job(job["id"], {"schedule": (now() + timedelta(seconds=1)).isoformat()})
+    slot = get_job(job["id"])["next_run_at"]
+    _wait(lambda: now().isoformat() > slot, what="the slot")
+    _gateway_dies_mid_run(env, job["id"], started, "import cron.scheduler as s; s.tick(verbose=False)")
+    assert latest_execution(job["id"])["scheduled_instant"] == slot
+    trigger_job(job["id"], "Follow up.")
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    if boot:
+        _restarted_gateway_recovers()
+    else:
+        _reap_tick()
+
+    assert get_job(job["id"])["last_status"] == status
+    assert _records(env) == []
+    assert [j["id"] for j in get_due_jobs()] == [job["id"]]
+    again = InProcessCronScheduler().claim_fire(job["id"])
+    assert again and again["manual_run_prompt"] == "Follow up."
+    assert claim_dispatch(job["id"]) and mark_job_run(job["id"], True, expected_fire_owner=again["fire_claim"]["by"])
+    finish_execution(again["execution_id"], success=True)
+    assert (get_job(job["id"])["state"], get_due_jobs()) == ("completed", [])
+
+
 def test_normal_run_leaves_no_record_and_keeps_output(env):
     import cron.scheduler as sched
     from cron.jobs import get_job

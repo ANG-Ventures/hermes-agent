@@ -363,7 +363,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
     from cron.executions import get_execution, is_hand_run, latest_execution
-    from cron.extra_fire import slot_unused, slot_used_or_release
+    from cron.extra_fire import record_under_run_now, slot_unused, slot_used_or_release
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -467,8 +467,9 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
                 # (repeat, next_run_at and streaks were advanced by that first write).
                 applied = correct_counted_run_outcome(job_id, success, error,
                                                       last_run_at=finished_iso)
-            else:
-                applied = mark_job_run(job_id, success, error)
+            else:  # a run-now asked for since the lost run is a run of its own
+                applied = (bool(attempt) and record_under_run_now(job_id, attempt, success, error)
+                           or mark_job_run(job_id, success, error))
         if not applied:
             discard(base)
             return SKIPPED
