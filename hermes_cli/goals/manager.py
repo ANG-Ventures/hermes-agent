@@ -2301,11 +2301,10 @@ class GoalManager:
         return had_wait
 
     def is_waiting(self, *, resuming: bool = False) -> bool:
-        """True iff a barrier is set AND not yet satisfied. A satisfied barrier is cleared here
-        (lazy auto-clear) so the next evaluation resumes normal judging. A pid/session barrier
-        also expires after ``_MAX_BARRIER_WAIT_S``: a watcher or poller that never exits would
-        otherwise park the goal indefinitely (one run sat 3 h 22 min on a poller that outlived
-        the work it was polling)."""
+        """True iff a barrier is set AND not yet satisfied. A satisfied pid/session barrier is cleared here; it also
+        expires after ``_MAX_BARRIER_WAIT_S`` (one run sat 3 h 22 min on a poller that outlived the work it polled).
+        A timed park that is over stays stored, for ``idle_wake_prompt`` to claim with its expiry turn: a read (a
+        /loop check) must not use it up. ``resuming``: the caller starts the goal's turn itself, so it is spent."""
         s = self._state
         if s is None:
             return False
@@ -2328,14 +2327,18 @@ class GoalManager:
             logger.info("goal %s: wait barrier on %s exceeded %ds; resuming judging",
                         self.session_id, s.waiting_on_session or s.waiting_on_pid, _MAX_BARRIER_WAIT_S)
             still = False
-        # Observation (e.g. /loop arbitration) must not consume a pending retry wake.
-        # idle_wake_prompt clears it only when claiming the continuation.
-        if not still and not s.incomplete_retry_wait:
-            lifted = min(time.time(), s.waiting_until)
-            if lifted and not _within_idle_horizon(lifted, max(s.last_turn_at, s.last_idle_wake_at, s.created_at)):
-                s.last_idle_wake_at = lifted  # a park longer than the horizon: quiet counts from its end, not stale
-            self.stop_waiting()
+        if not still and (resuming or not s.waiting_until):
+            self._spend_wait(s)
         return still
+
+    def _spend_wait(self, s: GoalState) -> None:
+        """Clear a wait that is over, for the turn that goes on from it. A failed turn's retry wait stays for its own wake."""
+        if s.incomplete_retry_wait:
+            return
+        lifted = min(time.time(), s.waiting_until)
+        if lifted and not _within_idle_horizon(lifted, max(s.last_turn_at, s.last_idle_wake_at, s.created_at)):
+            s.last_idle_wake_at = lifted  # a park longer than the horizon: quiet counts from its end, not stale
+        self.stop_waiting()
 
     # --- the main entry point called after every turn -----------------
 
@@ -2653,6 +2656,7 @@ class GoalManager:
         if turn_completed and not last_response.strip():
             return self._silent_decision(state, real_event)
         if not turn_completed:
+            self._spend_wait(state)
             # An executed failure spent model budget; unexecuted wakes never reach here (refunded).
             state.consecutive_incomplete_turns += 1
             state.turns_used += 1
@@ -2678,6 +2682,7 @@ class GoalManager:
         # Parked on a live process or an unexpired deadline: quiesce without burning a turn.
         if self.is_waiting():
             return self._waiting_decision(state)
+        self._spend_wait(state)  # over: this turn is judged in place of an expiry turn
         del background_processes  # never a /goal input (see docstring)
         live = max(int(active_delegations or 0), count_active_delegations(self.session_id))
         if live > 0:
