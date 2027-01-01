@@ -314,3 +314,105 @@ def test_a_turn_cut_short_while_a_tool_ran_is_not_sent_to_the_model_as_part_of_t
         finally:
             stack.close()
     asyncio.run(run())
+
+
+# ---- card t_a10bd3a7
+
+
+def test_a_message_with_no_message_id_delivered_again_after_a_kill_is_sent_under_the_same_name(tmp_path, monkeypatch):
+    """A Signal or SimpleX message has no message id. Its second delivery had a random name of its own: it was a
+    second message in the waiting file and on the pool computer, which ran both."""
+    async def steps(rig, store, key, session_id, turn):
+        def delivered(text, _history=None):
+            return turn(text, [], message_id=None, persist={"words": text, "delivery_id": "+15550001111:17"})
+        before = await killed_after_the_send(rig, monkeypatch, delivered)
+        again = delivered("buy one ticket")
+        assert (await sent_to(rig, again))["deliveries"] == before
+        await persisted(store, key, session_id, await answered(
+            rig, again, reply="", result={"already_ran": True, "left_out": [before[0]["id"]]}))
+        rows = [row for row in store.load_transcript(session_id, repair_alternation=False) if row["role"] == "user"]
+        assert [(row["content"], row.get("message_id")) for row in rows] == [("buy one ticket", None)]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def cut_in_a_tool_call(there, far, *, tool):
+    """*far*'s next silent turn ends as a kill while *tool* runs leaves it. What its agent is given, per turn."""
+    from tests.fabric.handoff_rig import seed_messages
+    run_turn, given = far.run, []
+
+    def run(user_message, conversation_history):
+        given.append([dict(row) for row in conversation_history])
+        ran = run_turn(user_message, conversation_history)
+        if far.silent:
+            seed_messages(there.store(), SID, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call-1", "type": "function", "function": {"name": tool, "arguments": "{}"}}]})
+        return ran
+    far.run = run
+    return given
+
+
+def test_the_row_that_closes_a_cut_turn_stays_hidden_when_the_agent_writes_its_rows_back(tmp_path, monkeypatch):
+    """The rows an agent is given are repaired: the closing row is joined to the row of the cut calls, which is not
+    hidden. Written back (a compaction does), the placeholder was a visible answer in the transcript."""
+    from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
+    from persistence.conversation.messages import NewMessage, ReplaceMode
+
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far = there.process(connect=True)
+            given = cut_in_a_tool_call(there, far, tool="read_file")
+            far.silent = True
+            await stack.say("host-b", A["message"], has_history=False, deliveries=[A])
+            far.silent = False
+            await stack.say("host-b", B["message"], deliveries=[B])
+            await stack.say("host-b", "and a tea", deliveries=[{"id": "placed-c", "message": "and a tea"}])
+            there.store().messages.replace_transcript(
+                SID, [NewMessage.from_live(row) for row in given[-1]], ReplaceMode.DESTRUCTIVE)
+            rows = [row.as_openai_message() for row in there.store().messages.read_conversation(SID)]
+            shown = [row["content"] for row in rows if row.get("display_kind") != "hidden"]
+            assert shown == ["buy one ticket", "and a coffee", "host-b answers: and a coffee"]
+            closing = [row for row in rows if row.get("display_kind") == "hidden"]
+            assert [row["api_content"] for row in closing] == [_INTERRUPTED_PLACEHOLDER]    # the model still has it
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+def test_the_turn_a_restart_resumes_is_told_of_a_command_the_kill_cut(tmp_path, monkeypatch):
+    """The resumed turn has no message of its own, and its agent was given the rows as stored: it dropped the call
+    with no result, so the model asked for the same command again and never heard that it may have run."""
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far = there.process(connect=True)
+            given = cut_in_a_tool_call(there, far, tool="terminal")
+            far.silent = True
+            await stack.say("host-b", A["message"], has_history=False, deliveries=[A])
+            far.silent = False
+            await stack.say("host-b", "", deliveries=[])
+            assert [row["role"] for row in given[-1]] == ["user", "assistant", "tool"]
+            assert given[-1][-1]["tool_call_id"] == "call-1" and "UNKNOWN" in given[-1][-1]["content"]
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+def test_the_turn_a_restart_resumes_goes_on_with_the_unanswered_message(tmp_path, monkeypatch):
+    """The repair of its rows writes no closing row: the message it resumes is the last one still."""
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far = there.process(connect=True)
+            given = cut_in_a_tool_call(there, far, tool="read_file")
+            far.silent = True
+            await stack.say("host-b", A["message"], has_history=False, deliveries=[A])
+            far.silent = False
+            await stack.say("host-b", "", deliveries=[])
+            assert [(row["role"], row["content"]) for row in given[-1]] == [("user", "buy one ticket")]
+        finally:
+            stack.close()
+    asyncio.run(run())

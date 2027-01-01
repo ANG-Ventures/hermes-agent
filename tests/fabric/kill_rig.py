@@ -197,7 +197,9 @@ def host(root: Path) -> None:
 
 
 def _role(root: Path, *args: str) -> subprocess.CompletedProcess:
-    env = {**os.environ, "HERMES_HOME": str(root / "gw"), "PYTHONPATH": os.getcwd()}
+    # The caller's own entries stay: where the dependencies come by PYTHONPATH, a child without them cannot start.
+    path = os.pathsep.join(filter(None, [os.getcwd(), os.environ.get("PYTHONPATH")]))
+    env = {**os.environ, "HERMES_HOME": str(root / "gw"), "PYTHONPATH": path}
     with open(root / "stderr.log", "ab") as errors:
         return subprocess.run([sys.executable, "-m", "tests.fabric.kill_rig", *args], env=env, stdout=subprocess.PIPE,
                               stderr=errors, timeout=300)

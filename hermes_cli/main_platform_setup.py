@@ -138,13 +138,16 @@ def _whatsapp_bridge_dependencies_current(bridge_dir) -> bool:
 
 def _whatsapp_install_bridge(bridge_dir) -> bool:
     """Step 4 of ``hermes whatsapp``: ``npm install`` the bridge when needed. False = stop."""
+    from gateway.platforms.whatsapp_common import _bridge_deps_hash, bridge_deps_current, write_bridge_deps_stamp
     from utils import env_int
-    if _whatsapp_bridge_dependencies_current(bridge_dir):
+    # The stamp covers transitive lock bumps; the installed-tree check catches a damaged node_modules.
+    if bridge_deps_current(bridge_dir) and _whatsapp_bridge_dependencies_current(bridge_dir):
         print("✓ Bridge dependencies already installed")
         return True
     print("\n→ Installing WhatsApp bridge dependencies (this can take a few minutes)...")
     import pm
 
+    deps_hash = _bridge_deps_hash(bridge_dir)
     try:
         npm, env = pm.npm_command(explicit=True)
         result = subprocess.run(
@@ -163,6 +166,7 @@ def _whatsapp_install_bridge(bridge_dir) -> bool:
         preview = "\n".join(err.splitlines()[-30:]) if err else "(no output)"
         _say("  ✗ npm install failed:", preview)
         return False
+    write_bridge_deps_stamp(bridge_dir, deps_hash)
     print("  ✓ Dependencies installed")
     return True
 

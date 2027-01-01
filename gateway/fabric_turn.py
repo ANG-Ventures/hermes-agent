@@ -193,12 +193,13 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     """What is kept of a turn's message while it waits: the row the gateway's record gets when it is sent (the row
     a turn that runs here writes at its start, and the mark by which every later writer knows it is written), and
     the text the computer is sent. None for a turn with no text of its own. The mark is the platform's id of the
-    message where it has one: the platform delivers a message again when the gateway died before it answered,
-    and that is the same message, not a second one. An edit of a message is a message of its own, with its own
-    mark: its own row, its own wait, its own run on the computer. The platform's name of the edit (*revision*)
-    tells it apart, and so do its words (*persist*'s ``words``: what the sender wrote, as the turn's caller has
-    it before anything is put before or into it), for a platform that sends an edit under the message's id and
-    names no revision. Never the text the model is sent: that holds what an ``@file:`` reference read, a skill
+    message where it has one, else what its adapter names the delivery by (*persist*'s ``delivery_id``: Signal and
+    SimpleX): the platform delivers a message again when the gateway died before it answered, and that is the
+    same message, not a second one. An edit of a message is a message of its own, with its own mark: its own row,
+    its own wait, its own run on the computer. The platform's name of the edit (*revision*; Slack's comes as
+    ``delivery_id``) tells it apart, and so do its words (*persist*'s ``words``: what the sender wrote, as the
+    turn's caller has it before anything is put before or into it), for a platform that sends an edit under the
+    message's id and names no revision. Never the text the model is sent: that holds what an ``@file:`` reference read, a skill
     loaded for a new session, a picture's description, and the same message delivered again can get another.
     Row and text are masked as the agent of a turn that runs here masks them (the setting of the profile in
     scope: the chat's)."""
@@ -208,9 +209,12 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     shown = message if persist.get("message") is None else persist["message"]
     content, message = inbound_record.row_content(shown, turn=message), inbound_record.row_content(message, turn=shown)
     words = persist.get("words")
-    named = (f"{session_id}\n{inbound_message_id}" + (f"\n{revision}" if revision else "")
+    delivery_id = persist.get("delivery_id")
+    delivered = inbound_message_id or delivery_id
+    named = (f"{session_id}\n{inbound_message_id or ''}" + (f"\n{revision}" if revision else "")
+             + (f"\ndelivery {delivery_id}" if delivery_id else "")
              + (f"\n{hashlib.sha256(words.encode()).hexdigest()}" if isinstance(words, str) else ""))
-    owner = "placed-" + (hashlib.sha256(named.encode()).hexdigest()[:32] if inbound_message_id else uuid.uuid4().hex)
+    owner = "placed-" + (hashlib.sha256(named.encode()).hexdigest()[:32] if delivered else uuid.uuid4().hex)
     row = {"role": "user", "content": content,
            "timestamp": persist.get("timestamp") or time.time(),
            "display_metadata": {**(persist.get("display_metadata") or {}), "gateway_input_owner": owner}}
@@ -316,6 +320,7 @@ def owed_on_leaving(home: Any, session_id: Optional[str]) -> str:
         if not session_id or not host_pin.placed_once(home):
             return ""
         from fabric.session import stub
+        host_pin.look_late(home, session_id)    # no turn of the conversation follows that would
         return owed_text(stub.all_owed(home, session_id)).replace("this chat", "the conversation that just ended")
     except OSError:     # a file of the hand-over that cannot be opened: the reset is not held for its line
         logger.warning("fabric: what session %s is owed could not be read at its reset", session_id, exc_info=True)
@@ -508,6 +513,17 @@ def _write_held(store: Any, home: Any, session_id: str, held: list) -> list:
     return new
 
 
+def _end_writes_row(home: Path, session_id: str, own: Optional[dict], recorded: dict) -> None:
+    """The turn has ended. Where the row of its message *own* could not be written when it was sent, the turn's end
+    writes it, so the message waits no more. Blocking."""
+    if own is None or recorded["user_row_written"]:
+        return
+    try:
+        release(home, session_id, {own["owner"]})
+    except OSError:     # the turn is answered: the file's fault is its own
+        logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
+
+
 def _not_sent_yet(store: Any, home: Any, session_id: str, held: list, own: Optional[str]) -> list:
     """*held* without the messages whose mark the gateway's record holds; those wait no more. The turn's own
     message (mark *own*) stays: it is delivered now, and the computer is told its id whatever this record
@@ -566,18 +582,18 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     own = None
     recorded: dict[str, Any] = {"user_row_written": not message}
 
-    async def sent() -> None:
+    def sent() -> None:
         """The turn is out. The computer may hold the message from now on and answer it with a later one, so it
         is in this gateway's record now, as the message of a turn that runs here is from that turn's start: a
         gateway that is stopped or killed before the turn ends would have no row of it, and the chat would be
-        without it once it runs here again."""
+        without it once it runs here again. On the thread that sent it: a stop of the turn does not end it."""
         if not held:
             return
         try:
-            await asyncio.to_thread(_write_held, store, home, session_id, held)
+            _write_held(store, home, session_id, held)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
+            # It waits on: a stop may have ended the turn, and then no end of it writes the row.
             logger.exception("fabric session %s: its message is not in the gateway's record yet", session_id)
-            await refused_own()     # this turn's own: its end writes the row, so it waits no more
             return
         recorded.update(user_row_written=True, input_owners=[entry["owner"] for entry in held],
                         input_session_id=session_id)
@@ -627,6 +643,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # By the mark each message waits under, which a restart reads back from disk: the computer runs a
             # message once, whatever this gateway knows of an earlier send (it was killed before it wrote).
             deliveries=[_delivery(entry) for entry in held])
+        await asyncio.to_thread(_end_writes_row, home, session_id, own, recorded)
         if result is not None and result.get("left_out") and recorded.get("input_owners"):
             # A message the computer left out was run by an earlier turn: this turn's verdict (a refusal
             # takes its input out of the record) is not of it.
@@ -679,7 +696,8 @@ async def run_off_host(runner: Any, *, history: list, event_message_id: Optional
                        persist: Optional[dict] = None, **turn: Any) -> Optional[dict[str, Any]]:
     """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here.
     *persist*: what a turn that runs here writes its message's row with (``message``, ``timestamp``,
-    ``display_kind``, ``display_metadata``), and ``words``: what the sender of the message wrote (``_entry``)."""
+    ``display_kind``, ``display_metadata``), and what names it (``_entry``): ``words``, what its sender wrote, and
+    ``delivery_id``, the adapter's name of a message that has no message id."""
     placed = await _on_pinned_host(runner, history=history, channel_prompt=channel_prompt,
                                    inbound_message_id=inbound_message_id, persist=persist, **turn)
     if placed is not None or not runner._get_proxy_url():

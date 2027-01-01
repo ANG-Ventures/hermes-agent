@@ -8,6 +8,7 @@ import pytest
 from plugins import blackbox
 from plugins.blackbox import store
 from plugins.blackbox.record import TurnRecord
+from scripts.backfill_blackbox_cache_monitoring import backfill_cache_monitoring
 from agent.usage_pricing import CanonicalUsage
 from agent.chat_completion_helpers import _requested_cache_ttl, _record_successful_api_call
 
@@ -98,8 +99,8 @@ def test_backfill_only_derivable_history_and_is_idempotent(db):
                      "('other', 'y', 10, 12, 1000)")
         conn.execute("INSERT INTO turn_api_calls(turn_id,seq,ts,provider,input_tokens,cache_read,cache_write) "
                      "VALUES ('b',0,15,'claude-apr',100,0,900)")
-    store.backfill_cache_monitoring()
-    store.backfill_cache_monitoring()
+    backfill_cache_monitoring()
+    backfill_cache_monitoring()
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT turn_id,gap_prev_turn_s,first_call_cache_miss "
                             "FROM turns ORDER BY turn_id").fetchall() == [
@@ -124,7 +125,7 @@ def test_existing_call_table_migrates_without_inventing_tiers(tmp_path, monkeypa
         for col in ("cache_write_5m", "cache_write_1h", "cache_ttl_requested", "lane_family"):
             assert col in {row[1] for row in conn.execute("PRAGMA table_info(turn_api_calls)")}
         assert conn.execute("SELECT cache_write_5m,cache_write_1h FROM turn_api_calls").fetchone() == (None, None)
-    store.backfill_cache_monitoring()
+    backfill_cache_monitoring()
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT lane_family,cache_write_5m,cache_write_1h FROM turn_api_calls").fetchone() == (
             "xai", None, None)
@@ -294,7 +295,7 @@ def test_backfill_first_call_miss_uses_first_successful_measured_call(db, first_
         conn.execute("INSERT INTO turn_api_calls(turn_id,seq,ts,provider,http_status,"
                      "input_tokens,cache_read,cache_write) VALUES "
                      f"{first_row}, ('h',1,2,'claude-apr',200,100,0,50000)")
-    store.backfill_cache_monitoring()
+    backfill_cache_monitoring()
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT first_call_cache_miss FROM turns WHERE turn_id='h'").fetchone() == (1,)
 

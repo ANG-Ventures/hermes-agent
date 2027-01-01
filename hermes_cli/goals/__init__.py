@@ -7,6 +7,8 @@
 - ``prompts``: the continuation prompts of the turns the loop starts.
 - ``pre_turn_probe``: the script the gateway asks before it starts such a turn, and the quiet schedule.
 - ``status_due``: the goal status the owner is owed: the prompts that ask for it, how a sent one is seen.
+- ``freeze``: the digest of a path a frozen gate pins.
+- ``gate_scope``: where a gate runs and with which environment.
 - ``rotation``: a judged goal or loop write that raced a rotating compression lands on the continuation.
 """
 import hermes_cli.goal_judge_chain  # loaded with the judge's caller, so both come from one tree (t_ea52c190)

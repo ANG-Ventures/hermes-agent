@@ -36,6 +36,8 @@ NOT_HIS_WORDS = {
     "gateway/wake.py::_self_post_chat_completion": "a card's wake, to this gateway's own API, whose admission masks it",
     "gateway/owner_reach.py::_append": "the question an agent asks him",
     "gateway/owner_reach.py::_call_wake_text -> gateway/owner_reach.py::_wake_agent": "the options of that question",
+    "gateway/session_note.py::accept": "a local script's line",
+    "gateway/session_note.py::_write": "the same line, as it was saved",
     # What the agent wrote: ``mask_card_numbers_replies`` is its setting.
     "gateway/rich_sent_store.py::_update": "messages the bot sent",
     "plugins/platforms/matrix/adapter_html.py::get_html": "the bot's reply as HTML",

@@ -191,11 +191,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # api_modes (fixes Gemini/Claude "stops after stating intent"); false = never; or a list of
         # model-name substrings.
         "intent_ack_continuation": "auto",
-        # Anti-stall guards: (1) identical-call loop breaker appends a notice when the same tool is
-        # called 3+ times with identical args AND results (never blocks; pollers like `process`
-        # exempt); (2) continue-intent extension of empty-response recovery re-prompts once when the
-        # model says it will continue but takes no action. False disables both.
+        # Anti-stall guards: (1) identical-call loop breaker appends a notice when the same tool is called 3+ times with
+        # identical args AND results (never blocks; pollers like `process` exempt); (2) continue-intent extension of
+        # empty-response recovery re-prompts once when the model says it will continue but takes no action. False = off.
         "stall_guards": True,
+        "refuse_masked_arguments": True,  # claude-duet: refuse a tool call whose arguments hold "[REDACTED-PAN]"
         # "Finish the job" prompt block for all models: don't stop at a stub, never fabricate output
         # when the real path is blocked. ~80 cached tokens. False disables.
         "task_completion_guidance": True,
@@ -1157,13 +1157,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Vi/vim keybindings in the CLI input composer (config-only, no slash command).
         # Off by default, preserving prompt_toolkit's standard emacs bindings.
         "vim_mode": False,
-        "user_message_preview": {  # CLI: submitted user-message lines echoed to scrollback
-            "first_lines": 2,
-            "last_lines": 2,
-        },
+        "user_message_preview": {"first_lines": 2, "last_lines": 2},  # CLI: submitted lines echoed to scrollback
         # Gateway: natural mid-turn assistant status messages. Desktop: keep mid-turn narration
         # between tool calls instead of collapsing to the final message.
         "interim_assistant_messages": True,
+        # Messaging: post the notes newer Claude models write between tool calls (they arrive as thinking,
+        # not text) as interim messages. Never reasoning. One chat: display.channels.<platform>.<chat_id>.
+        "progress_notes": False,
         # Engine warning/failure notifications stay visible unless an operator opts in.
         # Does not suppress task results, manual commands, or existing logs.
         "suppress_warning_notifications": False,
@@ -2274,8 +2274,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
-    # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
+    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here). In the board owner's (root) config.yaml: off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does. prs, reviews, decisions: always written, the switch is for the readers.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
     # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
     # One key per line, A to Z, so two PRs that each add a key merge without a conflict.
@@ -2295,6 +2294,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "holds": "off",
         "landing": "off",
         "links": "off",
+        "mandatory_writes": "on",  # break-glass for prs, reviews, decisions: "shadow" = a failed row is only logged
         "message_origin": "off",
         "owed_wakes": "off",
         "placement": "off",
@@ -2823,8 +2823,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # review_requested / blocked / block_loop_detected) waits, never dropped, until the gate clears or this many s.
         # wake_window: how long a chat's card wakes wait to leave as one; wake_queue: how long in a busy chat's queue.
         "wake_defer_ceiling_s": 1200, "wake_queue": {"fold_after": 0},
-        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12, "straight_to_chat": []},
-        "reconcile_orphans": True,
+        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12, "straight_to_chat": [],
+                        "sendback_line_only": False}, "reconcile_orphans": True,
         # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.

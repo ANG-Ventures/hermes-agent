@@ -157,6 +157,82 @@ def test_restart_recovery_settles_a_run_that_finished_while_the_gateway_was_down
     assert _records(env) == []
 
 
+def test_a_run_ahead_of_a_one_shots_slot_that_outlives_the_restart_leaves_the_slot(env):
+    """The orphan ends after the boot: its output is saved, and the one-shot is still to run at its own time."""
+    from datetime import timedelta
+
+    from cron.jobs import get_job, update_job
+    from hermes_time import now
+
+    job, started, release = _make_job(env, 0)
+    update_job(job["id"], {"schedule": (now() + timedelta(hours=1)).isoformat()})
+    slot = get_job(job["id"])["next_run_at"]
+    _gateway_dies_mid_run(env, job["id"], started)
+    assert _restarted_gateway_recovers() == 1
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    _reap_tick()
+
+    final = get_job(job["id"])
+    assert (final["state"], final["next_run_at"]) == ("scheduled", slot)
+    assert final["repeat"]["completed"] == 0
+    assert _records(env) == []
+    assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
+
+
+def test_the_output_of_a_lost_run_is_saved_when_the_one_shot_ran_first(env):
+    """The one-shot completes at its slot while the script of the lost run still runs: that script's output is kept, and
+    the newer run's outcome stands."""
+    from datetime import timedelta
+
+    from cron import executions
+    from cron.jobs import get_job, mark_job_run, update_job
+    from hermes_time import now
+
+    job, started, release = _make_job(env, 3)
+    update_job(job["id"], {"schedule": (now() + timedelta(hours=1)).isoformat()})
+    _gateway_dies_mid_run(env, job["id"], started)
+    assert _restarted_gateway_recovers() == 1
+    own = executions.create_execution(job["id"], source="builtin")
+    assert mark_job_run(job["id"], True)
+    executions.finish_execution(own["id"], success=True)
+    done = get_job(job["id"])
+    assert (done["state"], done["next_run_at"]) == ("completed", None)
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    _reap_tick()
+
+    assert get_job(job["id"]) == done
+    assert _records(env) == []
+    assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
+
+
+@pytest.mark.parametrize("boot", [True, False], ids=["the-next-boot", "a-reap-tick"])
+def test_a_script_that_ends_before_recovery_leaves_the_slot_free(env, boot):
+    from datetime import timedelta
+
+    from cron.jobs import get_job, update_job
+    from hermes_time import now
+
+    job, started, release = _make_job(env, 0)
+    update_job(job["id"], {"schedule": (now() + timedelta(hours=1)).isoformat()})
+    slot = get_job(job["id"])["next_run_at"]
+    _gateway_dies_mid_run(env, job["id"], started)
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    if boot:
+        _restarted_gateway_recovers()
+    else:
+        _reap_tick()
+
+    final = get_job(job["id"])
+    assert (final["state"], final["next_run_at"]) == ("scheduled", slot)
+    assert not final.get("fire_claim") and not final.get("run_claim")
+    assert final["repeat"]["completed"] == 0
+    assert _records(env) == []
+    assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
+
+
 def test_normal_run_leaves_no_record_and_keeps_output(env):
     import cron.scheduler as sched
     from cron.jobs import get_job

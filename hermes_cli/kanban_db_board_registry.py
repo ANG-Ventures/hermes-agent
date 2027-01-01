@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -281,6 +282,41 @@ def _unreadable(slug: str, exc: BaseException) -> KanbanBoardUnreadable:
         f"kanban: board {slug} is unreadable ({type(exc).__name__}: {exc}); fix it or "
         f"pass --board <slug> to bypass derivation."
     )
+
+
+# What the unblock_when sweep reads of a parked card: its latest park, the comments since, and a scheduled card's body.
+# ``+kind`` keeps SQLite on the card's own events; on (kind, created_at) it walks every park of the board per card.
+_PARK_TEXT_SQL = """
+SELECT t.id, e.payload, CASE t.status WHEN 'scheduled' THEN t.body END,
+       (SELECT group_concat(c.body, char(10)) FROM task_comments c
+        WHERE c.task_id = t.id AND c.created_at >= COALESCE(e.created_at, 0))
+FROM tasks t LEFT JOIN task_events e ON e.id = (
+    SELECT MAX(id) FROM task_events WHERE task_id = t.id AND +kind = t.status)
+WHERE t.status IN ('blocked', 'scheduled') ORDER BY t.id"""
+
+
+def parked_on_card(task_id: str) -> list[str]:
+    """The parked cards of every live board whose park names ``card_done:<task_id>``; one of another board than the
+    default as ``board:id``. Which of several predicates is in force is the sweep's to say (hermes-home
+    ``kanban-unblock-when-sweep.py``). Any mention counts here: a park that waits on it is never missed, and one that
+    was re-pointed can be named too. An unreadable board raises :class:`KanbanBoardUnreadable`."""
+    from hermes_cli import kanban_db_waits as waits
+    from hermes_cli.kanban_records import _layout
+
+    _kb = _facade()
+    names = re.compile(rf"card_done:(?:[\w-]+:)?{re.escape(task_id)}(?!\w)", re.IGNORECASE)
+    found: list[str] = []
+    for slug, path in _layout():
+        try:
+            with _kb.connect_closing(path, readonly=True) as conn:
+                rows = waits.find_open(conn, kind="card_done", scope="park") if waits.mode() != "off" else ()
+                typed = {w.task_id for w in rows if names.fullmatch(f"card_done:{w.target}")}
+                found += [tid if slug == _kb.DEFAULT_BOARD else f"{slug}:{tid}"
+                          for tid, *texts in conn.execute(_PARK_TEXT_SQL)
+                          if tid in typed or any(names.search(text or "") for text in texts)]
+        except Exception as exc:
+            raise _unreadable(slug, exc) from exc
+    return found
 
 
 def board_of_task(task_id: str) -> str:

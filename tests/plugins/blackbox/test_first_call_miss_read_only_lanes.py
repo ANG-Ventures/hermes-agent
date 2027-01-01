@@ -12,6 +12,7 @@ import pytest
 from plugins import blackbox
 from plugins.blackbox import store
 from plugins.blackbox.record import TurnRecord
+from scripts.backfill_blackbox_cache_monitoring import recheck_cache_blind_turns
 
 
 @pytest.fixture
@@ -108,3 +109,39 @@ def test_aggregate_only_unknown_keeps_measured_buckets(db):
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT input_tokens, cache_read FROM turn_api_calls "
                             "WHERE turn_id='agg'").fetchone() == (100, 40)
+
+
+def _duet_usage():
+    """The Duet shim's shape: a prompt count and no cache field at all."""
+    from openai.types import CompletionUsage
+    return CompletionUsage.model_validate(
+        {"prompt_tokens": 330_000, "completion_tokens": 50, "total_tokens": 330_050})
+
+
+def test_lane_that_reports_no_cache_fields_is_unknown_not_a_miss(db):
+    _record("duet", "claude-duet", _duet_usage(), "chat_completions")
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT input_tokens, cache_read, cache_write FROM turn_api_calls "
+                            "WHERE turn_id='duet'").fetchone() == (330_000, 0, 0)
+    assert _miss(db, "duet") is None
+    # The same shape on a lane that does report reads is how a cold call looks there.
+    _record("cpa_cold", "cpa", _duet_usage(), "chat_completions")
+    assert _miss(db, "cpa_cold") == 1
+    # Once the lane sends counts, they are judged.
+    _record("duet_cold", "claude-duet", _openai_usage(330_000, 1_000), "chat_completions")
+    _record("duet_warm", "claude-duet", _openai_usage(330_000, 320_000), "chat_completions")
+    assert (_miss(db, "duet_cold"), _miss(db, "duet_warm")) == (1, 0)
+
+
+def test_recheck_clears_old_duet_misses_and_keeps_real_ones(db):
+    _record("old", "claude-duet", _duet_usage(), "chat_completions")
+    # A real cold write, then a fallback to Duet inside the same turn.
+    _record("mixed", "claude-apr", _anthropic(100, 0, 50_000), "anthropic_messages")
+    blackbox.record_api_call(turn_id="mixed", seq=1, ts=2, provider="claude-duet", model="m",
+                             usage=_duet_usage(), api_mode="chat_completions", sub_key=None,
+                             attribution="wire", http_status=200, relay_synthetic=False, route_id=None)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE turns SET first_call_cache_miss=1 WHERE turn_id='old'")
+    assert recheck_cache_blind_turns() == 2
+    assert (_miss(db, "old"), _miss(db, "mixed")) == (None, 1)
+    assert recheck_cache_blind_turns() == 1

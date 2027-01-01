@@ -346,6 +346,76 @@ async def test_a_status_due_turn_is_not_gated(rig):
     assert event.metadata["wake_sub"] == "status due" and rig.asked == []
 
 
+async def _next_scheduled(rig):
+    rig.pass_time(rig.wait_left() + 1)
+    return await rig.scan()
+
+
+async def _backed_off(rig):
+    """A goal whose next scheduled turn has just started with two silent ones behind it."""
+    assert await rig.turn_ends() == []
+    for _ in range(2):
+        (event,) = await _next_scheduled(rig)
+        await rig.turn_ends("", event=event, effect="none")
+    assert rig.goal.probe.step == 2
+    (event,) = await _next_scheduled(rig)
+    return event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parker", ["agent", "judge"])
+@pytest.mark.parametrize("reply, effect, step", [
+    ("landed the PR", "write", 0), ("still running", "read", 3), ("", "write", 3)], ids=["work", "read-only", "silent"])
+async def test_a_scheduled_turn_that_worked_and_parked_starts_the_schedule_over(rig, monkeypatch, parker, reply, effect, step):
+    event = await _backed_off(rig)
+    if parker == "agent":
+        _park(12)
+    else:
+        monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("wait", "the build", False, {"seconds": 720}, False))
+    assert await rig.turn_ends(reply, event=event, effect=effect) == []
+    assert rig.goal.probe.step == step
+    if reply:  # the next park with nothing to do runs by that entry: 30 min from its start, or 120
+        assert rig.wait_left() == 12
+        rig.pass_time(13)
+        assert await rig.scan() == [] and rig.wait_left() == (17 if step == 0 else 45)
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_turn_carries_the_work_found_at_its_deadline(rig):
+    event = await _backed_off(rig)
+    await rig.turn_ends("", event=event, effect="none")
+    assert rig.goal.probe.step == 3
+    rig.says("work", ITEMS)
+    (event,) = await _next_scheduled(rig)
+    assert all(f"- {item}" in event.text for item in ITEMS)
+    assert rig.goal.probe.step == 0
+    await rig.turn_ends("", event=event, effect="none")
+    assert rig.wait_left() == 30
+    (event,) = await _next_scheduled(rig)  # the same items, left alone: in the prompt, but the schedule goes on
+    assert ITEMS[0] in event.text and rig.goal.probe.step == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["nothing", "work"])
+async def test_a_park_on_named_events_ends_in_a_turn_at_its_maximum_wait(rig, verdict):
+    rig.says(verdict, ITEMS if verdict == "work" else ())
+    goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 300)
+    rig.pass_time(6)
+    (event,) = await rig.scan()
+    assert (ITEMS[0] in event.text) == (verdict == "work")
+    await rig.turn_ends("", event=event, effect="none")
+    assert rig.goal.waiting_on_events == ["card:t_1234abcd"] and rig.wait_left() == 5
+
+
+@pytest.mark.asyncio
+async def test_a_goal_that_waits_on_its_owner_is_not_probed(rig):
+    goals.GoalManager(SID).wait_on_owner("", time.time() + 30 * MIN)
+    rig.pass_time(20)
+    assert await rig.scan() == []
+    rig.pass_time(11)
+    assert len(await rig.scan()) == 1 and rig.asked == []
+
+
 # ── Parked goals: the recheck ─────────────────────────────────────────
 
 
@@ -459,7 +529,8 @@ async def test_only_the_listed_sessions(rig):
 
 @pytest.mark.asyncio
 async def test_one_goal_has_its_own_settings_but_the_config_off_wins(rig):
-    goals.GoalManager(SID).set_pre_turn_probe(quiet_schedule_minutes=[5], max_wait_minutes=45)
+    goals.GoalManager(SID).set_quiet_schedule([5])
+    goals.GoalManager(SID).set_pre_turn_probe(max_wait_minutes=45)
     assert await rig.turn_ends() == []
     assert rig.wait_left() == 5
     goals.GoalManager(SID).set_pre_turn_probe(mode="off")
@@ -469,8 +540,21 @@ async def test_one_goal_has_its_own_settings_but_the_config_off_wins(rig):
     assert len(await rig.turn_ends()) == 1
     with pytest.raises(ValueError, match="command"):
         goals.GoalManager(SID).set_pre_turn_probe(command="rm")
-    with pytest.raises(ValueError, match="quiet_schedule_minutes"):
-        goals.GoalManager(SID).set_pre_turn_probe(quiet_schedule_minutes=[0])
+    with pytest.raises(ValueError, match="max_wait_minutes"):
+        goals.GoalManager(SID).set_pre_turn_probe(max_wait_minutes=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeats, last", [(False, 120), (True, 58)])
+async def test_a_goals_own_schedule_ends_in_the_maximum_wait_or_repeats(rig, repeats, last):
+    goals.GoalManager(SID).set_quiet_schedule([10, 58], repeats=repeats)
+    assert await rig.turn_ends() == []
+    gaps = []
+    for _ in range(4):
+        gaps.append(rig.wait_left())
+        (event,) = await _next_scheduled(rig)
+        await rig.turn_ends("", event=event, effect="none")
+    assert gaps == [10, 58, last, last]
 
 
 @pytest.mark.asyncio

@@ -202,7 +202,8 @@ class SessionTranscriptMixin(SessionStoreHost):
         When a delivery, a `/merge` or a placement holds it, the row is still written here and now (after its
         marker, which needs no lock: a placement that looks later finds it), so a gateway that stops next has
         it. Only the look for the chat's computer waits for the lock (``host_pin.note_when_free``): a placement
-        that looked before the marker is found by it."""
+        that looked before the marker is found by it. That a look is due is on the disk before the row
+        (``host_pin.note_look``), so a gateway killed before it is made still owes the line."""
         wrote = False
         try:
             with host_pin.writing_outside_a_turn(home, session_id), self._get_transcript_drain_lock():
@@ -211,9 +212,11 @@ class SessionTranscriptMixin(SessionStoreHost):
         except BlockingIOError:
             if not wrote:
                 host_pin.note_mirrored(home, session_id)
+            noted = host_pin.note_look(home, session_id)
+            if not wrote:
                 with self._get_transcript_drain_lock():
                     self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
-            host_pin.note_when_free(home, session_id)
+            host_pin.note_when_free(home, session_id, noted)
 
     def _follow_reroutes(self, session_id: str) -> str:
         """Follow the compression reroute chain (cycle-guarded)."""
@@ -669,13 +672,14 @@ class SessionTranscriptMixin(SessionStoreHost):
 
     def rewrite_transcript(
         self, session_id: str, messages: list[dict[str, Any]], active_only: bool = False,
-        reject_active_turn_lease: bool = False) -> bool:
+        reject_active_turn_lease: bool = False, archive_dropped: bool = False) -> bool:
         """Replace a session's transcript (/retry, /compress). DESTRUCTIVE by default:
         ``active_only=False`` DELETEs every row incl. soft-archived compaction history (pass
         ``active_only=True`` for sessions that may carry archived rows). True when the write lands
         or there is no DB, False on failure — callers committing a destructive change on top
         (/compress repointing) must check it. ``reject_active_turn_lease`` is for user-initiated
-        rewrites that do not own the cross-process turn lease."""
+        rewrites that do not own the cross-process turn lease. ``archive_dropped`` keeps the replaced
+        live rows as rewound ones instead of deleting them (implies ``active_only``)."""
         store = self._persistence_for_session_id(session_id)
         if not store:
             return True
@@ -697,7 +701,8 @@ class SessionTranscriptMixin(SessionStoreHost):
                 durable = without_projected_orphans(messages)
                 replaced = store.messages.replace_transcript(
                     session_id, [NewMessage.from_live(message) for message in durable],
-                    ReplaceMode.PRESERVE_EXISTING_ARCHIVE if active_only else ReplaceMode.DESTRUCTIVE,
+                    ReplaceMode.ARCHIVE_DROPPED if archive_dropped
+                    else ReplaceMode.PRESERVE_EXISTING_ARCHIVE if active_only else ReplaceMode.DESTRUCTIVE,
                     reject_active_turn_lease=reject_active_turn_lease)
             except Exception as e:
                 logger.debug("Failed to rewrite transcript in DB: %s", e)

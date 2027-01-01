@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 import sys
 
+from agent.redaction.url_params import url_masked_tail
 from gateway.session_busy_controls import authorize
 from gateway.session_contract import SUBSCRIPTION_REQUIRED
 from persistence.core.answering import answers_client, to_thread
@@ -824,4 +825,4 @@ def process_snapshot(authority, ref, agent, records, lineage):
                  # The classic CLI dock's elapsed / exit-age / verdict and its 32k tail view.
                  'started_epoch': p.started_at, 'exited_at': p.exited_at or None,
                  'completion_reason': p.completion_reason if p.exited else None,
-                 'output_tail': p.output_buffer[-_PROCESS_TAIL_CHARS:]} for p in _owned_locked(registry, keys, owners)]
+                 'output_tail': url_masked_tail(p.output_buffer, _PROCESS_TAIL_CHARS)} for p in _owned_locked(registry, keys, owners)]

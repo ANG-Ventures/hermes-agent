@@ -2,11 +2,15 @@
 its end, and one run over the real attach with a scripted loop in the helper's place."""
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import tarfile
 import textwrap
 import threading
 from types import SimpleNamespace
@@ -18,7 +22,7 @@ from hermes_cli import kanban_helper_remote as remote
 from hermes_cli import kanban_helper_stub as hs
 from hermes_cli import kanban_loop_attach as attach
 from hermes_cli.kanban_helper_record import TOOLS
-from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, attach_argv
+from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, _profile, attach_argv
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
 
 pytestmark = pytest.mark.platforms("posix")
@@ -69,6 +73,33 @@ def test_it_reads_no_file_of_another_card(req):
         return stub.on_tool({"name": "kanban_attachment_read", "args": {"attachment_id": att, **args}})
     assert "hello" in read(ours)
     assert "is not an attachment of" in read(theirs, task_id=other)
+
+
+def test_a_forwarded_read_names_the_helpers_session(req, monkeypatch):
+    """Two helpers of one profile are told apart on the board only by their session (t_4948f32a)."""
+    import tools.kanban_tools  # noqa: F401  (registers the toolset)
+    from gateway import session_context
+    from tools.registry import registry
+    from hermes_cli import kanban_helper_remote, kanban_loop_remote
+    for entry in registry.get_all_entries():        # forward_reads rewrites the entries of its process
+        if entry.toolset == "kanban":
+            for name in ("handler", "check_fn", "deadline_floor"):
+                monkeypatch.setattr(entry, name, getattr(entry, name))
+    monkeypatch.setattr(kanban_loop_remote, "hold_tool_calls", lambda _link: None)
+    monkeypatch.setenv("HERMES_SESSION_ID", "")      # the stub sets it; put back after the test
+    with kb.connect_closing() as conn:
+        att = kb.store_attachment_bytes(conn, req["task_id"], "a.txt", b"hello")
+    stub, real, sent = hs.HelperStub(COMMIT, req), registry.get_entry("kanban_attachment_read").handler, []
+    entry = registry.get_entry("kanban_attachment_read")
+    with monkeypatch.context() as pool:             # only the helper's own process knows its session
+        pool.setattr(session_context, "resolve_current_session_id", lambda: "helper-session")
+        kanban_helper_remote.forward_reads(SimpleNamespace(request=lambda _op, **msg: sent.append(msg) or "{}"))
+        entry.handler({"attachment_id": att})
+    monkeypatch.setattr(entry, "handler", real)     # the board's side is another process
+    assert "hello" in stub.on_tool(sent[0])
+    with kb.connect_closing() as conn:
+        assert [e.payload["session"] for e in kb.list_events(conn, req["task_id"])
+                if e.kind == "attachment_read"] == ["helper-session"]
 
 
 @pytest.mark.parametrize("said, why", [
@@ -162,6 +193,99 @@ def test_its_name_on_the_host_ends_no_run_of_the_card(req):
     assert fence != hs.HelperStub(COMMIT, {**req, "delegation_id": "del-2"}).fence
 
 
+NEW, OLD = "c" * 40, "d" * 40
+
+
+@pytest.fixture
+def two_builds(req, home, monkeypatch):  # noqa: F811
+    """Right after a deploy: ``full`` alone has the new commit, ``behind-1`` and ``behind-2`` the one before it."""
+    from hermes_cli import kanban_loop_host as klh, kanban_worker_pool as kwp
+    _profile(home, env="RIG_KEY=fake-rig-key-01\n", config={
+        "model": {"default": "m", "provider": "rig"}, "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}}})
+    monkeypatch.setitem(req, "routes", [{"provider": "rig", "model": "m"}])
+    names = ("full", "behind-1", "behind-2")
+    monkeypatch.setattr(klh, "green_hosts", lambda: frozenset(names))
+    monkeypatch.setattr(klh, "commit_on", lambda host: NEW if host == "full" else OLD)
+    monkeypatch.setattr(klh, "_has_commit", lambda _c, floor: floor == hs.LIMITS_COMMIT)
+    monkeypatch.setattr(klh, "_door_hosts", lambda _url: None)
+    monkeypatch.setattr(kwp, "load_pool", lambda *_a, **_k: (
+        [SimpleNamespace(name=n, state="active", profiles=("alpha",)) for n in names], []))
+    monkeypatch.setattr("hermes_cli.kanban_headroom.load_table", lambda *_a: None)
+    return klh
+
+
+def test_with_the_one_host_of_the_new_build_full_it_runs_on_one_a_deploy_behind(req, two_builds, allocator, monkeypatch, tmp_path):
+    """Both ends at that host's commit, under the lease already held (t_2f759473)."""
+    from hermes_cli.fleet_placement import alloc_client
+
+    def admit(_consumer, candidates, job_id, **_kw):     # "full" has no room
+        allocator.asks.append(job_id)
+        free = [c for c in candidates if c != "full"]
+        return SimpleNamespace(host=free[0] if free else None, reservation_id="rid" if free else None, reason="no_headroom")
+    monkeypatch.setattr(alloc_client, "admit", admit)
+    monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
+    monkeypatch.setattr(hs, "_start", lambda _req, stub, *_a: {"commit": stub.commit})
+    served = []
+    monkeypatch.setattr(hs.loop, "serve", lambda _connect, start, stub: served.append((stub.commit, start["commit"])))
+    with pytest.raises(hs._OtherCommit) as other:
+        hs._run(req, NEW, tmp_path / "x.at")
+    assert other.value.commit == OLD and not served and not allocator.released
+    assert hs._run(req, OLD, tmp_path / "x.at")["host"].startswith("behind-")     # started again at that commit
+    assert served == [(OLD, OLD)] and allocator.released == ["rid"] and len(set(allocator.asks)) == 1
+
+
+def test_the_refusal_says_how_many_hosts_had_which_commit(req, two_builds, allocator, tmp_path):
+    allocator.answers = [None]
+    with pytest.raises(hs.NoHelper, match=f"no_capacity; hosts asked: 2 on {OLD[:12]}, 1 on {NEW[:12]}"):
+        hs._run(req, NEW, tmp_path / "x.at")
+
+
+def test_no_helper_runs_at_a_commit_without_the_credential_limits(two_builds, monkeypatch):
+    from gateway import kanban_wake_pool as pool
+    monkeypatch.setattr(two_builds, "_has_commit", lambda commit, _floor: commit == NEW)
+    assert hs.builds() == {"full": NEW}
+    monkeypatch.setattr(two_builds, "_has_commit", lambda *_a: None)      # git cannot say
+    assert hs.builds() == {}
+    with pytest.raises(pool.NoAnswer, match="no pool host is ready"):
+        pool._commit()
+
+
+_AGAIN = """
+import fcntl, json, os, sys
+sys.path.insert(0, @REPO@)
+from hermes_cli import kanban_helper_stub as hs
+def run(req, commit, at):
+    if commit == "c" * 40:
+        os.environ["A_LOADED_SECRET"] = "fake"
+        raise hs._OtherCommit("d" * 40)
+    lock = os.open(at.with_suffix(".lock"), os.O_RDWR)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        held = False
+    except BlockingIOError:
+        held = True
+    return {"ok": True, "pid": os.getpid(), "commit": commit, "held": held, "secret": "A_LOADED_SECRET" in os.environ}
+hs._run = run
+hs.record = lambda req, result: at_end.write_text(json.dumps(result))
+at_end = hs.Path(sys.argv[3]).with_suffix(".said")
+sys.exit(hs.main())
+"""
+
+
+def test_it_starts_again_at_the_other_commit_as_the_same_process_under_the_same_lock(req, tmp_path):
+    import fcntl
+    request = tmp_path / "x.json"
+    request.write_text(json.dumps(req), encoding="utf-8")
+    lock = os.open(tmp_path / "x.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    child = subprocess.Popen([sys.executable, "-P", "-c", _AGAIN.replace("@REPO@", repr(str(REPO))), str(REPO), NEW, str(request)],
+                             pass_fds=(lock,), env=os.environ | {"HERMES_HOME": req["home"]})
+    os.close(lock)
+    assert child.wait(timeout=120) == 0
+    assert json.loads((tmp_path / "x.said").read_text()) == {
+        "ok": True, "pid": child.pid, "commit": OLD, "held": True, "secret": False}
+
+
 class _Clock:
     def __init__(self):
         self.now = 0.0
@@ -199,7 +323,7 @@ HOST = SimpleNamespace(name="pool-1")
 
 def test_the_lease_is_its_own_small_class_and_ends_by_itself(req, allocator):
     allocator.answers = [None, "pool-1"]
-    assert hs.lease(req, [HOST]) == (HOST, "rid")
+    assert hs.lease(req, [HOST], "") == (HOST, "rid")
     first, second = allocator.asks
     assert first["job_id"] == second["job_id"] and first["job"] == {"job_class": "kanban-helper"}
     assert first["footprint"]["ram_gb"] == 1.0 and first["ttl_s"] == hs.LIMIT_SECONDS + hs.LEASE_SPARE
@@ -211,7 +335,7 @@ def test_the_lease_is_its_own_small_class_and_ends_by_itself(req, allocator):
 def test_no_host_is_an_answer_within_a_minute(req, allocator, answers, why):
     allocator.answers = answers
     with pytest.raises(hs.NoHelper, match=why):
-        hs.lease(req, [HOST])
+        hs.lease(req, [HOST], "")
     assert allocator.clock.now <= hs.HOST_SECONDS
     assert allocator.released == (["rid"] if answers == ["elsewhere"] else [])
 
@@ -259,13 +383,13 @@ def test_its_connection_has_the_lease_and_the_login_of_this_process(monkeypatch)
     assert (env["SSH_AUTH_SOCK"], env["HOME"]) == ("/s", os.environ["HOME"])
 
 
-def _serve(req, tmp_path, script, stub):
+def _serve(req, tmp_path, script, stub, **start):
     path = tmp_path / "loop.py"
     path.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))) + textwrap.dedent(script), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
     return hs.loop.serve(lambda: subprocess.Popen(attach_argv(path, tmp_path / "host-home"), stdin=subprocess.PIPE,
                                                   stdout=subprocess.PIPE, env=env),
-                         {"env": {}, "out": str(tmp_path / "seen.json")}, stub)
+                         {"env": {}, "out": str(tmp_path / "seen.json"), **start}, stub)
 
 
 def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, tmp_path):
@@ -282,6 +406,66 @@ def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, 
     assert _count(req["task_id"]) == before
     log = (hs.Path(req["home"]) / "logs" / hs.LOG_NAME).read_text()
     assert "helper start event=41" in log and "host=pool-1" in log and "s_to_start=" in log
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/environ"), reason="this system shows no environment of a process there")
+def test_no_process_of_a_helpers_run_is_started_with_more_than_the_named_variables(req, tmp_path, monkeypatch):
+    """The pool host's login shell exports its secrets-service token, and ``/proc/<pid>/environ`` shows what a process
+    was started with, whatever it unset since (t_953f80fb). A worker's loop keeps the whole environment."""
+    fake = "fake-service-token-for-this-test"
+    named = {"OP_SERVICE_ACCOUNT_TOKEN": fake, "A_NAME_NOBODY_THOUGHT_OF": fake, "GIT_AUTHOR_NAME": "bot", "GIT_CONFIG_COUNT": "0"}
+    for name, value in named.items():
+        monkeypatch.setenv(name, value)
+    script = """
+        from pathlib import Path
+        link.request("hello", home="/h", transcript="/h/state.db")
+        started = {}        # by this process and its parent, the supervisor; a box between the two inherits from it
+        for pid in (os.getpid(), os.getppid()):
+            started[pid] = Path(f"/proc/{pid}/environ").read_bytes().decode().split("\\0")
+        files = [p.name for p in Path(sys.argv[1]).rglob("*") if p.is_file() and b"fake-service-token" in p.read_bytes()]
+        link.request("answer", final=json.dumps([list(started.values()), files]), error="")
+    """
+    stub = hs.HelperStub(COMMIT, req)
+    # "boxed" False: where the run is not in a box. The box starts from the supervisor's environment.
+    assert _serve(req, tmp_path, script, stub, helper={"seconds": 600, "boxed": False}) == 0
+    started, files = json.loads(stub.said["final"])
+    assert len(started) == 2 and files == []
+    for lines in started:
+        names = {line.partition("=")[0] for line in lines if line}
+        assert not names & {"OP_SERVICE_ACCOUNT_TOKEN", "A_NAME_NOBODY_THOUGHT_OF"} and fake not in str(lines)
+        assert names <= {*attach.HELPER_ENV, attach.FENCE_ENV}
+        assert {"HOME", "PATH", "GIT_AUTHOR_NAME", attach.FENCE_ENV} <= names
+    worker = hs.HelperStub(COMMIT, {**req, "delegation_id": "del-2"})
+    assert _serve(req, tmp_path, script, worker) == 0
+    assert all(fake in str(lines) for lines in json.loads(worker.said["final"])[0])
+
+
+@pytest.mark.parametrize("hosts, names", [
+    (["pool-1"], {"RIG_KEY", "RIG_URL", "SPARE_KEY"}),
+    (["pool-2"], {"RIG_KEY", "RIG_URL"}),           # the second lane is not on this helper's host
+])
+def test_a_helper_is_sent_the_login_of_its_model_lanes_and_no_other_secret(req, home, hosts, names):  # noqa: F811
+    """Of the profile's ``.env``, its config and its memory settings (t_953f80fb)."""
+    lane = {"RIG_KEY": "fake-rig-key-0001", "RIG_URL": "http://rig.test/v1", "SPARE_KEY": "fake-spare-key-0002"}
+    other = {"OP_SERVICE_ACCOUNT_TOKEN": "fake-op-token-0003", "HASS_TOKEN": "fake-hass-token-0004",
+             "OTHER_URL": "http://elsewhere.test/hook"}
+    _profile(home, env="".join(f"{k}={v}\n" for k, v in (lane | other).items()), config={
+        "model": {"default": "y", "provider": "rig"}, "memory": {"provider": "mem0"}, "tts": {"openai": {"api_key": "fake-voice-key-0005", "voice": "v"}},
+        "providers": {"rig": {"base_url": "${RIG_URL}", "key_env": "RIG_KEY"},
+                      "spare": {"base_url": "http://spare.test/v1", "api_key": "${SPARE_KEY}"}}})
+    at = home / "profiles" / "alpha"
+    (at / "mem0.json").write_text(json.dumps({"api_key": "fake-memory-key-0006", "host": "http://mem.test"}), encoding="utf-8")
+    routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}, {"provider": "spare", "model": "z", "hosts": hosts}]
+    start = hs._start(req, hs.HelperStub(COMMIT, req), routes, at)
+    assert set(start["secret_names"]) == names
+    assert {n: start["env"][n] for n in names} == {n: lane[n] for n in names}
+    sent = json.dumps({**start, "home": None})
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"]))) as tar:
+        for member in tar.getmembers():
+            sent += tar.extractfile(member).read().decode() if member.isfile() else ""
+    assert "provider: mem0" not in sent and "voice: v" in sent and "${SPARE_KEY}" in sent      # the settings themselves stay
+    assert set(re.findall(r"fake-[a-z]+-[a-z]+-\d+", sent)) == {lane[n] for n in names if n.endswith("KEY")}
+    assert other["OTHER_URL"] not in sent
 
 
 def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):

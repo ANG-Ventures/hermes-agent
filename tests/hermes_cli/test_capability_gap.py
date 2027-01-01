@@ -422,6 +422,9 @@ def test_emitter_is_fast_and_does_no_io_beyond_db_and_ledger(fleet, monkeypatch)
         finally:
             armed = False
             conn.set_trace_callback(None)
+        # SQLite traces a statement once more for each trigger it reaches, with the same text; a second INSERT of the
+        # emitter's would carry another line id.
+        sql = [s for i, s in enumerate(sql) if not (i and s == sql[i - 1] and s.startswith("INSERT"))]
         verbs = [s.split()[0].upper() for s in sql]
         assert [v for v in verbs if v != "PRAGMA"] == ["BEGIN", "INSERT", "COMMIT"], sql
         # write_txn's own constant PRAGMA checks, and from SQLite 3.51 four more: its checkpoint runs after COMMIT

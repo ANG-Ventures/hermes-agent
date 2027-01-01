@@ -809,6 +809,12 @@ _NOT_AUX = "COALESCE(lane_family, '') != 'aux'"
 # Composite (MoA) child rows repeat usage their virtual parent already sums, so
 # readers that reconcile against the turn from the parent side exclude them.
 _NOT_COMPOSITE_CHILD = "parent_call_id IS NULL"
+# Lane families whose usage never carries a cache count: the Duet shim sends
+# prompt_tokens alone, so the ledger's 0 read / 0 write there is "not reported",
+# and first_call_cache_miss stays NULL (t_a689c17c). Named, not inferred from a
+# 0/0 call: cpa, codex and the local serves send 0 (or omit the field) on a real
+# cold call, and those are misses. SQL text for an IN (...) list.
+_CACHE_BLIND_LANES = "'claude-duet'"
 
 
 def is_aux_attribution(attribution: Any) -> bool:
@@ -843,6 +849,8 @@ def _refresh_cache_monitoring(conn: sqlite3.Connection, turn_id: str) -> None:
                 SELECT CASE WHEN input_tokens IS NULL OR cache_read IS NULL
                                       OR cache_write IS NULL THEN NULL
                             WHEN input_tokens + cache_read + cache_write <= 0 THEN NULL
+                            WHEN lane_family IN ({_CACHE_BLIND_LANES})
+                                 AND cache_read + cache_write = 0 THEN NULL
                             -- Read-only lanes (xAI, codex, OpenAI-shaped usage with
                             -- only prompt_tokens_details.cached_tokens) never report
                             -- a write, so the write rule below is structurally 0
@@ -866,33 +874,6 @@ def _refresh_cache_monitoring(conn: sqlite3.Connection, turn_id: str) -> None:
                 ORDER BY seq LIMIT 1)
         WHERE turn_id = ?
     """, (turn_id,))
-
-
-def backfill_cache_monitoring() -> None:
-    """Explicit historical fill; never infer cache tiers or compaction cost."""
-    with _connect() as conn:
-        # One mapping: lane_family() per distinct provider, never a SQL copy.
-        for (prov,) in conn.execute(
-                "SELECT DISTINCT provider FROM turn_api_calls "
-                "WHERE lane_family IS NULL OR lane_family = 'other'").fetchall():
-            conn.execute("UPDATE turn_api_calls SET lane_family=? "
-                         "WHERE (lane_family IS NULL OR lane_family = 'other') "
-                         "AND provider IS ?",
-                         (lane_family(prov), prov))
-        conn.execute("""
-            UPDATE turns SET gap_prev_turn_s = ts_start - (
-                SELECT prev.ts_end FROM turns AS prev
-                WHERE prev.chat_id = turns.chat_id AND prev.chat_id != ''
-                  AND (prev.ts_start < turns.ts_start OR
-                       (prev.ts_start = turns.ts_start AND prev.turn_id < turns.turn_id))
-                ORDER BY prev.ts_start DESC, prev.turn_id DESC LIMIT 1)
-            WHERE gap_prev_turn_s IS NULL AND chat_id != ''
-        """)
-        for (turn_id,) in conn.execute(
-            "SELECT DISTINCT turn_id FROM turn_api_calls WHERE turn_id IN "
-            "(SELECT turn_id FROM turns WHERE first_call_cache_miss IS NULL)"
-        ).fetchall():
-            _refresh_cache_monitoring(conn, turn_id)
 
 
 def _row_to_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:

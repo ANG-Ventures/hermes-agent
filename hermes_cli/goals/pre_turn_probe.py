@@ -3,8 +3,8 @@ before the gateway starts a goal turn of its own, so a goal that only waits cost
 
 One rule. While the probe answers ``nothing``, the goal is parked and its next turn is the next entry of
 ``quiet_schedule_minutes`` (30, 30, 58, 58 by default), then every ``max_wait_minutes``. That turn starts
-whatever the probe says. Work (a real event, an answer of ``work``, a turn that changed something) goes back to
-the first entry. ``unknown`` (a failed, slow or unreadable probe) is always the behaviour without a probe.
+whatever the probe says; the probe is still asked, so that what it found is in the prompt. Work (a real event, an
+answer of ``work`` with new items, a turn that changed something and said so) goes back to the first entry. ``unknown`` (a failed, slow or unreadable probe) is always the behaviour without a probe.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from typing import Any, Literal, NamedTuple, Optional
 
 from hermes_cli._subprocess_compat import bounded_probe_run, split_command_line
 from hermes_cli.config_defaults import DEFAULT_CONFIG
+from hermes_cli.goals.status_due import wait_again
 
 # Under ``gateway.`` so each answer lands in gateway.log beside the goal wakes it decides.
 logger = logging.getLogger("gateway.goal_probe")
@@ -26,8 +27,9 @@ Place = Literal["1", "2", "3", "recheck"]  # after a turn, an expired park, a qu
 RECHECK: Place = "recheck"
 _MAX_ITEMS = 20
 _MAX_ITEM_CHARS = 200
-# What one goal may set for itself; the command, its time limit and the session list stay with the config.
-GOAL_SETTINGS = ("mode", "max_wait_minutes", "recheck_minutes", "quiet_schedule_minutes")
+# What one goal may set for itself beside its schedule (``GoalState.quiet_schedule_minutes``); the command, its time
+# limit and the session list stay with the config.
+GOAL_SETTINGS = ("mode", "max_wait_minutes", "recheck_minutes")
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,7 @@ class PreTurnProbe:
     max_wait_s: float
     recheck_s: float
     schedule_s: tuple[float, ...]
+    repeats: bool = False  # the last entry of the schedule recurs, in place of ``max_wait_s``
 
     @classmethod
     def from_config(cls, block: Any, session_id: str) -> Optional[PreTurnProbe]:
@@ -118,13 +121,20 @@ class PreTurnProbe:
             schedule_s=(tuple(s for s in map(_minutes, schedule) if s) if isinstance(schedule, (list, tuple))
                         else self.schedule_s))
 
-    def for_goal(self, settings: dict[str, Any]) -> Optional[PreTurnProbe]:
-        """This probe with one goal's own settings on top. A goal cannot turn on what the config has off."""
+    def for_goal(self, state: Any) -> Optional[PreTurnProbe]:
+        """This probe with one goal's own settings and schedule on top. A goal cannot turn on what the config has off."""
+        settings = state.probe.settings
         mode = _mode(settings["mode"]) if "mode" in settings else self.mode
-        return None if mode == "off" else replace(self._with(settings), mode=mode)
+        if mode == "off":
+            return None
+        probe = replace(self._with(settings), mode=mode)
+        own = tuple(s for s in map(_minutes, state.quiet_schedule_minutes) if s)
+        return replace(probe, schedule_s=own, repeats=state.quiet_schedule_repeats) if own else probe
 
     def wait_s(self, step: int) -> float:
         """How long a goal with nothing to do waits for its next turn."""
+        if self.repeats:
+            step = min(step, len(self.schedule_s) - 1)
         return min(self.schedule_s[step], self.max_wait_s) if step < len(self.schedule_s) else self.max_wait_s
 
     def ask(self, session_id: str, place: Place) -> ProbeAnswer:
@@ -170,8 +180,6 @@ def checked_settings(settings: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"unknown probe setting {name!r}: use one of {', '.join(GOAL_SETTINGS)}")
         if name == "mode":
             good = value in ("off", "shadow", "on")
-        elif name == "quiet_schedule_minutes":
-            good = isinstance(value, list) and all(map(_minutes, value))
         else:
             good = bool(_minutes(value))
         if not good:
@@ -208,11 +216,17 @@ def quiet_park(state: Any, now: float, until: float, reason: Optional[str]) -> N
     state.probe = replace(state.probe, parked=True)
 
 
-def ask_after_turn(state: Any, session_id: str, probe: PreTurnProbe, *, changed: bool) -> ProbeAnswer:
-    """Ask before a continuation is queued, and park the goal when there is nothing to do. ``changed``: the turn that
-    just ended changed something."""
-    if changed:
-        state.probe = replace(state.probe, step=0)
+def rest_again(state: Any, wait: dict[str, Any], now: float, probe: Optional[PreTurnProbe]) -> None:
+    """After a silent turn: the wait its wake took off goes back, or the next entry of the quiet schedule for a
+    scheduled turn (nothing when the probe no longer acts)."""
+    if not wait.get("scheduled"):
+        wait_again(state, wait, now)
+    elif probe is not None and probe.mode == "on":
+        quiet_park(state, now, now + probe.wait_s(state.probe.step), wait["waiting_reason"] or "nothing new at the last check")
+
+
+def ask_after_turn(state: Any, session_id: str, probe: PreTurnProbe) -> ProbeAnswer:
+    """Ask before a continuation is queued, and park the goal when there is nothing to do."""
     answer = probe.ask(session_id, "1")
     if answer.verdict == "work":
         found_work(state, answer)
@@ -239,15 +253,17 @@ def gate_wake(
 ) -> Gate:
     """Whether a check-in or an expired park of a goal quiet since ``since`` starts its turn. Parks the goal when it
     does not and no answer is missing."""
-    if state.probe.parked:  # its own park ran out: this turn starts whatever the probe says
-        next_step(state)
-        return Gate(WakeStart(scheduled=True, free=True))
-    if probe is None:
-        return Gate(WakeStart())
-    if probe.mode == "shadow":
-        return Gate(WakeStart(), ask=True)
-    if answer is None or answer.place != place:
+    own = state.probe.parked
+    if probe is not None and probe.mode == "on" and (answer is None or answer.place != place):
         return Gate(None, ask=True)
+    if own or state.waiting_on_events:  # a maximum wait ran out: this turn starts whatever the probe says
+        news = answer is not None and answer.verdict == "work" and found_work(state, answer)
+        if own and not news:
+            next_step(state)
+        text = answer.prompt_lines() if answer is not None else ""
+        return Gate(WakeStart(text, scheduled=own, free=own), ask=probe is not None and answer is None)
+    if probe is None or answer is None:  # no probe, or ``shadow``
+        return Gate(WakeStart(), ask=probe is not None)
     if answer.verdict == "unknown":
         return Gate(WakeStart())
     if answer.verdict == "work":
@@ -266,12 +282,14 @@ def nothing_reason(answer: ProbeAnswer) -> str:
     return f"nothing to do until an event; out: {out}" if out else "nothing to do until an event"
 
 
-def note_real_event(state: Any, answered: bool, now: float) -> bool:
-    """A message, a handback or a finished job is what a probe's park waits for: once its turn said something, lift
-    the park so the goal is judged again, and start the schedule over. True when the goal changed."""
-    if not answered or not (state.probe.parked or state.probe.step):
+def note_turn(state: Any, *, event: bool, changed: bool, now: float) -> bool:
+    """A turn that said something ended. One that did work (``changed``), or that a real ``event`` started, starts the
+    schedule over, also when it parked the goal itself. A message, a handback or a finished job is also what a probe's
+    park waits for: it lifts the park, so the goal is judged again. True when the goal changed."""
+    lifts = event and state.probe.parked
+    if not lifts and not (state.probe.step and (event or changed)):
         return False
-    if state.probe.parked:
+    if lifts:
         state.clear_wait()
         # A read-only turn leaves last_turn_at alone: without this its check-in could already be due.
         state.last_idle_wake_at = now

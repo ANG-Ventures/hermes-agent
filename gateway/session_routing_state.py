@@ -32,6 +32,11 @@ logger = logging.getLogger("gateway.session")
 ROUTING_DB_RETRY_INTERVAL_S = 5.0
 ROUTING_UNREAD_SAY_S = 300.0
 
+# What a route's resume mark is made of, unset.
+RESUME_RESET: dict[str, Any] = dict(
+    resume_pending=False, resume_reason=None, last_resume_marked_at=None, resume_turn_started_at=None,
+    resume_kind=None, resume_handoff=None, resume_request_id=None)
+
 
 def file_version(raw: bytes) -> str:
     """The version of a sessions.json with the bytes *raw*."""
@@ -55,6 +60,37 @@ def moved_route(entry: SessionEntry, key: str, origin: Optional[SessionSource]) 
     if entry.touched is not None:
         moved.track_changes(*entry.touched)
     return moved
+
+
+def reconciled_route(live: SessionEntry, durable: SessionEntry, loaded: dict[str, Any]) -> SessionEntry:
+    """*live*, its key's route, after an outage start, now that state.db answers with *durable*. *loaded*: the row
+    that start took from sessions.json (empty: it had none)."""
+    touched = live.touched
+    if touched is None:
+        if live.yolo_unconfirmed:
+            live.yolo = durable.yolo
+        return live  # a /new, /resume or the like made here: the user's newest word on this chat
+    same_start = durable.session_id == loaded.get("session_id")
+    moved_on = "session_id" in touched and same_start  # compressed here: still that conversation
+    if live.session_id != durable.session_id and not moved_on:
+        if same_start:
+            return live  # the session both name had ended, and routing replaced it here
+        # The start knew no route, or an older one, only because it could not read state.db.
+        if "updated_at" in touched:
+            durable.updated_at = live.updated_at
+        if "yolo" in touched and durable.yolo and not live.yolo:
+            durable.yolo = live.yolo  # an OFF holds for the chat; an ON was given to the other session
+        if "user_stopped_at" in touched and live.user_stopped_at is not None:
+            for name in ("user_stopped_at", "user_stopped_boot_id", "user_stopped_message_id", *RESUME_RESET):
+                setattr(durable, name, getattr(live, name))
+        return durable
+    known = loaded.get("metadata") or {}
+    mine = {name: value for name, value in live.metadata.items() if name not in known or known[name] != value}
+    for item in fields(live):
+        if item.name not in touched:
+            setattr(live, item.name, getattr(durable, item.name))  # in place: a running turn holds this entry
+    live.metadata = {**durable.metadata, **mine}  # written key by key, so *touched* does not name them
+    return live
 
 
 def _json_object(raw: str) -> Optional[dict[str, Any]]:
@@ -116,12 +152,17 @@ class RoutingIndexState:
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
+    file_yolo_offs: set[str] = field(default_factory=set)  # keys that the loaded sessions.json itself has a /yolo off for
     # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
     undone_claims: dict[str, Optional[SessionEntry]] = field(default_factory=dict)
     reconcile_in_progress: bool = False
     retired_during_load: set[str] = field(default_factory=set)
     rows_pending: set[str] = field(default_factory=set)  # routed ids whose state.db row is not live yet
     session_owner_hints: dict[str, str] = field(default_factory=dict)  # proven ids not yet in ``entries``
+    staged_routes: set[str] = field(default_factory=set)  # local sessions this process created, until reconciled
+    receipt_entries: list[SessionEntry] = field(default_factory=list)  # ``assume_yolo_off_locked``'s, until reconciled
+    broken_rows: set[str] = field(default_factory=set)  # keys whose row was there and could not be parsed
+    lost_routes_unread: bool = False  # the record of the lost routes (``_note_file_only_routes``) could not be read
     routing_generation: int = 0  # one counter for fast AND full saves: they are totally ordered
     last_full_snapshot_generation: int = 0
     db_replace_floor: int = 0
@@ -138,6 +179,24 @@ class RoutingIndexState:
     def awaits_db_reconcile(self) -> bool:
         return not self.routing_db_loaded and self.routing_fallback_baseline is not None
 
+    def staged_here(self, route: str) -> None:
+        """This process is about to create the local session of *route*: state.db had no such session. ``set.add`` is
+        atomic, so the event loop does not wait for ``lock``."""
+        if not self.routing_db_loaded:
+            self.staged_routes.add(route)
+
+    def assume_yolo_off_locked(self, entry: SessionEntry, *, in_file: bool) -> None:
+        """*entry* comes from a creation receipt alone, which never has a later ``/yolo``. It reads as off if its route
+        is lost (only *in_file*, sessions.json, or in a row that cannot be parsed), and while state.db's index is unread,
+        unless this process created it: it may have been switched off. state.db's value, once read, replaces that."""
+        key, waits = entry.session_key, self.awaits_db_reconcile
+        lost = in_file or key in self.broken_rows
+        if lost or (waits and key not in self.staged_routes):
+            entry.yolo = False
+            entry.yolo_unconfirmed = waits
+            if not lost:
+                self.receipt_entries.append(entry)
+
     def route_keys_for_sessions_locked(self, session_ids: Collection[str]) -> list[str]:
         live = [key for key, entry in self.entries.items() if entry.session_id in session_ids]
         held = [key for key, data in self.unparsed_routes.items() if data["session_id"] in session_ids]
@@ -149,9 +208,11 @@ class RoutingIndexState:
             for index in (self.entries, self.unparsed_routes, self.key_revisions, self.key_persistence_fences):
                 index.pop(key, None)
 
-    def drop_file_routes_locked(self, durable: set[str], current: dict[str, Any], *, finished_file: bool) -> None:
+    def drop_file_routes_locked(
+        self, durable: set[str], current: dict[str, Any], lost: frozenset[str], *, finished_file: bool) -> None:
         """Drop the routes of the fallback baseline that state.db (the keys *durable*) does not have and that only an old
-        file vouches for: a *finished_file*'s if unchanged here, and one whose session is another workspace's."""
+        file vouches for: a *finished_file*'s if unchanged here, and one whose session is another workspace's. An off
+        that was only assumed ends here, but not for a route state.db *lost*: a ``/yolo`` off may have gone with it."""
         baseline = self.routing_fallback_baseline or {}
         only_file = [key for key in baseline.keys() - durable if key in current]
         # The route itself, not its session id: a compression moves that, a /new or /resume makes another route.
@@ -161,6 +222,11 @@ class RoutingIndexState:
                      and not getattr(self.entries.get(key), "touched", None)]
         self.drop_routes_locked(disputed + unchanged)
         self.disputed_file_routes.clear()
+        for key in {entry.session_key for entry in self.receipt_entries} - durable - lost:
+            if (entry := self.entries.get(key)) is not None and entry.yolo_unconfirmed and not self.lost_routes_unread:
+                entry.yolo = None  # no row either: nobody's choice is recorded, so the launch decides
+        self.receipt_entries.clear()
+        self.staged_routes.clear()
 
     def route_moved_locked(self, key: str, old_keys: Iterable[str]) -> None:
         """The route of *old_keys* (the surviving one's first) is now *key*'s. Noted while state.db's index is unread:
@@ -199,8 +265,8 @@ class RoutingIndexState:
             self.db_retirements |= set(keys) - current.keys() - left
             if left:  # sessions.json has the move that is undone here: the next save rewrites it
                 self.db_retirements.add(key)
-            if self._is_another_workspaces(key, live, parsed):
-                self.undone_claims.setdefault(live["session_id"], None)
+            if (owner := self._other_workspaces_route(key, live, parsed)) is not None:
+                self.undone_claims.setdefault(live["session_id"], owner)
                 if not found:
                     self.db_retirements.add(key)
                     self.drop_routes_locked([key])
@@ -220,14 +286,50 @@ class RoutingIndexState:
         for old in stay.keys() - self.outage_moves.keys():
             followed[old] = stay[old]
             self.routing_fallback_baseline.pop(old, None)  # the route loaded under that name is the one that moved
+        self._follow_to_workspace_keys(followed, current, parse)
+        self._undo_loaded_claims(current, parsed, followed.keys() | self.outage_moves.keys())
         return list(followed.values())
 
+    def _follow_to_workspace_keys(
+        self, followed: dict[str, tuple[str, Any, str]], current: dict[str, Any], parse: Callable[[str, str], Any],
+    ) -> None:
+        """Give each Slack row still under its chat's old key to the live route under the key with the row's workspace,
+        where no move says so: another workspace's route had left the old key first, or the move was before a restart in
+        the outage. Only a route on the row's session, or one the user made here (a /new) in its place. state.db has no
+        row under the new key, so the file's is from this outage: a /yolo off in it is newer than the old key's row."""
+        for old in [key for key in followed if key.split(":")[2:3] == ["slack"]]:
+            row, parts = _json_object(followed[old][2]) or {}, old.split(":")
+            key = ":".join((*parts[:4], _scope(row) or "", *parts[4:]))
+            if key in followed or key not in self.entries or key not in current:
+                continue
+            touched = self.entries[key].touched
+            if current[key]["session_id"] == row.get("session_id") or touched is None:
+                if key in self.file_yolo_offs and touched is not None and "yolo" not in touched:
+                    self.entries[key].yolo = False  # now it counts as set here, and the row does not replace it
+                del followed[old]
+                followed[key] = self._row_under_new_key(key, row, current[key], {}, parse)
+                self.db_retirements |= {old} - current.keys()
+
+    def _undo_loaded_claims(self, current: dict[str, Any], parsed: list[tuple[str, Any, str]], known: Collection[str]) -> None:
+        """Undo the Slack claims made blind before a restart in the outage: no move is noted of them here, only
+        sessions.json has the route. *known*: the keys that a row of state.db or a noted move already decides. One the
+        user chose here (a /resume, which is not tracked) stays."""
+        for key in current.keys() - known:
+            if key in self.entries and self.entries[key].touched is None:
+                continue
+            owner = self._other_workspaces_route(key, current[key], parsed) if _scope(current[key]) is not None else None
+            if owner is not None:
+                self.undone_claims.setdefault(current[key]["session_id"], owner)
+                self.db_retirements.add(key)
+                self.drop_routes_locked([key])
+
     @staticmethod
-    def _is_another_workspaces(key: str, live: dict[str, Any], parsed: list[tuple[str, Any, str]]) -> bool:
-        """Whether state.db's rows (*parsed*) give the session of the *live* Slack route *key* to another workspace."""
-        return key.split(":")[2] == "slack" and any(
-            entry is not None and entry.session_id == live.get("session_id")
-            and _scope(_json_object(raw) or {}) not in (None, _scope(live)) for _, entry, raw in parsed)
+    def _other_workspaces_route(key: str, live: dict[str, Any], parsed: list[tuple[str, Any, str]]) -> Optional[SessionEntry]:
+        """The route by which state.db's rows (*parsed*) give the session of the *live* Slack route *key* to another
+        workspace, if any."""
+        return next((entry for _, entry, raw in parsed if key.split(":")[2:3] == ["slack"]
+                     and entry is not None and entry.session_id == live.get("session_id")
+                     and _scope(_json_object(raw) or {}) not in (None, _scope(live))), None)
 
     @staticmethod
     def _take_rows_left_behind(key: str, live: dict[str, Any], found: dict[str, dict[str, Any]]) -> set[str]:
@@ -376,11 +478,16 @@ class SessionStoreHost:
         index. Only the key is kept: no route becomes routable again."""
         if self._routing_file_is_only_copy:
             return
+        if isinstance(in_file, dict):  # the file's own words: the import reads an on, or no choice, as off too
+            self._state.file_yolo_offs = {key for key, row in in_file.items() if isinstance(row, dict)
+                                          and row.get("yolo_toggle", row.get("yolo")) is False}
         found = self._routing_file.only_here.union(key for key in in_file if key.split(":")[2:3] == ["local"])
         if db_read and (store := self._routing_persistence) is not None:
             meta_key = f"gateway.sessions_json_only_routes.v1.{Path(self.sessions_dir).resolve()}"
+            self._state.lost_routes_unread = True
             try:
                 noted = frozenset(json.loads(store.state_meta.get(meta_key) or "[]"))
+                self._state.lost_routes_unread = False
                 found |= noted
                 if (kept := found.difference(in_db)) != noted:
                     store.state_meta.set(meta_key, json.dumps(sorted(kept)))
