@@ -10,7 +10,7 @@ import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from hermes_cli import kanban_db_connect as kbc, kanban_journal
+from hermes_cli import kanban_close_dry_run as _dry, kanban_db_connect as kbc, kanban_journal
 from hermes_cli.kanban_db_board_registry import PINNED_SLUG, raw_db_pin
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock, journal_step
 
@@ -63,6 +63,8 @@ def append_journal_line(conn: sqlite3.Connection, board: Optional[str], task_id,
     the lock is free (:func:`commit`), and their fsync, one per transaction, runs before the board call returns. A
     rollback-journal board writes and syncs the line before COMMIT: there a power loss just after COMMIT can still
     undo the commit, and the line is what is left."""
+    if _dry.active():
+        return      # its write is rolled back, and a rollback-journal board would sync the line first
     into = _open_journal(conn, board) if _is_wal(conn) else None
     with journal_step(conn):
         kanban_journal.append(board, task_id, kind, payload, into=into, **kw)

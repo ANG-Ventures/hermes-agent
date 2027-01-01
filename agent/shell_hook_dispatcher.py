@@ -2,8 +2,9 @@
 
 Hermes keeps ``<python> shell_hook_dispatcher.py --serve`` warm and sends it one request per tool
 call, instead of one ``<python> <hook>.py`` per configured hook. A request is one JSON object
-``{"hooks": [{"script", "args", "timeout"}, ...], "stdin": "<hook payload>"}``: one per stdin line
-with ``--serve`` (each answered by its rows then ``{"end": true}``), or all of stdin without it.
+``{"hooks": [{"script", "args", "timeout"}, ...], "env": {...}, "stdin": "<hook payload>"}`` (``env``,
+optional: this call's own variables, set in each hook's fork only): one per stdin line with
+``--serve`` (each answered by its rows then ``{"end": true}``), or all of stdin without it.
 
 Each hook runs in a forked child that looks to the hook like a fresh ``<python> <script> <args...>``:
 its own process group, the payload on a pipe at fd 0, its own stdout / stderr pipes, ``sys.argv``,
@@ -264,7 +265,7 @@ def _prefilter_skips(prefilter, view):
     return False
 
 
-def _run_child(script, args, in_fd, out_fd, err_fd, code=None):
+def _run_child(script, args, in_fd, out_fd, err_fd, code=None, env=None):
     """In the forked child: become ``python <script> <args>``; never returns."""
     status = 1
     try:
@@ -282,6 +283,7 @@ def _run_child(script, args, in_fd, out_fd, err_fd, code=None):
         sys.stderr = open(2, "w", encoding=orig_err.encoding, errors=orig_err.errors, closefd=False)
         sys.__stdin__, sys.__stdout__, sys.__stderr__ = sys.stdin, sys.stdout, sys.stderr
         os.getppid = lambda: _AGENT_PID
+        os.environ.update(env or {})
         path = os.path.abspath(script)
         sys.argv = [script] + list(args)
         sys.path[0] = os.path.dirname(os.path.realpath(script))
@@ -347,7 +349,7 @@ class _Hook:
         self.out = self.err = b""
 
 
-def _start(i, hook, payload, view):
+def _start(i, hook, payload, view, env=None):
     """A running ``_Hook``; None when the script cannot be opened; ``_SKIPPED`` when its prefilter
     provably misses (``view()`` gives the payload's prefilter view, built once per request)."""
     script, args = hook["script"], hook.get("args") or []
@@ -366,7 +368,7 @@ def _start(i, hook, payload, view):
     sys.stderr.flush()
     pid = os.fork()  # windows-footgun: ok — POSIX fork model; on Windows this raises and shell_hooks_batch runs hooks one by one
     if pid == 0:
-        _run_child(script, args, in_r, out_w, err_w, code)
+        _run_child(script, args, in_r, out_w, err_w, code, env)
     for fd in (in_r, out_w, err_w):
         os.close(fd)
     for fd in (in_w, out_r, err_r):
@@ -433,7 +435,7 @@ def _run_hooks(request, payload, sel):
         return views[0]
 
     for i, hook in enumerate(request["hooks"]):
-        h = _start(i, hook, payload, view)
+        h = _start(i, hook, payload, view, request.get("env"))
         if h is None:
             _emit({"i": i, "missing": True})
             continue

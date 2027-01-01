@@ -23,6 +23,7 @@ from agent.i18n import t
 from gateway.drain_notice import carry_silently, drain_notice
 from gateway.inbound_record import mask_command
 from gateway.platforms.event import MessageEvent
+from gateway.platforms.helpers import note_command_starts
 from gateway.run_compression_hold import hold_for_inflight_compression
 from gateway.session import SessionSource, build_session_context
 
@@ -374,6 +375,8 @@ class GatewayInboundHooksMixin:
         registered = registered_plugin_command(command)
         if not plugin_command_runs_mid_turn(registered):
             return False, None
+        if not await note_command_starts(self._delivery_adapter_for(source), event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return True, None
         handled, result, _command = await self._hm_dispatch_plugin_command(event, source, registered)
         return handled, result
 

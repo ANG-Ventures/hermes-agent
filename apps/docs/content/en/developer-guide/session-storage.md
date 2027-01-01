@@ -511,6 +511,8 @@ Before the provider is set back to `sqlite`, and before a rollback to a release 
 3. Check for a file `state.db` does not name that holds turns (a `state.db` put back from before a heat): `fold --all` does not see it, and the release before this one sweeps it. Search the log for `is kept where it is`, and look for `state_meta` keys `session_file.kept.v1.*`; a sweep writes them, so let one maintenance pass run first. For each, `hermes sessions heat <id>` then `hermes sessions fold <id>`; when the heat refuses (`differs`), or before a rollback, copy the file out of `sessions/<2 hex>/`. A rollback to a build from before heats were numbered (hermes-agent#1963) also reads a file by its block alone.
 4. Only then set `persistence.provider: sqlite`, or roll the code back. The files a fold left in `sessions/<2 hex>/` are moved to `sessions/.trash` by the next maintenance passes; `hermes sessions purge` deletes those `state.db` holds whole, and `*.released`, `*.replaced`, `*.damaged`, `*.unfinished`, `*.deleted` and `*.kept` are kept until you delete them.
 
+A session file whose session has no row in `state.db` (an import or a snapshot restore carried it into `sessions/.trash`) comes back with `hermes sessions restore-file <id or path>`; with no argument it lists them.
+
 If the provider was already set back with a session in its file, nothing is lost: `hermes sessions fold --all` and `hermes sessions release` still run. If the code was already rolled back, roll forward, run step 1, then roll back.
 
 ### Create and Manage Sessions

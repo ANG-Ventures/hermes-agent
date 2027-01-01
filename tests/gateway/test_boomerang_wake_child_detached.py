@@ -120,7 +120,7 @@ def test_stop_model_switch_and_fallback_in_home_do_not_end_the_wake_child(env):
     assert fake.calls == 1
     claim = ah.BoomerangWakeState().get_claim(entry["key"])
     assert claim["state"] == ah.STATE_TERMINAL and claim.get("outcome") != "failed"
-    assert not any("boomerang-wake failed" in s for s in env["adapter"].sent)
+    assert not any(f"boomerang-wake {tid}" in s or "boomerang-wake failed" in s for s in env["adapter"].sent)
     [turn] = env["adapter"].handled
     assert f"child completed {tid}" in turn.text and "verified: the PR merged" in turn.text
 

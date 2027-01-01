@@ -40,6 +40,12 @@ profiles.export_profile('snapshots', sys.argv[1])
 """
 
 
+def _child_env() -> dict[str, str]:
+    """This process's environment for a second interpreter, with the checkout first on its path. What was there stays:
+    a runner may give the packages themselves by ``PYTHONPATH`` (a pool host's does), and the child then dies at import."""
+    return {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (str(REPO), os.environ.get("PYTHONPATH"))))}
+
+
 def _another_heat(home, snapshot) -> None:
     """A restore of a snapshot from before the heat, then a new heat: another heat's file is at the session's
     place, and it holds what the snapshot held."""
@@ -49,12 +55,13 @@ def _another_heat(home, snapshot) -> None:
 
 
 def _unlocked(file: Path) -> bool:
-    """Whether the stopped export holds no lock on ``file``: a stop can land inside its own read of the staged copy."""
+    """Whether the stopped export holds no lock on ``file``: a stop can land inside its own read of the staged copy.
+    SQLite says so in two ways: "database is locked", and "locking protocol" when it was setting up the WAL's index."""
     with closing(sqlite3.connect(file, timeout=0)) as conn:
         try:
             conn.execute("SELECT count(*) FROM messages").fetchone()
         except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc):
+            if exc.sqlite_errorcode & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_PROTOCOL):
                 raise
             return False
     return True
@@ -94,7 +101,7 @@ def test_an_export_carries_the_staged_file_when_another_process_restores_and_hea
     staging = tmp_path / "staging"
     staging.mkdir()
     child = subprocess.Popen([sys.executable, "-c", EXPORT, str(tmp_path / "export")], cwd=REPO,
-                             env={**os.environ, "TMPDIR": str(staging), "PYTHONPATH": str(REPO)})
+                             env={**_child_env(), "TMPDIR": str(staging)})
     try:
         assert os.WIFSTOPPED(os.waitpid(child.pid, os.WUNTRACED)[1]), "the export ended before it began"
         staged = _stopped_between(child, staging, session_file.path_for(home, "one").stat().st_size, ".snapshots.state")
@@ -252,7 +259,7 @@ def test_the_staging_folder_of_a_backup_killed_during_the_fold_is_removed_by_the
     out = tmp_path / "backups"
     out.mkdir()
     killed = subprocess.run([sys.executable, "-c", KILLED_IN_THE_FOLD, str(out / "first.zip")], cwd=REPO,
-                            env={**os.environ, "PYTHONPATH": str(REPO)}, timeout=300)
+                            env=_child_env(), timeout=300)
     assert killed.returncode == -signal.SIGKILL
     (stage,) = (path.parent for path in out.glob(".hermes-backup-stage-*/snapshot.db"))
     assert (stage / _rel(Path())).is_file()

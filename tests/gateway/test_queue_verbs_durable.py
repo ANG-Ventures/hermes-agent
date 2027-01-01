@@ -514,6 +514,43 @@ async def test_an_edited_row_names_no_message(monkeypatch):
         assert (after.admission_id, after.request_id) == (before.admission_id, before.request_id)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('verb', ['clear', 'rm 1'])
+async def test_a_saved_message_dropped_by_a_queue_verb_is_settled(monkeypatch, verb):
+    """No turn runs it and no transcript row will say so: the start after a restart ran the dropped message."""
+    async with chat(monkeypatch, False) as (_, adapter, authority, owner, _, send):
+        settled = []
+        monkeypatch.setattr(adapter, 'note_inbound_settled', lambda event: settled.append(event.message_id))
+        await send('/queue ' + verb)
+        assert not authority.persistence.admissions.list(session_id=owner)
+        assert settled == ['B']
+
+
+@pytest.mark.asyncio
+async def test_every_message_of_a_saved_burst_is_settled_when_its_row_is_dropped(monkeypatch):
+    """The row names the burst's first message only; the start after a restart ran the others."""
+    from types import SimpleNamespace
+
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_ingress_burst import _Burst, _commit
+
+    async with chat(monkeypatch, False) as (_, adapter, authority, owner, key, send):
+        state, source = adapter._restart_recovery, authority.sessions[owner].source
+        head, second = (MessageEvent(text=mid, source=source, message_id=mid) for mid in ('700', '701'))
+        for event in (head, second):
+            state.note_seen(42, event.message_id, hold=True)
+        merge_pending_message_event({key: head}, key, second, merge_text=True)
+
+        async def saved(*args, **kwargs):
+            pass
+        monkeypatch.setattr('gateway.session_ingress.dispatch_shared_busy', saved)
+        await _commit(adapter, key, _Burst(head, asyncio.get_running_loop().create_future(), 0, 0), None)
+
+        adapter.note_inbound_settled(SimpleNamespace(message_id='700'))  # what the dropped row still names
+        assert state.unfinished_of(['700', '701']) == []
+
+
 PAGE = {'wake_name': 'kanban review deadman'}
 FAILSAFE = {**PAGE, 'wake_sub': 'deadman-failsafe'}
 

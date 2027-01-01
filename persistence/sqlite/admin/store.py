@@ -22,11 +22,16 @@ __all__ = ["SQLiteStoreAdmin"]
 class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
     """Every ``StoreAdmin`` operation on the one file the handle was opened for."""
 
-    def make_whole(self, fetch: SessionFileFetch | Path) -> SessionCopyWhole:
+    def make_whole(self, fetch: SessionFileFetch | Path, *, since_ns: int | None = None) -> SessionCopyWhole:
         self._require_writable("make_whole")
         with translated():
-            return session_whole.make_whole_file(
-                self.db_path, session_whole.fetch_from(fetch) if isinstance(fetch, Path) else fetch)
+            if isinstance(fetch, Path):
+                fetch = (session_whole.fetch_from(fetch) if since_ns is None
+                         else session_whole.fetch_moved(fetch, self.db_path, since_ns))
+            return session_whole.make_whole_file(self.db_path, fetch)
+
+    def session_files_set_aside(self, since_ns: int) -> list[tuple[Path, Path]]:
+        return session_file.aside_since(self.db_path.parent, since_ns)
 
     def sessions_named_in_files(self, *, live: bool = False, strict: bool = False, alone: bool = False) -> list[str]:
         with translated():

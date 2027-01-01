@@ -712,13 +712,35 @@ _SPENT = re.compile(rf"(?:{PROOF}|{REMOVALS})_[0-9a-f]{{32}}|kanban_linear_out_u
 def drop_spent(conn):
     """Drop what no code reads of the earlier enrollments once this one is active: their exact proofs, of which
     :func:`prepare` took the removals it could prove in the transaction that activated this one, and their exclusions,
-    which each enrollment works out anew. Caller holds the write lock. Returns the names."""
+    which each enrollment works out anew. Of the proofs the receipts of sent comments this enrollment has yet to read back
+    stay (t_89ff1ee3), the newest of each, in one table: after a roll back only they say whose such a comment is
+    (:func:`proven_before`). That this one leaves the card out or refuses the text ends none: the next enrollment works
+    both out anew. Caller holds the write lock. Returns the names."""
     if not _present(conn):   # an unenrolled board: the next activation reads the newest ones
         return []
-    spent = sorted(name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'") if _SPENT.fullmatch(name))
-    for name in spent:
+
+    def enrolled(name):
+        meta = f"kanban_capture_unenrolled_{name[-32:]}_meta"
+        return (conn.execute(f'SELECT MAX(enrolled_at) FROM "{meta}"').fetchone()[0] or 0) if _has_table(conn, meta) else 0
+
+    # A table keeps its rowid when it is renamed: of two enrollments in one second the later one has the higher.
+    spent = [name for name, in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY rowid DESC")
+             if _SPENT.fullmatch(name)]
+    proofs = sorted((name for name in spent if name.startswith(f"{PROOF}_")), key=enrolled, reverse=True)
+    needed = ("kind = 'comment' AND EXISTS (SELECT 1 FROM kanban_linear_out_sent s WHERE s.kind = 'comment' AND s.key = old.key) "
+              f"AND NOT EXISTS (SELECT 1 FROM {PROOF} p WHERE p.kind = 'comment' AND p.key = old.key)")
+    kept = None
+    for name in proofs:
+        if kept:
+            conn.execute(f'INSERT OR IGNORE INTO "{kept}" (kind, key, generation, digest) '
+                         f'SELECT kind, key, generation, digest FROM "{name}" AS old WHERE {needed}')
+        elif conn.execute(f'SELECT 1 FROM "{name}" AS old WHERE {needed} LIMIT 1').fetchone():
+            conn.execute(f'DELETE FROM "{name}" AS old WHERE NOT ({needed})')
+            kept = name
+    dropped = sorted(name for name in spent if name != kept)
+    for name in dropped:
         conn.execute(f'DROP TABLE "{name}"')
-    return spent
+    return dropped
 
 
 def invalidate(conn):

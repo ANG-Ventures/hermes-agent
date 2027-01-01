@@ -544,6 +544,25 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
     )
 
 
+# ``hermes cron run --wait``: runs in the CLI, holds no fire claim and takes no scheduled slot. Its own source, because
+# a ``direct`` row can be a claimed fire that recovery must still book.
+HAND_RUN_SOURCE = "hand"
+
+
+def is_hand_run(record: Optional[dict[str, Any]]) -> bool:
+    """A hand run that did not finish keeps its ledger row and changes nothing on the job: the schedule is still owed."""
+    return record is not None and record.get("source") == HAND_RUN_SOURCE
+
+
+def started_by_hand(execution_id: str) -> bool:
+    """``is_hand_run`` for a receipt about to be written. The receipt keeps the answer because retention can prune
+    the row first. Best-effort: a ledger that cannot be read must not cost the run its receipt."""
+    try:
+        return is_hand_run(get_execution(execution_id))
+    except (sqlite3.Error, OSError):
+        return False
+
+
 def create_execution(
     job_id: str, *, source: str, scheduled_instant: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -829,7 +848,7 @@ def record_missed_occurrences(
     return record
 
 
-def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None):
+def recover_receipted_execution(execution_id, job_id, *, success, error=None, delivery_outcome=None, cancelled=False):
     """Settle a verified canonical receipt after owner loss, including its unknown audit row.
 
     Terminal verdicts stay immutable. A live firer still owns its bookkeeping
@@ -846,7 +865,8 @@ def recover_receipted_execution(execution_id, job_id, *, success, error=None, de
         conn.execute(
             """UPDATE executions SET status=?, finished_at=?, error=?, handoff_pending=0,
                handoff_started_at=NULL, delivery_outcome=? WHERE id=?""",
-            ('completed' if success else 'failed', now, detail, delivery_outcome, execution_id))
+            ('cancelled' if cancelled else 'completed' if success else 'failed', now, detail, delivery_outcome,
+             execution_id))
         _prune_unlocked(conn)
         record = _fetch(conn, execution_id)
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
@@ -956,7 +976,10 @@ def settle_unstarted_execution(execution_id: str, job_id: str, error: str) -> No
 def recover_interrupted_executions() -> int:
     """Mark abandoned attempts unknown without scheduling retries: rows whose owner is provably
     dead, plus rows whose live owner holds a claim older than the derived stale bound (the
-    process is not killed)."""
+    process is not killed). A hand run whose cancel stopped it but could not be booked is ``cancelled``."""
+    from cron.cancellation import clear_cancel, stopped_reason
+    from cron.jobs_error_text import sanitize_persisted_error
+
     now = _hermes_now().isoformat()
     changed = 0
     recovered: list[dict[str, Any]] = []
@@ -1009,17 +1032,20 @@ def recover_interrupted_executions() -> int:
                 < HANDOFF_ADOPTION_GRACE_SECONDS
             ):
                 continue
+            stopped = stopped_reason(row["id"])
+            status = "unknown" if stopped is None else "cancelled"
+            detail = reason if stopped is None else sanitize_persisted_error(stopped)
             # The SELECT ran outside a write transaction and the liveness probe takes time: the
             # owner may have stamped progress since, so act only on the snapshot that was judged.
             cur = conn.execute(
                 """UPDATE executions
-                   SET status='unknown', finished_at=?, error=?,
+                   SET status=?, finished_at=?, error=?,
                        handoff_pending=0, handoff_started_at=NULL
                    WHERE id=? AND status=? AND process_id=? AND pid=?
                      AND handoff_pending=?
                      AND handoff_started_at IS ?
                      AND claimed_at=? AND progress_at IS ?""",
-                (now, reason, row["id"], row["status"], row["process_id"], row["pid"],
+                (status, now, detail, row["id"], row["status"], row["process_id"], row["pid"],
                  row["handoff_pending"], row["handoff_started_at"],
                  row["claimed_at"], row["progress_at"]),
             )
@@ -1034,6 +1060,8 @@ def recover_interrupted_executions() -> int:
         if changed:
             _prune_unlocked(conn)
     for record in recovered:
+        if record["status"] == "cancelled":
+            clear_cancel(record["id"])
         _emit_execution_state(record)
     _end_orphaned_cron_sessions(orphan_windows)
     return changed

@@ -2186,7 +2186,7 @@ class Mem0MemoryProvider(MemoryProvider):
         def _answered(late: str = "") -> None:
             job.answered, job.late = True, late
         try:
-            job.result = self._mem0_prefetch_leg(
+            job.rows = self._mem0_prefetch_leg(
                 job.query, on_answer=_answered,
                 deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline, log_qtext=False)
         except Exception as e:
@@ -2282,9 +2282,9 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[str], None]] = None,
                            deadline: Optional[float] = None, answer_by: Optional[float] = None,
-                           log_qtext: bool = True) -> str:
+                           log_qtext: bool = True) -> List[str]:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3. Returns the memory
-        lines to inject ("" = inject nothing). A store error raises; the caller records it.
+        entries to inject, each whole, however many lines it has ([] = inject nothing). A store error raises; the caller records it.
         ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs); it gets the
         store's ``late`` mark. ``answer_by``: when the turn stops waiting, told to Hindsight only.
         ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
@@ -2304,7 +2304,7 @@ class Mem0MemoryProvider(MemoryProvider):
             # No request was made, so this is NOT evidence the store is up: never touch
             # the breaker here (an ack turn used to reset the failure count, and in the
             # half-open state it would have closed the breaker without a probe).
-            return ""   # inject nothing (D-4)
+            return []   # inject nothing (D-4)
         client = self._get_recall_client()
         # INV-8(ii) PREFETCH profile (the every-turn hot path). Ace's call
         # (2026-06-24): rerank RIDES prefetch too (the cross-encoder's +40
@@ -2353,7 +2353,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # by a preceding prefetch() (a double queue_prefetch could otherwise leave a
         # prior query's stale block; Greptile #212 P2).
         lines = learned_date.lines(results, self._config, self._temporal_tz)
-        text = "\n".join(f"- {l}" for l in lines)
+        entries = [f"- {l}" for l in lines]
         _injected = len(lines)
         # Final "what recall actually injected this turn" line — fires on EVERY
         # substantive turn (past Gate A). `injected` is the number of memory lines
@@ -2379,7 +2379,7 @@ class Mem0MemoryProvider(MemoryProvider):
             on_answer(str(response.get("late") or "") if isinstance(response, dict) else "")
         else:
             self._recall_side()._record_success()
-        return text
+        return entries
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if not self._auto_recall or self._recall_side()._is_breaker_open():
@@ -2406,7 +2406,7 @@ class Mem0MemoryProvider(MemoryProvider):
             t_start = time.monotonic()
             if not current:
                 try:
-                    text = self._mem0_prefetch_leg(run_query)
+                    text = "\n".join(self._mem0_prefetch_leg(run_query))
                     # INV-3a: commit the mem0 block FIRST — it is never dropped because the
                     # document leg is slow. The document leg is strictly additive and runs after.
                     with self._prefetch_lock:

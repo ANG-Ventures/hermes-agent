@@ -30,8 +30,8 @@ default/aegis), these events enqueue one handoff turn into it:
 (g) ``home_moved`` to a session other than the one that moved it, whatever the card's status (t_acf9069c):
     one wake per move, deduped on the event id.
 
-A card homed to ``operator:<name>`` has no home session: its handbacks are turns in the subscribed session and its
-other events lines in that chat (``kanban_operator_home``, t_f4e8ecde).
+A card homed to ``operator:<name>`` has no home session: its handbacks are turns in the subscribed session, its other
+events lines in that chat, and with no chat subscribed they go to the agent inbox (``kanban_operator_home``).
 
 Not on: heartbeats, a review handback whose PR is green or pending (the merge
 pass owns it), a ``completed`` with no gated children (the digest covers it),
@@ -71,6 +71,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_operator_home as _oph
 from gateway import kanban_wake_freshness as _fresh
+from gateway import kanban_owner_wake_rows as _rows
 from gateway import wake_digest
 from gateway.kanban_home_link import wake_mode
 from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
@@ -92,7 +93,7 @@ SCAN_KINDS = (
     "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
     "mechanical_wake", "scheduled", "schedule_elapsed", "commented", "block_loop_detected",
-    "home_moved",
+    "home_moved", "changes_requested",
 )
 STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
@@ -1139,8 +1140,8 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
             again = late.rows(state, slug, stop, kbn.rows_one_by_one(conn, one, ids=owed), owed=True) if owed else ()
             waits = False   # a new row failed: the new rows after it wait for it, the owed rows do not
             for r in late.in_turn(state, slug, fresh, again) if owed else fresh:
-                # The cursor moves past a row only once it is classified and
-                # queued; a failure leaves it for the next tick (Prism P1).
+                _oph.file_unread_event(kb, slug, r)     # never raises, holds nothing
+                # The cursor passes a row only once it is classified and queued; a failure leaves it for the next tick.
                 fkey = f"{slug}|{r['id']}"
                 passed = each is not None or int(r["id"]) <= cursor     # a row the cursor goes past, or went past
                 if waits and not passed:
@@ -1744,7 +1745,8 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                                   or any(_fresh.closed_card_news(i.get("kind"), i.get("payload"))
                                          for i in c.get("items") or []),
                                   delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]),
-                                  action=c.get("handback_action"), fork_died=bool(c.get("fork_died")))
+                                  action=c.get("handback_action"), fork_died=bool(c.get("fork_died")),
+                                  events=c.get("event_ids") or [i.get("event_id") for i in c.get("items") or []])
                 for c in cards or []
             ],
         },
@@ -1783,18 +1785,6 @@ def _live_items(card, current, now):
     return live
 
 
-def _expire_held(state, key, now):
-    card = state.pending[key]
-    # Expire legacy items by their own age, never a fresh event with an old card.
-    fresh = [i for i in card.get("items") or [] if _Board.keeps(i, now)]
-    if len(fresh) != len(card.get("items") or []):
-        logger.warning("kanban owner-wake: dropping %d event(s) of %s held > %ds",
-                       len(card["items"]) - len(fresh), key, PENDING_MAX_AGE_SECONDS)
-        card["items"] = fresh
-    if not fresh:
-        state.pending.pop(key, None)
-
-
 async def _posted_as_lines(runner, state, key, card, current, now):
     """Whether these are the lines of an operator-homed card. Not any more, once the card has a session for its home
     or the switch is off: then they take the owner path. A line whose send failed stays in ``card``."""
@@ -1822,7 +1812,7 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
             logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
             if mode == "on":
                 if isinstance(exc, UnlistedOwner):
-                    _expire_held(state, key, now)
+                    _rows.expire_held(runner, state, key, now)
                 return None
             held = {}
         if mode == "on":
@@ -1894,7 +1884,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
         if mode != "on":
-            _expire_held(state, key, now)
+            _rows.expire_held(runner, state, key, now)
         if not card.get("items"):
             state.pending.pop(key, None)
             continue
@@ -1911,19 +1901,19 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if current is None or wake_off(current.get("body")):
             state.pending.pop(key, None)  # card gone, or opted out while held
             continue
-        card["items"] = _live_items(card, current, now)
+        card["items"] = await _rows.live_items(runner, card, current, now)
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
         card["title"] = next((x for x in (current.get("title"), card.get("title")) if x and isinstance(x, str)), "")  # no BLOB
         if not card["items"] or await _posted_as_lines(runner, state, key, card, current, now):
-            _expire_held(state, key, now)
+            _rows.expire_held(runner, state, key, now)
             continue
         try:
             entry = await asyncio.to_thread(_owner_of_items, kb, runner, card, current, _hr.read_session_row, mode)
             cid = None if card.get("recipient") else current.get("home_conversation_id")
             if cid and entry is None and await asyncio.to_thread(
                     _hr.owner_unsettled, getattr(runner, "session_store", None), cid, hosted, card, mode):
-                _expire_held(state, key, now)
+                _rows.expire_held(runner, state, key, now)
                 continue
         except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)

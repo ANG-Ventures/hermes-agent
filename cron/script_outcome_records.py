@@ -141,7 +141,7 @@ def begin(job_id: str, execution_id: Optional[str]) -> Optional[Path]:
     if base is None:
         return None
     try:
-        from cron.executions import _process_start_time
+        from cron.executions import _process_start_time, started_by_hand
         from cron.jobs import _ensure_cron_dir, _secure_dir
 
         _ensure_cron_dir(base.parent)
@@ -152,6 +152,7 @@ def begin(job_id: str, execution_id: Optional[str]) -> Optional[Path]:
             "owner_pid": os.getpid(),
             "owner_started_at": _process_start_time(os.getpid()),
             "started_at": time.time(),
+            "hand_run": started_by_hand(str(execution_id)),
         })
         return base
     except Exception:
@@ -353,7 +354,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     """Grade the job by the script's real exit code.
 
     APPLIED: ``jobs.json`` was written. SKIPPED: the outcome must never be applied (a newer
-    attempt, the job deleted, or another settler already consumed the record). RETRY: the job's
+    attempt, a hand run, the job deleted, or another settler already consumed the record). RETRY: the job's
     fire fence could not be taken, or ``_store_settled`` asks for another pass; keep the record.
 
     The whole consumption happens under one fire fence: the record is re-read (``rc`` passed in
@@ -361,7 +362,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     released. A second settler that read the same record earlier then finds it gone and applies
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
-    from cron.executions import latest_execution
+    from cron.executions import get_execution, is_hand_run, latest_execution
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -388,7 +389,9 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         finished_at = datetime.fromtimestamp(finished, tz=_hermes_now().tzinfo)
         finished_iso = finished_at.isoformat()
         latest = latest_execution(job_id)
-        if _newer_attempt(latest, execution_id, meta):
+        # A hand run never grades the job, so a newer attempt or outcome is no reason to drop its output.
+        hand = bool(meta.get("hand_run")) or is_hand_run(get_execution(execution_id))
+        if not hand and _newer_attempt(latest, execution_id, meta):
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
             # its own result is the current one.
             logger.info(
@@ -404,7 +407,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         # counted this run via mark_job_run. With the attempt still the newest, that write is
         # about THIS run.
         already_counted = _newer_run_recorded(job, meta)
-        if already_counted and not is_recovery_stamp(job):
+        if already_counted and not hand and not is_recovery_stamp(job):
             # The run was recorded by its owner (it finished after the reap had marked its row
             # unknown, or died between mark_job_run and finish_execution) or by a newer run: that
             # outcome is what was observed and must not be replaced (Prism f917ad4f14b8).
@@ -441,6 +444,11 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         stem = f"{finished_at.strftime('%Y-%m-%d_%H-%M-%S')}_{execution_id}"
         if not _store_settled(job_id, execution_id, base, doc, stem, outcome):
             return RETRY
+        if hand:
+            logger.info("Job '%s': hand run %s outlived its CLI and exited %d; the job is left as it was",
+                        job_id, execution_id, rc)
+            discard(base)
+            return SKIPPED
         # The fence is held (re-entrant), so a False below means the job vanished: SKIPPED.
         with run_outcome.scope(job_id, execution_id):
             run_outcome.note(outcome)
@@ -471,7 +479,7 @@ def settle() -> int:
         names = os.listdir(directory)
     except (FileNotFoundError, NotADirectoryError):
         return 0
-    from cron.executions import _owner_is_live, get_execution
+    from cron.executions import FIRER_FINISHED_STATES, _owner_is_live, get_execution
 
     graded = 0
     for name in names:
@@ -496,8 +504,8 @@ def settle() -> int:
             row = get_execution(str(meta["execution_id"]))
         except Exception:
             row = None
-        if row is not None and row.get("status") in ("completed", "failed"):
-            discard(base)  # the owner recorded this attempt itself
+        if row is not None and row.get("status") in FIRER_FINISHED_STATES:
+            discard(base)  # the owner recorded this attempt itself, or it stopped on a cancel
             continue
         if _owner_is_live(owner_pid, meta.get("owner_started_at")):
             continue  # the owner is still waiting on this script and will record it itself

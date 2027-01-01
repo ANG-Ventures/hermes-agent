@@ -21,7 +21,7 @@ class CronExecution:
     job_id: str
     job_name: str
     execution_id: str
-    source: str  # "builtin" (ticker), "direct" (manual run / dashboard Run now), provider name...
+    source: str  # "builtin" (ticker), "direct" (manual run / dashboard Run now), "hand" (cron run --wait), provider name...
     scheduled_instant: Optional[str]  # the occurrence fired; None for an off-schedule run
     started_at: Optional[str]
     profile: str
