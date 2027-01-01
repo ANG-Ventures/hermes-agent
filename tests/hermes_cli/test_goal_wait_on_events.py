@@ -104,8 +104,10 @@ def test_the_goals_own_check_schedule_is_stored_and_outlives_a_park(mgr):
     assert (s.quiet_schedule_minutes, s.quiet_schedule_repeats) == ([45, 45, 58], False)
     mgr.set_quiet_schedule([58], repeats=True)
     assert goals.load_goal("sess").quiet_schedule_repeats
-    with pytest.raises(ValueError):
-        mgr.set_quiet_schedule([0])
+    for bad in (0, float("nan"), float("inf"), 1.5):
+        with pytest.raises(ValueError):
+            mgr.set_quiet_schedule([bad])
+        assert goals.load_goal("sess").quiet_schedule_minutes == [58]
     mgr.set_quiet_schedule([])
     s = goals.load_goal("sess")
     assert (s.quiet_schedule_minutes, s.quiet_schedule_repeats) == ([], False)

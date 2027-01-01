@@ -2996,8 +2996,8 @@ class GoalManager:
     def set_quiet_schedule(self, minutes: list[int], *, repeats: bool = False) -> GoalState:
         """This goal's own timed checks while nothing is found (empty = the config's)."""
         state = self._require_active()
-        if any(m <= 0 for m in minutes):
-            raise ValueError("quiet schedule minutes must be positive")
+        if any(type(m) is not int or m <= 0 for m in minutes):  # a stored NaN makes the whole row unreadable
+            raise ValueError("quiet schedule minutes must be positive whole numbers")
         def apply(goal: GoalState) -> None:
             goal.quiet_schedule_minutes, goal.quiet_schedule_repeats = list(minutes), bool(minutes) and repeats
         return self._mutate(state, apply)
