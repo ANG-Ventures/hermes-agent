@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import pytest
 
 from tests.gateway.test_obligation_wake_freshness import decisions  # noqa: F401
+from tests.waiting import async_wait_until
 
 
 @asynccontextmanager
@@ -80,9 +81,26 @@ async def test_busy_stop(monkeypatch, in_process):
         from agent.i18n import t
         assert str(reply) == (t('gateway.stop.stopped') +
                               '\nAutomatic work is paused. Send a message or /queue run to resume.' +
-                              ('' if in_process else '\n' + t('gateway.stop.queue_held', count=1)))
+                              ('' if in_process else '\n' + t('gateway.stop.queue_held', count=1) + '\n1. B'))
         if not in_process:
             assert (await send('/queue list')).startswith(t('gateway.queue.held_header', count=1))
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_list_shows_the_wakes_that_wait_beside_it(monkeypatch):
+    from agent.i18n import t
+    from gateway import queue_mgmt
+    from gateway.platforms.event import MessageEvent
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        await send('/stop')
+        source = authority.sessions[owner].source
+        assert queue_mgmt.hold_leftover_steer(runner, key, MessageEvent(text='steer', source=source))
+        for text in ('first', 'second'):   # the adapter's slot, then the overflow
+            runner._enqueue_fifo(key, MessageEvent(text=text, source=source, internal=True), adapter)
+        listing = await send('/queue list')
+        assert listing.startswith(t('gateway.queue.held_header', count=2) + '\n1. steer\n2. B\n')
+        assert t('gateway.queue.active_after_held', count=2) + '\n  · first\n  · second' in listing
 
 
 @pytest.mark.asyncio
@@ -1034,4 +1052,135 @@ async def test_a_moved_wake_never_replaces_a_newer_one(monkeypatch):
         await wake(send, 'newest', 't_00000009')
         await session_automation.move_route_wakes(runner, key, owner)
         assert sorted(r.payload['text'] for r in saved_wakes(authority, fresh)) == ['newest', 'older']
+        assert not saved_wakes(authority, owner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('in_digest', [False, True], ids=['past-the-budget', 'its-card-waits-there'])
+async def test_a_saved_digest_masks_the_line_its_producer_built(monkeypatch, in_digest):
+    """Prism b4cb8129196f / 9640b7b97bd0: the line is built from the raw reason, beside the text that is masked."""
+    from gateway.wake_digest import mechanical_line_meta
+    from tests.agent.test_redact_cards import VISA, _cfg
+
+    reason = f'Check card {VISA}. Then rebase.'
+    line = mechanical_line_meta([{'trigger': 'mechanical_wake', 'reason': reason, 'payload': {'pr': 'o/r#7'}}], str)
+    assert VISA in line['wake_digest_line']
+    with _cfg(mask_card_numbers_user_messages=True):
+        async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+            for n in range(8):
+                await wake(send, f'first {n}', f't_{n:08x}')
+            if in_digest:
+                await wake(send, 'older', 't_00000009')
+            await wake(send, f'Card nine. Reason: {reason}', 't_00000009', **line)
+            saved = saved_wakes(authority, owner)[-1].payload
+            assert VISA not in str(saved)
+            assert f'o/r#7: Check card {"X" * 12}{VISA[-4:]}.' in saved['text']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pinned', [False, True])
+@pytest.mark.parametrize('begun', [False, True], ids=['before-its-write', 'in-its-write'])
+async def test_a_wake_that_races_new_never_stays_on_the_closed_conversation(monkeypatch, pinned, begun):
+    """Prism 903b46a488d6: /new rotates the route while the wake's write is on its way. Written before /new reads the
+    old queue it is moved, or paged if pinned; later it is refused, so its producer keeps it."""
+    import threading
+
+    from gateway import session_runtime_workers, turn_error_pager
+    from persistence.core.errors import AuthorityRefusal
+
+    paged = []
+    monkeypatch.setattr(turn_error_pager, 'page_dropped_wake',
+                        lambda event, reason, key=None: paged.append(event.metadata['card_id']))
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+        store, real = type(authority.persistence.admissions), session_runtime_workers.tracked_write
+        waiting, go = asyncio.Event(), asyncio.Event()
+        writing, write_on = threading.Event(), threading.Event()
+        admit = store.admit_wake
+
+        def held_in_write(self, **kwargs):
+            if not kwargs.get('moves'):
+                writing.set()
+                assert write_on.wait(15)
+            return admit(self, **kwargs)
+
+        async def held_before_write(authority, write, *args, **kwargs):
+            if not waiting.is_set():   # the wake's own write comes first
+                waiting.set()
+                await go.wait()
+            return await real(authority, write, *args, **kwargs)
+
+        reset, loop = runner.session_store.reset_session, asyncio.get_running_loop()
+
+        def rotated_during_the_write(*args, **kwargs):   # in a worker thread
+            loop.call_soon_threadsafe(go.set)
+            assert writing.wait(15)
+            return reset(*args, **kwargs)
+
+        monkeypatch.setattr(session_runtime_workers, 'tracked_write', held_before_write)
+        pin = {'gateway_session_key': key, 'gateway_session_id': owner} if pinned else {}
+        sent = asyncio.create_task(wake(send, 'raced', 't_00000009', **pin))
+        await asyncio.wait_for(waiting.wait(), 15)
+        if begun:
+            monkeypatch.setattr(store, 'admit_wake', held_in_write)
+            monkeypatch.setattr(runner.session_store, 'reset_session', rotated_during_the_write)
+            new = asyncio.create_task(send('/new'))
+            await async_wait_until(lambda: runner.session_store.peek_session_id(key) != owner, timeout=15)
+            await asyncio.wait({new}, timeout=0.5)   # /new reads the old queue now, unless it waits for the write
+            write_on.set()
+            await new
+        else:
+            await send('/new')
+            go.set()
+        result, = await asyncio.gather(sent, return_exceptions=True)
+        assert not saved_wakes(authority, owner)
+        moved = [r.payload['text'] for r in saved_wakes(authority, runner.session_store.peek_session_id(key))]
+        if begun:
+            assert result is None
+            assert (moved, paged) == (([], ['t_00000009']) if pinned else (['raced'], []))
+        else:
+            assert isinstance(result, AuthorityRefusal) and result.reason == 'stale_generation'
+            assert not moved and not paged
+
+
+@pytest.mark.asyncio
+async def test_list_shows_the_wakes_that_wait_beside_a_held_steer(monkeypatch):
+    """Prism 43517003686e: a fresh message moves parked wakes to the active queue and leaves an unread steer held."""
+    from agent.i18n import t
+    from gateway import queue_mgmt
+    from gateway.platforms.event import MessageEvent
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        source = authority.sessions[owner].source
+        assert queue_mgmt.hold_leftover_steer(runner, key, MessageEvent(text='steer', source=source))
+        runner._enqueue_fifo(key, MessageEvent(text='parked', source=source, internal=True, wake_kind='kanban',
+                                               metadata={'hermes_gateway_wake': True}), adapter)
+        listing = await send('/queue list')
+        assert '1. steer\n2. B\n' in listing
+        assert t('gateway.queue.active_after_held', count=1) + '\n  · parked' in listing
+
+
+@pytest.mark.asyncio
+async def test_a_wake_without_a_label_that_races_new_is_refused(monkeypatch):
+    """903b46a488d6 through the other door of the saved queue: ``admit_route_wake``, for a bare wake and a loop tick."""
+    from gateway import session_runtime_workers
+    from gateway.wake import WakeRefused, deliver_wake
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, _, send):
+        adapter.gateway_runner = runner
+        real, waiting, go = session_runtime_workers.tracked_write, asyncio.Event(), asyncio.Event()
+
+        async def held(authority, write, *args, **kwargs):
+            if not waiting.is_set():
+                waiting.set()
+                await go.wait()
+            return await real(authority, write, *args, **kwargs)
+
+        monkeypatch.setattr(session_runtime_workers, 'tracked_write', held)
+        sent = asyncio.create_task(deliver_wake(adapter, text='bare', source=authority.sessions[owner].source))
+        await asyncio.wait_for(waiting.wait(), 15)
+        await send('/new')
+        go.set()
+        with pytest.raises(WakeRefused) as refused:
+            await sent
+        assert refused.value.reason == 'stale_generation' and not refused.value.permanent
         assert not saved_wakes(authority, owner)

@@ -572,6 +572,16 @@ def test_every_scope_clear_call_site_reason_is_classified():
     assert reasons <= (qm.AUTO_RESET_REASONS | qm.USER_RESET_REASONS), reasons
 
 
+def test_list_shows_a_waiting_wake_beside_a_held_steer(rig):
+    """A fresh message after /stop leaves an unread steer held while wakes wait in the active queue."""
+    runner, adapter = rig
+    assert qm.hold_leftover_steer(runner, KEY, _ev("steer"))
+    _seed(runner, adapter, "wake", "prompt", internal_at=0)
+    out = qm.apply_management(runner, qm.QueueOp("list"), KEY, adapter)
+    assert out.splitlines()[1:5] == ["1. steer", "Also waiting (2), not held; these run after the current turn:",
+                                     "  · wake", "  · prompt"]
+
+
 def test_list_shows_later_active_items_under_held_and_run_restages_oldest_first(rig):
     """RC4: a plain busy-mode follow-up after /stop stays active; list shows it, run keeps age order."""
     runner, adapter = rig

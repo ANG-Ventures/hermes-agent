@@ -429,6 +429,15 @@ async def _late(config: Mapping[str, Any], home: Path, session_id: str, host: st
                        exc_info=True)
 
 
+async def _looked(home: Path, session_id: str) -> None:
+    """``host_pin.look_late`` before a turn: a gateway that was killed left the look of a message undone, and the
+    chat is still where that message found it. One that fails stays due, and the next turn makes it."""
+    try:
+        await asyncio.to_thread(host_pin.look_late, home, session_id)
+    except OSError:
+        logger.exception("fabric session %s: what it is owed of an observed message was not noted", session_id)
+
+
 def to_say(home: Path, session_id: str, host: str) -> list[Owed]:
     """What a reply of a turn on *host* says is owed. *host* was left without nothing of its own: its name is for
     the others (model ``warning-names-itself``). A read: nothing is taken out here, whether the turn ran or
@@ -1188,6 +1197,7 @@ class SessionHosts:
         on = host_pin.sessions_mode(config) == host_pin.FABRIC
         if pin is None:
             pin = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host) if on else ""
+        await _looked(home, session_id)
         if not pin:
             waits = asyncio.ensure_future(self._waits_for(home, session_id, "", show))
             try:

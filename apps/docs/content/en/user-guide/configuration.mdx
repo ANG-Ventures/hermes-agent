@@ -2787,6 +2787,15 @@ agent:
 
 The same gate also enables **result-reference stubbing**: when a re-issued identical tool call returns a byte-identical fresh result, the duplicate payload enters context as a short reference stub pointing at the earlier result (tool name, `tool_call_id`, an args summary, and — if the first result was persisted to disk — its spillover path) instead of repeating the full output. The tool still executes every time, so polling semantics are preserved: a changed result always flows through whole. Results under 512 characters, error results, and multimodal results are never stubbed, and pollers *are* stubbed (an unchanged poll is exactly the case where the duplicate payload carries no information).
 
+### Masked numbers on `claude-duet`
+
+On the `claude-duet` provider the vendor replaces some numbers in the model's output with the text `[REDACTED-PAN]`. A tool call whose arguments hold that text is not run: the model gets `masked_number_in_arguments` with the argument paths and is told to read the value from its source. Read-only tools (`read_file`, `web_search`, ...) still run, replies are not checked, and other providers are unaffected. A call that quotes the placeholder on purpose is refused too. To switch the check off, for example while working on such text (applies to the next call, no restart):
+
+```yaml
+agent:
+  refuse_masked_arguments: false
+```
+
 ### Turn liveness watchdog
 
 `agent.turn_liveness` bounds how long a conversation turn may make **no observable progress** before Hermes force-recovers it. The watchdog keys off the activity clock (the same signal that stamps API waits, stream tokens, and tool heartbeats — lease renewal never counts), so a turn that silently wedges mid-flight (observed as issue #95548: no tool execution, no API call, no error, but the session stays "busy" indefinitely) is surfaced loudly, interrupted so it unwinds as a retriable interrupted turn, and — when the interrupt cannot unwind the wedge — its durable turn lease stops renewing so stale-turn cleanup can reclaim the session instead of it hanging until the process is killed.
@@ -2860,6 +2869,7 @@ display:
   focus_view: false       # CLI focus view (/verbose focus) — reduced output, display-only
   platforms: {}           # Per-platform display overrides (see below)
   interim_assistant_messages: true  # Gateway: send natural mid-turn assistant updates as separate messages
+  progress_notes: false   # Messaging, newer Claude models: post the notes they write between tool calls (see below)
   suppress_warning_notifications: false  # Opt-in: hide automatic warning/diagnostic notices, incl. the silence-marker notice (see messaging guide)
   show_commentary: true   # Codex models: deliver commentary-channel progress narration as visible mid-turn updates
   skin: default           # Built-in or custom CLI skin (see user-guide/features/skins)
@@ -3042,6 +3052,16 @@ Platforms without an override fall back to the global `tool_progress` value. Val
 Signal is listed as a valid platform key because the setting can be saved per platform, but the current Signal adapter cannot edit sent messages and does not render tool-progress bubbles. Keep Signal `tool_progress` set to `off`; use the CLI or an editing-capable messaging platform if you need to watch each tool call live.
 
 `interim_assistant_messages` is gateway-only. When enabled, Hermes sends completed mid-turn assistant updates as separate chat messages. This is independent from `tool_progress` and does not require gateway streaming. When disabled, text the model writes in the same message as a `clarify` question is still sent just before the question. The question waits up to 15 seconds in total for that send; a send that is still running after that does not hold the question back, so on a very slow connection the choices can arrive before the end of their explanation.
+
+`progress_notes` (default `false`) is for newer Claude models (Fable 5 and later, Opus and Sonnet 5.5 and later), which return any note longer than a sentence or two as a thinking block instead of text, so a long turn looks silent. When enabled, Hermes asks the API for those notes (`thinking.display: updates`, a beta) and sends each one as an interim message. Reasoning text is never sent: the API leaves it empty on these requests. It needs `interim_assistant_messages`, and applies to messaging chats on the Anthropic API or a provider with `preserve_thinking`. A chat that shows reasoning (`show_reasoning` or `thinking_progress`) keeps its reasoning summary instead. To try it in one chat, set it under `display.channels`:
+
+```yaml
+display:
+  channels:
+    discord:
+      "1480000000000000002":
+        progress_notes: true
+```
 
 ### Per-channel display overrides
 
@@ -3797,6 +3817,7 @@ delegation:
       max_concurrent: 10                    # Board-wake children (the forks that assess a card event before it reaches the chat) running at once in this gateway; the rest wait in arrival order. 0 = no cap. Read at every wake. See Kanban → Board-wake children.
       # model: opus                         # Model these children run on: a slot, a model id or provider/model. Unset = the chat's own model.
       # fallback: [cpa/sol]                 # Routes tried in order when a model or effort override fails, same values as model. When set, such a child never runs on a flagship chat's model. Unset = one rerun on the chat's model. See Kanban → Board-wake children.
+      # wide_actions: {<home session id>: true}   # Helpers of that chat's card events may also close, park, resolve a job's obligation, drop a follow-up and leave a note. Unset = they may not. Read at every event and verdict. See Kanban → Copy of the chat, or a separate helper.
       brief_facts: false                    # true = the gateway reads the card, its PR, checks, changed files and diff right before a board-wake child starts and puts them in the child's brief, with the rules for that kind of event. Read at every wake. See Kanban → Board-wake children.
       brief_diff_lines: 400                 # With brief_facts: a PR with more changed lines than this gets its file list and the command to read the diff, not the diff itself.
       lean: false                           # true = a board-wake child that is no copy of the chat starts with the verdict rules in its brief, ten tools and a short skills index, instead of the chat's tools and every skill name. Read at each start. See Kanban → Copy of the chat, or a separate helper.

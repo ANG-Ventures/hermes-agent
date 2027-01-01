@@ -204,7 +204,7 @@ _RAISE_TOOL = ".hermes-worker/repo/scripts/worker-process-limit.py"
 
 
 def _session_process_limit() -> Optional[tuple[int, int]]:
-    """``(limit, peak)`` of the nearest cgroup above this process that has refused a fork for its own limit, or None."""
+    """``(limit, peak)`` of the nearest cgroup above this process that reached its own limit and refused a fork, or None."""
     try:
         own = Path("/proc/self/cgroup").read_text(encoding="utf-8-sig").strip().removeprefix("0::").lstrip("/")
     except OSError:
@@ -214,8 +214,10 @@ def _session_process_limit() -> Optional[tuple[int, int]]:
         try:
             limit = (group / "pids.max").read_text(encoding="utf-8-sig").strip()
             refused = int((group / "pids.events").read_text(encoding="utf-8-sig").split()[1])
-            if limit != "max" and refused:
-                return int(limit), int((group / "pids.peak").read_text(encoding="utf-8-sig"))
+            # a group also counts the refusals of groups below it (a login slice, those of every session), so the limit
+            # that refused is one whose own count got there
+            if limit != "max" and refused and (peak := int((group / "pids.peak").read_text(encoding="utf-8-sig"))) >= int(limit):
+                return int(limit), peak
         except (OSError, ValueError, IndexError):
             continue  # a part of a split scope, or the root, has no pids files of its own
     return None

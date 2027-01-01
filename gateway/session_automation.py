@@ -802,6 +802,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         # (its output already ran) refuses the replacement. A folded completion must also still be the
         # queued tail but for the finishing process's ticks. An existing-only replay's gate refuses the
         # new write the store would otherwise make; the gate is bypassed only by an exact existing row.
+        if getattr(event, '_route_wake', False):
+            require_route_owner(authority, entry.session_key, ref)
         epoch = getattr(event, '_stop_epoch', None)
         if epoch is not None and authority.route_epoch(entry.session_key) != epoch:
             raise AuthorityRefusal('stale_generation', field='route')
@@ -846,6 +848,14 @@ async def _settle_coalesced(authority, ref, admission_ids):
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})
 
 
+def require_route_owner(authority, key, ref):
+    """In a route wake's ordered write: refuse it when a /new moved *key* off *ref*. ``move_route_wakes`` reads the old
+    queue in an ordered step after the rotation, so a wake written behind it would stay on the closed conversation.
+    Refused, its producer keeps it."""
+    if authority.logical_owner(authority.runner.session_store.peek_session_id(key)) != ref.session_id:
+        raise AuthorityRefusal('stale_generation', field='route')
+
+
 def route_owner_lock(runner, session_id):
     """*session_id*'s live owner's ``mutation_lock`` (a no-op without one). Held across a route
     rotation and ``move_route_wakes``: its drain refuses a wake on the rotated route, so it must not
@@ -880,7 +890,6 @@ async def move_route_wakes(runner, session_key, old_session_id):
     entry = runner.session_store.lookup_by_session_key(session_key) if authority is not None else None
     if entry is None or not old_session_id:
         return
-    import asyncio
     from dataclasses import replace
     from functools import partial
     from gateway.saved_wakes import saved_wake_key, without_pinned_wakes
@@ -893,7 +902,8 @@ async def move_route_wakes(runner, session_key, old_session_id):
     if old.session_id not in authority.sessions or old == new:
         return
     store = authority_persistence(authority)
-    rows = await asyncio.to_thread(store.admissions.list, session_id=old.session_id)
+    # Ordered: a wake whose write began before the rotation is in the list (``require_route_owner`` refuses a later one).
+    rows = await tracked_write(authority, partial(store.admissions.list, session_id=old.session_id), ordered=True)
     if any(row.status == 'unknown' for row in rows):
         return
     for row in rows:
@@ -1150,6 +1160,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
                                                         **(metadata or {})})
     if stop_epoch is not None:
         event._stop_epoch = stop_epoch  # ty: ignore[missing-attribute]  # transient, like _as_fifo_turn
+    event._route_wake = producer in _ROUTE_WAKE_PRODUCERS  # ty: ignore[missing-attribute]  # transient too
     # A heartbeat-form wake (``/loop … --later --forever``) delivers as quietly as a heartbeat did.
     event._heartbeat_session_id = heartbeat_session_id
     restore_origin(event, {'identity': identity})
