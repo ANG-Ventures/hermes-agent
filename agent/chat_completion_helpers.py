@@ -1451,7 +1451,7 @@ def _report_stale_nonstream_kill(agent, api_kwargs: dict, elapsed: float, stale_
 
 def _touch_stale_kill_activity(agent, elapsed: float) -> None:
     try:
-        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s")
+        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s", progress=False)
     except Exception:
         logger.debug("stale activity touch failed", exc_info=True)
 

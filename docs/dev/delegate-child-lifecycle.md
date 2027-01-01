@@ -36,7 +36,8 @@ Every hang verdict on this path reads progress. None of them reads liveness.
 - **Liveness**: the process is alive. `_last_activity_ts` advances on every
   `_touch_activity` call, including the periodic tickers that run while one
   call blocks: the non-streaming and streaming wait tickers, the local-model
-  loading ticker and `_emit_wait_notice` (all `progress=False`), an Anthropic `ping` / Codex keepalive
+  loading ticker, `_emit_wait_notice` and a stale-call kill (all `progress=False`; the retry after
+  a kill is progress), an Anthropic `ping` / Codex keepalive
   frame, a content-free Chat Completions chunk (`{"delta": {}}` with no
   finish_reason or usage, `_chat_chunk_is_progress`), the tool-activity
   heartbeat, and `touch_activity_if_due` inside a running tool

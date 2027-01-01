@@ -182,7 +182,8 @@ class StreamingWaitMonitor:
             return
         if self._claims_liveness():  # the reconnect notice touches activity too (_emit_wait_notice)
             self.agent._emit_diagnostic_wait(f"⚠️ no output from provider for {int(elapsed)}s — reconnecting...")
-            self.agent._touch_activity(f"stale stream detected after {int(elapsed)}s, reconnecting")
+            # Liveness only: a kill the call does not unwind from is the same silence. The retry itself is progress.
+            self.agent._touch_activity(f"stale stream detected after {int(elapsed)}s, reconnecting", progress=False)
 
     def _note_attempt_kill(self, elapsed: float, kind: str) -> bool:
         """Count a stale or ``stream_max_lifetime`` kill of the current attempt. Once the same

@@ -426,7 +426,7 @@ class _MonitorDone(threading.Event):
         return self.is_set()
 
 
-def _streaming_child(monkeypatch, make_client):
+def _streaming_child(monkeypatch, make_client, stale_timeout=100000):
     """A child in the real streaming call; the clock drives the real stream monitor and its 30 s wait heartbeat.
 
     ``make_client(child, clock)`` stands in for building the request's client. Returns the result entry, the child
@@ -436,7 +436,7 @@ def _streaming_child(monkeypatch, make_client):
     from run_agent import AIAgent
 
     clock, submit, beats = _Clock(), delegate_tool._submit_turn, []
-    monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", "100000")
+    monkeypatch.setenv("HERMES_STREAM_STALE_TIMEOUT", str(stale_timeout))
     monkeypatch.setattr(delegate_tool, "time", clock)
     monkeypatch.setattr(delegate_tool, "_submit_turn", lambda *a, **k: _ClockedFuture(submit(*a, **k), clock))
     monkeypatch.setattr(monitor, "time", clock)
@@ -512,8 +512,10 @@ def test_long_first_stream_with_heartbeats_and_tokens_is_not_failed(fleet_home, 
     assert entry["duration_seconds"] >= 1500, entry
 
 
-def test_a_silent_stream_is_ended_at_the_hang_limit(fleet_home, monkeypatch):
-    """The request is out and the provider never answers: the 30 s wait heartbeat is liveness, not progress."""
+@pytest.mark.parametrize("stale_timeout", [100000, 400])
+def test_a_silent_stream_is_ended_at_the_hang_limit(fleet_home, monkeypatch, stale_timeout):
+    """The request is out and the provider never answers: the 30 s wait heartbeat is liveness, not progress.
+    Nor is a stale kill (at 400 s) that the blocked call does not unwind from."""
 
     def client(child, clock):
         def silent(**_kw):
@@ -524,10 +526,23 @@ def test_a_silent_stream_is_ended_at_the_hang_limit(fleet_home, monkeypatch):
         return SimpleNamespace(
             base_url="https://example.com/v1", chat=SimpleNamespace(completions=SimpleNamespace(create=silent)))
 
-    entry, child, beats = _streaming_child(monkeypatch, client)
+    entry, child, beats = _streaming_child(monkeypatch, client, stale_timeout)
     assert len(beats) >= 10, beats
     assert entry["status"] == "timeout" and entry["timeout_phase"] == "no_progress", entry
-    assert 900 <= entry["duration_seconds"] < 2000, entry
+    assert 900 <= entry["duration_seconds"] < 1000, entry
+
+
+def test_a_stale_kill_of_a_non_streaming_call_is_not_progress():
+    from agent.chat_completion_helpers import _touch_stale_kill_activity
+    from run_agent import AIAgent
+
+    real = AIAgent(api_key="test-key", base_url="https://example.com/v1", model="test/model",
+                   quiet_mode=True, skip_context_files=True, skip_memory=True)
+    real._touch_activity("request sent")
+    sent = real._last_progress_event_ts, real._last_progress_ts
+    _touch_stale_kill_activity(real, 300)
+    assert "killed after 300s" in real._last_activity_desc
+    assert (real._last_progress_event_ts, real._last_progress_ts) == sent
 
 
 def test_a_compaction_summary_request_counts_as_a_model_call(monkeypatch):

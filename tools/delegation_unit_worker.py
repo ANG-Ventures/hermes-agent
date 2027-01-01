@@ -443,9 +443,9 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     child_hosts: list = []  # where each child's commands ran; the card's run names only this process's host
 
     def _child_placed(outcome: Any) -> None:
-        if not child_hosts:
-            steps.done("first_child")  # built, and its host leased; its turn starts next
         child_hosts.append(outcome)
+        if child_hosts[0] is outcome:  # children are placed in parallel; one line, for the first
+            steps.done("first_child")  # built, and its host leased; its turn starts next
 
     delegate_pool_placement.child_host_recorder = _child_placed
     replaced = _record_lanes_on_signal(parent_box)
