@@ -18,6 +18,8 @@ the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row b
 command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) makes of its message: ``text`` is the
 message as sent, command included (t_a93e8c07). With ``security.mask_card_numbers_user_messages`` on, a stored
 record that held a card number is masked, ``redacted`` and ``edited`` (``_stored``, t_aeb0267c).
+A Discord message that opens a turn carries one too (``event_record``, t_dd6ceb09); its ``text`` is without the bot's
+mention. One steered into a running turn does not (``steer_record``).
 """
 
 from __future__ import annotations
@@ -100,6 +102,13 @@ def telegram_record(message: Any) -> dict:
             "message_id": ident(getattr(message, "message_id", None)), "date": date,
             "kind": kind, "text": text if isinstance(text, str) else None, "forwarded": bool(forwarded),
             "edited": getattr(message, "edit_date", None) is not None, "quoted": _quoted(message, bool(forwarded))}
+
+
+def event_record(event: Any, *, from_id: str, chat_id: str, text: str, kind: str, forwarded: bool, edited: bool) -> dict:
+    """The record of an *event* whose adapter reads these off the platform's message (``MessageEvent.record_sender``)."""
+    return {"platform": event.source.platform.value, "from_id": from_id, "chat_id": chat_id, "message_id": event.message_id,
+            "date": event.timestamp.timestamp(), "kind": kind, "text": text or None, "forwarded": forwarded,
+            "edited": edited, "quoted": forwarded or _own_text(text) != text}
 
 
 # Record fields that hold what the sender said; the gateway's inbound card mask applies to each.
@@ -743,11 +752,19 @@ def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
     return (sender_id, name, True) if is_bot else (sender_id, name)
 
 
+def steer_record(event: Any) -> dict | None:
+    """The record *event* keeps when it is steered into a running turn. None on Discord: the steer's envelope names its
+    sender there, and by the record's message id a turn made of an unread steer would get another prompt text (the
+    triggering-message note) and quote that message."""
+    rec = display_metadata(event).get(KEY)
+    return None if rec is None or rec.get("platform") == Platform.DISCORD.value else rec
+
+
 def steering(event: Any, internal: bool) -> Any:
     """``interrupt_control.steer_senders`` of the words *event* steers into a running turn, with its record: unknown
     without an event."""
     return steer_senders(NOTICE if internal else _senders(event), shared=event is not None and shared_chat(event.source),
-                         record=display_metadata(event).get(KEY))
+                         record=steer_record(event))
 
 
 def steered_record() -> Any:

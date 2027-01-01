@@ -336,7 +336,7 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
     inbound record (``None`` for a steer with no platform message), which the steer row then carries. The agent also
     gets the event's staged inbox note; the subagents a steer fans out to do not."""
     text = owner_inbox_note.with_staged_note(text, event)
-    record = inbound_record.display_metadata(event).get(inbound_record.KEY) if event is not None else None
+    record = inbound_record.steer_record(event) if event is not None else None
     lock = _provenance_lock(agent) if agent is not None else None
     with inbound_record.steering(event, internal), lock if lock is not None else contextlib.nullcontext():
         fresh = _steer_buffer_empty(agent)
