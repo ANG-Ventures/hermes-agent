@@ -7,7 +7,7 @@ from contextlib import closing
 
 import pytest
 
-from hermes_cli import kanban_after_merge, kanban_db as kb, kanban_journal, kanban_open_pr
+from hermes_cli import kanban_after_merge, kanban_db as kb, kanban_event_status, kanban_journal, kanban_open_pr
 from hermes_cli import kanban_journal_replay, kanban_records_pr_state as state
 from tests.hermes_cli import kanban_records_board as boards
 from tests.hermes_cli.test_kanban_records_pr_state import A, B, PR, held, stamp
@@ -2070,3 +2070,64 @@ def test_a_worker_named_on_a_finished_card_is_not_its_builder(board, tmp_path, l
     assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
     assert live or rebuild('--open-cards', '--apply') == 0
     assert kb._last_cycle(c, tid)['implementer'] == 'worker'
+
+
+@pytest.mark.parametrize('named', [None, 'reviewer-c'])
+def test_the_rebuild_credits_no_worker_named_on_a_finished_card_without_a_status_stamp(board, tmp_path, monkeypatch, named):
+    """Prism 92e47c4c68cd: an ``assigned`` event of an older version does not say that the card was done."""
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    monkeypatch.setattr(kanban_event_status, 'enabled', lambda: False)
+    monkeypatch.setattr(kb, 'configured_review_assignee', lambda: named)
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.complete_task(c, tid, summary='done') and kb.assign_task(c, tid, 'builder-b')
+    assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+    assert rebuild('--open-cards', '--apply') == 0
+    assert kb._last_cycle(c, tid)['implementer'] == 'worker'
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'worker'
+
+
+def _forget_assignment(c, who):
+    assert c.execute("DELETE FROM task_events WHERE kind='assigned' AND json_extract(payload,'$.assignee')=?", (who,)).rowcount == 1
+
+
+def test_a_second_rebuild_keeps_a_right_stamp_whose_assignment_is_gone(board, tmp_path):
+    """Prism 2dd6ccecaf54."""
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='off')
+    tid = _park(c, 'needs_input')
+    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
+    for _ in range(3):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert c.execute('SELECT in_review FROM review_assignments').fetchone()[0] == 0
+        c.execute("DELETE FROM task_events WHERE kind='assigned'")
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
+
+
+@pytest.mark.parametrize('stamped', ['live', 'by a rebuild'])
+@pytest.mark.parametrize('named,builder', [('reviewer-c', 'worker'), (None, 'builder-b')])
+def test_a_live_reopen_makes_no_earlier_reviewer_the_builder(board, tmp_path, monkeypatch, stamped, named, builder):
+    """Prism 4e6f3cdbf32c: the assignment the stamp is about is gone, and an older one, made in review, is left. With no
+    reviewer configured the card still has its builder, so he is not lost."""
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review
+
+    c, _ = board
+    boards.switch(tmp_path / '.hermes', reviews='on' if stamped == 'live' else 'off')
+    monkeypatch.setattr(kb, 'configured_review_assignee', lambda: named)
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.assign_task(c, tid, 'reviewer-z') and kb.block_task(c, tid, kind='needs_input', reason='x')
+    assert kb.assign_task(c, tid, 'builder-b') and kb.unblock_task(c, tid)
+    assert stamped == 'live' or rebuild('--open-cards', '--apply') == 0
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.complete_task(c, tid, summary='done')
+    _forget_assignment(c, 'builder-b')
+    assert kb.reopen_task(c, tid, actor='op', reason='not merged', to_status='review') == (True, None)
+    assert kb._last_cycle(c, tid)['implementer'] == builder
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == builder

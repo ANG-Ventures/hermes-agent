@@ -10709,7 +10709,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
         return None
     resume_status = (_resume_status_from_events if cur_status == "blocked" else _resume_without_park)(conn, task_id)
-    if resume_status == "ready" and is_human_reviewer(row["assignee"]):
+    if resume_status == "ready" and (is_human_reviewer(row["assignee"]) or cur_status == "blocked" and _krv.block_lost(conn, task_id)):
         return None
     if cur_status == "blocked":
         # At the breaker limit, no auto-recovery (else block -> recover -> respawn -> exhaust -> block
@@ -10809,15 +10809,13 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
 
 
 def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, str]]:
-    """``(parent_id, status)`` for every direct parent :func:`_parents_satisfied`
-    still counts as open (``done`` / ``archived`` release the child), in id
-    order, so a refusal or a board view can name the blockers instead of the
-    caller guessing. Read-only."""
+    """``(parent_id, status)`` for every direct parent :func:`_parents_satisfied` still counts as open, in id
+    order, so a refusal or a board view can name the blockers instead of the caller guessing. Read-only."""
     rows = conn.execute(
         "SELECT p.id, p.status FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
-        f"WHERE l.child_id = ? AND {_EDGE_OPEN_SQL}{unreleased_sql(conn)} "
-        "ORDER BY p.id", (task_id,),
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?) AND {_EDGE_OPEN_SQL}{unreleased_sql(conn)} "
+        "ORDER BY p.id", (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
     return [(row["id"], row["status"]) for row in rows]
 

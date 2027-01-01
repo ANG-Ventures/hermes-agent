@@ -256,6 +256,60 @@ def test_a_park_on_a_successor_ends_the_closed_pr_s_row(conn):
     assert _rows(conn) == [_row(tid, 11, end="superseded"), _row(tid, 12)]
 
 
+@pytest.mark.parametrize("door", ["complete", "request_review"])
+@pytest.mark.parametrize("had", [None, "stamp", "no run"])
+def test_a_handback_between_a_commit_and_its_shadow_row_does_not_take_the_pr(conn, monkeypatch, door, had):
+    """The card that handed the PR back first implements it, as with the switch on, whoever writes its row first."""
+    first, second = _card(conn, "a"), _card(conn, "b")
+    if had == "no run":
+        second = kb.create_task(conn, title="b", assignee="worker")
+    elif had:
+        kb.add_comment(conn, first, "worker", _approve(OWN))
+
+    def other_process():
+        with kb.connect_closing() as other:
+            _handback(other, second, door)
+    _late(monkeypatch, other_process)
+    _handback(conn, first, door)
+    assert sorted(r[0:4:3] for r in _rows(conn)) == sorted([(first, "implements"), (second, "works_on")])
+    assert [(p["pr"], p["held_by"]) for p in _conflicts(conn, second)] == [(OWN.lower(), first)]
+    assert _conflicts(conn, first) == []
+
+
+@pytest.mark.parametrize("seconds, holder", [(1, "first"), (0, "second")])
+def test_a_branch_row_written_in_between_yields_only_when_it_is_surely_later(conn, monkeypatch, seconds, holder):
+    first, second = _card(conn, "a"), _card(conn, "b")
+
+    def opened():
+        assert _cli("records", "pr-opened", REPO, "11", "--head-ref", f"w/{second}-x") == 0
+        conn.execute("UPDATE card_prs SET created_at = created_at + ?", (seconds,))
+    monkeypatch.setattr(krp.time, "time", lambda: 1_700_000_000.5)
+    _late(monkeypatch, opened)
+    _handback(conn, first)
+    assert [r[0] for r in _rows(conn) if r[3] == "implements"] == [{"first": first, "second": second}[holder]]
+
+
+def test_a_correction_made_in_between_stands(conn, monkeypatch):
+    first, second = _card(conn, "a"), _card(conn, "b")
+    _operator(monkeypatch)
+    _late(monkeypatch, lambda: _cli("records", "pr-link", second, OWN, "--role", "implements"))
+    _handback(conn, first)
+    assert sorted(r[0:5:3] for r in _rows(conn)) == sorted([(first, "works_on"), (second, "implements")])
+
+
+def test_a_card_corrected_to_works_on_takes_the_pr_from_nobody(conn, monkeypatch):
+    first, second = _card(conn, "a"), _card(conn, "b")
+    _operator(monkeypatch)
+    assert _cli("records", "pr-link", first, OWN, "--role", "works_on") == 0
+
+    def other_process():
+        with kb.connect_closing() as other:
+            _handback(other, second)
+    _late(monkeypatch, other_process)
+    _handback(conn, first)
+    assert _rows(conn) == [_row(first, 11, "works_on", "verb"), _row(second, 11)]
+
+
 # --- comments -------------------------------------------------------------------------------------
 
 def test_an_approval_of_an_unrecorded_pr_makes_the_card_work_on_it(conn):
