@@ -207,9 +207,12 @@ async def test_every_folded_card_has_its_release_row_and_a_closed_card_is_not_sh
         _waited(_queued(runner, adapter, key), 31)
         [digest] = await _turns(runner, adapter, source, key)
         assert digest.text.startswith("[wake digest] 3 more cards") and "t_00000002" not in digest.text
-        assert sorted((r["card"], r["action"]) for r in _rows()) == [
-            ("t_00000000", "delivered"), ("t_00000001", "delivered"), ("t_00000002", "dropped"),
-            ("t_00000003", "delivered")]
+        rows = sorted(_rows(), key=lambda r: r["card"])
+        assert [(r["card"], r["action"], r["stage"]) for r in rows] == [
+            ("t_00000000", "delivered", "digest"), ("t_00000001", "delivered", "digest"),
+            ("t_00000002", "dropped", "fold"), ("t_00000003", "delivered", "digest")]
+        assert {(r["message"], r["message_cards"]) for r in rows if r["action"] == "delivered"} == {
+            (digest.metadata[fresh.DIGEST_ID_KEY], 3)}
     finally:
         release.set()
         await adapter.disconnect()

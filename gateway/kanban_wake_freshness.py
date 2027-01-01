@@ -490,8 +490,8 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
     stale. Leaves the event alone when it carries no card metadata or when its
     text no longer equals the rendered cards (a human message merged into it);
     a busy-queue fold note at the end does not count as a merge. Every card of a
-    wake is logged once to the release log with its class (t_a5b60f4b). ``stage="window"``: the wake goes on to
-    the chat's queue, so only a drop is its outcome.
+    wake is logged once to the release log with its class (t_a5b60f4b). ``stage="window"`` and ``"fold"``: the
+    wake goes on to the chat's queue or a digest in it, so only a drop is its outcome.
     """
     if filter_obligations(event, now=now):
         return True
@@ -536,7 +536,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
                 _remember(_RELEASED, memo_key, wake_id)
             elif _RELEASED.get(memo_key) == wake_id:
                 _RELEASED.pop(memo_key, None)   # never released after all: a later wake is not redundant
-        if stage == "window" and not drop:
+        if stage in ("window", "fold") and not drop:
             continue
         _log_card(
             card, metadata, action="dropped" if drop else "delivered", cls=cls, stage="digest" if digest else stage,
