@@ -580,7 +580,12 @@ def _manage_chat(runner, authority, op, key, by, adapter):
     items = local + [_chat_item(row, by.source) for row in rows]
     rows = [None] * len(local) + rows
     if op.kind == 'list' or (op.kind == 'rm' and op.index is None):
-        listing = _format_items(runner, key, None, 'active', items) + held_note(runner, key)
+        live = authority.sessions.get(ref.session_id)
+        stopped = bool(rows and live and all((which == 'held' if row is None else row.request_id in live.held_requests)
+                                             for row in rows))
+        listing = _format_items(runner, key, None, 'held' if stopped else 'active', items)
+        if not stopped:
+            listing += held_note(runner, key)
         return listing + ('\n' + t('gateway.queue.rm_pick') if items and op.kind == 'rm' else '')
     if not rows and op.kind == 'clear':
         return t('gateway.queue.empty')
@@ -971,13 +976,16 @@ async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: boo
     return t("gateway.queue.released_interrupting" if busy else "gateway.queue.released", count=count)
 
 
-def stop_reply_suffix(runner: Any, key: str, adapter: Any) -> str:
+def stop_reply_suffix(runner: Any, key: str, adapter: Any, source=None) -> str:
     """Appended to every /stop reply: the held-count reminder (D12), or, with
     ``display.stop_releases_queue`` on (D17), restage so /stop's own tail drain releases them.
     Part of the /stop reply: never raises (an empty suffix beats a failed /stop)."""
     try:
         held = held_list(runner, key) or []
         if runner._session_state(key).conversation.automatic_turns_paused is True:
+            if (authority := chat_authority(runner, source)) is not None:
+                ref, rows = _chat_rows(runner, authority, key)
+                held = held + [r for r in rows if r.request_id in authority.sessions[ref.session_id].held_requests]
             return "\nAutomatic work is paused. Send a message or /queue run to resume." + (
                 "\n" + t("gateway.stop.queue_held", count=len(held)) if held else "")
         if not held:
