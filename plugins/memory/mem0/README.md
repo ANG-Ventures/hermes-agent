@@ -681,7 +681,7 @@ the turn starts (`on_turn_start`) and the turn waits for it at most
 (and not done when the turn asks for it): no mem0 block this turn and one
 `mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result
 is dropped. `prefetch_grace_ms` (default 0 = off, at most 1000) lets such a turn wait that much longer, counted from the moment it
-stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1`. The store is still told
+stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1 ...`. The store is still told
 `prefetch_wait_s`. `prefetch_late_join` (default false) looks for the full answer beside a turn that went on without it, after a
 timeout, an error, an answer from keywords (`late=keywords`) or a search that was never sent (`busy`, `breaker_open`): the turn's next tool result carries it, without the memories the turn
 already has; an answer from keywords is handed over too, and the search goes on; when the turn ends, the search for it stops. It costs no wait and at most four more searches per such turn, and writes
@@ -691,7 +691,10 @@ the provider keeps no table of searches, so no other turn, session or caller can
 caller without a handle gets no block. A handle is used once; a result that is already done when
 its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wait` line with
 `outcome=` `ok`, `timeout`, `error`, `busy`, `breaker_open` or `gated reason=trivial|specificity`
-(query hash and length, never its text). At most 4 such searches run at once per provider; a turn
+(query hash and length, never its text). A turn that waited (`ok`, `timeout`, `error`) ends its line with `sent_ms=`
+and `recv_ms=` (from the search start until the request was sent and until the answer was read whole; `-` = not by then)
+and `woke_late_ms=` (how long after the time it asked for, grace included, the waiting turn ran again); a `timeout` also has
+`loadavg_1m=` and `threads=` (live threads of the process). At most 4 such searches run at once per provider; a turn
 that finds them all busy starts none and injects nothing. A search worker ends 30 s after it
 started whatever the store does (its sockets are shut down then). Only the turn that waits moves
 the circuit breaker: a search nobody waited for changes nothing. Unless `mem0_gbrain.text_chars` is set, the gbrain document block is

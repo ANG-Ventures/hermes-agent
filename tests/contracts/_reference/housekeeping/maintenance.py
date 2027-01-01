@@ -511,7 +511,7 @@ class InMemoryMaintenance:
         """It keeps no write-ahead log."""
         return True
 
-    def scrub_index(self, *, budget_s: float) -> bool:
+    def scrub_index(self, *, budget_s: float) -> Optional[bool]:
         """It searches the messages themselves."""
         return True
 

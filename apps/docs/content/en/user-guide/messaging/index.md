@@ -418,6 +418,8 @@ gateway:
 - Any message, voice note, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
   Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
   the API server cancels nothing, unless it answers the question itself.
+- A question that the agent stopped waiting for (`agent.clarify_timeout`) still gets its text and call. An answer, or the
+  agent withdrawing the question, ends both.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
 - Open questions are kept in memory: a restart forgets them ([filed asks](#open-asks-in-the-owners-inbox) are timed again). If a gateway on the host restarted or reconnected
   since the question, nothing is sent. While one is starting, does not report or is behind with reading, the text or call waits, at most 15

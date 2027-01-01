@@ -1889,7 +1889,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
             except Exception as exc:
                 _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
                 handback = None
-        with _kb.write_txn(conn):
+        with _krec.one_card(conn, tid, "runtime limit") as step, _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
             if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
@@ -1929,17 +1929,16 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     _kdb.park_event(conn, tid, outcome="timed_out",
                                     retry_status=retry_status, run_id=run_id)
                 timed_out.append(tid)
-        if cur.rowcount == 1 and handback and _route_timed_out_handback(conn, tid, handback):
+        if step.refused or cur.rowcount != 1 or handback and _route_timed_out_handback(conn, tid, handback):
             continue
         # Outside the write_txn above because ``_record_task_failure`` opens its
         # own. If the breaker trips this flips the task to ``blocked`` and emits
         # ``gave_up`` on top of the ``timed_out`` already emitted.
-        if cur.rowcount == 1:
-            _record_task_failure(
-                conn, tid, error=error, outcome="timed_out",
-                release_claim=False, end_run=False, closed_run_id=run_id,
-                event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
-            )
+        _krec.count_failure(
+            conn, tid, error=error, outcome="timed_out",
+            release_claim=False, end_run=False, closed_run_id=run_id,
+            event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
+        )
     if read_error is not None:
         raise read_error
     return timed_out
@@ -2018,7 +2017,7 @@ def detect_stale_running(
             )
             continue
 
-        with _kb.write_txn(conn):
+        with _krec.one_card(conn, tid, "silent worker"), _kb.write_txn(conn):
             if _kb._dead_claim_release_voided(conn, tid, termination):
                 continue    # late worker evidence: the next tick re-judges it (t_bf2c4ade)
             # Again under the write lock, after the termination wait (see enforce_max_runtime).
@@ -2130,7 +2129,7 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
                         run_id=run_id,
                     )
             continue
-        with _kbc.write_txn(conn):
+        with _krec.one_card(conn, tid, "orphaned running card") as step, _kbc.write_txn(conn):
             if owner_reclaim_blocked(conn, tid):
                 continue
             cur = conn.execute(
@@ -2164,6 +2163,8 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
             if not _kdb.work_policy(row).retry:
                 _kdb.park_event(conn, tid, outcome="reclaimed", retry_status="ready", run_id=run_id)
             reconciled.append(tid)
+        if step.refused:
+            continue
         _kb._log.info(
             "kanban reconcile: requeued orphaned running task %s "
             "(claim_lock=%r, worker_pid=%r)", tid, row["claim_lock"], pid,
@@ -2998,97 +2999,95 @@ def detect_crashed_workers(
 
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             event_payload["retry_status"] = retry_status
-            cur = conn.execute(
-                "UPDATE tasks SET status = ? "
-                "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (_kdb.work_policy(row).requeue_status(retry_status), row["id"], pid, row["claim_lock"]),
-            )
-            if cur.rowcount == 1:
-                # Rate-limited requeues are a clean release, not a crash —
-                # record the run outcome as ``rate_limited`` so the board
-                # history doesn't show a phantom crash for a quota wall.
-                # An infra-unavailable requeue is the same shape but a
-                # different cause, so it gets its own outcome rather than
-                # being filed under a quota wall it never hit.
-                if cohort_death:
-                    _run_outcome = "cohort_death"
-                elif kind == "system_interrupted":
-                    _run_outcome = "system_interrupted"
-                elif kind == "infra_unavailable":
-                    _run_outcome = "infra_unavailable"
-                elif kind == "provider_rejected":
-                    _run_outcome = "provider_rejected"
-                elif rate_limited_exit:
-                    _run_outcome = "rate_limited"
-                else:
-                    _run_outcome = "crashed"
-                run_id = _kb._end_run(
-                    conn, row["id"],
-                    outcome=_run_outcome, status=_run_outcome,
-                    error=error_text,
-                    metadata=dict(event_payload),
+            with _krec.one_card(conn, row["id"], "dead worker"):
+                cur = conn.execute(
+                    "UPDATE tasks SET status = ? "
+                    "WHERE id = ? AND status = 'running' "
+                    "  AND worker_pid = ? AND claim_lock IS ?",
+                    (_kdb.work_policy(row).requeue_status(retry_status), row["id"], pid, row["claim_lock"]),
                 )
-                _krw.died(conn, run_id, pid, liveness[row["id"]]["fingerprint_recorded"], kind, code,
-                          protocol_violation=protocol_violation)
-                _kb._append_event(conn, row["id"], event_kind, event_payload, run_id=run_id)
-                if not _kdb.work_policy(row).retry:
-                    _kdb.park_event(conn, row["id"], outcome=_run_outcome,
-                                    retry_status=retry_status, run_id=run_id)
-                exited_hook_payloads.append({
-                    "task_id": row["id"],
-                    "assignee": row["assignee"],
-                    "run_id": run_id,
-                    "worker_pid": pid,
-                    "exit_kind": kind,
-                    "exit_code": code,
-                    "outcome": _run_outcome,
-                    "retry_status": retry_status,
-                })
-                if cohort_death:
-                    # Released like a quota wall (no failure counted) but with
-                    # no respawn deferral: the task was healthy, respawn it.
-                    cohort_dead.append(row["id"])
-                elif kind == "system_interrupted":
-                    # Same release as a cohort death: no failure counted, no respawn
-                    # deferral (the card was healthy; its worker stopped itself).
-                    system_interrupted.append(row["id"])
-                elif rate_limited_exit:
-                    # Stamp the failure-error column so ``check_respawn_guard``
-                    # recognizes this as a quota blocker and defers the
-                    # respawn until the window clears — WITHOUT touching
-                    # ``consecutive_failures`` (that's the whole point: no
-                    # breaker trip on a throttle).
-                    conn.execute(
-                        "UPDATE tasks SET last_failure_error = ?, next_eligible_at = ? WHERE id = ?",
-                        (error_text[:500], event_payload["next_eligible_at"], row["id"]),
-                    )
-                    # Same deferral mechanics, separate ledger: an infra
-                    # outage and a quota wall must not be reported as the
-                    # same thing on the board or in dispatch telemetry.
-                    if kind == "infra_unavailable":
-                        infra_unavailable.append(row["id"])
+                if cur.rowcount == 1:
+                    # Rate-limited requeues are a clean release, not a crash —
+                    # record the run outcome as ``rate_limited`` so the board
+                    # history doesn't show a phantom crash for a quota wall.
+                    # An infra-unavailable requeue is the same shape but a
+                    # different cause, so it gets its own outcome rather than
+                    # being filed under a quota wall it never hit.
+                    if cohort_death:
+                        _run_outcome = "cohort_death"
+                    elif kind == "system_interrupted":
+                        _run_outcome = "system_interrupted"
+                    elif kind == "infra_unavailable":
+                        _run_outcome = "infra_unavailable"
+                    elif kind == "provider_rejected":
+                        _run_outcome = "provider_rejected"
+                    elif rate_limited_exit:
+                        _run_outcome = "rate_limited"
                     else:
-                        rate_limited.append(row["id"])
-                else:
-                    if protocol_violation:
-                        # Stamp the failure error now: a below-budget
-                        # violation never reaches ``_record_task_failure``
-                        # (which stamps this column for every other failure
-                        # kind), yet the board UI and the retry worker's
-                        # context still need the violation message + the
-                        # corrective guidance it carries.
-                        conn.execute(
-                            "UPDATE tasks SET last_failure_error = ? "
-                            "WHERE id = ?",
-                            (error_text[:500], row["id"]),
-                        )
-                    crashed.append(row["id"])
-                    crash_details.append(
-                        (row["id"], pid, row["claim_lock"],
-                         protocol_violation, error_text,
-                         event_payload.get("stderr_tail"), run_id)
+                        _run_outcome = "crashed"
+                    run_id = _kb._end_run(
+                        conn, row["id"],
+                        outcome=_run_outcome, status=_run_outcome,
+                        error=error_text,
+                        metadata=dict(event_payload),
                     )
+                    _krw.died(conn, run_id, pid, liveness[row["id"]]["fingerprint_recorded"], kind, code,
+                              protocol_violation=protocol_violation)
+                    _kb._append_event(conn, row["id"], event_kind, event_payload, run_id=run_id)
+                    if not _kdb.work_policy(row).retry:
+                        _kdb.park_event(conn, row["id"], outcome=_run_outcome,
+                                        retry_status=retry_status, run_id=run_id)
+                    exited_hook_payloads.append({
+                        "task_id": row["id"],
+                        "assignee": row["assignee"],
+                        "run_id": run_id,
+                        "worker_pid": pid,
+                        "exit_kind": kind,
+                        "exit_code": code,
+                        "outcome": _run_outcome,
+                        "retry_status": retry_status,
+                    })
+                    if cohort_death:
+                        # Released like a quota wall (no failure counted) but with
+                        # no respawn deferral: the task was healthy, respawn it.
+                        cohort_dead.append(row["id"])
+                    elif kind == "system_interrupted":
+                        # Same release as a cohort death: no failure counted, no respawn
+                        # deferral (the card was healthy; its worker stopped itself).
+                        system_interrupted.append(row["id"])
+                    elif rate_limited_exit:
+                        # Stamp the failure-error column so ``check_respawn_guard``
+                        # recognizes this as a quota blocker and defers the
+                        # respawn until the window clears — WITHOUT touching
+                        # ``consecutive_failures`` (that's the whole point: no
+                        # breaker trip on a throttle).
+                        conn.execute(
+                            "UPDATE tasks SET last_failure_error = ?, next_eligible_at = ? WHERE id = ?",
+                            (error_text[:500], event_payload["next_eligible_at"], row["id"]),
+                        )
+                        # Same deferral mechanics, separate ledger: an infra
+                        # outage and a quota wall must not be reported as the
+                        # same thing on the board or in dispatch telemetry.
+                        if kind == "infra_unavailable":
+                            infra_unavailable.append(row["id"])
+                        else:
+                            rate_limited.append(row["id"])
+                    else:
+                        if protocol_violation:
+                            # Stamp the failure error now: a below-budget
+                            # violation never reaches ``_record_task_failure``
+                            # (which stamps this column for every other failure
+                            # kind), yet the board UI and the retry worker's
+                            # context still need the violation message + the
+                            # corrective guidance it carries.
+                            conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                                         (error_text[:500], row["id"]))
+                        crashed.append(row["id"])
+                        crash_details.append(
+                            (row["id"], pid, row["claim_lock"],
+                             protocol_violation, error_text,
+                             event_payload.get("stderr_tail"), run_id)
+                        )
     # Outside the main txn: account each crashed task and maybe trip the
     # breaker (the retried task transitions to blocked with a ``gave_up`` event
     # on top of the event we already emitted).
@@ -3176,7 +3175,7 @@ def detect_crashed_workers(
                 # ``_record_task_failure`` because the decision — including
                 # the per-task ``max_retries`` override — was already made
                 # against the violation streak above.
-                tripped = _record_task_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="crashed",
@@ -3193,7 +3192,7 @@ def detect_crashed_workers(
                 # (sticky; fires ``kanban_task_blocked`` → owner wake). Below that, a
                 # counted failure the respawn guard spaces like any crash.
                 _rej_streak = _kb._provider_rejected_streak(conn, tid)
-                tripped = _record_task_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="provider_rejected",
@@ -3209,7 +3208,7 @@ def detect_crashed_workers(
                     auto_blocked.append(tid)
                 continue
             if "terminal provider error" in error_text:
-                tripped = _record_task_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="crashed",
@@ -3230,7 +3229,7 @@ def detect_crashed_workers(
                 failure_payload["sticky"] = True
             if stderr_tail:
                 failure_payload["stderr_tail"] = stderr_tail
-            tripped = _record_task_failure(
+            tripped = _krec.count_failure(
                 conn, tid, error=error_text, outcome="crashed",
                 failure_limit=1 if is_systemic else None,
                 release_claim=False, end_run=False, closed_run_id=run_id,
@@ -3389,7 +3388,7 @@ def _record_task_failure(
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     blocked = False
-    with _krec.journal_at_commit(conn), _kbc.write_txn(conn):
+    with _krec.journal_at_commit(conn, task_id), _kbc.write_txn(conn):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id, card_kind, "
             "block_kind, block_recurrences "
@@ -6459,10 +6458,10 @@ def _browser_join_refused(conn, claimed, token: str, result, failure_limit) -> N
     task_id = claimed.id
     _kb._log.warning("kanban dispatch: browser join refused for %s: %s", task_id, token)
     result.placement_waits[task_id] = f"browser_refused:{token}"
-    fenced = _record_task_failure(conn, task_id, f"browser lease: {token}", outcome="spawn_failed",
-                                  release_claim=True, end_run=True, failure_limit=failure_limit, infrastructure=True,
-                                  run_metadata_extra={"browser_refused": token},
-                                  expected_run_id=claimed.current_run_id)
+    fenced = _krec.count_failure(conn, task_id, f"browser lease: {token}", outcome="spawn_failed",
+                            release_claim=True, end_run=True, failure_limit=failure_limit, infrastructure=True,
+                            run_metadata_extra={"browser_refused": token},
+                            expected_run_id=claimed.current_run_id)
     if fenced is None:
         _kb._abort_lost_claim_spawn(conn, claimed, None)
         return
@@ -8303,8 +8302,9 @@ def _dispatch_once_locked(
         )
         _kb._log.warning("PHASE=kanban_model_override_invalid task=%s provider=%s model=%s",
                          task_id, provider, model)
-        if _kb.block_task(conn, task_id, reason=reason, kind="capability", require_unclaimed_ready=confirm is not None):
-            _kb.add_comment(conn, task_id, "dispatcher", body)
+        with _krec.one_card(conn, task_id, "invalid model pin"):
+            if _kb.block_task(conn, task_id, reason=reason, kind="capability", require_unclaimed_ready=confirm is not None):
+                _kb.add_comment(conn, task_id, "dispatcher", body)
         return True
 
     # Normalize default_assignee once: empty/whitespace string → None so the rest of the loop can use
@@ -8858,7 +8858,7 @@ def _dispatch_once_locked(
         except Exception as exc:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)  # nothing launched: refund
-            auto = _record_task_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, f"route: {exc}", outcome="spawn_failed", release_claim=True,
                 end_run=True, failure_limit=failure_limit, expected_run_id=claimed.current_run_id,
             )
@@ -9028,7 +9028,7 @@ def _dispatch_once_locked(
             # instead of burning the whole retry budget (7 cards x 3 spawns,
             # 2026-09-20).
             permanent = None if host_fault else _kb._unusable_workspace_reason(exc)
-            auto = _record_task_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, permanent or f"workspace: {exc}",
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit,
@@ -9333,7 +9333,7 @@ def _dispatch_once_locked(
             # instead of burning the whole retry budget (7 cards x 3 spawns,
             # 2026-09-20).
             permanent = _kb._unusable_workspace_reason(exc)
-            auto = _record_task_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, permanent or f"workspace: {exc}",
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit,
@@ -9442,7 +9442,8 @@ def _dispatch_once_locked(
         except _review_door.DoorHeld as exc:
             # No start was made: the claim goes back without penalty (or the card is blocked on a config fault),
             # and the booked pin reservation is refunded, exactly as on the ready lane.
-            _review_door.defer(conn, claimed, exc)
+            with _krec.one_card(conn, claimed.id, "held start"):
+                _review_door.defer(conn, claimed, exc)
             if _review_origin_host is not None:
                 spillover.release(_review_origin_host, _review_rid)
             result.placement_waits[claimed.id] = str(exc)
@@ -9461,9 +9462,8 @@ def _dispatch_once_locked(
                     "kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s",
                     claimed.id, exc,
                 )
-            auto = _record_task_failure(
-                conn, claimed.id, str(exc),
-                outcome="spawn_failed", release_claim=True, end_run=True,
+            auto = _krec.count_failure(
+                conn, claimed.id, str(exc), outcome="spawn_failed", release_claim=True, end_run=True,
                 force_trip=isinstance(exc, _AliasPinRefused),
                 block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
                 failure_limit=failure_limit, infrastructure=infrastructure,

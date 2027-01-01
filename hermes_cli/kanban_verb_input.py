@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -271,8 +272,10 @@ def _read_text(args, verb: str) -> tuple[Optional[str], Optional[str]]:
             text = read_input(args.body_file)
         except OSError as exc:
             return None, f"--body-file: {exc}"
-    prose = inline_prose_refusal(verb, source, text)
-    return (None, prose) if prose else (text.strip(), None)
+    if prose := inline_prose_refusal(verb, source, text):
+        return None, prose
+    # A comment's records read the first line's indent: an indented marker is an example (t_dfc0d893).
+    return (re.sub(r"\A(?:[^\S\n]*\n)+", "", text).rstrip() if verb == "comment" else text.strip()), None
 
 
 def resolve_json(value: Optional[str], flag: str = "--json") -> tuple[Optional[dict], Optional[str]]:

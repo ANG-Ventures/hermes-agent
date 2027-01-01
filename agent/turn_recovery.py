@@ -42,7 +42,7 @@ from agent.thinking_timeout_guidance import build_thinking_timeout_guidance, is_
 from agent.vision_message_prep import _provider_model_key
 from agent.turn_failure_copy import (
     _NONRETRYABLE_LABELS, _REASON_EXTRA_LINES, CONTENT_POLICY_NEXT_STEPS, content_policy_copy, exhausted_copy, limit_reset_copy, nonretryable_copy,
-    provider_label_for, site_copy, stamp_failure,
+    provider_label_for, safeguard_refusal_copy, site_copy, stamp_failure,
 )
 from agent.notice_text import NoticeKind, NoticeText
 from agent.refused_routes import note_refusal, refused_copy
@@ -1169,12 +1169,7 @@ def nonretryable_client_error_result(
             # workers park the card needs_input on it (hermes_cli/kanban_worker_exit.py).
             _policy_result = unfinalized_result(agent, messages, _content_policy_blocked_result(
                 _clean, api_call_count,
-                final_response=(
-                    "⚠️  The model provider's safety filter blocked this request "
-                    "(not a Hermes/gateway failure).\n\n"
-                    f"Provider message: {_nonretryable_summary}\n\n"
-                    f"{_SAFEGUARD_REFUSAL_RECOVERY_HINT}"
-                ),
+                final_response=safeguard_refusal_copy(api_error, _SAFEGUARD_REFUSAL_RECOVERY_HINT),
                 error_detail=_nonretryable_summary, boundary_row_id=_boundary,
             ))
             _policy_result["failure_reason"] = classified.reason.value

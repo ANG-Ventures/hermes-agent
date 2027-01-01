@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from contextlib import closing, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -1129,10 +1129,13 @@ class WakeCard:
     subs: list[dict]
     waker: Optional[dict]
     comments: list[Comment]
+    hold_open: bool           # its operator merge-hold row (``card_held``)
 
 
 def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
     """The card of the wake on ``event_id``, on a read-only open of ``board``. Raises when it cannot be read."""
+    from hermes_cli.kanban_records_pr_state import card_held
+
     with closing(_kb.connect_readonly(board=board)) as conn:
         conn.row_factory = sqlite3.Row
         # Events first: whatever changes after this read has a newer event than all of these.
@@ -1141,7 +1144,44 @@ def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) 
         return WakeCard(task=_kb.get_task(conn, task_id), events=events,
                         run=_kb.get_run(conn, run_id) if run_id is not None else None,
                         subs=list_notify_subs(conn, task_id), waker=card_waker(conn, task_id),
-                        comments=_kb.list_comments(conn, task_id))
+                        comments=_kb.list_comments(conn, task_id), hold_open=card_held(conn, task_id))
+
+
+@dataclass(frozen=True)
+class Sendback:
+    """A send-back event, its card, and the newest run a worker started on the card since (:func:`read_sendback`)."""
+
+    kind: str
+    payload: dict
+    status: Optional[str]           # None: the card is gone
+    run_id: Optional[int] = None    # None: no worker run since
+    run_open: bool = False
+    run_outcome: Optional[str] = None
+
+
+def read_sendback(task_id: str, event_id: int, *, board: Optional[str] = None) -> Sendback:
+    """The send-back ``event_id`` as the board has it now, on a read-only open. Raises when it cannot be read.
+
+    "Since" is the order of the board's events, not a clock: the run's ``claimed`` event comes after the event that
+    returned the card, which for a reviewer's notice is the ``sendback`` event right before it. A claim out of
+    ``review`` is a reviewer's run."""
+    with closing(_kb.connect_readonly(board=board)) as conn:
+        event = conn.execute("SELECT kind, payload FROM task_events WHERE id = ? AND task_id = ?",
+                             (event_id, task_id)).fetchone()
+        if event is None:
+            raise LookupError(f"{task_id} has no event {event_id}")
+        card = conn.execute("SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        returned = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ? AND id <= ? "
+                                "AND kind IN ('changes_requested', 'sendback')", (task_id, event_id)).fetchone()[0]
+        runs = conn.execute("SELECT r.id, r.ended_at, r.outcome, e.payload FROM task_events e "
+                            "JOIN task_runs r ON r.id = e.run_id WHERE e.task_id = ? AND e.kind = 'claimed' AND e.id > ? "
+                            "ORDER BY e.id DESC", (task_id, returned or event_id)).fetchall()
+    found = Sendback(event[0], json.loads(event[1] or "{}"), card[0] if card else None)
+    for run_id, ended_at, outcome, claim in runs:
+        if json.loads(claim or "{}").get("source_status") != "review":
+            is_open = ended_at is None and card is not None and tuple(card) == ("running", run_id)
+            return replace(found, run_id=run_id, run_open=is_open, run_outcome=outcome)
+    return found
 
 
 def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *, board: Optional[str] = None) -> bool:
