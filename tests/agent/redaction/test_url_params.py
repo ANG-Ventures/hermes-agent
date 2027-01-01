@@ -403,6 +403,29 @@ def test_an_mcp_text_block_that_holds_slash_escaped_json_shows_no_credential(mon
     assert mask_cards_for_tool("mcp_hub_status", block(value)) == block("***")
 
 
+@pytest.mark.parametrize("value", ["ab'Cdef12345", FAKE + "'x/y", FAKE + "==", "pässwört-fake-1"])
+@pytest.mark.parametrize("escaped", ["'", "&='/"])  # PHP's JSON_HEX_APOS; Gson, with PHP's slash
+@pytest.mark.parametrize("layers", [0, 1, 2])
+def test_a_json_escape_inside_a_credential_does_not_expose_it(monkeypatch, layers, escaped, value):
+    from agent.tool_dispatch_helpers import mask_cards_for_tool
+    monkeypatch.setattr("agent.redact._REDACT_ENABLED", True)
+
+    def block(secret, text="see 'ws://10.0.0.5/warm?a=1&password={}&b=2' <ws://10.0.0.5/warm?token={}>"):
+        text = json.dumps({"url": text.format(secret, secret), "link": f"https://a.example/x?sig={FAKE}"})
+        for char in escaped:
+            text = text.replace(char, "\\/" if char == "/" else f"\\u{ord(char):04x}")
+        for _ in range(layers):
+            text = json.dumps({"result": text})
+        return text
+    assert mask_cards_for_tool("mcp_hub_status", block(value)) == block("***")
+
+
+@pytest.mark.parametrize("end", ["\\u0022,\\u0022k\\u0022", "\\u0027,", "\\u003c/a", "\\u003e", "\\u0026b=2", "\\u0023b"])
+def test_a_json_escape_that_ends_the_url_or_parameter_stays(end):
+    from agent.redaction.url_params import mask_url_param_secrets
+    assert mask_url_param_secrets(f"ws://10.0.0.5/warm?token={FAKE}{end}", "***") == f"ws://10.0.0.5/warm?token=***{end}"
+
+
 @pytest.mark.parametrize("name", REMOTE_TOOLS)
 @pytest.mark.parametrize("text", PUBLIC_LINKS)
 def test_an_mcp_or_browser_result_keeps_a_public_link(monkeypatch, name, text):
@@ -451,7 +474,7 @@ def test_a_process_view_cut_inside_a_url_shows_no_credential(monkeypatch, view, 
 
 @pytest.mark.parametrize("unit", ["://", "://a?token=", ":\\/\\/", "x?token=1&", "://a?" + "&token=" * 3, "://a?token=)",
                                   "https://a.example?token=1&", "https://a.example/", ",", ",ws", "\\n", ",ws://h?token=",
-                                  "\\", ":\\", "://a?token=\\"])
+                                  "\\", ":\\", "://a?token=\\", "://a?token=\\u0027"])
 def test_repeated_url_parts_are_read_in_linear_time(unit):
     from agent.redaction.url_params import mask_url_param_secrets
 

@@ -24,11 +24,13 @@ _URL_REST_RE = re.compile(
     r"(?:(?!(?:[,;|'`\[\]]|\\[nrt])[\w+.-]++:(?:\\*+/){2})[,;|'`\[\]\\][^\s\"<>\x00,;|'`\[\]\\]*+)*+")
 _SEPARATORS = ",;|'`[]\\"  # what can stand where such a URL ends
 _NAME = (r"(?:[?&;#]|\\u0026)(?:token|key|secret|password|auth|api[_-]?key|access[_-]?token|refresh[_-]?token"
-         r"|client[_-]?secret|sig|signature)=")
+         r"|client[_-]?secret|sig|signature)(?:=|\\++u003d)")
 _PARAMS_RE = re.compile(r"[?#]")  # where a URL's parameters begin
-# ``\u0026`` is ``&`` in Go's JSON. A backslash ends the value (an escaped quote follows) unless it escapes a
-# slash; an apostrophe ends it unless a token character follows, as in agent.redact._STRICT_URL_PARAM_RE.
-_SECRET_PARAM_RE = re.compile(_NAME + r"((?:[^&#\\']|\\++/|'(?=[A-Za-z0-9_~+%-]))*+)", re.IGNORECASE)
+# ``\u0026`` is ``&`` in Go's JSON, ``\u003d`` is ``=`` in Gson's. A backslash ends the value (an escaped quote
+# follows) unless it escapes a slash or, as ``\uXXXX``, any character but a control, a space or one of ``"#&<>\``;
+# an apostrophe ends it unless a token character follows, as in agent.redact._STRICT_URL_PARAM_RE.
+_SECRET_PARAM_RE = re.compile(_NAME + r"((?:[^&#\\']|\\++(?:/|u(?!00(?:[01]|2[0236]|27(?![\w~+%-])|3[ce]|5c))[0-9a-f]{4})"
+                              r"|'(?=[A-Za-z0-9_~+%-]))*+)", re.IGNORECASE)
 _CUT_PARAM_RE = re.compile(_NAME + r"([^&#]*+)", re.IGNORECASE)  # what follows the cut is unknown, so to its end
 _TRAILING_PUNCTUATION = ")]}`,.:;"  # Markdown and prose around the URL
 _MIN_VALUE_CHARS = 8  # ``token=true`` is a flag
