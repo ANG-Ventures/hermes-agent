@@ -3072,20 +3072,20 @@ def test_acknowledge_refuses_a_card_that_moved_since_the_claim(env):
         assert not [e for e in kb.list_events(conn, tid) if e.kind == ah.RECEIPT_KIND]
 
 
-
-def _owner_notice_card(env, *, source="main-train", episode="main-train-owner:o/r#5:mt-1", status="done") -> str:
+def _owner_notice_card(env, *, source="main-train", episode="main-train-owner:o/r#5:mt-1", status="done", **extra) -> str:
     """t_28b3f37c: main-train's owner notice names the merged PR's card, which is usually already closed."""
     tid = _card(env)
     with kb.connect_closing() as conn, kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
         kb._append_event(conn, tid, "mechanical_wake", {"by": "card-mechanical-wake", "source": source,
-                                                        "episode": episode, "text": "your PR turned main red"})
+                                                        "episode": episode, "text": "your PR turned main red", **extra})
     return tid
 
 
 @pytest.mark.parametrize("status", ["done", "archived"])
-def test_owner_notice_on_a_closed_card_is_one_child_and_acknowledge_comments_it(env, status):
-    tid = _owner_notice_card(env, status=status)
+@pytest.mark.parametrize("notice", [{}, *({"source": s, "closed_ok": True} for s in ("hold-ready-page", "prism-build-trial"))])
+def test_owner_notice_on_a_closed_card_is_one_child_and_acknowledge_comments_it(env, status, notice):
+    tid = _owner_notice_card(env, status=status, **notice)
     turns = _tick(env)
     assert turns == [], [t.text for t in turns]
     assert [(e["row"], e["task_id"]) for e in env["dispatched"]] == [("mechanical_wake", tid)]
