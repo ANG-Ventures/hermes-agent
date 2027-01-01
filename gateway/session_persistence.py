@@ -1304,11 +1304,12 @@ class SessionPersistenceMixin(SessionStoreHost):
             if entry.origin is None:
                 entry.origin = self._stored_origin(entry)
 
-    def _stored_origin(self, entry: SessionEntry) -> Optional[SessionSource]:
+    def _stored_origin(self, entry: SessionEntry, *, old_slack_key: bool = False) -> Optional[SessionSource]:
         """*entry*'s messaging source rebuilt from its conversation row, if it still routes to the
         entry's key. A routing entry persisted without an origin (#146696) otherwise leaves restart
         resume, route recovery and wakes nothing to route by until the chat speaks again. Local and
-        API routes are left alone: their receipts, not the row, name their owner."""
+        API routes are left alone: their receipts, not the row, name their owner. *old_slack_key*: also a
+        row that names its workspace, for a route under the key Slack chats had before keys named it."""
         import sqlite3
 
         from gateway.session_route_recovery import _messaging_platform, _row_source
@@ -1319,7 +1320,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
             source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
             same = source is not None and source.platform == platform
-            return source if same and self._generate_session_key(source) == entry.session_key else None
+            return source if same and (self._generate_session_key(source) == entry.session_key or (
+                old_slack_key and self._legacy_slack_session_key(source) == entry.session_key)) else None
         except (sqlite3.Error, conversations.ConversationStoreUnavailable, *STORE_FAILURES):
             return None
 

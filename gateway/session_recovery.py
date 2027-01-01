@@ -480,12 +480,16 @@ class SessionRecoveryMixin(SessionStoreHost):
 
     def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]:
         """state.db's routes (*durable*: JSON by key) as (key, entry, JSON) for a reconcile. A Slack route that names no
-        workspace gets the one its session's row names: one old key may have routes of two workspaces."""
+        workspace, or has no origin, gets what its session's row names: one old key may have routes of two workspaces."""
         parsed = []
         for key, raw in durable.items():
             entry = self._routing_entry_from_json(key, raw)
             origin = entry.origin if entry is not None else None
-            if origin is not None and origin.platform == Platform.SLACK and not origin.scope_id:
+            if entry is not None and origin is None and key.split(":")[2:3] == ["slack"]:
+                if stored := self._stored_origin(entry, old_slack_key=True):
+                    entry.origin = stored
+                    raw = json.dumps({**json.loads(raw), "origin": stored.to_dict()})
+            elif origin is not None and origin.platform == Platform.SLACK and not origin.scope_id:
                 if workspace := self._session_workspace(key, entry.session_id):
                     data = json.loads(raw)
                     raw = json.dumps({**data, "origin": {**data["origin"], "scope_id": workspace}})

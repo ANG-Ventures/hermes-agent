@@ -5,7 +5,7 @@ import asyncio
 import hashlib
 import json
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -644,7 +644,10 @@ def test_a_held_route_renamed_in_the_outage_keeps_its_durable_settings(open_stor
 def test_the_newest_of_two_folded_rows_is_picked_by_instant(open_store, unread):
     """10:00+02:00 is earlier than 09:30+00:00, though its text sorts later."""
     canonical, alias = "agent:main:discord:group:9", "agent:main:discord:channel:9"
-    at = {alias: "2026-12-31T10:00:00+02:00", canonical: "2026-12-31T09:30:00+00:00"}
+    first = datetime.now(timezone.utc) - timedelta(hours=3)  # recent: a route a day old without a session row is pruned
+    at = {alias: first.astimezone(timezone(timedelta(hours=2))).isoformat(),
+          canonical: (first + timedelta(minutes=90)).isoformat()}
+    assert at[alias] > at[canonical]
     kinds = {alias: "channel", canonical: "group"}
     rows = {key: _row(key, _discord(kinds[key]), "s", datetime.fromisoformat(at[key]),
                       reasoning_override={"effort": kinds[key]}) for key in at}
@@ -657,7 +660,7 @@ def test_the_newest_of_two_folded_rows_is_picked_by_instant(open_store, unread):
 
 def _outage(open_store, unread, file: dict, rows: dict):
     """A start that reads *file* and cannot read *rows*, each ``{key: (source, session, minute)}``."""
-    day = datetime(2026, 12, 31, 9)
+    day = datetime.now() - timedelta(hours=1)
     _seed_rows(open_store(), *(
         {key: _row(key, source, sid, day + timedelta(minutes=minute)) for key, (source, sid, minute) in index.items()}
         for index in (file, rows)))
@@ -1027,15 +1030,19 @@ def test_an_undone_slack_claim_holds_when_the_row_could_not_be_given_back(open_s
     assert store.persistence.sessions.get("s").origin["scope_id"] == "T2"
 
 
+@pytest.mark.parametrize("route_origin", ["no workspace", "none"])
 @pytest.mark.parametrize("claimed", ["session row", "old file"])
-def test_another_workspaces_unnamed_route_does_not_follow_a_slack_claim(open_store, unread, claimed):
-    """state.db's route under the old key names no workspace, but the row of its session does: T2's. T1 is on a session
-    of its own, found in the outage by its row or by the old file."""
+def test_another_workspaces_unnamed_route_does_not_follow_a_slack_claim(open_store, unread, claimed, route_origin):
+    """state.db's route under the old key names no workspace, or has no origin at all, but the row of its session does:
+    T2's. T1 is on a session of its own, found in the outage by its row or by the old file."""
     old, store = MOVES["slack workspace"][0], open_store()
     _slack_sessions(store, mine=(old, "T1"), theirs=(old, "T2"))
     store.close_all_db_handles()
     file = {old: (_slack(), "mine", 0)} if claimed == "old file" else {}
     store, recover = _outage(open_store, unread, file, {old: (_slack(), "theirs", 1)})
+    if route_origin == "none":
+        raw_holder(store._routing_persistence)._execute_write(lambda conn: conn.execute(
+            "UPDATE gateway_routing SET entry_json = json_remove(entry_json, '$.origin')"))
     for _ in ("in the outage", "after it"):
         assert store.get_or_create_session(_slack("T1")).session_id == "mine"
         recover()
