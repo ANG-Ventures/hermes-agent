@@ -86,7 +86,7 @@ def test_spillover_approvals_and_owner_receipt_wait_as_long_as_mains_five_second
     spill_dir = db.parent / "cache" / "tool_results"
     receipt = {"db": str(db), "session_id": "s", "request_id": "r"}
     with hold():
-        names, spill_waited = _timed(partial(tool_result_storage.referenced_spillover_names, spill_dir))
+        names, spill_waited = _timed(partial(tool_result_storage.referenced_spillover_names, spill_dir, ["a.txt"]))
         spill_main = _main_wait(db, 5.0)
         row, owner_waited = _timed(partial(kanban_owner_recovery._admission_row, receipt))
         owner_main = _main_wait(db, 5.0)

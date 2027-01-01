@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager, nullcontext
 from functools import wraps
-from typing import Any, Callable, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence, TypeVar, cast
+from typing import Any, Callable, Collection, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence, TypeVar, cast
 
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (
@@ -27,8 +27,9 @@ from session_rules.turns import (
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
-from .._schema_ddl import DELETED_ROWS_PREFIX, NOT_DELETED_ROW_SQL
+from .._schema_ddl import DELETED_ROWS_PREFIX
 from ._store.after_turn import append_outside_turn
+from ._store.archive_names import archives_named
 from ._store.api_content import set_latest_user_api_content, set_message_api_content
 from ._store.compression import (
     clear_compression_failure_cooldown, get_compression_failure_cooldown_row, record_compression_failure_cooldown,
@@ -55,7 +56,7 @@ from ._store.media import FILES_TAKEN_OUT
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
 from ._store.retirement import RETIRED_PREFIX, clear_messages
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
-from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER, TOOL_WRITE_RETRY
+from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, TOOL_WRITE_RETRY
 from ._store.search import SUPERSEDED_ORIGINAL_SQL, get_anchored_view
 from ._store.stepped_create import parent_files_kept
 from ._store.todo import get_latest_todo_result
@@ -985,14 +986,10 @@ class SQLiteMessageRepository:
                     return False
                 return conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None
 
-    def spillover_reference_rows(self) -> Iterator[tuple[Optional[str], Optional[str]]]:
-        # No row cap: a capped read answered "unknown" past it and the sweep then kept every file for good.
+    def archives_named(self, names: Collection[str]) -> Optional[frozenset[str]]:
         holder = self._store.holder()
         with _refusals(holder):
-            with holder._read_ctx() as conn:
-                cur = conn.execute(f"SELECT content, api_content FROM messages WHERE {NOT_DELETED_ROW_SQL} AND {SPILLOVER_SQL_FILTER}")
-                while rows := cur.fetchmany(2000):
-                    yield from ((content, api_content) for content, api_content in rows)
+            return archives_named(holder, names)
 
     def read_snapshot(self) -> ContextManager[ReadCheck]:
         return self._store.holder().transcript_read_snapshot()

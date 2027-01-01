@@ -21,7 +21,7 @@ from persistence.conversation.messages import (
     RewindTargetUnavailable,
     TranscriptRead,
     TranscriptView,
-    Watermark,
+    Watermark, ReplaceMode,
 )
 from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession
 from tests.contracts._scopes import MEDIA_ROOT
@@ -470,7 +470,7 @@ def test_blocked_tool_result_payloads_stream_marked_tool_rows_since_a_time(backe
     assert list(store_b.messages.blocked_tool_result_payloads(since_ts=0.0)) == []
 
 
-def test_has_any_message_and_spillover_reference_rows_read_the_whole_scope(backend, scope_a, scope_b):
+def test_has_any_message_and_archives_named_read_the_whole_scope(backend, scope_a, scope_b):
     store_a = backend.open(scope_a)
     store_b = backend.open(scope_b)
     repo = backend.open(scope_a).messages
@@ -478,18 +478,28 @@ def test_has_any_message_and_spillover_reference_rows_read_the_whole_scope(backe
     store_a.sessions.create(NewSession(session_id=S, source="cli"))
     store_a.sessions.create(NewSession(session_id=OTHER, source="cli"))
     repo.append(S, msg("see /tmp/spillover/abc.txt", 0, "tool", tool_call_id="a"))
-    repo.append(S, msg("nothing here", 1))
-    repo.append(OTHER, msg("short", 2, api_content="full text in spillover/def.txt"))
+    repo.append(S, msg([{"type": "text", "text": "in C:\\cache\\spillover\\win.txt"}], 1))
+    repo.append(OTHER, msg("short", 2, api_content="full text in cache/pruned/def.json"))
     repo.append(OTHER, msg("spillover again", 3))
     assert repo.has_any_message() is True and store_b.messages.has_any_message() is False
-    assert sorted(repo.spillover_reference_rows()) == [
-        ("see /tmp/spillover/abc.txt", None), ("short", "full text in spillover/def.txt"), ("spillover again", None)]
-    assert list(store_b.messages.spillover_reference_rows()) == []
+    asked = ["abc.txt", "win.txt", "cache/pruned/def.json", "def.json", "again", "other.txt"]
+    # CONTRACT: the same before and after the store has made itself ready; a name counts whole, in the form of a retired candidate.
+    for _ in range(2):
+        assert repo.archives_named(asked) == {"abc.txt", "win.txt", "cache/pruned/def.json"}
+        assert store_a.maintenance.index_archives(budget_s=60) is True
+    assert store_b.messages.archives_named(asked) == frozenset()
 
 
-def test_spillover_reference_rows_have_no_row_cap(backend, scope_a):
-    store_a = backend.open(scope_a)
-    store_a.sessions.create(NewSession(session_id=S, source="cli"))
-    store_a.messages.append_batch(S, [msg(f"spillover/{i}.txt") for i in range(20002)])
-    # CONTRACT: every referencing row, in no defined order (a capped read left the sweep unable to remove anything).
-    assert set(store_a.messages.spillover_reference_rows()) == {(f"spillover/{i}.txt", None) for i in range(20002)}
+def test_archives_named_follows_every_message_that_changes_or_goes(backend, scope_a):
+    store = backend.open(scope_a)
+    store.sessions.create(NewSession(session_id=S, source="cli"))
+    store.sessions.create(NewSession(session_id=OTHER, source="cli"))
+    store.messages.append(S, msg("spillover/first.txt", 0))
+    store.messages.append(OTHER, msg("spillover/first.txt spillover/second.txt", 1))
+    assert store.maintenance.index_archives(budget_s=60)
+    asked = ["first.txt", "second.txt", "third.txt"]
+    store.messages.replace_transcript(S, [msg("spillover/third.txt", 0)], ReplaceMode.DESTRUCTIVE)
+    assert store.messages.archives_named(asked) == {"first.txt", "second.txt", "third.txt"}
+    store.sessions.delete(SessionId(OTHER), media_root="/nowhere")
+    # CONTRACT: a deleted session's messages name nothing, also while they are still going.
+    assert store.messages.archives_named(asked) == {"third.txt"}

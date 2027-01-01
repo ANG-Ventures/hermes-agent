@@ -188,7 +188,7 @@ def test_spillover_reader_starting_after_the_final_scan_waits_for_the_probe_clos
 
     def _read():
         started.set()
-        result.append(referenced_spillover_names(home / "cache" / "spillover"))
+        result.append(referenced_spillover_names(home / "cache" / "spillover", ["a.txt"]))
 
     reader = threading.Thread(target=_read, daemon=True)
     real_close = dbfile.close_header_probe_if_unchanged

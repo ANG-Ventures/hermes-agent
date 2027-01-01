@@ -109,11 +109,13 @@ _INDEX_BUDGET_S = 2.0
 
 
 def _clear_search_index(store) -> None:
-    """A gateway does this on its next minutes; a command may be the only process there is. So it stays until the
-    messages themselves are gone, however long the chat was."""
+    """The profile's own gateway does this on its next minutes. Without one, this command may be the only process there
+    is, so it stays until the messages themselves are gone, however long the chat was."""
     from session_retention import context_text_left, finish_deletes, weekly_context_cleanup
+    from hermes_cli.profiles import _check_gateway_running
     try:
-        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=float("inf"))
+        stay_s = _INDEX_BUDGET_S if _check_gateway_running(store.scope.profile_dir) else float("inf")
+        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=stay_s)
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
         done = False
     if not done:
