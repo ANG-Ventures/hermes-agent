@@ -28,6 +28,12 @@ after ``TURN_S``. The count is read from that file: how often a turn that holds 
 holds what the provider would be asked for that turn (``asked``): the turn's message after the agent's own repair
 of the rows it sends (``session_rules.turns.repair_message_sequence``, which joins user rows that follow one
 another). A message is asked twice when a later turn's request holds it again (Prism 9fa4183fdb50).
+
+``--then next`` goes on with a third gateway process that sends C, and each line also holds the user rows of the
+whole request (``said``): A is joined when one of them holds A's text and more (Prism 4983f52458a9: the row
+that closes the killed turn has to be there on every later read, not only on the first). ``--tool``: the agent
+writes the row of a tool call before its turn takes its time and the call's result after, as the real one
+does, so a kill leaves a call with no result.
 """
 import argparse
 import asyncio
@@ -48,6 +54,8 @@ KEY = b"k" * 32
 HOST = "host-b"
 TURN_S = 0.3
 A, B = "message A: the code word is BANANA", "message B: and the other one is CHERRY"
+C = "message C: and the last one is DAMSON"
+TOOL = "KILL_RIG_TOOL_CALL"   # set by ``--tool`` for the processes of a run
 
 
 def _grant(session_id):
@@ -160,15 +168,21 @@ def host(root: Path) -> None:
         request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
         repair_message_sequence(None, request)
         held = os.open(root / "tools.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        os.write(held, (json.dumps({"boot": start["boot"], "text": user_message,
-                                    "asked": request[-1]["content"]}) + "\n").encode())
+        os.write(held, (json.dumps({"boot": start["boot"], "text": user_message, "asked": request[-1]["content"],
+                                    "said": [row["content"] for row in request if row["role"] == "user"]})
+                        + "\n").encode())
         os.fsync(held)
         os.close(held)
         session_id = next(iter(far.fence.agents))
         if not conversation_history:
             seed_session(far_store(), session_id, "cli", system_prompt="sys")
         seed_messages(far_store(), session_id, {"role": "user", "content": user_message})
+        if os.environ.get(TOOL):
+            seed_messages(far_store(), session_id, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call-1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]})
         time.sleep(TURN_S)  # health: allow HX013 -- a turn takes time: the kill lands in it
+        if os.environ.get(TOOL):
+            seed_messages(far_store(), session_id, {"role": "tool", "tool_call_id": "call-1", "content": "read"})
         answer = f"{HOST} answers: {user_message}"
         seed_messages(far_store(), session_id, {"role": "assistant", "content": answer})
         return {"final_response": answer, "completed": True}
@@ -209,8 +223,11 @@ def one(root: Path, then: str, max_delay_ms: float, seed: int, slow_record_ms: f
     # Prism 2050fec56d25: a restart that failed before it sent anything is no trial, not "ran once"
     valid = again.returncode == 0 and bool(again.stdout.strip())
     said = json.loads(again.stdout.splitlines()[-1]) if valid else {"reply": f"(no result, rc {again.returncode})"}
+    if then == "next" and valid:
+        third = _role(root, "gateway", str(root), C, "mC", "-1", "0", kill)
+        valid = third.returncode == 0 and bool(third.stdout.strip())
     return {"delay_ms": round(delay, 1), "ran_before_restart": ran_first, "ran": _runs(root, counted),
-            "asked": _runs(root, A, "asked"), "valid": valid, **said}
+            "asked": _runs(root, A, "asked"), "joined": _joined(root, A), "valid": valid, **said}
 
 
 def _far_process_gone(root: Path) -> None:
@@ -235,6 +252,17 @@ def _runs(root: Path, text: str, what: str = "text") -> int:
     return sum(text in json.loads(line)[what] for line in lines)
 
 
+def _joined(root: Path, text: str) -> int:
+    """How many turns' requests held *text* in a user row that held more than it and was no turn's own
+    message (a message that never began is sent with the next one, as one turn)."""
+    try:
+        turns = [json.loads(line) for line in (root / "tools.jsonl").read_text().splitlines()]
+    except FileNotFoundError:
+        return 0
+    sent = {turn["text"] for turn in turns}
+    return sum(any(text in said and said not in sent for said in turn["said"]) for turn in turns)
+
+
 def drive(root: Path, runs: int, then: str, max_delay_ms: float, workers: int, slow_record_ms: float,
           kill: str) -> None:
     with ThreadPoolExecutor(workers) as pool:
@@ -250,7 +278,8 @@ def drive(root: Path, runs: int, then: str, max_delay_ms: float, workers: int, s
     print(f"kill {kill}, then {then}: {runs} runs, {len(valid)} valid, pid {os.getpid()}: {name} ran twice in {twice}, "
           f"once in {len(valid) - twice - never}, never in {never}; {name} had run before the restart in "
           f"{sum(r['ran_before_restart'] > 0 for r in valid)}; the provider was asked A in two turns or more in "
-          f"{sum(r['asked'] >= 2 for r in valid)}")
+          f"{sum(r['asked'] >= 2 for r in valid)}; A was joined to another message in a request in "
+          f"{sum(r['joined'] > 0 for r in valid)}")
 
 
 if __name__ == "__main__":
@@ -267,5 +296,8 @@ if __name__ == "__main__":
         parser.add_argument("--workers", type=int, default=4)
         parser.add_argument("--slow-record-ms", type=float, default=0.0)
         parser.add_argument("--kill", choices=("gateway", "host"), default="gateway")
+        parser.add_argument("--tool", action="store_true")
         args = parser.parse_args(sys.argv[2:])
+        if args.tool:
+            os.environ[TOOL] = "1"
         drive(args.root, args.runs, args.then, args.max_delay_ms, args.workers, args.slow_record_ms, args.kill)

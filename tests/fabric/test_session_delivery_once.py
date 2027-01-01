@@ -278,7 +278,10 @@ def test_a_message_whose_turn_was_cut_short_is_not_sent_to_the_model_as_part_of_
 def test_a_turn_cut_short_while_a_tool_ran_is_not_sent_to_the_model_as_part_of_the_next_one(tmp_path, monkeypatch):
     """Prism d2585f852611: the agent writes the row of its tool calls before the tools run, so a turn killed
     meanwhile ends in that row and not in the message. The agent's repair of what it sends drops a call with
-    no result, and the message before it is the last row again: the provider was asked ``A\\n\\nB``."""
+    no result, and the message before it is the last row again: the provider was asked ``A\\n\\nB``.
+
+    Prism 4983f52458a9: so also in every later turn. The closing row is stored after the row of the calls, the
+    repair joins two assistant rows and then drops the joined one with its calls, as it had nothing else."""
     from session_rules.turns import repair_message_sequence
     from tests.fabric.handoff_rig import seed_messages
 
@@ -286,13 +289,14 @@ def test_a_turn_cut_short_while_a_tool_ran_is_not_sent_to_the_model_as_part_of_t
         stack = Stack(tmp_path, monkeypatch)
         try:
             there = Computer(stack, "host-b")
-            far, asked = there.process(connect=True), []
+            far, asked, said = there.process(connect=True), [], []
             run_turn = far.run
 
             def run_and_note(user_message, conversation_history):
                 request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
                 repair_message_sequence(None, request)
                 asked.append(request[-1]["content"])
+                said.append([row["content"] for row in request if row["role"] == "user"])
                 ran = run_turn(user_message, conversation_history)
                 if far.silent:      # killed while the tool ran: the call is a row, its result is not
                     seed_messages(there.store(), SID, {"role": "assistant", "content": "", "tool_calls": [
@@ -303,6 +307,10 @@ def test_a_turn_cut_short_while_a_tool_ran_is_not_sent_to_the_model_as_part_of_t
             far.silent = False
             await stack.say("host-b", "buy one ticket\n\nand a coffee", deliveries=[A, B])
             assert asked == ["buy one ticket", "and a coffee"]
+            await stack.say("host-b", "and a tea", deliveries=[{"id": "placed-c", "message": "and a tea"}])
+            await stack.say("host-b", "and a bun", deliveries=[{"id": "placed-d", "message": "and a bun"}])
+            assert said[1:] == [["buy one ticket", "and a coffee"], ["buy one ticket", "and a coffee", "and a tea"],
+                                ["buy one ticket", "and a coffee", "and a tea", "and a bun"]]
         finally:
             stack.close()
     asyncio.run(run())
