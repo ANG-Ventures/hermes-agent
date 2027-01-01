@@ -91,7 +91,7 @@ def mark_replay_pending(
     (it already recorded its outcome, or another owner took it), a job whose one replay is
     already spent, or a fence that could not be taken within ``lock_timeout``.
     """
-    from cron import jobs as J
+    from cron import extra_fire, jobs as J
 
     if not fire_owner:
         return False
@@ -114,6 +114,8 @@ def mark_replay_pending(
             "boot_id": _boot_id(),
             "marked_at": J._hermes_now().isoformat(),
         }
+        if extra_fire.is_extra(job):  # the claim is the only proof that this run left the slot
+            extra_fire.settle(job, J._hermes_now().isoformat())
         job["fire_claim"] = None
         if job.get("run_claim") is not None:
             job["run_claim"] = None
@@ -326,6 +328,8 @@ def release_orphaned_claims() -> List[str]:
             # Nothing ends this page, so its key names the one stop; without a readable time, the boot that found it.
             key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")) or J._hermes_now())
             if kept:
+                if not extra_fire.slot_unused(job, attempt):  # moved behind the run-now: due now, so the next pass sees it
+                    extra_fire.settle(job, J._hermes_now().isoformat())
                 extra_fire.keep_slot(job, attempt)
             elif asked:
                 extra_fire.keep_request(job)
@@ -433,7 +437,7 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                     continue  # the slot came during the stop, or a newer run-now waits: that runs, not a replay over it
                 job[extra_fire.RESTORE_KEY] = slot
             if asked:
-                job[extra_fire.RESTORE_KEY] = stamp  # the run-now first, then the slot that was cut
+                job[extra_fire.RESTORE_KEY] = stamp  # one run for both (``pending_slot``); unstarted, the cut slot stays due
             else:
                 if extra_fire.asked_since(job, attempt):  # past its grace; its prompt is not the cut run's
                     extra_fire.drop_markers(job)

@@ -210,3 +210,28 @@ def test_a_script_whose_ledger_row_was_pruned_leaves_the_slot(home, clock, at, m
     _settle_script_outcomes()
     at("08:59:00")
     assert _replay(clock, jid) == [("09:00", None)]
+
+
+@MODES
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize("stop", ["killed", "drained", "script killed", "script outlives the boot"])
+def test_a_slot_moved_behind_a_lost_run_now_still_runs(home, clock, at, monkeypatch, mode, asked, stop):  # health: allow F811 -- pytest fixtures
+    """The edit puts the slot before the run-now's claim, so the two times do not tell that the run-now left it."""
+    jid = _reminder(home, mode, "script" if "script" in stop else "agent")
+    at("08:50:00")
+    run = _start(jid, manual=True)
+    end_script = _orphan_script(jid, run["execution_id"]) if stop == "script outlives the boot" else None
+    at("08:50:10")
+    jobs.update_job(jid, {"schedule": "2026-12-28T08:49:50+00:00"})
+    if asked:
+        at("08:50:20")
+        jobs.trigger_job(jid, ASKED)
+    if stop == "drained":
+        assert shutdown_replay.mark_replay_pending(jid, fire_owner=run["fire_claim"]["by"], run_id=run["execution_id"])
+        executions.finish_execution(run["execution_id"], success=True)
+    at("08:53:00")
+    _reboot(monkeypatch)
+    if end_script:
+        end_script()
+        _settle_script_outcomes()
+    assert _replay(clock, jid) == [("08:53", None)]
