@@ -446,7 +446,7 @@ class SessionRecoveryMixin(SessionStoreHost):
         try:
             row = store.sessions.get(session_id) if store is not None else None
         except Exception as exc:
-            logger.debug("Slack workspace check of session %s failed: %s", session_id, exc)
+            logger.debug("Slack workspace check of session %s failed: %s", session_id, exc, exc_info=True)
             return False
         origin = (row.origin if row is not None else None) or {}
         return (origin.get("scope_id") or origin.get("guild_id")) not in (None, source.scope_id)
