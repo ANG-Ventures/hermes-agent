@@ -502,7 +502,7 @@ def test_many_key_lines_beside_other_text_refuse_in_linear_time(tmp_path):
         json.dumps({"jobs": [{"id": f"job{n}", "prompt": prompt} for n, prompt in enumerate(prompts)]}))
     code = ("import sys; from pathlib import Path; from hermes_cli.profiles_export_scrub import scrub_export_secrets; "
             "scrub_export_secrets(Path(sys.argv[1]), Path(sys.argv[1]))")
-    ran = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, timeout=60,
+    ran = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True, timeout=30,
                          cwd=Path(__file__).resolve().parents[2])
     assert "losing part of job(s) job0;" in ran.stderr
 
