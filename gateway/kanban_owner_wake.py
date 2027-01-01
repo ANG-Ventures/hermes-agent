@@ -55,6 +55,7 @@ history nor drops held events. A first run with no state starts
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import logging
@@ -1683,7 +1684,6 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
 
     Returns the adapter's admission receipt (``event._gateway_accepted is True``): False when the
     turn was not taken, e.g. a busy session whose queue is at ``_BUSY_QUEUE_MAX_PENDING``."""
-    import asyncio
 
     from gateway.platforms.base import MessageEvent, MessageType
     from gateway.wake_kind import KANBAN, kanban_wake_sub, single_card, wake_meta
@@ -1799,7 +1799,6 @@ async def _posted_as_lines(runner, state, key, card, current, now):
 
 
 async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_on, finish):
-    import asyncio
     from gateway import kanban_boomerang_wake as _ah
 
     refs = []
@@ -1846,7 +1845,6 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                pr_health: Optional[PrHealthFn] = None, use_default_pr_health: bool = True,
                state: Optional[WakeState] = None) -> int:
     """One owner-wake pass. Returns the number of turns enqueued."""
-    import asyncio
 
     from gateway import kanban_home_route as _hr
     from hermes_cli import kanban_db as kb
@@ -1992,8 +1990,6 @@ async def tick(runner: Any, *, now: Optional[float] = None,
 
 
 async def _deliver_sessions(runner, by_session, state, now, finish):
-    import asyncio
-
     turns = 0
     for session_key, (entry, cards) in by_session.items():
         text = render_prompt([c for _k, c in cards])
