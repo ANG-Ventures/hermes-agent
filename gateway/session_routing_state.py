@@ -115,7 +115,6 @@ class RoutingIndexState:
     # key -> the keys its route's row may be under, first the one the surviving route was loaded under
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
-    shared_slack_moves: dict[str, str] = field(default_factory=dict)  # key -> the old key that a route had left before it
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
     # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
     undone_claims: dict[str, Optional[SessionEntry]] = field(default_factory=dict)
@@ -170,10 +169,6 @@ class RoutingIndexState:
         if not self.routing_db_loaded:
             keys: list[str] = []
             for old in dict.fromkeys((*old_keys, key)):
-                if old in self.shared_slack_moves:
-                    self.shared_slack_moves[key] = self.shared_slack_moves.pop(old)
-                elif old != key and old in self.outage_moved_keys - self.outage_moves.keys() and key.split(":")[2:3] == ["slack"]:
-                    self.shared_slack_moves[key] = old  # another workspace's route: its row may be the one there
                 keys += self.outage_moves.pop(old, [] if old in self.outage_moved_keys else [old])
             if set(keys) - {key}:
                 self.outage_moves[key] = keys
@@ -181,7 +176,6 @@ class RoutingIndexState:
 
     def forget_moves_locked(self) -> None:
         self.outage_moves.clear()
-        self.shared_slack_moves.clear()
         self.outage_moved_keys.clear()
 
     def follow_moves_locked(
@@ -205,8 +199,8 @@ class RoutingIndexState:
             self.db_retirements |= set(keys) - current.keys() - left
             if left:  # sessions.json has the move that is undone here: the next save rewrites it
                 self.db_retirements.add(key)
-            if self._is_another_workspaces(key, live, parsed):
-                self.undone_claims.setdefault(live["session_id"], None)
+            if (owner := self._other_workspaces_route(key, live, parsed)) is not None:
+                self.undone_claims.setdefault(live["session_id"], owner)
                 if not found:
                     self.db_retirements.add(key)
                     self.drop_routes_locked([key])
@@ -224,17 +218,27 @@ class RoutingIndexState:
                 was = live  # nothing but its key changed: a finished file's route still goes
             self.routing_fallback_baseline[key] = was
         for old in stay.keys() - self.outage_moves.keys():
-            row = _json_object(stay[old][2]) or {}
-            owner = next((key for key, left in self.shared_slack_moves.items() if left == old and key in self.entries
-                          and key in current and _scope(current[key]) == _scope(row)), None)
-            if owner is not None and owner not in followed:
-                followed[owner] = self._row_under_new_key(owner, row, current[owner], {}, parse)
-                self.db_retirements |= {old} - current.keys()
-            else:
-                followed[old] = stay[old]
+            followed[old] = stay[old]
             self.routing_fallback_baseline.pop(old, None)  # the route loaded under that name is the one that moved
+        self._follow_to_workspace_keys(followed, current, parse)
         self._undo_loaded_claims(current, parsed, followed.keys() | self.outage_moves.keys())
         return list(followed.values())
+
+    def _follow_to_workspace_keys(
+        self, followed: dict[str, tuple[str, Any, str]], current: dict[str, Any], parse: Callable[[str, str], Any],
+    ) -> None:
+        """Give each Slack row still under its chat's old key to the live route under the key with the row's workspace,
+        where no move says so: another workspace's route had left the old key first, or the move was before a restart in
+        the outage. Only a route on the row's session, or one the user made here (a /new) in its place."""
+        for old in [key for key in followed if key.split(":")[2:3] == ["slack"]]:
+            row, parts = _json_object(followed[old][2]) or {}, old.split(":")
+            key = ":".join((*parts[:4], _scope(row) or "", *parts[4:]))
+            if key in followed or key not in self.entries or key not in current:
+                continue
+            if current[key]["session_id"] == row.get("session_id") or self.entries[key].touched is None:
+                del followed[old]
+                followed[key] = self._row_under_new_key(key, row, current[key], {}, parse)
+                self.db_retirements |= {old} - current.keys()
 
     def _undo_loaded_claims(self, current: dict[str, Any], parsed: list[tuple[str, Any, str]], known: Collection[str]) -> None:
         """Undo the Slack claims made blind before a restart in the outage: no move is noted of them here, only
@@ -243,17 +247,19 @@ class RoutingIndexState:
         for key in current.keys() - known:
             if key in self.entries and self.entries[key].touched is None:
                 continue
-            if _scope(current[key]) is not None and self._is_another_workspaces(key, current[key], parsed):
-                self.undone_claims.setdefault(current[key]["session_id"], None)
+            owner = self._other_workspaces_route(key, current[key], parsed) if _scope(current[key]) is not None else None
+            if owner is not None:
+                self.undone_claims.setdefault(current[key]["session_id"], owner)
                 self.db_retirements.add(key)
                 self.drop_routes_locked([key])
 
     @staticmethod
-    def _is_another_workspaces(key: str, live: dict[str, Any], parsed: list[tuple[str, Any, str]]) -> bool:
-        """Whether state.db's rows (*parsed*) give the session of the *live* Slack route *key* to another workspace."""
-        return key.split(":")[2:3] == ["slack"] and any(
-            entry is not None and entry.session_id == live.get("session_id")
-            and _scope(_json_object(raw) or {}) not in (None, _scope(live)) for _, entry, raw in parsed)
+    def _other_workspaces_route(key: str, live: dict[str, Any], parsed: list[tuple[str, Any, str]]) -> Optional[SessionEntry]:
+        """The route by which state.db's rows (*parsed*) give the session of the *live* Slack route *key* to another
+        workspace, if any."""
+        return next((entry for _, entry, raw in parsed if key.split(":")[2:3] == ["slack"]
+                     and entry is not None and entry.session_id == live.get("session_id")
+                     and _scope(_json_object(raw) or {}) not in (None, _scope(live))), None)
 
     @staticmethod
     def _take_rows_left_behind(key: str, live: dict[str, Any], found: dict[str, dict[str, Any]]) -> set[str]:

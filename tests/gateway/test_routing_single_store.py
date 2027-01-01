@@ -1088,15 +1088,14 @@ def _drop_route_origins(store) -> None:
         "UPDATE gateway_routing SET entry_json = json_remove(entry_json, '$.origin')"))
 
 
-def _restarted_in_outage(open_store, unread, store) -> SessionStore:
-    """*store* opened again from sessions.json alone, then its index can be read."""
+def _restarted_in_outage(open_store, unread, store) -> tuple:
+    """*store* opened again from sessions.json alone, and what ends the outage."""
     store.flush()
     store.close_all_db_handles()
     store = open_store()
     recover = unread(store)
     assert _routes(store)
-    recover()
-    return store
+    return store, recover
 
 
 @pytest.mark.parametrize("scoped", [False, True, "no origin"])
@@ -1120,7 +1119,7 @@ def test_a_slack_claim_made_blind_is_undone(open_store, unread, monkeypatch, sco
         store._adopt_legacy_slack_entry(_slack("T1"), MOVES["slack workspace"][3])
     assert store.get_or_create_session(_slack("T1")).session_id == session
     if restart == "in the outage":
-        store = _restarted_in_outage(open_store, unread, store)
+        store, recover = _restarted_in_outage(open_store, unread, store)
     recover()
     _routes(store)
     store.flush()
@@ -1227,7 +1226,7 @@ def test_a_blind_slack_claim_is_undone_after_a_compression(
         store._record_gateway_session_peer(child, claimed.session_key, _slack("T1"))
         lineage.append(child)
     if then == "restart in the outage":
-        store = _restarted_in_outage(open_store, unread, store)
+        store, recover = _restarted_in_outage(open_store, unread, store)
     recover()
     _routes(store)
     store.flush()
@@ -1241,9 +1240,44 @@ def test_a_blind_slack_claim_is_undone_after_a_compression(
     assert got["T1"] not in lineage
 
 
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_compressed_slack_claim_is_undone_after_its_owner_started_fresh(open_store, unread, monkeypatch, scoped, restarted):
+    """As above, but T2 sent /new in the outage, so no route is on the child any more. It is still T2's, not T1's."""
+    session, old = _slack_dm_of_t2(open_store, scoped=scoped), MOVES["slack workspace"][0]
+    store = open_store()
+    recover = unread(store)
+
+    def unreadable(_session_id):
+        raise OSError("state.db cannot be read")
+
+    with monkeypatch.context() as blind:
+        blind.setattr(store._persistence_for_key(old).sessions, "get", unreadable)
+        claimed = store.get_or_create_session(_slack("T1"))
+    assert claimed.session_id == session
+    sessions = store.persistence.sessions
+    sessions.end(session, "compression")
+    sessions.create(NewSession(session_id="child", source="slack", parent_session_id=session))
+    assert store.adopt_compression_child(claimed.session_key, session, "child")
+    store._record_gateway_session_peer("child", claimed.session_key, _slack("T1"))
+    if restarted:
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    fresh = store.get_or_create_session(_slack("T2"), force_new=True).session_id
+    recover()
+    for _ in ("after the outage", "after a restart"):
+        assert store.get_or_create_session(_slack("T1")).session_id not in (session, "child", fresh)
+        assert store.get_or_create_session(_slack("T2")).session_id == fresh
+        assert store.persistence.sessions.get("child").origin["scope_id"] == "T2"
+        store.flush()
+        store.close_all_db_handles()
+        store = open_store()
+
+
 @pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
 @pytest.mark.parametrize("reset", [False, True])
-def test_both_slack_workspaces_recovered_in_one_outage_keep_their_settings(open_store, unread, first, second, reset):
+@pytest.mark.parametrize("restarted", [False, True])
+def test_both_slack_workspaces_recovered_in_one_outage_keep_their_settings(
+        open_store, unread, first, second, reset, restarted):
     """No file: each finds its session by its row under the one old key. state.db's route under that key is T2's, also
     when T1 came first. A /new of T2 in the outage starts without them, and leaves no route on the old session."""
     old, now = MOVES["slack workspace"][0], datetime.now()
@@ -1258,6 +1292,8 @@ def test_both_slack_workspaces_recovered_in_one_outage_keep_their_settings(open_
     recover = unread(store)
     got = {team: store.get_or_create_session(_slack(team)).session_id for team in (first, second)}
     assert got == {"T1": "mine", "T2": "theirs"}
+    if restarted:
+        store, recover = _restarted_in_outage(open_store, unread, store)
     want = {"T1": ("mine", True, {"effort": "low"}), "T2": ("theirs", False, {"effort": "high"})}
     if reset:
         want["T2"] = (store.reset_session(keys["T2"]).session_id, None, None)
