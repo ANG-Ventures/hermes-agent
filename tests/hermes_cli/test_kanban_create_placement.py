@@ -65,7 +65,7 @@ def test_a_not_on_line_is_in_the_answer(kanban_home, request, monkeypatch, plann
     request.getfixturevalue("pool") if planned else monkeypatch.setattr(kcp, "_pool_config", lambda: None)
     with kb.connect_closing() as conn:
         _tid, line = _line(conn, "private work\nnot-on: studio")
-    assert line.startswith("will run on a pool host" if planned else "will wait (not_on_host (studio:"), line
+    assert line.startswith("will run on ace-ai, decided by: its not-on line" if planned else "will wait (not_on_host (studio:"), line
     assert "not-on: studio)" in line, line
 
 

@@ -15,8 +15,10 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_loop_stub as stub_mod
 from hermes_cli import kanban_survivor as ks
+from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import kanban_worktree_port as kwt
 
 from tests.hermes_cli.test_kanban_loop_host import COMMIT, _held_dispatch, _switch
@@ -118,14 +120,22 @@ def test_a_card_no_other_host_can_run_the_loop_of_keeps_its_bind(ported, monkeyp
     assert kwt.ported_host(conn, tid, pool) == "ace-ai"
 
 
-def test_a_not_on_line_ends_the_bind_of_a_card_ported_to_that_host(ported, monkeypatch):
-    """The line was added after the port: the next run starts on another host, also with no refusal on record."""
-    conn, tid, _pool, _repo, cloned = ported
+@pytest.mark.parametrize("continuation", ["off", "enforce"])
+def test_a_not_on_line_ends_the_bind_of_a_card_ported_to_that_host(ported, monkeypatch, continuation):
+    """The line was added after the port: the next run starts on another host, also with no refusal on record. An
+    enforced continuation sent the card back to the host first and the hand-over was never tried (Prism ee2b68994c4a)."""
+    conn, tid, pool, _repo, cloned = ported
+    real = kbd._root_kanban_cfg
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {**real(), "placement": {
+        **(real().get("placement") or {}), "continuation": continuation}})
+    monkeypatch.setattr(kwp, "known_host_ids", lambda fleet, **_kw: ("ci-box", "ace-ai"))
+    plan = _plan()
+    plan.continuation_states = {("ace-ai", pool): "nonempty"}
     monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None, publish=None: (True, "abc123"))
     with kb.write_txn(conn):
         conn.execute("DELETE FROM task_events WHERE task_id=? AND kind=?", (tid, stub_mod.REFUSED))
-        conn.execute("UPDATE tasks SET body='do it\nnot-on: ace-ai' WHERE id=?", (tid,))
-    res, _spawned = _held_dispatch(conn, _plan(), spawn_limit=0)
+        conn.execute("UPDATE tasks SET body='do it\nnot-on: ace-ai', origin_host='ace-ai' WHERE id=?", (tid,))
+    res, _spawned = _held_dispatch(conn, plan, spawn_limit=0)
     assert res.placed == [(tid, "ci-box")] and cloned == ["ci-box"]
 
 
@@ -171,6 +181,34 @@ def test_a_card_branch_with_other_commits_is_not_overwritten(clone):
     ok, why = probe()
     assert not ok and why.startswith(kwt.NOT_ON_BRANCH) and "could not be pushed" in why
     assert git(origin, "rev-parse", "wt/t_1") == other
+
+
+def test_a_push_git_would_send_elsewhere_is_not_made(clone, tmp_path):
+    """Prism c9f9d7d29af6: the url was checked, and git's own rewrite rules then chose another repository."""
+    ws, origin, probe = clone
+    other = tmp_path / "other.git"
+    git(origin, "clone", "-q", "--bare", str(origin), str(other))
+    git(ws, "config", f"url.{other}.insteadOf", str(origin))
+    ok, why = probe()
+    assert not ok and "rewrites" in why
+    assert not git(other, "branch", "--list", "wt/t_1") and not git(origin, "branch", "--list", "wt/t_1")
+    git(ws, "config", "--unset", f"url.{other}.insteadOf")
+    git(ws, "config", f"url.{other}.pushInsteadOf", str(origin))
+    assert probe()[0] and git(origin, "branch", "--list", "wt/t_1") and not git(other, "branch", "--list", "wt/t_1")
+
+
+def test_commits_only_another_remote_holds_are_not_published(clone, tmp_path):
+    """Prism a67a328572f8: work pushed to a private remote only was put on the card branch of origin."""
+    ws, origin, probe = clone
+    private = tmp_path / "private.git"
+    git(origin, "clone", "-q", "--bare", str(origin), str(private))
+    git(ws, "remote", "add", "private", str(private))
+    (ws / "code.py").write_text("value = 9\n")
+    git(ws, "commit", "-qam", "private work")
+    git(ws, "push", "-q", "private", "HEAD:topic")
+    ok, why = probe()
+    assert not ok and "no branch there is at this commit" in why
+    assert not git(origin, "branch", "--list", "wt/t_1")
 
 
 @pytest.mark.parametrize("pushed_to, proven", [(None, True), ("wt/t_1", True), ("topic", False)])

@@ -1169,13 +1169,19 @@ def _redact_url(url: str) -> str:
     return re.sub(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^@/]*@", r"\1", url)
 
 
-def push_card_branch(push: Tuple[str, str, str, str], runner: Callable = subprocess.run) -> None:
+def push_card_branch(push: Tuple[str, str, str, str], runner: Callable = subprocess.run,
+                     head: Optional[str] = None) -> None:
     """Push the card branch to origin before the port (t_1d2c5939): ``--force-with-lease`` pinned to the
     origin sha the routing saw ("" = the branch must not exist on origin), so a branch someone moved since
     is refused, never overwritten. Raises on failure (a spawn failure; the card stays where it is).
     An origin the fleet does not own (an upstream such as NousResearch) is never pushed to:
-    :class:`ForeignOriginPush`, before any push (t_eac2768a)."""
+    :class:`ForeignOriginPush`, before any push (t_eac2768a). Nor is a tip without ``head``, the commit the card's last
+    run was handed over at (Prism 8e42db8d15b1)."""
     repo, branch, expected, source = push
+    if head and runner(["git", "-C", repo, "merge-base", "--is-ancestor", head, source], capture_output=True,
+                       timeout=10, stdin=subprocess.DEVNULL).returncode != 0:
+        raise RuntimeError(f"{branch} in {repo} does not contain {head}, where the card's last run was handed over: "
+                           "merge the two by hand. Nothing was pushed")
     # Push to the fetch URL explicitly: a remote's pushurl may name another repo.
     dest = runner(["git", "-C", repo, "remote", "get-url", "origin"], capture_output=True,
                   text=True, encoding="utf-8", timeout=10, stdin=subprocess.DEVNULL)
@@ -1346,7 +1352,8 @@ def clone_script(workspace: str, slug: str, mirror: str, branch: str, *,
     t_894be273): an earlier carry's files are undone (:func:`_carry_undo`) before the checkout and fast-forward.
     The two combine: a reused clone is undone, then put on the exact ``sha``. ``head`` (where the run before a hand-over
     stopped, Prism f1fe84ee8680): HEAD must CONTAIN it, for origin's branch or trunk may have moved on since. A reused
-    checkout without it is fetched and fast-forwarded, never reset: one with work in the way is refused (rc 5)."""
+    checkout without it is fetched and fast-forwarded, never reset: one with work in the way, an ignored file included,
+    is refused (rc 5). With a ``sha`` the start is that commit, and it is only checked."""
     w, m, b = shlex.quote(workspace), shlex.quote(mirror), shlex.quote(branch)
     if mirror.startswith("~/"):
         # A derived per-host default (t_1d2c5939): the host's own $HOME, whatever user/OS it runs.
@@ -1398,7 +1405,8 @@ def clone_script(workspace: str, slug: str, mirror: str, branch: str, *,
            "[ -z \"$(git rev-list -n 1 HEAD --not --remotes)\" ] || exit 6; git reset -q --hard \"$s\"; fi; "
            "[ \"$(git rev-parse HEAD)\" = \"$s\" ] || exit 5" if sha and exact else "")
         + (f"; h={shlex.quote(head)}; git merge-base --is-ancestor \"$h\" HEAD 2>/dev/null || "
-           f"{{ {{ git fetch -q origin {b} || git fetch -q origin HEAD; }} && git merge -q --ff-only \"$h\"; }} || "
+           + ("" if sha else f"{{ {{ git fetch -q origin {b} || git fetch -q origin HEAD; }} && "
+              "git merge -q --ff-only --no-overwrite-ignore \"$h\"; } || ") +
            "{ echo \"the checkout does not contain the handed-over head $h\" >&2; exit 5; }" if head else "")
     )
 
@@ -1724,6 +1732,15 @@ def hard_missing(row, caps, host: str, *, conn=None) -> List[str]:
 NOT_ON_BRANCH = "HEAD is not on origin's card branch or trunk, so the next clone would start without it"
 
 
+#: Put ``$h`` on the card branch at @URL@. Git must not rewrite the url (``insteadOf``; an explicit pushurl switches
+#: ``pushInsteadOf`` off: Prism c9f9d7d29af6), and a branch there must be at ``$h`` already, so the push publishes nothing
+#: that only another remote of the clone holds (Prism a67a328572f8).
+_PUBLISH = ("{ u=@URL@; [ \"$(git ls-remote --get-url \"$u\")\" = \"$u\" ] || { echo git rewrites its url; exit 1; }; "
+            "git ls-remote \"$u\" \"refs/heads/*\" | grep -q \"^$h\" || { echo no branch there is at this commit; exit 1; }; "
+            "git -c remote.kanban-handover.url=\"$u\" -c remote.kanban-handover.pushurl=\"$u\" "
+            "push -q --no-verify kanban-handover \"$h:refs/heads/\"@REF@; }")
+
+
 def probe_clone(host, path: str, runner: Callable = subprocess.run, within: Optional[str] = None,
                 publish: Optional[str] = None) -> Tuple[bool, str]:
     """``(True, head sha or "" when the path is gone)`` when the clone on ``host`` passes ``_REMOTE_PROOF`` (clean,
@@ -1733,8 +1750,8 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run, within: Opti
     (Prism 1af6474ce9e7).
 
     ``publish`` (a repo url): a HEAD that is on neither, because the worker used a branch of its own, is pushed there as
-    the card branch, and the proof holds. It is the one step that needs no person: the clone is proven clean, the commits
-    are on GitHub already, and a plain push makes the branch or moves it forward, nothing else. Refused: the card branch
+    the card branch, and the proof holds. It is the one step that needs no person: the clone is proven clean, a branch of
+    that repo is at the commit already, and a plain push makes the branch or moves it forward, nothing else. Refused: the card branch
     has commits this HEAD lacks. Which of the two goes on is a person's choice, so the card stays held. No hooks run:
     the push publishes no commit that is not there yet.
 
@@ -1747,7 +1764,7 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run, within: Opti
     if within:
         refused = f'echo {shlex.quote(NOT_ON_BRANCH)}'
         if publish:
-            refused = (f'e=$(git push -q --no-verify {shlex.quote(publish)} {shlex.quote("HEAD:refs/heads/" + within)} 2>&1) '
+            refused = (f'e=$({_PUBLISH.replace("@URL@", shlex.quote(publish)).replace("@REF@", shlex.quote(within))} 2>&1) '
                        f'&& exit 0; echo {shlex.quote(NOT_ON_BRANCH + ", and it could not be pushed there:")} "$e"')
         cmd = (f'h=$({cmd}) || exit; echo "$h"; [ -n "$h" ] || exit 0; cd {shlex.quote(path)}; '
                f'r=refs/remotes/origin/{shlex.quote(within)}; git rev-parse -q --verify "$r" >/dev/null || '

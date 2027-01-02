@@ -44,8 +44,6 @@ def read(body: Optional[str]) -> Optional[NotOn]:
             if not word:
                 continue
             host = kwp._resolve_pin_words((word,), known, aliases)[0]
-            if host is None and not known:
-                host = word     # no pool files to ask: the name as it is written
             if host in (None, kwp.PIN_ANY):
                 unknown[word] = None
             else:
@@ -53,10 +51,25 @@ def read(body: Optional[str]) -> Optional[NotOn]:
     return NotOn(tuple(hosts), tuple(unknown))
 
 
-def leaves_out(body: Optional[str], host: str) -> bool:
-    """Whether the card's line names ``host``."""
+def _names(said: NotOn, host: Optional[str]) -> bool:
+    """Whether the line names ``host``; the dispatcher's own (None) goes by ``studio`` and by its hostname, which a
+    registry may list as a host of its own (Prism d8e42cddb129)."""
+    from hermes_cli.kanban_worker_pool import _studio_words
+    return bool({host.lower()} & {*said.hosts} if host else _studio_words() & {*said.hosts})
+
+
+def leaves_out(body: Optional[str], host: Optional[str]) -> bool:
+    """Whether the card's line names ``host`` (None: the dispatcher's own)."""
     said = read(body)
-    return said is not None and host.lower() in said.hosts
+    return said is not None and _names(said, host)
+
+
+def leaves_port_host(conn: Any, row: Any) -> bool:
+    """The line names the host the card's ported clone is on: whether that clone can be handed over is asked before an
+    enforced continuation sends the card back there (Prism ee2b68994c4a)."""
+    from hermes_cli.kanban_worktree_port import ported_host
+    return bool(row["origin_host"]) and leaves_out(own_body(row), row["origin_host"]) \
+        and ported_host(conn, row["id"], row["workspace_path"]) is not None
 
 
 def refuses(body: Optional[str], host: Optional[str]) -> Optional[str]:
@@ -67,8 +80,7 @@ def refuses(body: Optional[str], host: Optional[str]) -> Optional[str]:
     if said.unknown or not said.hosts:
         what = f"names {', '.join(said.unknown)}, which is no host the pool knows" if said.unknown else "names no host"
         return f"{REFUSED} (the card's `not-on:` line {what}: correct the line)"
-    name = (host or "studio").lower()
-    return f"{REFUSED} ({name}: left out by the card's `not-on:` line)" if name in said.hosts else None
+    return f"{REFUSED} ({host or 'studio'}: left out by the card's `not-on:` line)" if _names(said, host) else None
 
 
 def start_wait(row: Any, host: str, cache: dict) -> Optional[str]:
@@ -77,8 +89,11 @@ def start_wait(row: Any, host: str, cache: dict) -> Optional[str]:
     return refuses(own_body(row), host) or kanban_pause_hold.destination_wait(host, cache)
 
 
-def hold(row: Any, route: tuple[str, Optional[str]]) -> tuple[str, Optional[str]]:
-    """``route``, or the wait that replaces it when it leads to a host the card's line leaves out."""
+def hold(row: Any, route: tuple[str, Optional[str]], caps_out: Optional[dict] = None,
+         pool_hosts: Iterable[str] = ()) -> tuple[str, Optional[str]]:
+    """``route``, or the wait that replaces it when it leads to a host the card's line leaves out. A portable card that
+    may not start here is limited to ``pool_hosts`` in ``caps_out["only"]``, as an operator pin limits it: no local slot,
+    else it is offered one each tick, refused, and never asks the pool (Prism 2f90cc405eac)."""
     kind, arg = route
     if kind == "wait":
         return route
@@ -86,6 +101,11 @@ def hold(row: Any, route: tuple[str, Optional[str]]) -> tuple[str, Optional[str]
     if kind == "portable":      # :func:`limit` narrows it; here only a line that cannot be read holds it
         said = read(body)
         why = refuses(body, None) if said is not None and (said.unknown or not said.hosts) else None
+        if why is None and caps_out is not None and said is not None and _names(said, None):
+            left = tuple(h for h in pool_hosts if not _names(said, h))
+            if not left:
+                return "wait", f"{LEFT_OUT} (every host: the card's `not-on:` line)"
+            caps_out.setdefault("only", {}).setdefault(row["id"], left)
     else:
         why = refuses(body, arg if kind in ("pin", "origin") else None)
     return ("wait", why) if why else route

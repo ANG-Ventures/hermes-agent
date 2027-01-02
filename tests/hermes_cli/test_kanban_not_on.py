@@ -55,6 +55,37 @@ def test_a_card_no_host_may_take_waits_with_a_named_reason(home, body, code):
     assert pr.split_reason(res.placement_waits[tid])[0] == code, res.placement_waits
 
 
+@pytest.mark.parametrize("line", ["not-on: stduio", "not-on: this-box", "not-on: studio"])
+def test_with_no_pool_files_a_local_start_is_held_too(home, monkeypatch, line):
+    """A typo and the machine's own hostname (Prism 9f150b719ae7, d8e42cddb129): the card started on this host."""
+    monkeypatch.setattr("socket.gethostname", lambda: "this-box.local")
+    for file in (home / "fleet").iterdir():
+        file.unlink()
+    with kb.connect_closing() as conn:
+        tid = _card(conn, line)
+        res, spawned = review_rig._tick(conn, None)
+    assert spawned == [] and res.placement_waits[tid].startswith(kno.REFUSED), res.placement_waits
+
+
+def test_the_hostname_of_this_machine_is_this_machine_also_when_it_is_a_registered_host(home, monkeypatch):
+    monkeypatch.setattr("socket.gethostname", lambda: "ace-media")
+    assert kno.refuses("not-on: ace-media", None) and not kno.refuses("not-on: ace-media", "ci-box")
+
+
+@pytest.mark.parametrize("line, goes_to", [("", "studio"), ("not-on: studio", "pool"), (f"not-on: studio, {', '.join(HOSTS)}", None)])
+def test_a_card_kept_off_the_studio_is_offered_to_the_pool(home, monkeypatch, line, goes_to):
+    """Prism 2f90cc405eac: with a free local slot it was offered that slot, refused, and never asked the pool."""
+    monkeypatch.setattr(kbd, "_studio_last_resort", lambda fleet: True)
+    with kb.connect_closing() as conn:
+        tid = _card(conn, f"x\n{line}")
+        plan = review_rig._plan()
+        plan.default_remote = False
+        res, spawned = review_rig._tick(conn, plan)
+    where = {"studio": "studio", None: None}.get(spawned[0][1] if spawned else None, "pool")
+    assert where == goes_to, (spawned, res.placement_waits)
+    assert goes_to or res.placement_waits[tid].startswith(kno.LEFT_OUT), res.placement_waits
+
+
 def test_the_last_resort_start_on_the_studio_is_refused_too(home):
     with kb.connect_closing() as conn:
         tid = _card(conn, "host: studio\nrequires: studio-state\nnot-on: studio")

@@ -124,7 +124,8 @@ def _format(route: str, arg, rule: Optional[str], body: str, studio: Optional[di
     if route == "portable" and only:
         # Only these pool hosts serve the card (capability or worktree pin): no local slot, no Studio last resort,
         # whatever t_9965b8d5's switch says (Prism 14d195cbf4f1).
-        why = "rule worktree operator pin" if wt_pin else _quote(_requires_line(body, None), "rule capability")
+        why = "rule worktree operator pin" if wt_pin else _quote(
+            _requires_line(body, None), "its not-on line" if kanban_not_on.leaves_out(body, None) else "rule capability")
         return f"will run on {', '.join(only)}, decided by: {why}"
     if route == "portable":
         where = "a pool host" if studio_on else f"a pool host or {STUDIO} (whichever has room)"

@@ -1177,6 +1177,49 @@ def test_a_reused_clone_gets_the_handed_over_head_or_is_refused(tmp_path):
     own = _ref(diverged, "HEAD")
     got = plain(diverged, head=sha_b)
     assert got.returncode == 5 and sha_b in got.stderr and _ref(diverged, "HEAD") == own
+    got = plain(tmp_path / "pinned", sha=sha_a, exact=True, head=sha_b)      # a Studio tip that lacks it (Prism 8e42db8d15b1)
+    assert got.returncode == 5 and sha_b in got.stderr and _ref(tmp_path / "pinned", "HEAD") == sha_a
+
+
+def test_an_ignored_file_in_a_reused_clone_is_not_overwritten(tmp_path):
+    """Prism 255cdb2e5fd1: git's fast-forward replaces an ignored file with the one the new commit tracks."""
+    origin, mirror = _origin_with_feature(tmp_path)
+    ws = tmp_path / "ws"
+    run = lambda **kw: subprocess.run(  # noqa: E731
+        ["sh", "-c", kwt.clone_script(str(ws), SLUG, str(mirror), "feature", url=str(origin), **kw)],
+        capture_output=True, text=True)
+    assert run().returncode == 0
+    (ws / ".git" / "info" / "exclude").write_text("local.cfg\n")
+    (ws / "local.cfg").write_text("mine")
+    _git("checkout", "-q", "feature", cwd=origin)
+    _commit(origin, "local.cfg")
+    _git("checkout", "-q", "main", cwd=origin)
+    assert run(head=_ref(origin, "feature")).returncode == 5
+    assert (ws / "local.cfg").read_text() == "mine"
+
+
+def test_a_studio_tip_without_the_handed_over_head_is_not_pushed(tmp_path):
+    """Prism 8e42db8d15b1: the branch was pushed first, and only the clone could then find the commit missing."""
+    origin, _mirror = _origin_with_feature(tmp_path)
+    calls = []
+
+    def runner(argv, **kw):
+        calls.append(argv)
+        return subprocess.run(argv, **kw)
+
+    with pytest.raises(RuntimeError, match="Nothing was pushed"):
+        kwt.push_card_branch((str(origin), "wt/t_1", "", _ref(origin, "main")), runner, head=_ref(origin, "feature"))
+    assert not [c for c in calls if "push" in c]
+
+
+def test_the_clone_job_passes_the_head_beside_a_carried_tip(kanban_home, monkeypatch):
+    """Prism 8e42db8d15b1: a pushed or carried Studio tip dropped it."""
+    asked = []
+    monkeypatch.setattr(kwt, "clone_on_host", lambda *a, **kw: asked.append((kw.get("sha"), kw.get("head"))))
+    port = (SLUG, "~/m.git", ("ace-ai",), {}, None, ("/tree", "b" * 40, "digest"))
+    _key, job, _lock = kbd._pool_clone_job("t_1", "wt/t_1", _host("ace-ai"), port, "/w", head="a" * 40)
+    job()
+    assert asked == [("b" * 40, "a" * 40)]
 
 
 # ---- dirty own tree carried into the pool clone, never pushed (t_894be273) ----

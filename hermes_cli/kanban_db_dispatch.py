@@ -5570,7 +5570,8 @@ def _route_row(conn, row, plan, default_assignee: Optional[str] = None, native_c
                             worktree_out=wt_out, board=board, carry_out=carry_out, pause_cache=pause_cache,
                             carry_budget=carry_budget, studio_on=studio_on, wt_hold_out=wt_hold,
                             advisory_out=advisory_out)
-    route = _kno.hold(row, _pinned_route(row, route, _wt_pin_hosts(row, board), wt_out.get(row["id"]), caps_out))
+    route = _kno.hold(row, _pinned_route(row, route, _wt_pin_hosts(row, board), wt_out.get(row["id"]), caps_out),
+                      caps_out, plan.config.hosts or ())
     if route[0] == "local":
         from hermes_cli.kanban_coordinator import guest_home
         guest = guest_home()        # a board moved off the Studio: its new home starts no card on itself
@@ -5750,7 +5751,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
     if held and row["id"] in held:
         return held[row["id"]]
     req, own_body = getattr(row, "requirements", None), _attrs.own_body(row)
-    _origin = _kcont.origin_route(
+    _origin = None if _kno.leaves_port_host(conn, row) else _kcont.origin_route(
         conn, row, plan.config, config=_root_kanban_cfg(),
         states=getattr(plan, "continuation_states", {}), caps=caps,
         dry_run=getattr(plan, "continuation_dry_run", False),
@@ -10023,7 +10024,7 @@ def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: 
     tip. The same key before the claim (prefetch) and after it (collect) while the tip is unchanged; the key
     carries the push plan, so a moved tip never collects the old clone (Prism 3e2f8506c8ff). ``lock_path`` is
     the per-workspace pending marker every dispatcher of the board sees (Prism d4847ef87c43). ``head``
-    (``handover_head``): the clone must contain it. A pushed or carried Studio tip names the start instead."""
+    (``handover_head``): the clone must contain it, also one that starts at a pushed or carried Studio tip."""
     from hermes_cli import kanban_worktree_port as _kwt
     branch = (branch_name or "").strip() or f"wt/{task_id}"
     mirror = _kwt.mirror_for(wt_port, host.name)
@@ -10033,11 +10034,10 @@ def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: 
     # key, so a prefetched clone is never collected once the carried files changed (Prism b4ca10cadc5b).
     carry = wt_port[5] if len(wt_port) > 5 else None
     tip = push[3] if push is not None else (carry[1] if carry else None)
-    head = None if tip else head
 
     def job() -> None:
         if push is not None:
-            _kwt.push_card_branch(push)
+            _kwt.push_card_branch(push, **({"head": head} if head else {}))
         _kwt.clone_on_host(host, str(workspace), wt_port[0], mirror, branch, **({"sha": tip} if tip else {}),
                            **({"carry": carry} if carry else {}), **({"head": head} if head else {}))
 
