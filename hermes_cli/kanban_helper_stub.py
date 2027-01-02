@@ -209,8 +209,9 @@ class HelperStub(loop.Stub):
     def on_transcript(self, msg: dict) -> bool:
         """The session of this run: once, after its answer, while the board says its grant is live. What a box says its
         turns cost is not taken: its shell can write that."""
-        if self.said is None or self.filed or (why := self.refusal(msg, "answer", self.task)):
-            loop._log("refused: a transcript " + ("before the answer" if self.said is None else "a second time" if self.filed else why))
+        why = "it came before the answer" if self.said is None else "it is a second one" if self.filed else self.refusal(msg, "answer", self.task)
+        if why:
+            loop._log(f"refused: a transcript: {why}")
             return False
         self.filed = True
         return super().on_transcript({"store": msg["store"], "turns": None} if _boxed(self.req) else msg)

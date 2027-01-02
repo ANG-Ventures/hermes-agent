@@ -23,7 +23,6 @@ from __future__ import annotations
 import hashlib
 import json
 import secrets
-import time
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_coordinator import READ_TOOLS
@@ -75,24 +74,14 @@ def _view(board: Optional[str], task_id: str) -> str:
     """``kanban_show`` for a helper, as JSON: the card, its own attachments, runs, send-backs, comments and newest events.
     Not what a worker reads besides: its parents' results, and its assignee's runs on other cards."""
     from tools import kanban_tools as kt
-    from hermes_cli import kanban_archive_read as kar, kanban_db as kb, kanban_db_context as ctx
-    from hermes_cli.kanban_db_connect import connect_closing
-    with connect_closing(board=board, readonly=True) as conn:
-        task = kb.get_task(conn, task_id)
-        if task is None:
-            return json.dumps({"error": "the card is gone"})
-        now, lines = int(time.time()), []
-        ctx._ctx_header(lines, task)
-        marks, current = {"head": (0, len(lines))}, kb._ctx_current_sendback(conn, task_id)
-        ctx._ctx_attachments(lines, kb.list_attachments(conn, task_id))
-        ctx._ctx_prior_attempts(lines, conn, task_id, now, current, marks)
-        kb._ctx_sendbacks(lines, conn, task_id, now, current, marks)
-        ctx._ctx_comments(lines, kar.comments_with_archive(conn, task_id), now)
-        events = kb.list_events(conn, task_id)[-kt._SHOW_MAX_EVENTS:]
-    spans = {name: (len("\n".join(lines[:a])), len("\n".join(lines[:b]))) for name, (a, b) in marks.items()}
+    from hermes_cli.kanban_db_context import own_card
+    found = own_card(task_id, board=board)
+    if found is None:
+        return json.dumps({"error": "the card is gone"})
+    task, text, spans, events = found
     out = {"task": kt._fields(task, kt._TASK_FIELDS), "runs": [], "comments": [], "events": [
-        {**kt._fields(e, kt._EVENT_FIELDS), "payload": kt._cap_jsonish(e.payload, kt._SHOW_EVENT_PAYLOAD_CHARS)} for e in events],
-        "worker_context": "\n".join(lines).rstrip() + "\n"}
+        {**kt._fields(e, kt._EVENT_FIELDS), "payload": kt._cap_jsonish(e.payload, kt._SHOW_EVENT_PAYLOAD_CHARS)} for e in events[-kt._SHOW_MAX_EVENTS:]],
+        "worker_context": text}
     kt._bounded_show(out, spans)
     del out["runs"], out["comments"]        # both are in the text
     return json.dumps(out, ensure_ascii=False, default=str)
