@@ -413,6 +413,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # shell is bash, ~/.profile, ~/.bash_profile, ~/.bashrc are auto-sourced in that order (see
         # auto_source_bashrc).
         "shell_init_files": [],
+        # A program of yours started in front of every local terminal command, background job and execute_code kernel, as
+        # argv words, e.g. ["~/bin/box.sh"]. It gets <kind> <command text> <argv...> and must exec argv in place.
+        # Empty = none. Missing or not executable = skipped with a warning. See terminal_backends/command_wrapper.py.
+        "command_wrapper": [],
         # Source ~/.profile, ~/.bash_profile, ~/.bashrc in the snapshot login shell to capture PATH
         # additions, functions, and aliases that `bash -l -c` misses (bash skips bashrc when
         # non-interactive; Debian/Ubuntu ~/.bashrc short-circuits). ~/.profile and ~/.bash_profile

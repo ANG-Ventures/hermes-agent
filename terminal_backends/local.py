@@ -51,6 +51,7 @@ from terminal_backends.environment_session_env import (
 from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.profile_env import is_global_env, is_process_home, load_env_file
+from terminal_backends.command_wrapper import wrapper_prefix
 from terminal_backends.loop_oom_order import command_prefix
 from tools.spawn_nofork import run_nofork, spawn_popen
 
@@ -1740,7 +1741,8 @@ class LocalEnvironment(BaseEnvironment):
             spawn_cwd = self._spawn_cwd()
             launch = HostLaunch(spawn_cwd, "login" if login else "command", secret_fd >= 0)
             # A delegated child's shell starts under darwin background QoS, inherited by its whole tree (t_ba9c58b0).
-            args = [*spawn_prefix(), *command_prefix(), *self._launch_prefix(launch), bash, *(["-l"] if login else []), "-c", cmd_string]
+            wrapper = [] if _IS_WINDOWS else wrapper_prefix("login" if login else "command")
+            args = [*spawn_prefix(), *command_prefix(), *wrapper, *self._launch_prefix(launch), bash, *(["-l"] if login else []), "-c", cmd_string]
             # Not spawn_owned: an awaited command needs no spawn-ledger entry; own_process_groups below hands
             # its group to the owner-death supervisor and _wait_for_process releases it.
             # Foreground parity with the background scope: an OOM/limit breach inside the
