@@ -1000,6 +1000,31 @@ def test_an_answer_that_the_host_blocked_the_task_is_a_failure(answer, status):
     assert ("error" in entry) == (status == "failed")
 
 
+@pytest.mark.parametrize("answer, failed", [
+    ("Blocked on ci-box: no mount", True),  # the fleet name
+    ("Blocked on ci: test", True),  # the OS hostname (deleg_a8a8905b task 2)
+    ("**Blocked on `ci.ace`:** no mount", True),
+    ("Blocked on ci-ssh: no mount", True),
+    ("Blocked on gpu: no mount", False),  # another host's name
+    ("Blocked on gpu-box: no mount", False),
+    ("Done. Earlier it was Blocked on ci: no mount", False),
+    ("Blocked on CI: the run is red", False),  # the CI system, not the host
+    ("Blocked on ci runs that are still queued", False),
+])
+def test_a_host_block_under_any_of_the_hosts_names_is_a_failure(monkeypatch, tmp_path, answer, failed):
+    from hermes_cli import kanban_db as kb
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "fleet-hosts.json").write_text(json.dumps({"hosts": {
+        "ci-box": {"aliases": ["ci", "ci.ace"], "net": {"ssh_alias": "ci-ssh"}},
+        "gpu-box": {"aliases": ["gpu"], "net": {"ssh_alias": "gpu-box"}}}}), encoding="utf-8")
+    monkeypatch.setattr(kb, "kanban_home", lambda: tmp_path)
+    lease = dpp.PoolLease(host="ci-box", reservation_id="r", env_key="k", workspace="/w", values={})
+    result = {"final_response": answer}
+    got = dpp.mark_blocked(lease, result)
+    assert got.get("failure_reason") == "host_blocked" if failed else got is result
+
+
 @pytest.mark.usefixtures("fleet_home", "by_default")
 def test_a_host_block_is_not_sent_back_for_schema_correction():
     """The correction's JSON would replace the words that say the host blocked the task (Prism 98351dc35972)."""
