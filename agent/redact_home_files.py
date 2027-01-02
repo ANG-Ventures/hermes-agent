@@ -97,7 +97,7 @@ def whole_tokens(weak: Iterable[str]) -> re.Pattern[str] | None:
 
 def read_credentials(home: str) -> tuple[set[str], set[str], list[str]]:
     """``(strong, weak, not read)``: the values the files of *home* and of its fleet root hold now, and each file that is
-    there and was not read, a trap among them. For a check that must know when it is blind, where the mask keeps what it
+    there and was not read whole, a trap among them and a ``.env`` with a line that gave no value. For a check that must know when it is blind, where the mask keeps what it
     holds: read afresh, and whatever the mask's switch says."""
     root, held, unread = str(_fleet_root(home)), _Held(), []
     _note_names()
@@ -110,6 +110,8 @@ def read_credentials(home: str) -> tuple[set[str], set[str], list[str]]:
                     unread.append(path)
                 else:
                     _hold(held, _credentials(name, Path(path)))
+                    if name == ".env" and _skipped_a_line(Path(path)):
+                        unread.append(path)
             except FileNotFoundError:
                 continue
             except ImportError:
@@ -235,6 +237,15 @@ def _credentials(name: str, path: Path) -> list[tuple[str, str]]:
         document = FileBackend.read_path(path) if name == "config.yaml" else json.loads(path.read_text(encoding="utf-8-sig"))
         items = [("API_TOKEN", value) for key, value in _leaves(document) if _is_secret_config_key(key)]
     return [(key, value) for key, value in items if value and not _REFERENCE_RE.match(value)]
+
+
+def _skipped_a_line(path: Path) -> bool:
+    """Whether the parser passed over a line of this ``.env``: one it could not read (an unclosed quote), which it only
+    logs, or one without ``=``, the rest of a value that was cut in two."""
+    from hermes_cli.dotenv_parser import decode_dotenv_bytes, parse_dotenv_bindings_text
+
+    return any(b.error or b.key is not None and b.value is None
+               for b in parse_dotenv_bindings_text(decode_dotenv_bytes(path.read_bytes())))
 
 
 def _leaves(node: Any, key: str = "") -> Iterator[tuple[str, str]]:

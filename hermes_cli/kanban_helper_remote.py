@@ -146,7 +146,8 @@ def run(link: Any, start: dict, home: Path) -> None:
                      **clock.read())
         return
     sys.argv = argv(start, card)
-    from hermes_cli import cli_agent_setup_mixin as setup
+    from hermes_cli import cli_agent_setup_mixin as setup, cli_init_mixin as opening
+    vars(opening).update(new_session_id=lambda *_a, **_kw: start["helper"]["session"])   # the one the home side takes back
     vars(setup).update(kanban_worker_in_process=lambda: True)   # as a worker's: the turn runs here, not in a gateway
     try:
         from hermes_cli import main as cli

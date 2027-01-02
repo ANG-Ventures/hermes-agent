@@ -212,6 +212,20 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # hea
     assert not list((host / ".hermes-worker" / "loops").iterdir())     # its files went with the run
 
 
+@pytest.mark.parametrize("word", ["max", str(box.MEMORY_MAX * 2), str(box.MEMORY_MAX), None])
+def test_a_box_whose_memory_limit_was_not_set_starts_nothing(tmp_path, word):
+    """systemd starts the scope all the same where the account has no memory controller."""
+    own = Path("/proc/self/cgroup").read_text(encoding="ascii").strip().rpartition("0::")[2]
+    (tmp_path / own.lstrip("/")).mkdir(parents=True, exist_ok=True)
+    if word:
+        (tmp_path / own.lstrip("/") / "memory.max").write_text(f"{word}\n", encoding="ascii")
+    (tmp_path / "filter").touch()
+    done = subprocess.run(["/bin/sh", "-c", box._LAUNCH.replace("/sys/fs/cgroup", str(tmp_path)), str(tmp_path / "filter"), "/bin/echo", "ran"],
+                          capture_output=True, text=True, timeout=30)
+    assert (done.returncode, done.stdout) == ((0, "ran\n") if word == str(box.MEMORY_MAX) else (1, ""))
+    assert done.returncode == 0 or "no memory limit" in done.stderr
+
+
 def test_a_host_without_bwrap_starts_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(box.os, "access", lambda *_a, **_kw: False)
     root = tmp_path / ".hermes-worker" / "loops"

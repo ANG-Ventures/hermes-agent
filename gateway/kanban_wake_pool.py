@@ -155,9 +155,12 @@ def _commit() -> str:
     """The commit a helper's process starts at: this checkout's, or right after a deploy the one before it, while no
     host has the new one. It starts itself again at the other one when its host has that."""
     from hermes_cli.kanban_helper_stub import builds
+    from hermes_cli.kanban_loop_host import green_hosts
     from hermes_cli.kanban_loop_stub import runtime_commit
     here = runtime_commit() or ""
     there = list(builds().values())
+    if not there and (ready := len(green_hosts())):
+        raise NoAnswer(f"the {ready} ready pool hosts have a build from before the helper's grant; a deploy has to reach one first")
     if not there:
         raise NoAnswer("no pool host is ready with this gateway's code or the deploy before it")
     return here if here in there else max(sorted(set(there)), key=there.count)

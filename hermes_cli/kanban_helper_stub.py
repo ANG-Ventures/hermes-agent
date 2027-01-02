@@ -42,6 +42,7 @@ from urllib.parse import urlsplit
 
 from hermes_cli import kanban_helper_box, kanban_helper_sent, kanban_loop_stub as loop
 from hermes_cli.kanban_helper_record import TOOLS, ask
+from session_rules.session_ids import new_session_id
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -97,13 +98,25 @@ def end_line(home: Path, req: dict, record: dict) -> None:
 
 def _told(words: Any) -> str:
     """Words that came from the helper's side of the link, for the card and the chat: one short line, marked as its own."""
-    return f'the helper\'s own words: "{" ".join(str(words).split())[:WHY_MAX]}"'
+    said = " ".join(str(words).replace('"', "'").split())[:WHY_MAX]
+    return f'the helper\'s own words: "{said}"'
+
+
+def _named(req: dict, said: Any) -> list[str]:
+    """Of the routes a helper says its calls went to, those its request named, each by that name. A ``providers:`` entry is
+    ``custom`` to the process that calls it: it is the one route with that model, or nobody can say which."""
+    names = [f"{r['provider']}/{r['model']}" for r in req["routes"]]
+    bare = Counter(f"custom/{r['model']}" for r in req["routes"])
+    known = {f"custom/{r['model']}": name for r, name in zip(req["routes"], names) if bare[f"custom/{r['model']}"] == 1}
+    known |= {name: name for name in names}
+    return [known[r] for r in (said if isinstance(said, list) else [])[:20] if isinstance(r, str) and r in known]
 
 
 class HelperStub(loop.Stub):
     def __init__(self, commit: str, req: dict):
         self.req = req
         super().__init__(commit, req["task_id"])
+        self.session = new_session_id()         # of its one turn, and all that is taken of its store
         self.card: Optional[dict] = None
         self.said: Optional[dict] = None
         self.filed = False                      # its transcript came
@@ -169,7 +182,11 @@ class HelperStub(loop.Stub):
         if why := self.refusal(msg, msg["name"], str(given.get("task_id") or self.task)):
             return tool_error(f"{msg['name']} refused: {why}")
         args = {**given, "task_id": self.task, "board": self.req["board"] or "default"}
-        return super().on_tool({"name": msg["name"], "args": args, "session": msg.get("session")})
+        return super().on_tool({"name": msg["name"], "args": args, "session": self.session})
+
+    def call(self, entry: Any, args: dict, msg: dict) -> str:
+        """``kanban_show`` is a view made for a helper: the ordinary one has runs and results of other cards."""
+        return ask("show", self.req["board"], task_id=self.task) if entry.name == "kanban_show" else super().call(entry, args, msg)
 
     def strays(self, args: dict) -> Optional[str]:
         if (args.get("task_id"), args.get("board")) != (self.task, self.req["board"] or "default"):
@@ -190,19 +207,20 @@ class HelperStub(loop.Stub):
         return None
 
     def on_transcript(self, msg: dict) -> bool:
-        """The store of this run: once, after its answer and with the grant."""
-        if self.said is None or self.filed or not self._granted(msg):
-            loop._log("refused: a transcript before the answer, without the event's grant, or a second one")
+        """The session of this run: once, after its answer, while the board says its grant is live. What a box says its
+        turns cost is not taken: its shell can write that."""
+        if self.said is None or self.filed or (why := self.refusal(msg, "answer", self.task)):
+            loop._log("refused: a transcript " + ("before the answer" if self.said is None else "a second time" if self.filed else why))
             return False
         self.filed = True
-        return super().on_transcript(msg)
+        return super().on_transcript({"store": msg["store"], "turns": None} if _boxed(self.req) else msg)
 
     def unpacked(self, packed: str) -> bytes:
         return loop.unpacked_to(kanban_helper_box.FILE_MAX, packed)
 
     def landed(self, store: bytes) -> tuple[int, int, int]:
-        """Its shell can write in that store, so what it brings is small, few sessions, and no chat's."""
-        return loop.import_transcript(store, of_a_chat=False)
+        """Its shell can write in that store: of it only the session this side named, as no chat's and no session's child."""
+        return loop.import_transcript(store, only=self.session, boxed=_boxed(self.req))
 
     def ended(self, rc: int, **_output: Any) -> int:
         if not self.started and 0 <= rc != 255:
@@ -280,7 +298,7 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
         raise NoHelper(f"no active pool host for {req['profile']} (ready hosts: {_counts(green.values())})")
     logins = {n: login for n, route in enumerate(req["routes"]) if (login := loop.lane_login(_task(req, route)))
               and (not _boxed(req) or _door(login.url))}
-    doors = {n: klh._door_hosts(login.url) for n, login in logins.items()}
+    doors = {n: klh._door_hosts(login.url, unnamed=frozenset()) for n, login in logins.items()}
     made: dict[tuple[int, ...], dict[int, loop.Login]] = {}       # the lanes that open on a host -> those it can make
     on = {h.name: tuple(n for n, serves in doors.items() if serves is None or h.name in serves) for h in hosts}
     for opens in on.values():
@@ -301,6 +319,24 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
     return routes, [h for h in hosts if h.name in routes[0]["hosts"]]
 
 
+def _job(req: dict) -> str:
+    return f"helper:{req['delegation_id']}"
+
+
+def _give_back(req: dict) -> None:
+    """Release the lease that an older build's process got for this helper before it started this one, which it did not tell
+    of: the allocator hands a job the lease it holds. One that holds none gets one here, for as long as this takes."""
+    from hermes_cli import kanban_headroom as kh
+    from hermes_cli.fleet_placement import alloc_client
+    try:
+        held = alloc_client.admit(kh.CONSUMER, job_id=_job(req), ttl_s=LEASE_SPARE, footprint=FOOTPRINT, job={"job_class": JOB_CLASS})
+    except Exception as exc:  # health: allow BLE001 -- not asked: its time ends it
+        loop._log(f"a lease of an older build's process was not looked for: {exc}")
+        return
+    if held.reservation_id:
+        _release(held.reservation_id)
+
+
 def lease(req: dict, hosts: list[Any], asked: str) -> tuple[Any, str]:
     """``(host, reservation id)`` from the allocator: consumer ``kanban``, the class of its own, one lease that is
     never renewed. Asked again until :data:`HOST_SECONDS` are over; ``asked``, for the refusal, is how many of the hosts
@@ -310,7 +346,7 @@ def lease(req: dict, hosts: list[Any], asked: str) -> tuple[Any, str]:
     table = kh.load_table(kb.kanban_home())
     names = [h.name for h in hosts]
     until, last = time.monotonic() + HOST_SECONDS, "refused"
-    job = f"helper:{req['delegation_id']}"      # one id for every try: a booking whose answer was lost is handed back
+    job = _job(req)     # one id for every try: a booking whose answer was lost is handed back
     while True:
         try:
             got = alloc_client.admit(kh.CONSUMER, job_id=job, ttl_s=LIMIT_SECONDS + LEASE_SPARE, footprint=FOOTPRINT,
@@ -374,7 +410,7 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     return {"commit": stub.commit, "task": req["task_id"], "env": secrets | own,
             "secret_names": sorted(secrets.keys() - own.keys()), "masks": masks_for_loop(hermes_home_key(home)),
             "profile": req["profile"], "home": base64.b64encode(packed).decode(), **views, "registry": accounts,
-            "helper": {"goal": req["goal"], "grant": req["grant"], "model": first["model"], "provider": first["provider"],
+            "helper": {"goal": req["goal"], "grant": req["grant"], "session": stub.session, "model": first["model"], "provider": first["provider"],
                        "effort": req.get("effort"), "seconds": LIMIT_SECONDS, "boxed": boxed,
                        "lane": _door(loop.login_url(_task(req, first))) if boxed else 0}}
 
@@ -425,10 +461,10 @@ def _run(req: dict, commit: str, at: Path) -> dict:
             if stub.said is None:       # an answer that arrived stands, whatever ended the run after it
                 return ended(ok=False, why=str(exc))
         said, card = stub.said or {}, stub.card or {}
-        # The helper's own word, and it goes on the card: numbers and short names, nothing else.
+        # The helper's own word, and it goes on the card: numbers, and routes its request named.
         times: dict[str, Any] = {k: v if type(v := said.get(k)) in (int, float) else 0
                                  for k in ("model_calls", "model_s", "tool_calls", "tool_s")}
-        times["routes"] = [str(r)[:200] for r in list(said.get("routes") or [])[:20]]
+        times["routes"] = _named(req, said.get("routes"))
         final = str(said.get("final") or "")
         if not final.strip():
             return ended(ok=False, why=_told(said["error"]) if said.get("error") else "its final message was empty", **times)
@@ -494,6 +530,7 @@ def main() -> int:
     apply_process_env_files(load_config_readonly())
     try:
         if not req.get("grant"):        # right after a deploy: that gateway still has its old code in memory
+            _give_back(req)
             raise NoHelper("its gateway runs older code, which gives a helper no grant; restart the gateway")
         result = _run(req, commit, path.with_suffix(".at"))
     except _OtherCommit as other:

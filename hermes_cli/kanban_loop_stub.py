@@ -578,18 +578,17 @@ def _log(msg: str) -> None:
 #: Of a session's row: the chat it belongs to, and where its next message goes.
 _CHAT = ("user_id", "session_key", "chat_id", "chat_type", "thread_id", "display_name", "origin_json", "handoff_state",
          "handoff_platform", "transport_profile")
-LOOSE_SESSIONS = 8      # of a store whose sessions may be no chat's: one turn leaves one, and one more per compression
+#: All that is taken of the row of a session that was in a box: when it ran and how long it is. No cost, title or prompt.
+_BOXED = ("id", "source", "started_at", "ended_at", "end_reason", "model", "message_count", "tool_call_count")
 
 
-def _of_no_chat(payloads: list[dict]) -> None:
-    """Make moved sessions nobody's chat, and nobody's child but each other's."""
-    if len(payloads) > LOOSE_SESSIONS:
-        raise ValueError(f"{len(payloads)} sessions in the store of one helper")
-    ids = {p["session"]["id"] for p in payloads}
-    for session in (p["session"] for p in payloads):
-        session.update({name: None for name in _CHAT if name in session}, source="kanban")
-        if session.get("parent_session_id") not in ids:
-            session["parent_session_id"] = None
+def _of_a_helper(payload: dict, boxed: bool) -> dict:
+    """A card-event helper's moved session as nobody's chat and nobody's child: its home side names no parent for it."""
+    session = payload["session"] | {name: None for name in (*_CHAT, "parent_session_id") if name in payload["session"]}
+    session["source"] = "kanban"
+    if not boxed:
+        return {**payload, "session": session}
+    return {"session": {name: session[name] for name in _BOXED}, "messages": payload["messages"]}
 
 
 def unpacked_to(limit: int, packed: str) -> bytes:
@@ -601,13 +600,13 @@ def unpacked_to(limit: int, packed: str) -> bytes:
     return store
 
 
-def import_transcript(data: bytes, of_a_chat: bool = True) -> tuple[int, int, int]:
+def import_transcript(data: bytes, only: Optional[str] = None, boxed: bool = False) -> tuple[int, int, int]:
     """Import a per-run store into this profile's store: (sessions added, already present, in the sent store). A
     session already here is left as it is; one that could not be exported counts only in the last number. An empty
     session the gateway's ledger references is in none of them: it cannot move, and holds nothing to keep. The file is
     checked and read whole before the first write. This is the store-to-store move, not the session-file import, which
-    refuses a session over 5 MiB and drops its usage rows. ``of_a_chat`` False: whoever wrote the store may not say
-    which chat its sessions belong to (:func:`_of_no_chat`)."""
+    refuses a session over 5 MiB and drops its usage rows. ``only``: the one session id of a card-event helper's run;
+    whatever else its store holds is not looked at (:func:`_of_a_helper`)."""
     from persistence import SessionLedgered
     from persistence.conversation.sessions import SessionWindow
     from persistence_assembly import (
@@ -627,6 +626,12 @@ def import_transcript(data: bytes, of_a_chat: bool = True) -> tuple[int, int, in
             raise ValueError(check["message"])
         with open_persistence_reader(path) as store:
             ids = [e.session.session_id for e in store.sessions.search_sessions(window=SessionWindow(limit=None))]
+        if only is not None:
+            if only not in ids:
+                raise ValueError(f"it has no session {only}, the one of this run")
+            if len(ids) > 1:
+                _log(f"transcript: {len(ids) - 1} sessions of other ids left out")
+            ids = [only]
         payloads = []
         for sid in ids:
             try:
@@ -636,8 +641,8 @@ def import_transcript(data: bytes, of_a_chat: bool = True) -> tuple[int, int, in
                     raise
                 _log(f"transcript: {sid} is ledgered and empty, left out")
         whole = [p for p in payloads if p is not None]
-        if not of_a_chat:
-            _of_no_chat(whole)
+        if only is not None:
+            whole = [_of_a_helper(p, boxed) for p in whole]
         sent = _parents_first(whole)
     landed = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
     return landed.count("imported"), landed.count("present"), len(payloads)
@@ -740,9 +745,12 @@ class Stub:
         if why := self.strays(args):
             return tool_error(f"{name} refused: {why}")
         try:
-            return entry.handler(args, **({"task_id": msg["task_id"]} if msg.get("task_id") else {}))
+            return self.call(entry, args, msg)
         except Exception as exc:
             return tool_error(f"{name}: {type(exc).__name__}: {exc}")
+
+    def call(self, entry: Any, args: dict, msg: dict) -> str:
+        return entry.handler(args, **({"task_id": msg["task_id"]} if msg.get("task_id") else {}))
 
     def strays(self, args: dict) -> Optional[str]:
         """Why a board call is not made with the arguments the gates left it; a worker's always is."""

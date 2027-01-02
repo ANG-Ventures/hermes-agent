@@ -19,7 +19,8 @@ The run's directory is read by processes outside the box that follow what is in 
 it, each mounted by itself: it cannot put a link in their place. Neither can grow past :data:`FILE_MAX`, as no file of
 the box can. Everything else it writes is in memory, its run's home too, and goes with it. What it holds in memory and
 how many processes it has is limited by a cgroup of its own, which the account's systemd makes (:data:`LIMITS`): a host
-where that does not work starts no box.
+where that does not work, or sets no memory limit, starts no box. It can take a lock (``flock``) on a file of the host it
+may only read, so an install that wants the same lock waits until the run is over, at most its ten minutes.
 
 ``~/.hermes-worker`` is a mount of its own, read-only but for the run's home: its shell could otherwise rename it and put
 code in its place that the loop then imports. That home it can write, and the loop reads it: the tool gate inside the box
@@ -60,13 +61,18 @@ PROOF = "gate"              # of the run's directory: what the gate said of itse
 PROOF_SECONDS = 30
 FILTER = "filter"           # of the run's directory: what socket_filter() made
 FILE_MAX = 64 << 20         # bytes of one file the box writes, of a request and of its store among them
-LIMITS = (f"MemoryMax={4 << 30}", "MemorySwapMax=0", "TasksMax=512")      # its files in memory count
+MEMORY_MAX = 4 << 30
+LIMITS = (f"MemoryMax={MEMORY_MAX}", "MemorySwapMax=0", "TasksMax=512")      # its files in memory count
 FAMILIES = (1, 2, 10)      # AF_UNIX, AF_INET and AF_INET6 by their Linux numbers
 #: Machine -> its name in a filter, and the numbers of its calls ``socket`` and ``socketpair``.
 _CALLS = {"x86_64": (0xC000003E, 41, 53), "aarch64": (0xC00000B7, 198, 199)}
 _IO_URING_SETUP = 425       # a ring makes sockets too, and no filter sees what is asked of one
-#: In the box's own cgroup, with the filter as descriptor 9. ``ulimit`` counts blocks of 512 bytes; the two names are systemd's.
-_LAUNCH = f'unset XDG_RUNTIME_DIR INVOCATION_ID; ulimit -f {FILE_MAX // 512} && exec "$@" 9<"$0"'
+#: In the box's own cgroup, with the filter as descriptor 9. systemd starts a scope without the limit where the account was
+#: not given the memory controller, so it is read back. ``ulimit`` counts blocks of 512 bytes; the two names are systemd's.
+_LAUNCH = (f'unset XDG_RUNTIME_DIR INVOCATION_ID; own=$(/usr/bin/sed -n "s/^0:://p" /proc/self/cgroup); '
+           f'read -r most <"/sys/fs/cgroup$own/memory.max"; [ "$most" = {MEMORY_MAX} ] || '
+           f'{{ echo "loop host: the box has no memory limit here; nothing was started" >&2; exit 1; }}; '
+           f'ulimit -f {FILE_MAX // 512} && exec "$@" 9<"$0"')
 LANE = "lane"               # of the run's directory: the socket to the model lane
 LANE_CALLS = 32             # connections carried at once; more wait
 LANE_SECONDS = 10           # for the far side of one to be there
