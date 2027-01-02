@@ -920,6 +920,9 @@ class GatewayTurnPersistenceMixin:
         un-stick leaves the chat locked, and that is the one outcome worth a visible signal.
         """
         from agent.turn_failure_copy import CONTENT_REFUSED_NOTICE
+        if boundary_row_id is None:
+            logger.warning("content-policy refusal: the refused turn of %s names no row; its newest user turn is "
+                           "taken out instead, which can be an earlier message", sid)
         try:
             outcome = await self.async_session_store.retain_refused_turn_for_display(
                 sid, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=boundary_row_id)
