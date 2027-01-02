@@ -304,6 +304,8 @@ def _outage_store(open_store, unread, *, file=None, durable=None):
     entry = old.get_or_create_session(_source("1"))
     for name, value in (file or {}).items():
         setattr(entry, name, value)
+    if (file or {}).get("yolo"):  # one nobody said gives way to the row state.db has
+        old.set_session_yolo(entry.session_key, True)
     old.flush()
     old.close_all_db_handles()
     assert _file(old).exists() is (file is not None)

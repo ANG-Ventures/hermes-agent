@@ -1449,7 +1449,7 @@ class SessionStore(
                 decision, session_key, source, now, force_new, observed
             )
         if observed is not None and (observed.yolo_grant or decision.reset_reason) and not getattr(decision.entry, "yolo", None):
-            self._yolo_grants.revoke(session_key, observed.yolo_grant)  # a reset chat starts without it
+            self._take_yolo_back(session_key, observed)  # a reset chat starts without it
         try:
             if decision.needs_save:
                 if decision.metadata_only_save:
@@ -1833,7 +1833,7 @@ class SessionStore(
                     ),
                 )
         self._discard_turn_handoff(session_key)
-        self._yolo_grants.revoke(session_key, old_entry.yolo_grant)  # before the save, which can fail
+        self._take_yolo_back(session_key, old_entry)
         if local:
             from gateway.session_local_recovery import reset_local_session
             return reset_local_session(self, old_entry, session_id, now, display_name)
@@ -1894,9 +1894,9 @@ class SessionStore(
                 new_key = new_ns + key[len(old_ns):]
                 data = held.pop(key)
                 origin = data["origin"]
-                self._state.route_moved_locked(new_key, [key])
                 held[new_key] = {**data, "session_key": new_key,
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
+                self._state.route_moved_locked(new_key, [key])
             self._state.drop_routes_locked([*moving, *moving_held])
             self._profile_renamed_locked(rename)  # before the save lists the new keys
             save = self._routing_save_locked(*(new_ns + key[len(old_ns):] for key in moving)) if moving or moving_held else None

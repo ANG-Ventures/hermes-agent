@@ -289,6 +289,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool, *,
     from gateway.chat_model_pins import ChatModelPins
     from gateway.config import gateway_sessions_dir
     from gateway.session import named_profile_key_prefix
+    from gateway.yolo_grants import YoloGrants
     from persistence_assembly import open_persistence, profile_scope, store_exists, store_location
     root = get_default_hermes_root()
     # Pins are keyed as session keys are: ``main`` is the default profile, a profile named main is ``main~``.
@@ -301,7 +302,12 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool, *,
         try:
             store = open_persistence(scope)
             store.profile_identity.rekey_profile(old_canon, new_canon)
-            ChatModelPins(gateway_sessions_dir(Path(scope.profile_dir))).rename_namespace(old_ns, new_ns)
+            sessions_dir = gateway_sessions_dir(Path(scope.profile_dir))
+            ChatModelPins(sessions_dir).rename_namespace(old_ns, new_ns)
+            # The /yolo records too: an OFF said while the gateway cannot read state.db finds them by the chat's key.
+            YoloGrants(sessions_dir).profile_renamed(
+                store.routing.load_routing_entries(routing_scope=str(sessions_dir.resolve())),
+                named_profile_key_prefix(old_canon), named_profile_key_prefix(new_canon))
         except Exception as exc:
             migrated = False
             print(

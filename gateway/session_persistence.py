@@ -1276,6 +1276,8 @@ class SessionPersistenceMixin(SessionStoreHost):
             _, retired_keys = self._redirect_legacy_alias_routes(entries)
         except Exception:
             logger.warning("Legacy session alias redirect failed", exc_info=True)
+        if retired_keys and db_read:
+            self._yolo_grants.settle(entries, held)  # an OFF may be noted under the key a route just got
         conflicted = self._find_session_key_conflict(entries=entries) is not None
         if conflicted:
             logger.warning("Legacy duplicate session routes await canonical migration")
@@ -1634,7 +1636,8 @@ class SessionPersistenceMixin(SessionStoreHost):
                     kwargs: dict[str, Any] = {"routing_scope": self._routing_scope()}
                     if retired_keys and _accepts_keyword(replacer, "retired_keys"):
                         kwargs["retired_keys"] = retired_keys
-                    retired = replacer({k: json.dumps(v) for k, v in data.items()}, **kwargs)
+                    retired = self._write_routes(store, data, lambda **more: replacer(
+                        {k: json.dumps(v) for k, v in data.items()}, **kwargs, **more))
                     db_saved = True
                     state.moves_saved(generation)
                     state.db_retirements.difference_update(retired_keys)
@@ -1663,7 +1666,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 for key, (revision, entry_json) in late.items():
                     if db_saved and store is not None:
                         try:
-                            store.routing.upsert_routing_entry(key, entry_json, routing_scope=self._routing_scope())
+                            entry_json = self._upsert_route(store, key, entry_json)
                             fast_persisted[key] = (revision, entry_json)
                             applied[key] = revision
                         except Exception as exc:
@@ -1858,14 +1861,12 @@ class SessionPersistenceMixin(SessionStoreHost):
                     fence = fences.get(session_key)
                     if fence is not None and fence[0] > revision:
                         return False
-                    scope = self._routing_scope()
-                    upsert = store.routing.upsert_routing_entry
-                    kwargs: dict[str, Any] = {"routing_scope": scope}
-                    if timings is not None and _accepts_keyword(upsert, "timings"):
+                    kwargs: dict[str, Any] = {}
+                    if timings is not None and _accepts_keyword(store.routing.upsert_routing_entry, "timings"):
                         kwargs["timings"] = timings
                     started = time.monotonic()
                     try:
-                        upsert(session_key, entry_json, **kwargs)
+                        entry_json = self._upsert_route(store, session_key, entry_json, **kwargs)
                     finally:
                         if timings is not None:
                             timings["upsert_s"] = time.monotonic() - started
@@ -1877,8 +1878,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         fence = fences.get(session_key)
                         if fence is None or fence[0] <= written_rev:
                             break
-                        store.routing.upsert_routing_entry(session_key, fence[1], routing_scope=scope)
-                        fast_persisted[session_key] = fence
+                        fast_persisted[session_key] = (fence[0], self._upsert_route(store, session_key, fence[1]))
                         written_rev = fence[0]
                         repaired = True
                     self._routes_saved()

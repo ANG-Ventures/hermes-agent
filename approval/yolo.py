@@ -59,8 +59,10 @@ def switch_gateway_yolo(session_key: str, enabled: bool, store: Any, *, stored_o
     outcome = "enabled" if enabled else "disabled"
     if store is not None:
         try:
-            routed = store.set_session_yolo(session_key, enabled)
-            if enabled and not (routed and store.yolo_on_is_stored()):
+            stored = store.set_session_yolo(session_key, enabled)
+            if not enabled and not stored:
+                outcome = "disabled_unsaved"
+            elif enabled and not (stored and store.yolo_on_is_stored()):
                 outcome = "enabled_unsaved"
                 if stored_only:
                     outcome = "enable_refused"

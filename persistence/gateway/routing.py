@@ -243,12 +243,12 @@ class RoutingRepository(Protocol):
 
     # ── writes ──────────────────────────────────────────────────────────────
 
-    def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "", timings: Optional[dict[str, Any]] = None) -> None:
-        """Insert or replace the entry under ``session_key`` in ``routing_scope``. An empty key or entry is a silent no-op; a retired route (``route_retired``) is silently skipped inside the same write. An entry whose routing identity another key of the scope already owns raises ``gateway.routing_identity.SessionKeyConflict`` with nothing written. ``timings``, when given, receives the write's stage times."""
+    def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "", timings: Optional[dict[str, Any]] = None, expected: Optional[Mapping[str, Optional[str]]] = None) -> None:
+        """Insert or replace the entry under ``session_key`` in ``routing_scope``. An empty key or entry is a silent no-op; a retired route (``route_retired``) is silently skipped inside the same write. An entry whose routing identity another key of the scope already owns raises ``gateway.routing_identity.SessionKeyConflict`` with nothing written. ``timings``, when given, receives the write's stage times. ``expected``, when given, is the entry text stored in the scope under each of its keys as the caller read it (``None``: no row); if one differs inside the write, ``StoredRouteChanged`` is raised with nothing written."""
         ...
 
-    def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "", retired_keys: Iterable[str] = ()) -> set[str]:
-        """Replace ``routing_scope``'s whole index with ``entries`` in one write (keys absent from ``entries`` go; other routing scopes are untouched). Pairs with an empty key or entry are dropped; retired routes are skipped, and their keys are returned so the sessions.json mirror leaves them out too. Only the difference is written: a route whose entry is unchanged keeps its row as it was. Entries that would give one routing identity two keys raise ``gateway.routing_identity.SessionKeyConflict`` with nothing written; ``retired_keys`` (input, unrelated to the returned set) are alias keys the caller retires in this write, exempt from that check."""
+    def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "", retired_keys: Iterable[str] = (), expected: Optional[Mapping[str, Optional[str]]] = None) -> set[str]:
+        """Replace ``routing_scope``'s whole index with ``entries`` in one write (keys absent from ``entries`` go; other routing scopes are untouched). Pairs with an empty key or entry are dropped; retired routes are skipped, and their keys are returned so the sessions.json mirror leaves them out too. Only the difference is written: a route whose entry is unchanged keeps its row as it was. Entries that would give one routing identity two keys raise ``gateway.routing_identity.SessionKeyConflict`` with nothing written; ``retired_keys`` (input, unrelated to the returned set) are alias keys the caller retires in this write, exempt from that check. ``expected`` as in ``upsert_routing_entry``."""
         ...
 
     def fence_retired_routes(self, session_ids: Iterable[str], *, namespace: str, expiring: Iterable[str] = ()) -> None:

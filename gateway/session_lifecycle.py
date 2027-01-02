@@ -321,17 +321,20 @@ class SessionLifecycleMixin(SessionStoreHost):
         return True
 
     def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
-        """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
-        entry yet or an OFF is unchanged. Raises when nothing durable took it. A failed ON is OFF then; an OFF is
-        stored as soon as the record its route names is gone (``yolo_grants``), whichever save fails."""
+        """Persist the lane's ``/yolo`` bypass (None: back to the launch policy). True when that is stored: for an OFF or
+        None also when nothing stored says ON, or when only the records have it (``yolo_grants``): the one its route
+        names is gone, or the OFF is noted, which the next load that can read state.db applies. False when it is not: an
+        ON of a key with no entry, or an OFF that may not reach the stored ON it is meant for. Raises when nothing durable
+        took it. A failed ON is OFF then."""
         self._ensure_loaded()
         grants = self._yolo_grants
         with self._lock:
             held = entry.yolo_grant if (entry := self._entries.get(session_key)) is not None else None
+            doubt = self._doubts_yolo_locked(session_key)
         if enabled and entry is None:
             return False
-        given = grants.give(session_key) if enabled else None
-        revoked = not enabled and grants.revoke(session_key, held)
+        given: Optional[str] = None
+        revoked = not enabled and grants.revoke(session_key, held, note=doubt)
 
         def _apply(entry: SessionEntry):
             changed = enabled or entry.yolo is not enabled or self._state.awaits_db_reconcile  # a restart needs it in the file
@@ -339,6 +342,8 @@ class SessionLifecycleMixin(SessionStoreHost):
             entry.yolo_grant = given
             return bool(changed)
         try:
+            if enabled:
+                given = grants.give(session_key, note=doubt)
             saved = self._update_entry(session_key, _apply)
         except Exception as exc:
             if revoked:
@@ -346,13 +351,16 @@ class SessionLifecycleMixin(SessionStoreHost):
                                session_key, exc, exc_info=True)
                 return True
             if enabled:
-                grants.revoke(session_key, held, given)
+                grants.revoke(session_key, held, given, note=True)
                 with self._lock:
-                    if (entry := self._entries.get(session_key)) is not None and entry.yolo_grant == given:
+                    if (entry := self._entries.get(session_key)) is not None and entry.yolo and entry.yolo_grant in (held, given):
                         entry.yolo = False
             raise
-        if enabled:
-            grants.revoke(session_key, held, keep=given if saved else None)  # not saved: the route went meanwhile
+        if not enabled:
+            return revoked or saved or not doubt
+        grants.revoke(session_key, held, keep=given if saved else None)  # not saved: the route went meanwhile
+        if given in grants.unsaved:  # only sessions.json took it: from now on a newer OFF in state.db wins
+            grants.unsaved[given] = time.time()
         return saved
 
     def yolo_on_is_stored(self) -> bool:

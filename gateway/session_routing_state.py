@@ -13,7 +13,9 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, Protocol, TypeVar, overload
 
+from approval.gate import disable_session_yolo
 from gateway.yolo_grants import YoloGrants
+from persistence.core.errors import StoredRouteChanged
 from persistence.core.io_guard import MemoryLock
 from utils import atomic_write_bytes
 
@@ -273,6 +275,10 @@ class RoutingIndexState:
         old_keys = list(old_keys)
         if self.grants is not None:
             self.grants.moved(old_keys, key)
+            if (entry := self.entries.get(key)) is not None and entry.yolo and not self._allowed(key, entry.yolo_grant):
+                entry.yolo = False  # an OFF was said under the new key, before this route was known to be its chat's
+            elif (row := self.unparsed_routes.get(key)) and _yolo_choice(row) and not self._allowed(key, row.get("yolo_grant")):
+                self.unparsed_routes[key] = _switched_off(row)
         for old, (now, _) in list(self.unsaved_moves.items()):
             if now in old_keys:
                 self.unsaved_moves[old] = (key, self.routing_generation)
@@ -287,6 +293,12 @@ class RoutingIndexState:
             if set(keys) - {key}:
                 self.outage_moves[key] = keys
                 self.outage_moved_keys.update(keys)
+
+    def _allowed(self, key: str, name: Optional[str]) -> bool:
+        try:
+            return self.grants is None or self.grants.allows(key, name)
+        except OSError:
+            return False
 
     def _off_in_file(self, key: str, row: dict[str, Any]) -> bool:
         """Whether sessions.json has a /yolo off for the route of state.db's *row*, which lacks it, or may
@@ -739,6 +751,78 @@ class SessionStoreHost:
         if state.grants is None:
             state.grants = YoloGrants(self.sessions_dir)
         return state.grants
+
+    def _doubts_yolo_locked(self, session_key: str) -> bool:
+        """Whether state.db may have an ON of this chat that the index does not show: it is unread, or the chat has no
+        route yet while some route is ON (a rename or a workspace's claim may make that one its own), or the route's
+        own ON has no record. An OFF is noted then. Lock held."""
+        state = self._state
+        if state.awaits_db_reconcile and not self._routing_file_is_only_copy:
+            return True
+        if (entry := state.entries.get(session_key)) is not None:
+            return bool(entry.yolo and not entry.yolo_grant)
+        return any(entry.yolo for entry in state.entries.values()) or any(map(_yolo_choice, state.unparsed_routes.values()))
+
+    def _take_yolo_back(self, session_key: str, entry: SessionEntry) -> None:
+        """A reset of the chat's route *entry* takes its /yolo back, before the save, which can fail."""
+        with self._lock:
+            note = self._state.awaits_db_reconcile and self._doubts_yolo_locked(session_key)
+        self._yolo_grants.revoke(session_key, entry.yolo_grant, note=note)
+
+    def _yield_to_stored_offs(self, store: Any, data: dict[str, dict[str, Any]]) -> dict[str, Optional[str]]:
+        """Switch off in *data*, routes about to be saved, each /yolo ON that state.db has as off or cleared by now: another
+        gateway on this store was told so, and an OFF wins whoever writes last. Not an ON said here that state.db has not
+        taken yet, unless its row is newer. Returns the rows read, which the write compares (``expected``). Called
+        under ``save_lock``, so never waits for ``_lock``, whose holder may wait for that."""
+        scope, state, read = self._routing_scope(), self._state, {}
+        for key, row in data.items():
+            if not _yolo_choice(row):
+                continue
+            name = row.get("yolo_grant")
+            said = self._yolo_grants.unsaved.get(name)
+            # A route that moved is still under its old key there.
+            for old in (key, *(old for old, (now, _) in list(state.unsaved_moves.items()) if now == key and old not in data)):
+                read[old] = raw = store.routing.routes_of_key(old).get(scope)
+                stored = _json_object(raw) if raw is not None else None
+                if raw is None or (stored and (_yolo_choice(stored) or (said is not None and _updated_at(stored) <= said))):
+                    continue
+                if old != key and _scope(stored or {}) not in (None, _scope(row)):
+                    continue
+                logger.warning("gateway.session: /yolo of %s is off: another gateway on this store was told so", key)
+                data[key] = _switched_off(row)
+                self._yolo_grants.drop(name)
+                if (entry := state.entries.get(key)) is not None and entry.yolo and entry.yolo_grant == name:
+                    entry.yolo = False
+                    disable_session_yolo(key)
+                break
+        return read
+
+    def _write_routes(self, store: Any, data: dict[str, dict[str, Any]], write: Callable[..., _T]) -> _T:
+        """``write(**kwargs)``, a write of the routes *data* to state.db, after ``_yield_to_stored_offs``; again when
+        one of the rows that read changed in between."""
+        for attempt in range(5):
+            read = self._yield_to_stored_offs(store, data)
+            try:
+                result = write(**({"expected": read} if read else {}))
+            except StoredRouteChanged:
+                if attempt == 4:
+                    raise
+                continue
+            for row in data.values():
+                self._yolo_grants.unsaved.pop(row.get("yolo_grant"), None)
+            return result
+        raise AssertionError("unreachable")
+
+    def _upsert_route(self, store: Any, session_key: str, entry_json: str, **kwargs: Any) -> str:
+        """Save the one route *entry_json* to state.db. Returns what was written: its /yolo may be off by now."""
+        upsert, scope = store.routing.upsert_routing_entry, self._routing_scope()
+        if '"yolo": true' not in entry_json or (row := _json_object(entry_json)) is None:
+            upsert(session_key, entry_json, routing_scope=scope, **kwargs)
+            return entry_json
+        data = {session_key: row}
+        self._write_routes(store, data, lambda **more: upsert(
+            session_key, json.dumps(data[session_key]), routing_scope=scope, **kwargs, **more))
+        return json.dumps(data[session_key])
 
     def _lazy(self, name: str, factory: Callable[[], _T]) -> _T:
         """``self.<name>``, created via *factory* when missing or None (bare ``object.__new__`` stores)."""

@@ -13,6 +13,7 @@ import pytest
 
 from persistence import Conflict, ProfileScope, SessionId, SessionRowMissing
 from persistence.conversation.sessions import NewSession
+from persistence.core.errors import StoredRouteChanged
 from persistence.gateway.routing import TOPIC_SCHEMA_META_KEY, TopicAlreadyLinked, TopicBinding
 from tests.contracts._waiting import wait_past
 from tests.contracts._scopes import MEDIA_ROOT
@@ -87,6 +88,18 @@ def test_replace_swaps_one_routing_scope_only_and_empty_is_deletion(backend, sco
     assert store_a.routing.replace_routing_entries({}, routing_scope="r") == set()
     assert store_a.routing.load_routing_entries(routing_scope="r") == {}
     assert store_a.routing.load_routing_entries(routing_scope="q") == {"other": entry("s-other")}
+
+
+def test_a_write_is_refused_when_a_row_it_was_compared_with_changed(backend, scope_a):
+    routing = backend.open(scope_a).routing
+    routing.upsert_routing_entry("k", entry("s"), routing_scope="r", expected={"k": None})
+    routing.replace_routing_entries({"k": entry("s2")}, routing_scope="r", expected={"k": entry("s"), "none": None})
+    for stale in ({"k": entry("s")}, {"k": None}, {"none": entry("s")}):
+        with pytest.raises(StoredRouteChanged):
+            routing.upsert_routing_entry("k", entry("s3"), routing_scope="r", expected=stale)
+        with pytest.raises(StoredRouteChanged):
+            routing.replace_routing_entries({"k": entry("s3")}, routing_scope="r", expected=stale)
+    assert routing.load_routing_entries(routing_scope="r") == {"k": entry("s2")}
 
 
 def test_routing_index_two_profile_isolation(backend, scope_a, scope_b):

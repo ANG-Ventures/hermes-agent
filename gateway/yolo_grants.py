@@ -9,6 +9,10 @@ not know the row; the record is what the row means, so a route that moves only r
 
 A row that names no record has an older release's ON. The first start that can read state.db gives each one its record
 (``settle``); after that such an ON is off, unless its chat has a record: then an older release dropped only the name.
+
+An OFF or /new that cannot know which record it takes back (state.db is unread, the chat has no route yet, the delete
+failed) leaves a note, ``<chat>-off``: no ON of that chat stands, whatever state.db has. An ON said after it makes that
+``<chat>-off-<record>``: only this one does. A note is a file name too, so a full disk takes it.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("gateway.session")
 
 _NAME = re.compile(r"[0-9a-f]{16}-([0-9a-f]{16})")
-_OFF = "off"  # in place of the record: an OFF said before the first ``settle``, against an ON that names none
+_NOTE = re.compile(r"[0-9a-f]{16}-off(?:-([0-9a-f]{16}))?")
 
 
 def _chat(session_key: str) -> str:
@@ -46,6 +50,8 @@ class YoloGrants:
     def __init__(self, sessions_dir: Path) -> None:
         self.folder = Path(sessions_dir) / ".yolo"
         self.settled_mark = Path(sessions_dir) / ".yolo_settled"  # not in the folder: a lost folder is no first start
+        # The ONs given here that state.db has not taken -> when that was given up, inf while the command still runs
+        self.unsaved: dict[str, float] = {}
 
     def _names(self) -> list[str]:
         try:
@@ -53,10 +59,26 @@ class YoloGrants:
         except FileNotFoundError:
             return []
 
-    def give(self, session_key: str) -> str:
-        """Record an ON of *session_key*; returns its name. Raises OSError when it cannot be recorded."""
-        name = f"{_chat(session_key)}-{secrets.token_hex(8)}"
+    def _notes(self, session_key: str) -> dict[str, Optional[str]]:
+        """The notes of an OFF in *session_key*'s chat: file -> the one record given after it, if any."""
+        chat = f"{_chat(session_key)}-"
+        return {name: note[1] for name in self._names() if name.startswith(chat) and (note := _NOTE.fullmatch(name))}
+
+    def allows(self, session_key: str, name: Optional[str]) -> bool:
+        """Whether no OFF noted for *session_key*'s chat is newer than its ON *name*. May raise OSError."""
+        return all(record is not None and record == _record(name) for record in self._notes(session_key).values())
+
+    def give(self, session_key: str, *, note: bool = False) -> str:
+        """Record an ON of *session_key*; returns its name. *note*: an older ON of the chat may be stored that is not
+        known here; it stays off. Raises OSError when it cannot be recorded."""
+        chat, record = _chat(session_key), secrets.token_hex(8)
+        if (notes := self._notes(session_key)) or note:
+            self._touch(f"{chat}-off-{record}")
+        name = f"{chat}-{record}"
         self._touch(name)
+        for old in notes:
+            (self.folder / old).unlink(missing_ok=True)
+        self.unsaved[name] = float("inf")
         return name
 
     def _touch(self, name: str) -> None:
@@ -75,34 +97,43 @@ class YoloGrants:
         except OSError:
             return None
 
-    def revoke(self, session_key: str, held: Optional[str] = None, *others: Optional[str], keep: Optional[str] = None) -> bool:
-        """Take back every ON of *session_key* but *keep*, with *held*, the one its row names, and *others*. True when
-        that alone switches the chat off: *held* was there, and none is left."""
+    def drop(self, name: Optional[str]) -> bool:
+        """Delete the record *name*; False when that failed."""
+        if _record(name) is None or name is None:
+            return True
+        self.unsaved.pop(name, None)
+        try:
+            (self.folder / name).unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            logger.warning("gateway.session: could not take back the /yolo record %s: %s", name, exc)
+            return False
+
+    def revoke(self, session_key: str, held: Optional[str] = None, *others: Optional[str], keep: Optional[str] = None,
+               note: bool = False) -> bool:
+        """Take back every ON of *session_key* but *keep*, with *held*, the one its row names, and *others*. *note*: one
+        may be stored that is not known here. True when this alone keeps the chat off after a restart: *held* was there
+        and none is left, or the OFF is noted."""
         chat, records = f"{_chat(session_key)}-", {_record(name) for name in (held, *others)} - {None}
-        removed, left, found = set(), False, []
         try:
             found = [name for name in self._names()
                      if name != keep and (_record(name) in records or (name.startswith(chat) and _record(name)))]
+            left = False
         except OSError as exc:
-            left = True
+            found, left = [], True
             logger.warning("gateway.session: could not take back the /yolo of %s: %s", session_key, exc)
-        for name in found:
+        removed = {_record(name) for name in found if self.drop(name)}
+        left = left or len(removed) < len(found)
+        noted = False
+        if keep is None and (note or left or not self.settled_mark.exists()):
             try:
-                (self.folder / name).unlink()
-                removed.add(_record(name))
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                left = True
-                logger.warning("gateway.session: could not take back the /yolo of %s: %s", session_key, exc)
-        if keep is None and not self.settled_mark.exists():
-            try:
-                self._touch(chat + _OFF)
+                self._touch(f"{chat}off")
+                noted = True
             except OSError as exc:
                 logger.warning("gateway.session: could not note the /yolo off of %s: %s", session_key, exc)
-        if removed:
+        if removed or noted:
             fsync_directory(self.folder)  # it may be all that is left of this OFF
-        return _record(held) in removed and not left
+        return noted or (_record(held) in removed and not left)
 
     def moved(self, old_keys: Iterable[str], key: str) -> None:
         """The chat of *old_keys* is now *key*'s: its files are found under that."""
@@ -115,10 +146,19 @@ class YoloGrants:
         except OSError as exc:
             logger.warning("gateway.session: the /yolo record of %s keeps its old name: %s", key, exc)
 
+    def profile_renamed(self, keys: Iterable[str], old_prefix: str, new_prefix: str) -> None:
+        """A profile was renamed while no gateway ran: *keys* are the routes of the store now."""
+        if self.folder.is_dir():
+            for key in keys:
+                if key.startswith(new_prefix):
+                    self.moved([old_prefix + key[len(new_prefix):]], key)
+
     def settle(self, entries: dict[str, SessionEntry], held: dict[str, dict[str, Any]]) -> None:
         """Let each ON of state.db's routes, just read (*held*: rows of a platform not registered yet), stand only with
-        its record, filed under the key the route has now. The first time, those of an older release get one."""
+        its record, filed under the key the route has now, and against no noted OFF. The first time, those of an older
+        release get one. A chat whose row is off keeps no record: an older gateway beside this one may have said it."""
         given: Optional[list[str]] = None if self.settled_mark.exists() else []
+        standing, off = set(), set()
         for key, entry in entries.items():
             if entry.yolo:
                 origin = entry.origin
@@ -127,37 +167,58 @@ class YoloGrants:
                     entry.yolo = False
                 elif name != entry.yolo_grant:
                     entry.yolo_grant = name
+                standing.add(name)
+            if not entry.yolo:
+                off.add(key)
         for key, row in held.items():
             if row.get("yolo_toggle", row.get("yolo")):
                 origin = row.get("origin") or {}
                 name = self._record_for(key, row.get("yolo_grant"), (origin.get("platform"), origin.get("chat_id")), given)
                 row.update({"yolo_grant": name} if name else {"yolo": False, "yolo_toggle": False})
-        if given is None:
-            return
+                standing.add(name)
+            if not row.get("yolo_toggle", row.get("yolo")):
+                off.add(key)
         if given:
             logger.info("gateway.session: %d /yolo ON from an older release got a record: %s", len(given), ", ".join(given))
         try:
-            self.settled_mark.touch(mode=0o600)
-            for name in self._names():
-                if name.endswith(f"-{_OFF}"):
-                    (self.folder / name).unlink(missing_ok=True)
+            if given is not None:
+                self.settled_mark.touch(mode=0o600)
+            self._tidy(off, standing - {None})
         except OSError as exc:
-            logger.warning("gateway.session: the next start looks for older /yolo ONs again: %s", exc)
+            logger.warning("gateway.session: the /yolo records are looked through again at the next start: %s", exc)
+
+    def _tidy(self, off: set[str], standing: set[Optional[str]]) -> None:
+        """Delete the records of the chats that are *off*, and, once no ON is *standing* that one could be for, the notes."""
+        if not (names := self._names()):
+            return
+        chats = {_chat(key) for key in off}
+        dropped = [self.drop(name) for name in names
+                   if _record(name) and name[:16] in chats and name not in standing and name not in self.unsaved]
+        if not standing and all(dropped) and not self.unsaved:
+            for name in names:
+                if _NOTE.fullmatch(name):
+                    (self.folder / name).unlink(missing_ok=True)
 
     def _record_for(self, key: str, name: Optional[str], chat: Any, given: Optional[list[str]]) -> Optional[str]:
         """The file of the ON that *key*'s row has with the record *name*; None when it does not stand. *given*: the
         *chat*s whose ON got its record now, None after the first time."""
         try:
             if name is not None:
-                if (file := self._file_of(name)) is None or file.startswith(_chat(key)):
+                if (file := self._file_of(name)) is None:
+                    return None
+                if not self.allows(key, file):
+                    self.drop(file)
+                    return None
+                if file.startswith(_chat(key)):
                     return file
                 renamed = f"{_chat(key)}-{_record(file)}"
                 (self.folder / file).rename(self.folder / renamed)
                 return renamed
             own = [file for file in self._names() if file.startswith(f"{_chat(key)}-")]
             if own or given is None:
-                return next((file for file in own if self.holds(file)), None)
+                return next((file for file in own if self.holds(file) and self.allows(key, file)), None)
             name = self.give(key)
+            del self.unsaved[name]  # it is no ON said here: one that state.db has as off by now stays off
             given.append(" ".join(map(str, chat)) if chat else key)
             return name
         except OSError as exc:

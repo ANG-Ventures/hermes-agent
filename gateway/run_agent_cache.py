@@ -781,7 +781,8 @@ class GatewayAgentCacheMixin:
         store = getattr(self, "session_store", None)
         if store is not None:
             try:
-                store.set_session_yolo(session_key, None)
+                if not store.set_session_yolo(session_key, None):
+                    logger.warning("The /yolo of %s may be ON again after a restart: its clear was not stored", session_key)
             except Exception:
                 # Never fails the boundary itself, but a surviving ON would come back after a restart.
                 logger.warning("Failed to clear persisted yolo for session boundary %s", session_key, exc_info=True)

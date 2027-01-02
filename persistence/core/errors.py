@@ -111,6 +111,13 @@ class Conflict(PersistenceError):
         super().__init__(f"conflicting concurrent state on {entity} {entity_id!r}")
 
 
+class StoredRouteChanged(Conflict):
+    """A routing row is no longer what the caller read and compared its write with. Nothing was written."""
+
+    def __init__(self, session_key: str) -> None:
+        super().__init__("route", session_key)
+
+
 class _SessionConflict(Conflict):
     """A ``Conflict`` on the ``session`` entity whose message is the store's own text for the refusal."""
 
