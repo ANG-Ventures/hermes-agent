@@ -22,6 +22,7 @@ from tests.fabric.test_session_host import Computer as FencedComputer
 from tests.fabric.test_session_placement_paths import persisted
 from tests.run_agent._run_agent_helpers import _mock_response
 from tests.waiting import async_wait_until
+from hermes_constants import get_hermes_home
 
 A = {"id": "placed-a", "message": "buy one ticket"}
 B = {"id": "placed-b", "message": "and a coffee"}
@@ -171,6 +172,110 @@ def test_a_message_that_was_sent_to_another_computer_is_not_sent_to_this_one_and
         assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["and a tea"]
         assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket", "and a tea"]
         assert "1 message(s) that were sent to host-b before are not sent to host-c" in caplog.text
+    chat(tmp_path, monkeypatch, steps)
+
+
+def joined(turn, *texts):
+    """A turn of the messages *texts*, each with an id of its own."""
+    return turn("\n\n".join(texts), [], message_id=f"m {texts[-1]}",
+                persist={"sent": tuple(Sent(f"m {text}", words=text) for text in texts)})
+
+
+async def ran_on_host_b(rig, store, key, session_id, running):
+    """The turn *running* began on host-b, its message waits no more, and the gateway is killed. The chat goes on on
+    host-c."""
+    sent = await sent_to(rig, running)
+    await async_wait_until(lambda: users(store.load_transcript(session_id)))
+    rig.hosts._answer(rig.conns["host-b"], {"op": "began", "turn": sent["turn"]})
+    await async_wait_until(lambda: fabric_turn.waiting(get_hermes_home(), session_id) == [])
+    running.cancel()
+    await asyncio.gather(running, return_exceptions=True)
+    rig.computer("host-c")
+    host_pin.set_session_pin(store, key, "host-c")
+    rig.now[0] += 1000
+
+
+@pytest.mark.parametrize("before, again, sent, told", [
+    (["a ticket", "a coffee"], ["a ticket"], [], 0),
+    (["a ticket"], ["a ticket", "a coffee"], ["a coffee"], 1),
+    (["a ticket", "a coffee"], ["a coffee", "a tea", "a ticket"], ["a tea"], 1)],
+    ids=["one of two", "one with a new one", "two about a new one"])
+def test_messages_grouped_otherwise_after_a_move_run_only_where_they_were_sent(
+        tmp_path, monkeypatch, before, again, sent, told):
+    """Prism 0db5a21d2224, 9327246834ac: only the old computer knew the names, and the new one ran them again."""
+    async def steps(rig, store, key, session_id, turn):
+        await ran_on_host_b(rig, store, key, session_id, joined(turn, *before))
+        following = joined(turn, *again)
+        if not sent:
+            refused = await following
+            assert "had been sent to host-b before" in refused["final_response"] and refused["already_ran"] is True
+            assert not [m for m in rig.conns["host-c"].sent if m["op"] == "turn"]
+            await persisted(store, key, session_id, refused)
+        else:
+            out = await sent_to(rig, following, host="host-c")
+            assert [delivery["message"] for delivery in out["deliveries"]] == sent
+            await async_wait_until(lambda: "\n\n".join(again) in users(
+                store.load_transcript(session_id, repair_alternation=False)))
+            following.cancel()
+            await asyncio.gather(following, return_exceptions=True)
+        assert [what for _id, what in owed(tmp_path, session_id)] == [stub.DROPPED + "host-b"] * told
+        where = fabric_turn.sent_where(tmp_path, session_id)
+        assert sorted(where.values()) == ["host-b"] * len(before) + ["host-c"] * len(sent)
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_waits_is_sent_though_the_one_that_came_again_is_not(tmp_path, monkeypatch):
+    async def steps(rig, store, key, session_id, turn):
+        await ran_on_host_b(rig, store, key, session_id, joined(turn, "a ticket"))
+        fabric_turn.hold(tmp_path, session_id, fabric_turn._entry(session_id, "a coffee", "m2", None))
+        following = joined(turn, "a ticket")
+        sent = await sent_to(rig, following, host="host-c")
+        assert [delivery["message"] for delivery in sent["deliveries"]] == ["a coffee"]
+        await async_wait_until(lambda: len(owed(tmp_path, session_id)) == 1 and "a coffee" in users(
+            store.load_transcript(session_id, repair_alternation=False)))
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["a ticket", "a coffee"]
+        following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_file_that_could_not_be_sent_before_the_move_is_sent_after_it(tmp_path, monkeypatch):
+    """It ran nowhere. The text that came with it was sent, and the model is told so."""
+    note = tmp_path / "order.txt"
+    note.write_text("one ticket")
+    path, at_most = str(note), fabric_turn.MEDIA_MAX_BYTES
+
+    def with_file(turn):
+        return turn(f"read {path}", [], persist={"sent": (Sent("m1", words="read it", files=(path,)),)})
+
+    async def steps(rig, store, key, session_id, turn):
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", 1)
+        await ran_on_host_b(rig, store, key, session_id, with_file(turn))
+        assert len(fabric_turn.sent_where(tmp_path, session_id)) == 1
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", at_most)
+        following = with_file(turn)
+        [delivery] = (await sent_to(rig, following, host="host-c"))["deliveries"]
+        assert len(delivery["media"]) == 1 and "Do not do again what it asks" in delivery["message"]
+        following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_where_a_message_was_sent_keeps_the_newest_and_a_damaged_file_holds_no_turn(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(fabric_turn, "WHERE_KEPT", 3)
+
+    def note(host, *names):
+        fabric_turn._note_where(tmp_path, SID, [{"id": name, "message": ""} for name in names], host)
+    note("host-b", "1", "2", "3")
+    note("host-c", "1", "4")
+    assert fabric_turn.sent_where(tmp_path, SID) == {"3": "host-b", "1": "host-c", "4": "host-c"}
+    fabric_turn._where_file(tmp_path, SID).write_text('{"1": "ho')
+
+    async def steps(rig, _store, _key, session_id, turn):
+        fabric_turn._where_file(tmp_path, SID).replace(fabric_turn._where_file(tmp_path, session_id))
+        waiting = turn("a ticket", [])
+        assert len((await sent_to(rig, waiting))["deliveries"]) == 1
+        assert "where its messages were sent cannot be read" in caplog.text
+        await async_wait_until(lambda: list(fabric_turn.sent_where(tmp_path, session_id).values()) == ["host-b"])
+        waiting.cancel()
     chat(tmp_path, monkeypatch, steps)
 
 

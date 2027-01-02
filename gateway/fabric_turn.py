@@ -175,6 +175,15 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
         return waiting(home, session_id)
 
 
+def _hold_or_go_on(home: Path, session_id: str, own: Optional[dict], host: str) -> list[dict]:
+    """``hold``. A turn whose message cannot be kept on disk is sent all the same. Blocking."""
+    try:
+        return hold(home, session_id, own)
+    except (OSError, TypeError, ValueError):
+        logger.exception("fabric session %s: its message is not kept while it waits for %s", session_id, host)
+        return [own] if own is not None else []
+
+
 def _note_sent(home: Path, session_id: str, held: list[dict], host: str) -> None:
     """The entries *held* were sent to *host*: each says so on disk (``to``), whichever computer it was queued for or
     sent to before. By that name a later turn knows which of them it must not send to another computer
@@ -185,6 +194,46 @@ def _note_sent(home: Path, session_id: str, held: list[dict], host: str) -> None
         after = [{**entry, "to": host} if entry["owner"] in owners else entry for entry in before]
         if after != before:
             _rewrite(_waiting_file(home, session_id), after)
+
+
+#: In the profile home: a file per session (named as its markers), one JSON object: the name of each part of a message
+#: (``_parts``) that was sent to a pool computer -> that computer, of the last send; the newest ``WHERE_KEPT``. It is
+#: what is left of a message that waits no more: when the platform delivers it again and the chat has moved, only the
+#: old computer knows whether it ran.
+WHERE_DIR, WHERE_KEPT = "fabric-where", 500
+
+
+def _where_file(home: Path, session_id: str) -> Path:
+    return home / WHERE_DIR / _waiting_file(home, session_id).name
+
+
+def sent_where(home: Path, session_id: str) -> dict[str, str]:
+    """What ``WHERE_DIR`` has of the session. A file that cannot be read says nothing, and holds no turn. Blocking."""
+    try:
+        known = json.loads(_where_file(home, session_id).read_text(encoding="utf-8-sig"))
+        if isinstance(known, dict):
+            return known
+        logger.warning("fabric session %s: what says where its messages were sent is no record", session_id)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        logger.warning("fabric session %s: where its messages were sent cannot be read: %s", session_id, error)
+    return {}
+
+
+def _note_where(home: Path, session_id: str, deliveries: list[dict], host: str) -> None:
+    """*deliveries* (``_loaded``) were sent to *host*. A file that could not be sent was not. Blocking. Raises nothing:
+    the turn is out, and its rows are still to be written."""
+    names = {part["id"]: host for delivery in deliveries for part in delivery.get("parts") or (delivery,)
+             if not part.get("not_given")}
+    path = _where_file(home, session_id)
+    try:
+        with _waiting_lock:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            before = {name: at for name, at in sent_where(home, session_id).items() if name not in names}
+            _rewrite(path, [dict([*before.items(), *names.items()][-WHERE_KEPT:])])
+    except OSError:
+        logger.exception("fabric session %s: where its messages were sent is not noted", session_id)
 
 
 def release(home: Path, session_id: str, owners: Any) -> None:
@@ -767,33 +816,107 @@ def _end_writes_row(home: Path, session_id: str, own: Optional[dict], recorded: 
         logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
 
 
-def _not_sent_elsewhere(held: list[dict], own: Optional[dict], host: str) -> tuple[list[dict], list[dict]]:
-    """*held* without the messages that were sent to another computer than *host*, and those. Where one was sent is in
-    its waiting line (``to``, by ``_note_sent``), and in no database: a look there can fail. Whether one ran is known
-    on the computer it was sent to (``began``) and nowhere else, so *host* could run it a second time. One that was
-    sent to *host* stays: it may not have begun there, and is left out if it did. So does the turn's own message
-    (*own*): it is delivered now."""
-    gone = [entry for entry in held
-            if (own is None or entry["owner"] != own["owner"]) and entry.get("to") not in (None, host)]
-    return [entry for entry in held if entry not in gone], gone
+def _not_sent_elsewhere(home: Path, session_id: str, held: list[dict], host: str) -> tuple[list[dict], list[dict]]:
+    """*held* without what was sent to another computer than *host*, and the entries of which a message is left out.
+    Whether one ran is known on the computer it was sent to (``began``) and nowhere else, so *host* could run it a
+    second time, also when the platform delivers it again now. Where one was sent is in its waiting line (``to``, by
+    ``_note_sent``) while it has one, and in ``WHERE_DIR``, and in no database: a look there can fail. One that was sent
+    to *host* stays: it may not have begun there, and is left out if it did. Messages that were joined into one turn
+    are looked at one by one; one that has a new part runs, and says which part is not (``left_to_run``, as the
+    computer itself does it). Blocking."""
+    from fabric.session.deliveries import left_to_run
+    elsewhere = {name: at for name, at in sent_where(home, session_id).items() if at != host}
+    left, gone = [], []
+    for entry in held:
+        its = _deliveries(entry)
+        if entry.get("to") not in (None, host):
+            gone.append(entry)
+            continue
+        run = left_to_run(its, elsewhere)[0] if entry.get("to") is None else its
+        if len(run) < len(its):
+            gone.append({**entry, "to": next(elsewhere[name] for name in sorted(_part_ids(entry)) if name in elsewhere)})
+        if run:
+            left.append({**entry, "deliveries": run})
+    return left, gone
 
 
-def _tell_dropped(store: Any, home: Path, session_id: str, dropped: list[dict], host: str) -> None:
-    """The messages *dropped* are not sent to *host* (``_not_sent_elsewhere``): the chat is owed a line of each, each is
-    a row of the record, and they wait no more. After the turn was sent, as the row can wait for the database: until
-    then they wait on, also when the turn is refused. A kill in here does it all again, and owes no line twice.
-    Blocking. Raises nothing: the turn is out."""
+def _tell_dropped(store: Any, home: Path, session_id: str, dropped: list[dict], held: list[dict], host: str) -> None:
+    """Of the messages *dropped* something is not sent to *host* (``_not_sent_elsewhere``): the chat is owed a line of
+    each. One of which nothing is (it is not in *held*) is a row of the record and waits no more. After the turn was
+    sent, as the row can wait for the database: until then they wait on, also when the turn is refused. A kill in here
+    does it all again, and owes no line twice. Blocking. Raises nothing: the turn is out."""
     if not dropped:
         return
     from fabric.session import stub
     logger.warning("fabric session %s: %d message(s) that were sent to %s before are not sent to %s: it is not known "
                    "whether they ran", session_id, len(dropped), ", ".join(sorted({entry["to"] for entry in dropped})), host)
+    sent = {entry["owner"] for entry in held}
     try:
         for entry in dropped:
             stub._owe(home, session_id, stub.DROPPED + entry["to"], entry["owner"])
-        _write_held(store, session_id, dropped, lambda owners: release(home, session_id, owners))
+        _write_held(store, session_id, [entry for entry in dropped if entry["owner"] not in sent],
+                    lambda owners: release(home, session_id, owners))
     except Exception:   # health: allow BLE001 -- they wait on, and the next turn tells it
         logger.exception("fabric session %s: what is said of its dropped messages is not done", session_id)
+
+
+def _sent_before(home: Path, session_id: str, left: list[dict], inbound_message_id: Optional[str],
+                 persist: Optional[dict]) -> str:
+    """The pool computer all of the message of a turn that runs here was sent to before (*left*: what still waited),
+    or "". The gateway cannot cut a turn of its own: one that holds something new runs whole. Blocking."""
+    known = {**{name: entry["to"] for entry in left if entry.get("to") for name in _part_ids(entry)},
+             **sent_where(home, session_id)}
+    if not known:       # no file of the message is read for a chat that sent none
+        return ""
+    sent = (persist or {}).get("sent") or (inbound_record.Sent(inbound_message_id),)
+    at = {known.get(part["id"]) for one in sent for part in _parts(session_id, one)}
+    return "" if None in at else ", ".join(sorted(filter(None, at)))
+
+
+def _not_again(runner: Any, store: Any, home: Path, session_id: str, own: Optional[dict], at: str,
+               recorded: dict) -> dict[str, Any]:
+    """The result of a turn whose message *own* was sent to *at* before and does not run: the chat is told so. Its row
+    is in the record once. Where that cannot be seen now the turn's end writes it, which finds the platform's id of
+    the message. Nothing is sent after this, so its row may wait for the database here. Blocking."""
+    logger.warning("fabric session %s: a message that was sent to %s came again after the chat moved and is not run: "
+                   "it is not known whether it ran there", session_id, at)
+    recorded["user_row_written"] = False
+    if own is not None:
+        try:
+            if not store.has_input_owner(session_id, own["owner"], taken_back=True):
+                store.append_input(session_id, own["row"])
+            recorded["user_row_written"] = True
+            release(home, session_id, {own["owner"]})
+        except Exception:   # health: allow BLE001 -- the turn's end writes it
+            logger.exception("fabric session %s: the row of a message that came again is not written yet", session_id)
+        _stamp_event(own["owner"])
+        _end_writes_row(home, session_id, own, recorded)
+    # ``already_ran`` keeps the failed turn's "send it again" off this reply (``run_turn``).
+    return {**runner._proxy_error_result(
+        f"This message had been sent to {at} before the chat moved. It is not known whether it ran there, so it was "
+        "not run again. Tools may already have run: ask what was done before you ask for it again."),
+        "failed": True, "completed": False, "error": "sent before", "already_ran": True, **recorded}
+
+
+def _none_to_send(runner: Any, store: Any, home: Path, session_id: str, own: dict, dropped: list[dict], host: str,
+                  recorded: dict) -> dict[str, Any]:
+    """The result of a turn for *host* of which nothing is left to send: all that waited and its message *own* are
+    *dropped*. This reply tells of *own*; the line of the others is owed, and a later one carries it. Blocking."""
+    others = [entry for entry in dropped if entry["owner"] != own["owner"]]
+    _tell_dropped(store, home, session_id, others, [], host)
+    at = next(entry["to"] for entry in dropped if entry not in others)
+    return _not_again(runner, store, home, session_id, own, at, recorded)
+
+
+def _came_again_here(runner: Any, store: Any, home: Path, session_id: str, session_key: str, left: list[dict], message: Any,
+                     inbound_message_id: Optional[str], persist: Optional[dict], recorded: dict) -> Optional[dict[str, Any]]:
+    """The result of a turn that would run here and whose message a pool computer was sent before (``_sent_before``);
+    None for any other: it runs here. Its files are taken too: a later turn must not find them. Blocking."""
+    at = _sent_before(home, session_id, left, inbound_message_id, persist)
+    if not at:
+        return None
+    own = _entry(session_id, message, inbound_message_id, persist, _take_media(runner, session_key))
+    return _not_again(runner, store, home, session_id, own, at, recorded)
 
 
 def _has_earlier(store: Any, session_id: str, held: list) -> bool:
@@ -850,7 +973,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     # or it waits on disk (``held``) when the gateway was killed before it was sent.
     held: list[dict] = []
     wrote: list[dict] = []      # those of *held* whose row this turn wrote
-    dropped: list[dict] = []    # those that waited and were sent to another computer before
+    dropped: list[dict] = []    # those that were sent to another computer before (``_not_sent_elsewhere``)
+    out: list[dict] = []        # what the computer is sent of *held*
     own = None
     let_go = _LetGo(home, session_id)
     recorded: dict[str, Any] = {"user_row_written": not message}
@@ -864,7 +988,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             return
         try:
             _note_sent(home, session_id, held, str(pinned))
-            _tell_dropped(store, home, session_id, dropped, str(pinned))    # first: they are the older rows
+            _note_where(home, session_id, out, str(pinned))
+            _tell_dropped(store, home, session_id, dropped, held, str(pinned))      # first: they are the older rows
             wrote[:] = _write_held(store, session_id, held, let_go.written)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
             # It waits on: a stop may have ended the turn, and then no end of it writes the row.
@@ -905,12 +1030,11 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             own = await asyncio.to_thread(_entry, session_id, message, inbound_message_id, persist, media)
             if own is not None:
                 message = own["message"] or own["row"]["content"]
-            try:
-                held[:] = await asyncio.to_thread(hold, home, session_id, own)
-            except (OSError, TypeError, ValueError):
-                logger.exception("fabric session %s: its message is not kept while it waits for %s", session_id, pinned)
-                held[:] = [own] if own is not None else []
-            held[:], dropped[:] = _not_sent_elsewhere(held, own, str(pinned))
+            held[:] = await asyncio.to_thread(_hold_or_go_on, home, session_id, own, pinned)
+            held[:], dropped[:] = await asyncio.to_thread(_not_sent_elsewhere, home, session_id, held, str(pinned))
+            if not held and own is not None:
+                return await asyncio.to_thread(_none_to_send, runner, store, home, session_id, own, dropped, str(pinned), recorded)
+            out[:] = await asyncio.to_thread(_loaded, held)
             has_history = has_history and await asyncio.to_thread(_has_earlier, store, session_id, held)
             recorded["user_row_written"] = not held
         result = await hosts.run(
@@ -924,7 +1048,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             show=_shows(runner, source, still_current), on_sent=sent, on_began=let_go.began,
             # By the mark each message waits under, which a restart reads back from disk: the computer runs a
             # message once, whatever this gateway knows of an earlier send (it was killed before it wrote).
-            deliveries=await asyncio.to_thread(_loaded, held))
+            deliveries=out)
         if result is not None:
             await asyncio.to_thread(let_go.began)
             if result.get("left_out") and recorded.get("input_owners"):
@@ -942,7 +1066,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
                 if isinstance(history, list):
                     history[:] = await asyncio.to_thread(store.load_transcript, session_id)
             await _say_owed(runner, source, home, session_id, still_current)
-            return None
+            return await asyncio.to_thread(_came_again_here, runner, store, home, session_id, session_key, left, message,
+                                           inbound_message_id, persist, recorded)
     except (host_pin.PinnedHostUnavailable, host_pin.PinAskRefused, HostUnavailable, NotesUnreadable) as unavailable:
         await refused_own()
         return _refused(runner, str(unavailable))

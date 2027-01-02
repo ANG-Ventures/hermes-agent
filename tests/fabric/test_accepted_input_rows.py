@@ -48,8 +48,6 @@ LOOKS_FAIL_LATE = "written, then unread"
 #: What the user sees in the cases that go wrong, by the number the limit has in the document.
 LIMITS = {
     1: "its row waited in memory for a database that took none: the gateway's record never has the message",
-    3: "the platform delivers it again and it runs again, on the new computer or in the gateway: done twice",
-    5: "the platform delivers it again and it runs in the gateway, which looks for no row: the model reads it twice",
     6: "its row could not be found to take it out: the refused or too long text is sent to the model again",
 }
 
@@ -104,6 +102,7 @@ class Chat:
         self.rig, self.runner, self.store, self.key, self.session_id = rig, runner, store, key, session_id
         self.turn, self.home, self.faults = turn, home, faults
         self.host, self.sent, self.began, self.runs = "host-b", Counter(), {"host-b": [], "host-c": []}, Counter()
+        self.again = set()      # the ids of messages the platform delivers again
         self.history = []       # what the last turn was given to read, as it was when the turn began
 
     def rows(self):
@@ -160,7 +159,12 @@ class Chat:
         try:
             self.history = self.store.load_transcript(self.session_id)     # a turn that runs here can add to it
             waiting = self.turn(text, self.history, message_id=message_id, persist={"display_metadata": mark})
-            if self.host is None:
+            if message_id in self.again and self.host != "host-b":     # it was sent to host-b before
+                result = await waiting
+                assert result["already_ran"] and "had been sent to host-b before" in result["final_response"]
+                assert "not known whether it ran there, so it was not run again" in result["final_response"]
+                assert fabric_turn.waiting(self.home, self.session_id) == []
+            elif self.host is None:
                 assert await waiting is None, "the turn runs in the gateway"
                 self.runs[text] += 1
                 # A runtime that leaves its rows to the gateway's writer: an agent that writes them itself is not of
@@ -275,10 +279,6 @@ def test_an_accepted_input_is_one_row_before_its_answer(tmp_path, monkeypatch, e
 
 def limit_of_a_kill(killed, record, place, then):
     again = then == "it is delivered again"
-    if again and place != SAME and killed != "before it began":
-        return 3
-    if again and place == HERE:
-        return 5
     return 1 if record == "queued" and not again and killed == "it began" else None
 
 
@@ -290,7 +290,8 @@ def test_a_message_runs_once_when_the_gateway_is_killed_in_its_turn(tmp_path, mo
     """host-b has the message when the gateway is killed. *killed*: whether its turn began there, and whether the
     gateway heard so. *place*: where the chat's next turn runs. One that runs in the gateway reads a message that did
     not begin in the record, before the new one. One that runs on another computer is not sent a message the gateway
-    did not hear begin: only the old computer knows, and the chat is told so."""
+    did not hear begin: only the old computer knows, and the chat is told so. Delivered again after a move the message
+    runs nowhere, also when it had not begun: the reply says so."""
     async def steps(one):
         one.refuses(record)
         first = one.turn(PAY, [])
@@ -307,10 +308,11 @@ def test_a_message_runs_once_when_the_gateway_is_killed_in_its_turn(tmp_path, mo
         if record == LOOKS_FAIL_LATE:
             one.faults.add("reads")
         again = then == "it is delivered again"
+        one.again |= {"m1"} if again else set()
         await one.run(PAY if again else "one more", "m1" if again else "m2", "ok", record="")
         one.faults.clear()
         holds([text for role, text in one.rows() if role == "user"], [PAY] if again else [PAY, "one more"])
-        holds(one.runs[PAY], 0 if place != SAME and not again and killed == "before it began" else 1)
+        holds(one.runs[PAY], 0 if place != SAME and killed == "before it began" else 1)
         dropped = place == MOVED and not again and killed != "it began"
         holds(one.owed(), ("1 message of this chat had been sent to host-b before the chat moved. It is not known whether "
                            "it ran there, and it was not sent again.") if dropped else "")
