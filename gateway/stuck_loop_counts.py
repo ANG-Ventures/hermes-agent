@@ -411,10 +411,10 @@ async def _tell_cut_turn(store: Any, entry: Any, cut: Any) -> None:
 
 
 async def keep_telling_unanswered(runner: Any) -> None:
-    """A start could not store every notice (the disk was full, the store busy): try again until it can, and send
-    what was stored. The adapters are up by then."""
-    failed = 1
+    """A start could not store every notice (the disk was full, the store busy): try again until it can, at most an
+    hour apart, and send what was stored. The adapters are up by then."""
+    failed, wait = 1, UNANSWERED_RETRY_S
     while failed:
-        await asyncio.sleep(UNANSWERED_RETRY_S)
-        failed = await tell_unanswered(runner)
+        await asyncio.sleep(wait)
+        failed, wait = await tell_unanswered(runner), min(wait * 2, 3600.0)
         await runner._redeliver_pending_obligations()

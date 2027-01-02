@@ -33,7 +33,8 @@ message it heard or ran is not given again.
 A command, heard live or typed while away, is unfinished until it begins (``note_command_starts``): parked while the
 gateway starts or queued behind a turn when the process died, it is run by the next start. That it is about to begin
 is on disk first, and that it began is one short append right before it acts, so it never runs twice: a kill before
-the append leaves it to the next start. One a sweep gives is not run when the state cannot be written (the folder is not writable), neither here nor when it begins (``command_starts``).
+the append leaves it to the next start. One a sweep gives is not run when the state cannot be written (the folder is
+not writable), neither here nor when it begins (``command_starts``).
 
 Cost at start, one request in flight at a time through discord.py's rate limiter: a guild chat costs a request
 (one per 100 messages to read) only when it has a message newer than the last one heard there, a span left
