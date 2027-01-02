@@ -38,14 +38,14 @@ from hermes_cli.home_data_layout import (
     IMPORT_STAGING_SUFFIX, external_lands_on_proxy_token, is_import_staging, maintenance_folders)
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
-from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, read_header_bytes_preopen
+from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, no_new_sidecars, read_header_bytes_preopen
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.core.errors import CopyNotWhole, PersistenceError, SessionFileRefused
 from persistence_assembly import open_store_admin
 from sqlite_support import read_only_db_uri
 from hermes_cli.backup_leased_staging import (
-    _MEMBER_PREFIX, _WHOLE_PREFIX, leased_staging, mark_staging, sweep_staging)  # noqa: F401 -- mark_staging: its users import it here
+    _MEMBER_PREFIX, _WHOLE_PREFIX, leased_staging, mark_staging, sweep_import_staging, sweep_staging)  # noqa: F401 -- mark_staging: its users import it here
 from hermes_cli.config_backend import drop_other_access, nixos_manages_config_mode
 from utils import (
     atomic_replace, mkstemp_beside, preserve_file_mode, preserve_file_owner, restore_file_mode,
@@ -558,6 +558,8 @@ def quick_snapshot_entries(state_files, home: Path, manifest, failed_dbs: list[s
     # A link to a file that is gone: there is a store, and no copy of it. The cron pair names its own.
     failed_dbs += [rel for rel in state_files if rel.endswith(".db") and rel not in failed_dbs
                    and (home / rel).is_symlink() and not (home / rel).exists()]
+    for rel in (*state_files, "sessions", *(f"sessions/{shard.name}" for shard in (home / "sessions").glob("[0-9a-f][0-9a-f]"))):
+        name_unlistable(home / rel, rel, failed_dbs)
     session_files = sorted({*session_files, *quick_session_files(home)})
     if "state.db" in manifest:
         in_shards.copy_all(session_files)
@@ -573,14 +575,29 @@ def quick_walk_leaves_out(path: Path, rel: str, failed_dbs: list[str]) -> bool:
     """What a quick snapshot does not take of a folder it copies: scratch checkouts and attachments, another reader's
     private database copies, every file SQLite keeps beside a live database, what a killed import left, and what is no file. Of the last, a
     ``*.db`` that is a link (its file is gone, or it leads to a folder), or that may not be looked at, is a database
-    without a copy: named in ``failed_dbs``."""
+    without a copy: named in ``failed_dbs``, as is a folder that cannot be listed."""
     if not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/")) or is_database_sidecar(path):
         return True
     if os.path.isfile(path):  # False, on every Python, for one in a folder that may be listed but not entered
         return is_import_staging(path.name)  # a killed import's copy of a board
     if path.suffix == ".db" and (os.path.islink(path) or not os.path.isdir(path)):
         failed_dbs.append(rel)
+    elif os.path.isdir(path) and not os.path.islink(path):
+        name_unlistable(path, rel, failed_dbs)
     return True
+
+
+def name_unlistable(path: Path, rel: str, failed_dbs: list[str]) -> None:
+    """Name ``rel`` in ``failed_dbs`` when it is a folder this user may not list, or lies in one: a walk passes it by
+    without an error, and whatever it holds has no copy. What is gone, or is a file, is no such folder."""
+    try:
+        os.scandir(path).close()
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        if rel not in failed_dbs:
+            failed_dbs.append(rel)
+            print(f"  ⚠ Snapshot: {rel} cannot be listed ({exc.strerror or exc}); nothing in it was captured")
 
 
 def quick_walk(folder: Path, home: Path, live_db_of: Callable[[Path], Path | None],
@@ -734,8 +751,11 @@ def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True, d
         from hermes_cli.backup import verify_sqlite_integrity
 
         kind = "database"
-        if pages and not (check := verify_sqlite_integrity(src))["valid"]:
-            fault = f"the snapshot's {rel} cannot be restored ({check['message']})"
+        if pages:
+            with no_new_sidecars(src):
+                check = verify_sqlite_integrity(src)
+            if not check["valid"]:
+                fault = f"the snapshot's {rel} cannot be restored ({check['message']})"
     return SnapshotEntry(kind, fault)
 
 
@@ -1733,35 +1753,6 @@ def _archived_state_made_whole(staged: Path, fetch: Callable[[str, Path], bool])
 
 class _NamesSessions(Exception):
     """An archive's ``state.db`` names a session in a file of its own."""
-
-
-def import_staging_leftovers(folder: Path) -> tuple[list[Path], list[Path]]:
-    """What bears the name of a ``hermes import``'s staged database directly in ``folder`` (``home_data_layout``'s
-    one pattern): the plain files, each of which can be a full copy of a database, and whatever else has such a
-    name (a folder, a link), which no import wrote and nothing here removes."""
-    files: list[Path] = []
-    other: list[Path] = []
-    with suppress(OSError):
-        for entry in sorted(os.scandir(folder), key=lambda e: e.name):
-            if is_import_staging(entry.name):
-                (files if entry.is_file(follow_symlinks=False) else other).append(Path(entry.path))
-    return files, other
-
-
-def sweep_import_staging(folder: Path) -> list[Path]:
-    """Remove from ``folder`` the files a killed import left there (``import_staging_leftovers``); what was removed.
-    The caller holds the folder's ``exclusive_maintenance``, as every import does while it stages there: no
-    running import owns a file found now. ``folder`` is reached through no link, or nothing is removed."""
-    removed = []
-    files, other = import_staging_leftovers(folder) if os.path.realpath(folder) == os.path.abspath(folder) else ([], [])
-    for path in files:
-        with suppress(OSError):
-            path.unlink()
-            removed.append(path)
-            logger.info("removed what a killed import left: %s", path)
-    for path in other:
-        logger.warning("%s has the name of an import's staged database but is not a file: left where it is", path)
-    return removed
 
 
 def _extracted_naming_none(zf: zipfile.ZipFile, member: str, target: Path, new_file_mode: Optional[int]) -> bool:

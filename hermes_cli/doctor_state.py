@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from contextlib import suppress
 from pathlib import Path
 from hermes_cli.doctor_report import (
@@ -505,9 +506,10 @@ def _check_state_db(should_fix: bool, f: Finding) -> None:
 def _check_import_leftovers(should_fix: bool, f: Finding) -> None:
     """The files a killed ``hermes import`` left in this home, each a full copy of a database: in the home's
     folder and the folders directly in it, where an import puts databases. Removed only under the reservation
-    every import holds while it stages in a folder, so never from under a running one."""
+    every import holds while it stages in a folder, so never from under a running one. A staging folder is only
+    named, with its age: nothing but its name says what it is."""
     from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
-    from hermes_cli.backup_restore import import_staging_leftovers, sweep_import_staging
+    from hermes_cli.backup_leased_staging import import_staging_folders, import_staging_leftovers, sweep_import_staging
     from hermes_cli.doctor import HERMES_HOME, _DHH
     home = Path(os.path.realpath(HERMES_HOME))
     found = {folder: import_staging_leftovers(folder)
@@ -519,6 +521,12 @@ def _check_import_leftovers(should_fix: bool, f: Finding) -> None:
     if other := [path for _, others in found.values() for path in others]:
         check_warn(f"{_DHH}: {shown(other)} has the name of an import's staged database but is not a file",
                    "(left where it is)")
+    for folder in import_staging_folders(home):
+        with suppress(OSError):  # a running import took it away meanwhile
+            hours = max(0.0, time.time() - folder.lstat().st_mtime) / 3600
+            age = f"{hours / 24:.0f} day(s)" if hours >= 48 else f"{hours:.1f} hour(s)"
+            check_warn(f"{_DHH}: {folder.relative_to(home)}/ looks like the staging folder of an interrupted import, {age} old",
+                       "(left where it is; if no import is running, look into it and delete it yourself)")
     files = [path for leftovers, _ in found.values() for path in leftovers]
     if not files:
         return
@@ -526,17 +534,25 @@ def _check_import_leftovers(should_fix: bool, f: Finding) -> None:
         check_warn(f"{_DHH}: {len(files)} leftover(s) of an interrupted import ({shown(files)})",
                    "(a full copy of a database each)")
         return f.issues.append("Leftovers of an interrupted import — run 'hermes doctor --fix' to remove them")
-    removed = []
+    removed: list[Path] = []
+    in_use: list[Path] = []
+    failed: dict[Path, OSError] = {}
     for folder, (leftovers, _) in found.items():
-        with suppress(OwnershipConflict):  # a gateway or an import has the folder: its files stay
+        try:
             if leftovers:
                 with exclusive_maintenance([folder]):
-                    removed += sweep_import_staging(folder)
+                    removed += sweep_import_staging(folder, failed)
+        except OwnershipConflict:  # a gateway or an import has the folder: its files stay
+            in_use += leftovers
     if removed:
         check_ok(f"Removed {len(removed)} leftover(s) of an interrupted import ({shown(removed)})")
         f.fixed += len(removed)
-    if kept := [path for path in files if path not in removed]:
-        check_warn(f"{_DHH}: {len(kept)} leftover(s) of an interrupted import not removed ({shown(kept)})",
+    if failed:
+        why = "; ".join(sorted({exc.strerror or str(exc) for exc in failed.values()}))
+        check_warn(f"{_DHH}: {len(failed)} leftover(s) of an interrupted import not removed ({shown(list(failed))})", f"({why})")
+        f.issues.append(f"Leftovers of an interrupted import could not be removed ({why}) — fix that, then run 'hermes doctor --fix'")
+    if in_use:
+        check_warn(f"{_DHH}: {len(in_use)} leftover(s) of an interrupted import not removed ({shown(in_use)})",
                    "(the home is in use)")
         f.issues.append("Leftovers of an interrupted import — stop the gateway, then run 'hermes doctor --fix'")
 

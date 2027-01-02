@@ -12,7 +12,9 @@ import contextlib
 import logging
 import os
 import secrets
+import shutil
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -368,9 +370,46 @@ SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 def is_database_file(path: Path) -> bool:
     """Whether *path* is to be copied as a SQLite database: named ``*.db``, or a file with SQLite's header under any
     other name (``kanban.db.bak-<tag>``, ``history.sqlite``)."""
-    if path.suffix == ".db" or has_live_connection(path):
+    return path.suffix == ".db" or has_live_connection(path) or has_database_header(path)
+
+
+def has_database_header(path: Path) -> bool:
+    """Whether the file at *path* begins as a SQLite database does. Of one this process holds open SQLite is asked, on a
+    connection: a raw read would drop the locks of a plain ``sqlite3`` connection, which no registry here knows."""
+    try:
+        size = os.stat(path).st_size
+    except OSError:
+        return False
+    if not size:  # not opened: a database nothing was committed to yet is empty too, and may be locked
+        return False
+    # A database is whole pages, of 512 bytes or a multiple: for any other file the descriptor table need not be read.
+    if size % 512 or not process_holds_open_fd(path):
+        return (read_header_bytes_preopen(path, length=16) or b"") == _HEADER_MAGIC
+    try:
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+        with contextlib.closing(connect_tracked(uri, uri=True, timeout=0.0, tracking_path=path)) as conn:
+            conn.execute("PRAGMA schema_version").fetchall()
         return True
-    return (read_header_bytes_preopen(path, length=16) or b"") == b"SQLite format 3\0"
+    except sqlite3.Error as exc:  # locked, damaged behind its header, or with a journal to roll back: a database all the same
+        return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_READONLY)
+
+
+def is_empty_file(path: Path | str) -> bool:
+    """Whether *path* is a regular file with nothing in it, without opening it: a database nothing was committed to yet
+    is one, and may be locked. No copy has to open it either, and closing it would drop this process's locks on it."""
+    info = os.stat(path)
+    return stat.S_ISREG(info.st_mode) and not info.st_size
+
+
+def copy_plain_file(source: str | Path, target: str | Path) -> str | Path:
+    """``shutil.copy2`` that makes the copy of an empty file without opening the file (:func:`is_empty_file`)."""
+    if not is_empty_file(source):
+        return shutil.copy2(source, target)
+    with open(target, "wb"):
+        pass
+    shutil.copystat(source, target)
+    return target
 
 
 def is_database_sidecar(path: Path) -> bool:
@@ -378,6 +417,19 @@ def is_database_sidecar(path: Path) -> bool:
     copy made with the backup API already holds what is in it, and SQLite replays one found beside a copy over it."""
     return any(path.name.endswith(side) and is_database_file(path.with_name(path.name.removesuffix(side)))
                for side in SQLITE_SIDECARS)
+
+
+@contextlib.contextmanager
+def no_new_sidecars(path: Path):
+    """Remove on exit the ``-wal`` and ``-shm`` that reading the copy at *path* made beside it: a read-only connection to
+    a WAL-mode file makes both and cannot remove them. One that was there before stays. For a copy nobody else opens."""
+    made = [side for side in ("-wal", "-shm") if not os.path.lexists(f"{path}{side}")]
+    try:
+        yield
+    finally:
+        for side in made:
+            with contextlib.suppress(OSError):  # a read-only mount refuses this for a file that is not there, too
+                path.with_name(path.name + side).unlink()
 
 
 @contextlib.contextmanager

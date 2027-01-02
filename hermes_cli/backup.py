@@ -46,7 +46,7 @@ from hermes_cli.home_data_layout import (
     profile_root_entry)
 from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
-from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
+from hermes_cli.sqlite_safe_read import copy_plain_file, is_database_file, is_database_sidecar, is_empty_file, process_holds_open_fd
 
 from hermes_cli.backup_links import drop_when_linked, linked_session_files, linked_store_errors, linked_while_copied, refuse_linked_session_files
 from hermes_cli.backup_restore import (
@@ -828,10 +828,10 @@ def _write_zip_file(zf: zipfile.ZipFile, path: Path, arcname: str) -> None:
     filelist_len = len(zf.filelist)
     stored = Path(arcname).suffix.lower() in _STORED_SUFFIXES
     try:
-        if stored:
-            zf.write(path, arcname=arcname, compress_type=zipfile.ZIP_STORED)
+        if is_empty_file(path):
+            zf.writestr(zipfile.ZipInfo.from_file(path, arcname), b"")
         else:
-            zf.write(path, arcname=arcname)
+            zf.write(path, arcname=arcname, compress_type=zipfile.ZIP_STORED if stored else None)
     except Exception:
         _discard_failed_zip_members(zf, filelist_len)
         raise
@@ -1969,7 +1969,7 @@ def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str], left_
     if dst.exists():
         return True
     print(f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel} — file may be locked or corrupted")
-    if is_zeroed_sqlite_file(src):
+    if not process_holds_open_fd(src) and is_zeroed_sqlite_file(src):  # its raw read would drop this process's locks
         print(f"  ⚠ Snapshot: {rel} looks ZEROED (no SQLite header; {src.stat().st_size} bytes)")
     return False
 
@@ -2101,7 +2101,7 @@ def _create_quick_snapshot_locked(
                         if not _snapshot_named(sub, dst, sub_rel, failed_dbs, left_out):
                             continue
                     else:
-                        shutil.copy2(sub, dst)
+                        copy_plain_file(sub, dst)
                     manifest[sub_rel] = dst.stat().st_size
                 except (OSError, PermissionError) as exc:
                     logger.warning("Could not snapshot %s: %s", sub_rel, exc)

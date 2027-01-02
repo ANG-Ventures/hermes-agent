@@ -76,11 +76,23 @@ _ROLLBACK_MAX_RESTARTS = 20
 _ROLLBACK_LOCK_HOLD_SECONDS = 0.25
 
 
-def _uses_wal(src: Path) -> bool:
-    # Header byte 18 (file format write version) is 2 for WAL; reading it takes no lock.
-    with open(src, "rb") as handle:
-        header = handle.read(19)
-    return len(header) == 19 and header[18] == 2
+def _uses_wal(conn: sqlite3.Connection, check_busy) -> bool:
+    """Whether the database *conn* reads is in WAL mode, asked of SQLite and never read from the file: closing a second
+    descriptor on it would drop every POSIX lock this process holds on the database. A locked source is waited for
+    as the copy waits for it (*check_busy* raises at the deadline)."""
+    conn.execute("PRAGMA writable_schema=ON")  # a damaged schema is no reason not to copy the pages; changes no file
+    try:
+        while True:
+            try:
+                return conn.execute("PRAGMA journal_mode").fetchall() == [("wal",)]
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0)
+                if code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                check_busy(code, 0, 0)
+                time.sleep(_ROLLBACK_BUSY_SLEEP_SECONDS)
+    finally:
+        conn.execute("PRAGMA writable_schema=OFF")  # left on, a truncated source would be copied as if it were whole
 
 
 class _CopyRate:
@@ -289,7 +301,7 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
         backup_conn = sqlite3.connect(str(dst), check_same_thread=False)
         _check_backup_progress = _copy_progress_guard(src, timeout_seconds)
 
-        if _uses_wal(src):
+        if _uses_wal(conn, _check_backup_progress):
             # One step: SQLite restarts a multi-step backup whenever another connection writes the
             # source, and a WAL reader never blocks a writer however long the copy takes.
             # Run off the main thread so a SIGTERM is serviced during the copy (_OffThreadCopy).

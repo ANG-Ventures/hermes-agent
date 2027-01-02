@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli.backup_restore import import_staging_leftovers, sweep_import_staging
+from hermes_cli.backup_leased_staging import import_staging_leftovers, sweep_import_staging
 from hermes_cli.home_data_layout import is_import_staging
 
 pytestmark = pytest.mark.platforms("posix")  # SIGKILL
@@ -263,3 +263,70 @@ def test_quick_snapshot_leaves_out_what_a_killed_import_left_beside_a_board(tmp_
     assert quick.returncode == 0, quick.stdout + quick.stderr
     taken = sorted(path.name for path in (home / "state-snapshots").rglob("*kanban.db*"))
     assert taken == ["kanban.db"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root removes from any folder")
+def test_doctor_gives_the_real_reason_when_a_leftover_could_not_be_removed(tmp_path, monkeypatch, capsys):
+    """Prism ea3bf7a411ca: every leftover that stayed was put down to a home in use."""
+    left = tmp_path / "cron" / ".runtime_state.db.abcd1234.dbimport"
+    left.parent.mkdir()
+    left.write_bytes(b"a full copy")
+    _doctor(tmp_path, monkeypatch, fix=False)
+    from gateway.runtime_ownership import exclusive_maintenance
+    with exclusive_maintenance([left.parent]):
+        pass  # its lock file is there, as in any folder an import staged in
+    left.parent.chmod(0o500)
+    capsys.readouterr()
+    try:
+        found = _doctor(tmp_path, monkeypatch, fix=True)
+    finally:
+        left.parent.chmod(0o700)
+    out = capsys.readouterr().out + "".join(found.issues)
+    assert "Permission denied" in out and left.name in out
+    assert "in use" not in out and "stop the gateway" not in out
+    assert found.fixed == 0 and left.is_file()
+
+
+def test_doctor_lists_the_folder_a_killed_import_staged_a_new_board_in_and_removes_nothing(tmp_path, monkeypatch, capsys):
+    """An import stages a board the home does not have yet in a folder of its own; a kill leaves it."""
+    source = tmp_path / "source" / ".hermes"
+    (source / "kanban" / "boards" / "work").mkdir(parents=True)
+    (source / "config.yaml").write_text("model:\n  default: m\n")
+    with closing(sqlite3.connect(source / "kanban" / "boards" / "work" / "kanban.db")) as db:
+        db.execute("CREATE TABLE t (v)")
+        db.commit()
+    archive = tmp_path / "board.zip"
+    made = _cli(source, "backup", "-o", str(archive))
+    assert made.returncode == 0, made.stdout + made.stderr
+    home = tmp_path / "target" / ".hermes"
+    home.mkdir(parents=True)
+    killed = _cli(home, "import", str(archive), "--force", hook=f"""
+real = b.atomic_replace
+def replace(staged, target):
+    if str(target).endswith('/work/kanban.db'):  # the last step: the staged copy is whole
+        {_KILL}
+    return real(staged, target)
+b.atomic_replace = replace
+""")
+    assert killed.returncode == -signal.SIGKILL, killed.stdout + killed.stderr
+    folder, = (home / "kanban" / "boards" / "work").glob(".kanban.db.*")
+    stamp = folder.stat().st_mtime - 72 * 3600
+    os.utime(folder, (stamp, stamp))
+    (home / ".notes.db.d").mkdir()  # not the name of a staging folder
+
+    for fix in (False, True):
+        capsys.readouterr()
+        assert _doctor(home, monkeypatch, fix=fix).fixed == 0
+        out = capsys.readouterr().out
+        assert f"{folder.relative_to(home)}/" in out and "3 day(s)" in out and ".notes.db.d" not in out
+        assert (folder / "kanban.db").is_file()
+
+
+def test_doctor_does_not_name_a_staging_folder_that_lies_behind_a_link(tmp_path, monkeypatch, capsys):
+    """Prism da7469c80376: it is not in this home, and the message says to delete it."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (tmp_path / "elsewhere" / ".jobs.db.abcd1234").mkdir(parents=True)
+    (home / "cron").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    _doctor(home, monkeypatch, fix=False)
+    assert ".jobs.db.abcd1234" not in capsys.readouterr().out

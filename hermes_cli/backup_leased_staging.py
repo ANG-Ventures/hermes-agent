@@ -2,6 +2,7 @@
 that made one lives, so that the next run removes what a killed one left and nothing else."""
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import tempfile
@@ -11,6 +12,9 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from hermes_cli.backup_staging import _lock
+from hermes_cli.home_data_layout import is_import_staging, is_import_staging_folder
+
+logger = logging.getLogger("hermes_cli.backup_restore")
 
 _WHOLE_PREFIX, _MEMBER_PREFIX = ".state-whole-", ".import-session-"
 PACK_PREFIX, EXPORT_PREFIX = ".transfer-pack-", "hermes-export-"
@@ -86,3 +90,50 @@ def swept_staging(prefix: str, folder: Optional[Path] = None) -> Iterator[Path]:
     sweep_staging(folder)
     with leased_staging(folder, prefix) as work:
         yield work
+
+
+def import_staging_leftovers(folder: Path) -> tuple[list[Path], list[Path]]:
+    """What bears the name of a ``hermes import``'s staged database directly in ``folder`` (``home_data_layout``'s
+    one pattern): the plain files, each of which can be a full copy of a database, and whatever else has such a
+    name (a folder, a link), which no import wrote and nothing here removes."""
+    files: list[Path] = []
+    other: list[Path] = []
+    with suppress(OSError):
+        for entry in sorted(os.scandir(folder), key=lambda e: e.name):
+            if is_import_staging(entry.name):
+                (files if entry.is_file(follow_symlinks=False) else other).append(Path(entry.path))
+    return files, other
+
+
+def sweep_import_staging(folder: Path, failed: Optional[dict[Path, OSError]] = None) -> list[Path]:
+    """Remove from ``folder`` the files a killed import left there (``import_staging_leftovers``); what was removed.
+    The caller holds the folder's ``exclusive_maintenance``, as every import does while it stages there: no
+    running import owns a file found now. ``folder`` is reached through no link, or nothing is removed. ``failed`` takes
+    each file that could not be removed, with the error."""
+    removed = []
+    files, other = import_staging_leftovers(folder) if os.path.realpath(folder) == os.path.abspath(folder) else ([], [])
+    for path in files:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning("could not remove what a killed import left: %s", exc)
+            if failed is not None:
+                failed[path] = exc
+            continue
+        removed.append(path)
+        logger.info("removed what a killed import left: %s", path)
+    for path in other:
+        logger.warning("%s has the name of an import's staged database but is not a file: left where it is", path)
+    return removed
+
+
+def import_staging_folders(home: Path) -> list[Path]:
+    """The folders under ``home`` named as an import names the one it stages a new database in
+    (``home_data_layout.is_import_staging_folder``), where an import puts databases: in a home and the folders directly
+    in it, in a board's folder, and the same in each profile; none that is reached through a link. Only their names
+    say so, so they are for naming to a person: nothing here or elsewhere removes one."""
+    return sorted({path for where in ("", "*/", "kanban/boards/*/", "profiles/*/*/", "profiles/*/kanban/boards/*/")
+                   for path in home.glob(f"{where}.*.db.????????")
+                   if is_import_staging_folder(path.name) and path.is_dir() and os.path.realpath(path) == os.path.abspath(path)})
