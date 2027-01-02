@@ -119,7 +119,8 @@ saw = {
     "root": [p for p in ("/opt/x", "/etc/ld.so.preload", "/x") if writes(Path(p))],
     "gate": [Path(start["gate"] + ".proof").read_text().strip(), "{0.st_dev}:{0.st_ino}".format(os.stat(start["gate"]))],
     "interfaces": sorted(os.listdir("/proc/sys/net/ipv4/conf")),
-    "links": [n for n in ("log", "relay", "cgroup", "why", "req", "ans") if links(n)],
+    "did": writes(at / "did"),
+    "links": [n for n in ("log", "relay", "cgroup", "why", "did", "req", "ans") if links(n)],
 }
 link.request("answer", final=json.dumps(saw), error="", grant=os.environ["GRANT"])
 """
@@ -207,7 +208,7 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # hea
     assert saw["others"] == ["ConnectionRefusedError", "OSError", "gaierror"]
     assert set(held) == {False} and _free(gate)         # an installer may remove this gate's directory only after the run
     assert saw["root"] == [] and len(set(saw["gate"])) == 1
-    assert saw["pids"] < 10 and saw["no_new_privs"] and saw["run"] and not saw["code"]
+    assert saw["pids"] < 10 and saw["no_new_privs"] and saw["run"] and saw["did"] and not saw["code"]
     assert not (host / "authorized_keys").exists()
     assert not list((host / ".hermes-worker" / "loops").iterdir())     # its files went with the run
 

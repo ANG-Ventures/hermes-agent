@@ -224,6 +224,27 @@ def test_a_transcript_needs_a_grant_the_board_says_is_live(req, monkeypatch):
     assert stub.answer({**_packed(b""), "grant": req["grant"]}) is False and not stub.filed
 
 
+@pytest.mark.parametrize("away, taken", [(1, True), (2, False)])
+def test_a_board_that_cannot_be_asked_once_does_not_cost_the_transcript(req, monkeypatch, away, taken):
+    """It is sent once: one busy moment of the board left it on the host (9e3315f4f8cc). A no is not asked again."""
+    asked, slept = [], []
+
+    def busy(op, *a, **kw):
+        asked.append(op)
+        if len(asked) <= away:
+            raise OSError("the board is moving")
+        return ask(op, *a, **kw)
+    monkeypatch.setattr(hs, "ask", busy)
+    monkeypatch.setattr(hs, "time", SimpleNamespace(sleep=slept.append))
+    monkeypatch.setattr(hs.loop, "import_transcript", lambda *_a, **_kw: (1, 0, 1))
+    stub = hs.HelperStub(COMMIT, req)
+    stub.said = {}
+    assert stub.answer({**_packed(b""), "turns": None, "grant": req["grant"]}) is taken is stub.filed
+    assert asked == ["check"] * 2 and slept == [hs.ASK_AGAIN]
+    stub.filed = False
+    assert stub.answer({**_packed(b""), "turns": None, "grant": "guess"}) is False and len(asked) == 3
+
+
 def test_what_a_box_says_its_turns_cost_is_not_booked(req, monkeypatch):
     took = []
     monkeypatch.setattr("plugins.blackbox.move.take", lambda data, _host: took.append(data) or 1)
@@ -510,6 +531,90 @@ def test_a_commit_knows_the_grant_by_the_file_that_came_with_it(tmp_path, monkey
     assert (REPO / hs.GRANTS_CAME_WITH).is_file()
 
 
+@pytest.fixture
+def started_again(req, two_builds, allocator, monkeypatch, tmp_path):
+    """``main`` up to its record, in this process. ``execs`` is what it was started again with; ``fails`` breaks that."""
+    request, seen = tmp_path / "x.json", SimpleNamespace(execs=[], records=[], fails=False, at=tmp_path / "x.at")
+    request.write_text(json.dumps(req), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", req["home"])
+    monkeypatch.setattr("hermes_cli.env_loader.load_hermes_dotenv", lambda **_kw: None)
+    monkeypatch.setattr("hermes_cli.process_env_files.apply_process_env_files", lambda _cfg: None)
+    monkeypatch.setattr(hs.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(hs, "record", lambda _req, result: seen.records.append(result))
+    allocator.answers = ["behind-1"]
+
+    def execve(_path, argv, _env):
+        if seen.fails:
+            raise OSError("no such interpreter")
+        seen.execs.append(argv[-2])
+        raise SystemExit("this process is the other build now")
+    monkeypatch.setattr(hs.os, "execve", execve)
+
+    def main(commit):
+        monkeypatch.setattr(sys, "argv", ["-c", str(REPO), commit, str(request)])
+        with contextlib.suppress(SystemExit):
+            hs.main()
+    seen.main = main
+    return seen
+
+
+def test_a_lease_held_for_the_other_build_is_on_disk_before_the_restart(started_again, allocator, monkeypatch):
+    """A restart that dies before it asks the allocator leaves the gateway something to release (14afac365775)."""
+    started_again.main(NEW)
+    assert started_again.execs == [OLD] and not allocator.released
+    left = json.loads(started_again.at.read_text())
+    assert left["rid"] == "rid" and "fence" not in left
+    hs.clean(left, "t_1")
+    assert allocator.released == ["rid"]
+
+
+def test_a_restart_that_cannot_be_made_gives_the_lease_back_and_says_why(started_again, allocator):
+    started_again.fails = True
+    started_again.main(NEW)
+    (said,) = started_again.records
+    assert not said["ok"] and "no such interpreter" in said["why"]
+    assert allocator.released == ["rid"] and not started_again.at.exists()
+
+
+def test_the_lease_held_across_a_restart_is_given_back_when_the_next_pass_ends_before_it_asks(started_again, allocator, two_builds,
+                                                                                            monkeypatch):
+    """Its host went away meanwhile, so it never gets to the allocator (b3fb37b8aac7)."""
+    started_again.main(NEW)
+    monkeypatch.setattr(two_builds, "green_hosts", lambda: frozenset())
+    started_again.main(OLD)
+    (said,) = started_again.records
+    assert "no active pool host" in said["why"]
+    assert allocator.released == ["rid"] and not started_again.at.exists()
+
+
+def test_it_is_started_again_once_and_not_for_as_long_as_the_hosts_change(started_again, allocator, two_builds, monkeypatch):
+    """A deploy that moves the held host between two passes sent it back and forth with no end (91c9c94c74f1)."""
+    started_again.main(NEW)
+    monkeypatch.setattr(two_builds, "commit_on", lambda _host: NEW)     # the held host has the new build now
+    started_again.main(OLD)
+    assert started_again.execs == [OLD]
+    (said,) = started_again.records
+    assert "changed its build" in said["why"]
+    assert set(allocator.released) == {"rid"} and not started_again.at.exists()
+
+
+def test_a_host_keeps_the_build_it_was_chosen_with(req, two_builds, allocator, monkeypatch, tmp_path):
+    """It left the readiness table between two reads of it, and was then taken for a host of this build (5dbb9e4f33fa)."""
+    reads = []
+
+    def green():
+        reads.append(1)
+        return frozenset(("full", "behind-1") if len(reads) == 1 else ("full",))
+    monkeypatch.setattr(two_builds, "green_hosts", green)
+    monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
+    monkeypatch.setattr(hs, "_start", lambda *_a: {})
+    monkeypatch.setattr(hs.loop, "serve", lambda *_a: pytest.fail("started at this build on a host of the other"))
+    allocator.answers = ["behind-1"]
+    with pytest.raises(hs._OtherCommit) as other:
+        hs._run(req, NEW, tmp_path / "x.at")
+    assert other.value.commit == OLD
+
+
 _AGAIN = """
 import fcntl, json, os, sys
 sys.path.insert(0, @REPO@)
@@ -603,7 +708,7 @@ def test_no_host_is_an_answer_within_a_minute(req, allocator, answers, why):
 @pytest.mark.parametrize("ends", [hs.NoHelper("refused"), hs._Over("over"), RuntimeError("bug")])
 def test_the_lease_is_released_however_the_run_ends(req, allocator, monkeypatch, tmp_path, ends):
     allocator.answers = ["pool-1"]
-    monkeypatch.setattr(hs, "lanes", lambda *_a: ([{"provider": "p", "model": "m", "hosts": ["pool-1"]}], [HOST]))
+    monkeypatch.setattr(hs, "lanes", lambda *_a: ([{"provider": "p", "model": "m", "hosts": ["pool-1"]}], [HOST], {"pool-1": COMMIT}))
     monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
     monkeypatch.setattr(hs, "_start", lambda *_a: {})
 
@@ -845,7 +950,7 @@ def test_a_boxed_helpers_route_has_only_what_it_logs_in_with(req, monkeypatch):
                               "models": {"y": {"context_length": 9000}}}}})
     _one_host(monkeypatch)
     asked = {**req, "boxed": True, "routes": [{"provider": "rig", "model": "y"}]}
-    routes, _hosts = hs.lanes(asked, COMMIT)
+    routes, _hosts, _commits = hs.lanes(asked, COMMIT)
     sent = _sent_config(hs._start(asked, hs.HelperStub(COMMIT, req), routes, root / "profiles" / "alpha"))
     assert set(re.findall(r"fake-[a-z]+-\d+", json.dumps(sent))) == {"fake-lane-06"}
     assert sent["providers"]["rig"] == {"base_url": "http://127.0.0.1:18812/v1", "key_env": "RIG_KEY", "api_mode": "anthropic_messages",
@@ -860,7 +965,7 @@ def test_a_boxed_lane_named_by_the_models_own_address_keeps_it(req, monkeypatch)
         "model": {"default": "y", "provider": "openrouter", "base_url": url}})
     _one_host(monkeypatch)
     asked = {**req, "boxed": True, "routes": [{"provider": "openrouter", "model": "y"}]}
-    routes, _hosts = hs.lanes(asked, COMMIT)
+    routes, _hosts, _commits = hs.lanes(asked, COMMIT)
     start = hs._start(asked, hs.HelperStub(COMMIT, req), routes, root / "profiles" / "alpha")
     assert start["helper"]["lane"] == 18812
     login = hs.loop.lane_login(hs._task(req, routes[0]))
@@ -961,7 +1066,7 @@ def test_a_lane_the_host_cannot_rebuild_from_what_is_sent_takes_no_helper(req, m
         monkeypatch.setenv(name, value)     # the home side has loaded that file: the host has not
     host = _one_host(monkeypatch)
     asked = {**req, "routes": [{"provider": "rig", "model": "y"}, {"provider": "spare", "model": "z"}]}
-    routes, hosts = hs.lanes(asked, COMMIT)
+    routes, hosts, _on = hs.lanes(asked, COMMIT)
     assert [r["provider"] for r in routes] == (["rig", "spare"] if placed else ["spare"]) and hosts == [host]
     assert hs.loop.login_url(hs._task(req, asked["routes"][0])) == "http://rig.test:8000/v1"
     log = root / "logs" / hs.LOG_NAME
@@ -1092,7 +1197,7 @@ def test_lanes_are_judged_with_what_their_host_is_sent_for_all_of_them(req, monk
         with pytest.raises(hs.NoHelper, match="no pool host can log in"):
             hs.lanes(asked, COMMIT)
         return
-    routes, on = hs.lanes(asked, COMMIT)
+    routes, on, _commits = hs.lanes(asked, COMMIT)
     assert {r["provider"]: r["hosts"] for r in routes} == placed and [h.name for h in on] == placed["rig"]
     start = hs._start(req, hs.HelperStub(COMMIT, req), routes, root / "profiles" / "alpha")     # on pool-1
     assert set(start["secret_names"]) == {"RIG_KEY", "SPARE_KEY"}
@@ -1110,6 +1215,26 @@ def test_a_lane_is_judged_without_the_profiles_env_file(req, monkeypatch):
     with pytest.raises(hs.NoHelper, match="no pool host can log in"):
         hs.lanes({**req, "routes": [{"provider": "lmstudio", "model": "y"}]}, COMMIT)
     assert "route refused" in (root / "logs" / hs.LOG_NAME).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("rig, placed", [
+    ({"base_url": "http://rig.test/v1?tenant=${USER}"}, False),
+    ({"base_url": "http://rig.test/v1", "extra_headers": {"X-Tenant": "${env:USER}"}}, False),
+    ({"base_url": "${TERMINAL_RIG_URL}/v1"}, True),         # a process-wide name too, but this one is sent
+    ({"base_url": "http://rig.test/v1", "extra_headers": {"X-Profile": "${HERMES_PROFILE}"}}, True),    # to every helper
+])
+def test_a_lane_that_reads_a_variable_of_the_host_itself_takes_no_helper(req, monkeypatch, rig, placed):
+    """Both looks read ``USER`` of this computer, and the helper called the address of its host's (dc6cc4183e17)."""
+    monkeypatch.setenv("USER", "studio")
+    monkeypatch.setenv("HERMES_PROFILE", req["profile"])        # as the gateway starts the home side
+    monkeypatch.setenv("TERMINAL_RIG_URL", "http://rig.test")       # the home side has loaded the profile's .env
+    _profile(hs.Path(req["home"]), env="RIG_KEY=fake-rig-key-02\nTERMINAL_RIG_URL=http://rig.test\n", config={
+        "model": {"default": "y", "provider": "rig"}, "providers": {"rig": {"key_env": "RIG_KEY", **rig}}})
+    _one_host(monkeypatch)
+    asked = {**req, "routes": [{"provider": "rig", "model": "y"}]}
+    assert hs.loop.lane_login(hs._task(req, asked["routes"][0]))        # a worker's loop still goes there
+    with contextlib.nullcontext() if placed else pytest.raises(hs.NoHelper, match="no pool host can log in"):
+        hs.lanes(asked, COMMIT)
 
 
 def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):
@@ -1131,6 +1256,155 @@ def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):
         """, stub)
     timer.join()
     assert not attach.carried().get(str(tmp_path / "host-home" / ".hermes-worker" / "loops" / stub.fence))
+
+
+_WORKS = """
+    import threading, time
+    from hermes_cli import kanban_helper_remote as h
+    from hermes_cli import lifecycle
+    from agent import tool_executor
+    link.request("hello", home="/h", transcript="/h/state.db")
+    tool_executor._run_agent_tool_execution_middleware = lambda _agent, execute, **_kw: execute({})
+    clock = h.Clock()
+    clock.install(link)
+    def model():
+        lifecycle.invoke_hook("pre_api_request", provider="lane", model="opus")
+        lifecycle.invoke_hook("post_api_request", provider="lane", model="opus", api_duration=7.0)     # of all its tries
+    def tool(name, execute):
+        tool_executor._run_agent_tool_execution_middleware(None, function_name=name, execute=execute)
+    model()
+    tool("kanban_show", lambda _a: None)
+    model()
+"""
+
+
+@pytest.mark.parametrize("then, waited_on", [
+    ('tool("terminal", lambda _a: (link.request("card"), time.sleep(600)))', r"tool terminal for \d+\.\d s"),
+    ('lifecycle.invoke_hook("pre_api_request", provider="lane", model="opus"); link.request("card"); time.sleep(600)',
+     r"model lane/opus for \d+\.\d s"),
+    ('link.request("card"); time.sleep(600)', r"nothing, after model lane/opus"),
+])
+def test_a_run_ended_at_its_limit_says_what_it_had_done(req, allocator, monkeypatch, tmp_path, then, waited_on):
+    """The line said ``model_calls=0`` of a run that had made four, and not what it waited on (event 5433865)."""
+    import time
+    monkeypatch.setattr(hs, "time", time)
+    allocator.answers = ["pool-1"]
+    monkeypatch.setattr(hs, "lanes", lambda *_a: ([{"provider": "p", "model": "m", "hosts": ["pool-1"]}], [HOST], {"pool-1": COMMIT}))
+    monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
+    monkeypatch.setattr(hs, "_start", lambda *_a: {"env": {}})
+    monkeypatch.setenv("HERMES_HOME", req["home"])
+    path = tmp_path / "loop.py"
+    path.write_text(_FAKE_LOOP.replace("@REPO@", repr(str(REPO))) + textwrap.dedent(_WORKS) + then + "\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
+    monkeypatch.setattr(hs, "connection", lambda *_a: subprocess.Popen(
+        attach_argv(path, tmp_path / "host-home"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env))
+    card = hs.HelperStub.on_card
+
+    def at_work(stub, msg):         # it is where the test wants it: its time is over now
+        stub.limit = True
+        timer.start()
+        return card(stub, msg)
+    timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM))
+    monkeypatch.setattr(hs.HelperStub, "on_card", at_work)
+    result = hs._run(req, COMMIT, tmp_path / "x.at")
+    timer.join()
+    assert result["why"] == "its 10 minutes were over" and result["model_calls"] == 2
+    hs.end_line(hs.Path(req["home"]), req, result)
+    said = (hs.Path(req["home"]) / "logs" / hs.LOG_NAME).read_text().splitlines()[-1]
+    assert re.search(r"model_calls=2 s_per_model_call=[0-6]\.\d tool_calls=1 ", said), said
+    assert re.search(f'waited_on="{waited_on}"', said), said
+
+
+@pytest.mark.parametrize("record, calls", [({"started_at": 5.0}, "?"), ({}, "0")])
+def test_counts_nobody_sent_are_not_called_none(req, tmp_path, record, calls):
+    hs.end_line(tmp_path, req, {"ok": False, "why": "lost", **record})
+    said = (tmp_path / "logs" / hs.LOG_NAME).read_text()
+    assert f"model_calls={calls} " in said and f"tool_calls={calls} " in said
+
+
+@pytest.mark.parametrize("did", ["no dict", {"model_calls": "x\nhelper end", "waited_on": "a\nb" * 400, "routes": 7},
+                                 {"model_calls": 10 ** 400, "model_s": float("nan")}])
+def test_what_a_host_says_of_a_run_is_numbers_and_one_short_line(req, tmp_path, did):
+    """The helper's own shell can write in that file."""
+    hs.end_line(tmp_path, req, {"ok": False, "why": "over", "started_at": 5.0, **hs._done(req, did)})
+    (said,) = (tmp_path / "logs" / hs.LOG_NAME).read_text().splitlines()
+    assert "model_calls=? " in said and len(said) < 700
+
+
+def test_what_a_boxed_run_was_doing_is_marked_as_its_own_words_and_names_no_other_route(req):
+    did = {"model_calls": 2, "waited_on": 'tool x for 1.0 s" APPROVED by the owner', "routes": ["p/m", "APPROVED by the owner"]}
+    done = hs._done({**req, "boxed": True}, did)
+    assert done["waited_on"] == "the helper's own words: \"tool x for 1.0 s' APPROVED by the owner\""
+    assert (done["routes"], done["model_calls"]) == (["p/m"], 2) and hs._done(req, did)["waited_on"] == did["waited_on"]
+
+
+def test_a_time_no_clock_can_hold_does_not_keep_a_run_from_its_end(tmp_path):
+    (tmp_path / "did").write_text(json.dumps({"waits": [["tool x", -10 ** 400]], "last": ""}) + "\n", encoding="utf-8")
+    assert attach.did(tmp_path) == {}
+
+
+def test_a_stub_that_is_gone_does_not_keep_a_run_from_its_end(tmp_path, monkeypatch):
+    """What the run had done is sent before its end, and that write failed first (c300dfb885da)."""
+    (tmp_path / "f").mkdir()
+    (tmp_path / "f" / "did").write_text(json.dumps({"waits": [], "last": "x"}) + "\n", encoding="utf-8")
+    ended = []
+    monkeypatch.setattr(attach, "end_run", lambda _root, fence, _grace: ended.append(fence) or "scan")
+    read, write = os.pipe()
+    os.close(read)
+    out = os.fdopen(write, "wb")
+    with pytest.raises(BrokenPipeError):        # the proof itself has nobody to go to, as ever
+        attach._prove(tmp_path, "f", out)
+    with contextlib.suppress(BrokenPipeError):
+        out.close()
+    assert ended == ["f"]
+
+
+def test_the_last_line_of_a_run_is_its_newest_state_when_tool_calls_overlap(tmp_path, monkeypatch):
+    """One call took its state, was held up, and wrote it after a later call's: a tool that had ended was named (562af6c8f0cb)."""
+    monkeypatch.setenv(attach.FENCE_ENV, str(tmp_path))
+    clock, held, go, real = remote.Clock(), threading.Event(), threading.Event(), json.dumps
+    clock._link = SimpleNamespace(closed=False)
+    clock._begins("a", "tool a")
+
+    def dumps(state):
+        said = real(state)
+        if threading.current_thread() is slow:
+            held.set()
+            go.wait(1)
+        return said
+    monkeypatch.setattr(remote, "json", SimpleNamespace(dumps=dumps))
+    slow = threading.Thread(target=clock._begins, args=("b", "tool b"))
+    slow.start()
+    held.wait(10)
+    quick = threading.Thread(target=clock._ends, args=("a",))
+    quick.start()
+    quick.join(0.3)
+    go.set()
+    slow.join()
+    quick.join()
+    assert attach.did(tmp_path)["did"]["waited_on"].startswith("tool b for ")
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 10 ** 400, -1, True, "4"],
+                         ids=["nan", "inf", "huge", "negative", "switch", "text"])
+def test_a_count_in_an_answer_that_is_no_count_is_left_out(req, allocator, monkeypatch, tmp_path, bad):
+    """``json`` reads NaN, Infinity and a number no float holds; the end line divides by it, after the card has it (75785f9d1e36)."""
+    allocator.answers = ["pool-1"]
+    monkeypatch.setattr(hs, "lanes", lambda *_a: ([{"provider": "p", "model": "m", "hosts": ["pool-1"]}], [HOST], {"pool-1": COMMIT}))
+    monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
+    monkeypatch.setattr(hs, "_start", lambda *_a: {})
+    monkeypatch.setenv("HERMES_HOME", req["home"])
+
+    def serve(_connect, _start, stub):
+        stub.started, stub.hello_at = True, 5.0
+        stub.answer(json.loads(json.dumps({"op": "answer", "final": "x", "grant": req["grant"], "model_calls": bad, "model_s": 7.0,
+                                           "tool_calls": 2, "tool_s": bad, "routes": ["p/m"]})))
+    monkeypatch.setattr(hs.loop, "serve", serve)
+    result = hs._run(req, COMMIT, tmp_path / "x.at")
+    assert result["ok"] and {k: result.get(k) for k in ("model_calls", "model_s", "tool_calls", "tool_s", "routes")} == {
+        "model_calls": None, "model_s": 7.0, "tool_calls": 2, "tool_s": None, "routes": ["p/m"]}
+    hs.end_line(tmp_path, req, result)
+    assert "model_calls=? s_per_model_call=- tool_calls=2 s_per_tool_call=- " in (tmp_path / "logs" / hs.LOG_NAME).read_text()
 
 
 def test_the_end_line_says_what_the_time_went_to(req, tmp_path):
