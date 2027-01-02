@@ -111,6 +111,115 @@ def test_a_drain_on_the_first_home_reaches_the_moved_one(homes):
     assert not lost.pool_hosts and "ace-ai" in lost.warnings[0]
 
 
+def test_a_drain_only_the_destination_knows_is_not_dropped(homes):
+    """Prism 1065f0204e3a: its state file, mirror off, is the only copy of that record."""
+    first, moved, use = homes           # the first home: tracked `active`, no state file
+    own = moved / khf.ROLES_STATE
+    own.parent.mkdir()
+    record = json.dumps({"schema": 1, "mirror": False, "hosts": {"ace-ai": {"state": "draining"}}})
+    own.write_text(record, encoding="utf-8")
+    sent = khf.bundle(use(first))
+    use(moved)
+    assert "ace-ai" in khf.stage(moved, "tok", sent)["want"][khf.ROLES_STATE]       # the move is refused
+    assert "ace-ai" in khf.take(moved, sent)["want"][khf.ROLES_STATE]               # and so is a feed
+    assert own.read_text(encoding="utf-8") == record and "ace-ai" in khf.fault(moved)
+    with_state = kwp.roles_runtime.load(moved / "fleet" / kwp.ROLES_FILE)
+    assert with_state["hosts"]["ace-ai"]["state"] == "draining"
+
+    def first_says(word, at):
+        (first / khf.ROLES_STATE).write_text(json.dumps({"schema": 1, "mirror": False, "hosts": {
+            "ace-ai": {"state": word, "last_change": {"at": at}}}}), encoding="utf-8")
+        return khf.bundle(use(first))
+
+    drained = {"state": "draining", "last_change": {"at": "2026-12-31T10:00:00Z"}}
+    own.write_text(json.dumps({"schema": 1, "mirror": False, "hosts": {"ace-ai": drained}}), encoding="utf-8")
+    assert khf.ROLES_STATE in khf.check(moved, first_says("active", "2026-12-31T09:00:00Z"))    # resumed before it
+    assert khf.check(moved, first_says("active", "2026-12-31T11:00:00Z")) == {}                 # resumed since
+    assert khf.check(moved, first_says("draining", "2026-12-31T09:00:00Z")) == {}               # still drained
+    own.write_text("{damaged", encoding="utf-8")
+    assert khf.ROLES_STATE in khf.check(moved, first_says("active", "2026-12-31T11:00:00Z"))
+
+
+@pytest.mark.parametrize("incoming,tracked,kept", [
+    # Prism e7453b6e5d33: the first home's older drain is not its answer, the tracked resume after it is
+    ({"ace-ai": {"state": "draining", "last_change": {"at": "2026-12-29T00:00:00Z"}}}, "2026-12-30T00:00:00Z", True),
+    ({"ace-ai": {"state": "draining", "last_change": {"at": "2026-12-29T00:00:00Z"}}}, "2027-01-01T00:00:00Z", False),
+    # Prism b08078e63ed6: a file the pool refuses proves no drain
+    ({"ace-ai": {"state": "draining"}, "other": {}}, None, True),
+])
+@pytest.mark.parametrize("roles_sent", [True, False])       # False: unchanged, so only its digest comes
+def test_a_sent_drain_counts_only_as_the_pool_would_read_it(homes, incoming, tracked, kept, roles_sent):
+    first, moved, use = homes
+    row = {"roles": {"kanban-worker": {}}, **({"state": "active", "last_change": {"at": tracked}} if tracked else {})}
+    (first / "fleet" / kwp.ROLES_FILE).write_text(json.dumps({"schema": 1, "hosts": {"ace-ai": row}}), encoding="utf-8")
+    sent = khf.bundle(use(first))
+    data = json.dumps({"schema": 1, "mirror": False, "hosts": incoming}).encode()     # a feed reads no pool: as sent
+    sent["digests"][khf.ROLES_STATE] = khf._sha(data)
+    sent["content"][khf.ROLES_STATE] = {"b64": khf.base64.b64encode(data).decode()}
+    if not roles_sent:
+        khf._write(moved / khf.FILES[0], khf.base64.b64decode(sent["content"].pop(khf.FILES[0])["b64"]))
+    own = json.dumps({"schema": 1, "mirror": False, "hosts": {
+        "ace-ai": {"state": "draining", "last_change": {"at": "2026-12-31T00:00:00Z"}}}})
+    khf._write(moved / khf.ROLES_STATE, own.encode())
+    use(moved)
+    assert (khf.ROLES_STATE in khf.take(moved, sent)["want"]) is kept
+    assert ((moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own) is kept
+
+
+def _own_drain(moved: Path, *, mirror: bool) -> str:
+    own = json.dumps({"schema": 1, "mirror": mirror, "hosts": {
+        "ace-ai": {"state": "draining", "last_change": {"at": "2026-12-31T00:00:00Z"}}}})
+    khf._write(moved / khf.ROLES_STATE, own.encode())
+    return own
+
+
+def test_a_drain_mirrored_on_the_destination_is_not_taken_for_the_first_homes(homes):
+    """Prism ad5af2cee57f: the roles come as a digest only, and this home's copy of them is not that file any more."""
+    first, moved, use = homes
+    khf.take(moved, khf.bundle(use(first)))
+    drained = json.loads(json.dumps(ROLES))
+    drained["hosts"]["ace-ai"]["state"] = "draining"
+    (moved / "fleet" / kwp.ROLES_FILE).write_text(json.dumps(drained), encoding="utf-8")
+    own = _own_drain(moved, mirror=True)
+    (first / khf.ROLES_STATE).write_text(json.dumps(
+        {"schema": 1, "mirror": False, "hosts": {"ace-media": {"state": "active"}}}), encoding="utf-8")
+    sent = khf.bundle(use(first), khf.read_stamp(moved)["units"])
+    assert list(sent["content"]) == [khf.ROLES_STATE]
+    use(moved)
+    assert "ace-ai" in khf.take(moved, sent)["want"][khf.ROLES_STATE]
+    assert (moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own
+
+
+@pytest.mark.parametrize("state", ["draining", "drianing"])
+def test_a_sent_record_without_its_tracked_row_proves_no_drain(homes, state):
+    """Prism 11ab94094c33 and b08078e63ed6: a typo, or a drain that the tracked row, which did not come, has ended."""
+    first, moved, use = homes
+    (first / "fleet" / kwp.ROLES_FILE).write_text('{"schema": 1, "hosts": {}}', encoding="utf-8")
+    sent = khf.bundle(use(first))
+    data = json.dumps({"schema": 1, "mirror": False, "hosts": {"ace-ai": {"state": state}}}).encode()
+    sent["digests"][khf.ROLES_STATE] = khf._sha(data)
+    sent["content"][khf.ROLES_STATE] = {"b64": khf.base64.b64encode(data).decode()}
+    own = _own_drain(moved, mirror=False)
+    use(moved)
+    assert khf.ROLES_STATE in khf.take(moved, sent)["want"]
+    assert (moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own
+
+
+@pytest.mark.parametrize("schema,state", [(2, "draining"), (1, "drianing")])
+def test_tracked_roles_the_pool_refuses_prove_no_drain(homes, schema, state):
+    """Prism b08078e63ed6: the whole file, or the host's row in it."""
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    doc = {"schema": schema, "hosts": {"ace-ai": {"roles": {"kanban-worker": {}}, "state": state}}}
+    data = json.dumps(doc).encode()
+    sent["digests"][khf.FILES[0]] = khf._sha(data)
+    sent["content"][khf.FILES[0]] = {"b64": khf.base64.b64encode(data).decode()}
+    own = _own_drain(moved, mirror=False)
+    use(moved)
+    assert khf.ROLES_STATE in khf.take(moved, sent)["want"]
+    assert (moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own
+
+
 def test_a_move_judges_the_new_home_by_the_state_it_was_sent(homes):
     first, moved, use = homes
     _mirror_off(first, "draining")

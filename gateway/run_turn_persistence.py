@@ -769,7 +769,7 @@ class GatewayTurnPersistenceMixin:
                 await asyncio.to_thread(fabric_turn.take_back, self.session_store, _placed_sid, _refused)
                 _user_row["display_metadata"]["gateway_input_owner"] = f"{_refused[-1]}-withheld"
             if _refused:
-                await asyncio.to_thread(fabric_turn.wait_for, self.session_store, _placed_sid, _user_row)
+                await asyncio.to_thread(fabric_turn.keep_placeholder, self.session_store, _placed_sid, _user_row)
             if _placed:
                 await store.append_to_transcript(_placed_sid, _user_row)
                 appended_user_rows.append(_user_row)

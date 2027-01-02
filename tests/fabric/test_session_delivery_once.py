@@ -6,16 +6,20 @@ pool computer had run it: its tools ran twice. ``tests/fabric/kill_rig.py`` show
 real kill; these are the two halves on the real ``SessionHost`` and the real turn path."""
 import asyncio
 import threading
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from fabric.session import host as session_host
-from gateway import fabric_turn
+from gateway import fabric_turn, host_pin
 from gateway.inbound_record import Sent
+from run_agent import AIAgent
 from tests.fabric.handoff_rig import Computer, Stack
-from tests.fabric.test_placed_turn_record import answered, chat, sent_to, spoken_rows, users
-from tests.fabric.test_session_host import SID
+from tests.fabric.test_placed_turn_record import answered, chat, killed_while_it_waits, sent_to, spoken_rows, users
+from tests.fabric.test_session_host import SID, Runner, grant
+from tests.fabric.test_session_host import Computer as FencedComputer
 from tests.fabric.test_session_placement_paths import persisted
+from tests.run_agent._run_agent_helpers import _mock_response
 from tests.waiting import async_wait_until
 
 A = {"id": "placed-a", "message": "buy one ticket"}
@@ -77,6 +81,268 @@ async def killed_after_the_send(rig, monkeypatch, turn, text="buy one ticket"):
     monkeypatch.setattr(fabric_turn, "_write_sent", write)
     rig.conns["host-b"].sent.clear()
     return sent["deliveries"]
+
+
+async def killed_before_it_began(rig, store, session_id, turn, text="buy one ticket", message_id="m1", host="host-b", rows=None):
+    """The gateway is killed after it wrote the sent message's row (*rows*: all it wrote), and the computer never began
+    it. What was sent."""
+    first = turn(text, [], message_id=message_id)
+    sent = await sent_to(rig, first, host=host)
+    await async_wait_until(lambda: users(store.load_transcript(session_id, repair_alternation=False)) == (rows or [text]),
+                           what="the message's row")
+    first.cancel()
+    await asyncio.gather(first, return_exceptions=True)
+    rig.conns[host].sent.clear()
+    return sent["deliveries"]
+
+
+@pytest.mark.parametrize("next_message", ["", "and a coffee", "buy one ticket"],
+                         ids=["the restart resumes", "the user writes again", "the platform delivers it again"])
+def test_a_message_that_never_began_is_sent_again_though_its_row_is_written(tmp_path, monkeypatch, next_message):
+    """Card t_b2ef8857: the row let the message go, and a kill before the computer began it lost it. Its row is no
+    earlier conversation either: a computer that has nothing of the chat would refuse the turn for it."""
+    async def steps(rig, store, key, session_id, turn):
+        before = await killed_before_it_began(rig, store, session_id, turn)
+        new = [next_message] if next_message == "and a coffee" else []
+        resumed = turn(next_message, store.load_transcript(session_id), message_id="m2" if new else "m1" if next_message else None)
+        sent = await sent_to(rig, resumed)
+        assert sent["deliveries"][0] == before[0] and [d["message"] for d in sent["deliveries"][1:]] == new
+        assert sent["has_history"] is False
+        await persisted(store, key, session_id, await answered(rig, resumed))
+        rows = store.load_transcript(session_id, repair_alternation=False)
+        assert users(rows) == ["buy one ticket", *new]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("draining", [False, True], ids=["the user stops it", "the gateway stops"])
+def test_a_resumed_message_is_sent_again_only_when_it_was_not_the_user_who_stopped_it(tmp_path, monkeypatch, draining):
+    """Prism cae71f714cea: the turn a restart resumes has no message of its own, so a stop of it let nothing go, and
+    what the user had stopped went out with the next message."""
+    async def steps(rig, store, key, session_id, turn):
+        current = [True]
+        monkeypatch.setattr(Runner, "_run_still_current_fn", lambda *_a: lambda: current[0])
+        monkeypatch.setattr(Runner, "_draining", draining, raising=False)
+        await killed_before_it_began(rig, store, session_id, turn)
+        resumed = turn("", store.load_transcript(session_id), message_id=None)
+        assert [d["message"] for d in (await sent_to(rig, resumed))["deliveries"]] == ["buy one ticket"]
+        current[0] = False
+        resumed.cancel()
+        await asyncio.gather(resumed, return_exceptions=True)
+        rig.conns["host-b"].sent.clear()
+        current[0] = True
+        following = turn("and a coffee", store.load_transcript(session_id), message_id="m2")
+        sent = [d["message"] for d in (await sent_to(rig, following))["deliveries"]]
+        assert sent == (["buy one ticket"] if draining else []) + ["and a coffee"]
+        following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_was_sent_to_another_computer_is_not_sent_to_this_one(tmp_path, monkeypatch):
+    """Only the computer it was sent to knows whether it ran."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_before_it_began(rig, store, session_id, turn)
+        [waited] = fabric_turn.waiting(tmp_path, session_id)
+        assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-b") == [waited]
+        assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-c") == []
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_queued_for_one_computer_and_sent_to_another_is_sent_there_again(tmp_path, monkeypatch):
+    """Prism 09553fac99db: it kept the name of the computer it was queued for, and after a second kill it was taken for
+    one that was sent there: it ran nowhere and nobody was told."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_while_it_waits(rig, store, session_id, turn, text="buy one ticket")
+        rig.computer("host-c")
+        host_pin.set_session_pin(store, key, "host-c")
+        rig.now[0] += 1000      # host-b's grant ran out
+        both = ["buy one ticket", "and a coffee"]
+        before = await killed_before_it_began(rig, store, session_id, turn, both[1], "m2", "host-c", rows=both)
+        assert [entry["to"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["host-c", "host-c"]
+        resumed = turn("", store.load_transcript(session_id), message_id=None)
+        sent = await sent_to(rig, resumed, host="host-c")
+        assert sent["deliveries"] == before and [d["message"] for d in before] == both
+        resumed.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_delivered_again_still_says_where_it_was_sent(tmp_path, monkeypatch):
+    """Its second delivery takes the place of the first in the waiting file. A kill before that one is sent leaves the
+    row of the first send, and without the computer's name the message would be taken for one sent elsewhere."""
+    async def steps(rig, store, key, session_id, turn):
+        before = await killed_before_it_began(rig, store, session_id, turn)
+        start, asked = rig.hosts._process, asyncio.Event()
+
+        async def slow(*_where):
+            asked.set()
+            await asyncio.Event().wait()
+        rig.hosts._process = slow
+        again = turn("buy one ticket", store.load_transcript(session_id))
+        await asyncio.wait_for(asked.wait(), 30)
+        again.cancel()
+        await asyncio.gather(again, return_exceptions=True)
+        rig.hosts._process = start
+        resumed = turn("", store.load_transcript(session_id), message_id=None)
+        assert (await sent_to(rig, resumed))["deliveries"] == before
+        resumed.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_only_the_process_a_turn_was_sent_to_says_that_it_began(tmp_path, monkeypatch, caplog):
+    """Prism 183b358effdc: the word of any session process let the message go."""
+    async def steps(rig, store, key, session_id, turn):
+        running = turn("buy one ticket", [])
+        sent = await sent_to(rig, running)
+        await async_wait_until(lambda: users(store.load_transcript(session_id)))
+        began = {"op": "began", "turn": sent["turn"]}
+        rig.hosts._answer(rig.computer("host-c"), began)
+        assert len(fabric_turn.waiting(tmp_path, session_id)) == 1
+        assert caplog.text.count("says that a turn of another one began") == 1
+        rig.hosts._answer(rig.conns["host-b"], began)
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+        await answered(rig, running)
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("first", ["the row", "the begin"])
+def test_a_message_waits_no_more_once_its_row_is_written_and_it_began(tmp_path, monkeypatch, first):
+    """Whichever comes last: the turn goes on for minutes after it, and a restart resumes it then as before."""
+    write, go = fabric_turn._write_held, threading.Event()
+    if first == "the row":
+        go.set()
+    monkeypatch.setattr(fabric_turn, "_write_held", lambda *args: go.wait(30) and write(*args))
+
+    async def steps(rig, store, key, session_id, turn):
+        running = turn("buy one ticket", [])
+        sent = await sent_to(rig, running)
+
+        def rows():
+            return users(store.load_transcript(session_id))
+        if first == "the row":
+            await async_wait_until(rows)
+        assert len(fabric_turn.waiting(tmp_path, session_id)) == 1
+        rig.hosts._answer(rig.conns["host-b"], {"op": "began", "turn": sent["turn"]})
+        assert bool(fabric_turn.waiting(tmp_path, session_id)) is (first == "the begin")
+        go.set()
+        await async_wait_until(lambda: rows() and not fabric_turn.waiting(tmp_path, session_id))
+        assert not running.done()
+        await answered(rig, running)
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_began_with_its_turns_first_model_call(tmp_path, monkeypatch):
+    """Card t_b2ef8857: it was noted before the agent was built up for its turn, and a kill in that time (3 of 50 of the
+    rig) left it refused as "already ran" though nothing had. The gateway is told once it is noted."""
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far, told, seen = there.process(connect=True), threading.Event(), []
+            answer, ask = far.run, far.far.fence.before_model_call
+
+            def killed(**_turn):
+                raise RuntimeError("the process is killed while it prepares the turn")
+
+            def noted(**call):
+                seen.append(session_host.ran_before(there.home, SID))
+                ask(**call)
+                seen.append(session_host.ran_before(there.home, SID))
+            far.run = killed
+            assert (await stack.say("host-b", A["message"], has_history=False, deliveries=[A], on_began=told.set))["failed"]
+            assert not told.is_set()
+            far.run, far.far.fence.before_model_call = answer, noted
+            ran = await stack.say("host-b", A["message"], has_history=False, deliveries=[A], on_began=told.set)
+            assert ran["final_response"] == "host-b answers: buy one ticket" and seen == [[], ["placed-a"]]
+            assert told.wait(30)
+            told.clear()
+            assert (await stack.say("host-b", A["message"], deliveries=[A], on_began=told.set))["already_ran"] is True
+            assert len(seen) == 2 and not told.is_set()
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("live", ["codex_app_server", "chat_completions"], ids=["on it", "a fallback moved it off"])
+def test_a_runtime_that_asks_no_hook_began_before_it_was_asked(tmp_path, monkeypatch, live):
+    """Prism 8ecd4344064e: the codex app-server runs the turn and its tools with no hook before a model call, so a
+    process killed in it had noted nothing, and the tools ran again. An agent on its fallback goes back to its
+    primary runtime at the start of the turn."""
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far, tools = there.process(connect=True), []
+            agent = far.far._agent
+
+            def killed(**_turn):
+                tools.append("bought")
+                raise RuntimeError("the process is killed while the turn runs")
+
+            def codex(*args):
+                one = agent(*args)
+                one.api_mode, one._primary_runtime, one.run_conversation = live, {"api_mode": "codex_app_server"}, killed
+                return one
+            far.far._agent = codex
+            assert (await stack.say("host-b", A["message"], has_history=False, deliveries=[A]))["failed"]
+            assert (await stack.say("host-b", A["message"], has_history=False, deliveries=[A])).get("already_ran") is True
+            assert tools == ["bought"]
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+def test_a_turn_whose_begin_cannot_be_written_down_asks_no_model(tmp_path, monkeypatch):
+    """Unnoted it would run a second time when the gateway sends it again."""
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far, stopped = there.process(connect=True), []
+            agent = far.far._agent
+            monkeypatch.setattr(session_host, "note_ran", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
+
+            def watched(*args):
+                one = agent(*args)
+                one.interrupt = lambda reason, **_how: stopped.append(reason)
+                one.run_conversation = lambda **turn: (
+                    far.far.fence.before_model_call(session_id=SID), {"interrupted": bool(stopped)})[1]
+                return one
+            far.far._agent = watched
+            ran = await stack.say("host-b", A["message"], has_history=False, deliveries=[A])
+            assert stopped and "cannot be written down" in ran["stopped"]
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("why", ["the begin cannot be written down", "the lease ran out"])
+def test_a_turn_the_fence_stops_sends_a_provider_that_does_not_stream_nothing(why):
+    """Prism 3cfe631143cf: only the streaming call looked at the stop before it asked, so a real agent without streaming
+    sent the request and was stopped while it waited."""
+    asked = []
+    with (patch("tools.schemas.get_tool_definitions", return_value=[]), patch("agent.process_bootstrap.OpenAI"),
+          patch("tools.schemas.check_toolset_requirements", return_value={})):
+        agent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", quiet_mode=True,
+                        skip_context_files=True, skip_memory=True, session_id=SID)
+    agent.client, agent._disable_streaming, agent._cached_system_prompt = MagicMock(), True, "You are helpful."
+    provider = MagicMock()
+    provider.chat.completions.create.side_effect = lambda **request: asked.append(request) or _mock_response(content="done")
+    here = FencedComputer()
+    here.fence.agents[SID] = agent
+    if why == "the begin cannot be written down":
+        here.lease.adopt(grant("host-a", 1), here.lease.now())
+        here.fence.begins[SID] = MagicMock(side_effect=OSError("disk full"))
+
+    def hook(name, **call):
+        if name == "pre_api_request":
+            here.fence.before_model_call(**call)
+        return []
+    with (patch("hermes_cli.lifecycle.has_hook", side_effect=lambda name: name == "pre_api_request"),
+          patch("hermes_cli.lifecycle.invoke_hook", side_effect=hook), patch.object(agent, "_persist_session"),
+          patch.object(agent, "_create_request_openai_client", return_value=provider)):
+        ran = agent.run_conversation("buy one ticket")
+    assert asked == [] and ran["interrupted"] and SID in here.fence.stopped
 
 
 def test_a_refusal_of_the_new_message_leaves_the_one_that_ran_before_in_the_gateways_record(tmp_path, monkeypatch):
@@ -155,19 +421,21 @@ def test_a_message_delivered_again_is_named_also_when_its_row_is_in_the_record_a
     computer runs an unnamed turn without looking at what it ran."""
     async def steps(rig, store, key, session_id, turn):
         await killed_after_the_send(rig, monkeypatch, turn)
-        release = fabric_turn.release
+        release, over = fabric_turn.release, fabric_turn._over
         monkeypatch.setattr(fabric_turn, "release", lambda *_a: None)    # the kill: rows written, nothing released
+        monkeypatch.setattr(fabric_turn, "_over", lambda *_a: None)      # and the end of the turn not noted
         batch = turn("and a coffee", [], message_id="m2")
         sent = (await sent_to(rig, batch))["deliveries"]
         await persisted(store, key, session_id, await answered(rig, batch, result={"left_out": [sent[0]["id"]]}))
         assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == [
             "buy one ticket", "and a coffee"]
         monkeypatch.setattr(fabric_turn, "release", release)
+        monkeypatch.setattr(fabric_turn, "_over", over)
 
         again = turn("and a coffee", store.load_transcript(session_id), message_id="m2")
         resent = await sent_to(rig, again, count=2)
-        assert resent["deliveries"] == [sent[1]]
-        await answered(rig, again, reply="", result={"already_ran": True, "left_out": [sent[1]["id"]]}, count=2)
+        assert resent["deliveries"] == sent
+        await answered(rig, again, reply="", result={"already_ran": True, "left_out": [d["id"] for d in sent]}, count=2)
         assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket", "and a coffee"]
         assert fabric_turn.waiting(tmp_path, session_id) == []
     chat(tmp_path, monkeypatch, steps)

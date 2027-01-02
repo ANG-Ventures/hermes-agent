@@ -228,10 +228,10 @@ def test_a_locked_database_is_tried_once_for_all_that_waits(tmp_path, monkeypatc
         write = store._append_transcript_message
         monkeypatch.setattr(store, "_append_transcript_message", lambda *args: tries.append(args) or write(*args))
         faults.on.add("writes")
-        fabric_turn._write_held(store, tmp_path, session_id, entries)
+        fabric_turn._write_held(store, session_id, entries, fabric_turn._rows_there(tmp_path, session_id))
         assert len(tries) == 1 and len(queued(store)) == 5
         faults.on.clear()
-        fabric_turn._write_held(store, tmp_path, session_id, entries)
+        fabric_turn._write_held(store, session_id, entries, fabric_turn._rows_there(tmp_path, session_id))
         assert stored(store, session_id) == [("user", f"message {number}") for number in range(5)]
         assert fabric_turn.waiting(tmp_path, session_id) == []
     chat(tmp_path, monkeypatch, steps)
