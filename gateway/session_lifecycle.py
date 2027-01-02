@@ -347,12 +347,15 @@ class SessionLifecycleMixin(SessionStoreHost):
             doubt = self._doubts_yolo_locked(session_key)
         if enabled and entry is None:
             return False
+        # Read before the OFF: state.db's row may be ON though the route here is off.
+        stale = not enabled and self._routing_persistence is not None and self._stored_yolo_is_on(session_key)
         given: Optional[str] = None
         revoked = not enabled and grants.revoke(session_key, held, note=doubt)
 
         def _apply(entry: SessionEntry):
             # A restart needs it in the file; and a row may be ON that reads as off only for want of its record.
-            changed = enabled or entry.yolo is not enabled or self._state.awaits_db_reconcile or grants.doubted()
+            changed = (enabled or entry.yolo is not enabled or self._state.awaits_db_reconcile or stale
+                       or grants.doubted())
             entry.yolo = enabled  # set even when equal: after an outage start this is the user's word, not the file's
             entry.yolo_grant = given
             return bool(changed)

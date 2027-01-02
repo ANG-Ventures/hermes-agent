@@ -196,6 +196,9 @@ class RoutingIndexState:
     # A key state.db's row is still under -> its route's key now, and the generation when it moved; until a save lands
     unsaved_moves: dict[str, tuple[str, int]] = field(default_factory=dict)
     file_moves: dict[str, str] = field(default_factory=dict)  # those of the loaded sessions.json, by its ``readme``
+    # Of ``unsaved_moves``, those a sessions.json brought -> the first version of it that had the move: state.db may have
+    # finished that one, which a start that cannot read state.db does not know when it writes the next version
+    file_move_versions: dict[str, str] = field(default_factory=dict)
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
     file_yolo_offs: dict[str, dict[str, Any]] = field(default_factory=dict)  # the loaded sessions.json's rows with a /yolo off
     # Of those, the rows without a word on /yolo in a file without a note, and when each was updated: a clear if newer
@@ -296,7 +299,9 @@ class RoutingIndexState:
             if now in old_keys:
                 self.unsaved_moves[old] = (key, self.routing_generation)
         for old in old_keys:
-            self.unsaved_moves.setdefault(old, (key, self.routing_generation))
+            if old not in self.unsaved_moves:
+                self.file_move_versions.pop(old, None)
+                self.unsaved_moves[old] = (key, self.routing_generation)
         if self.unsaved_moves.get(key, ("",))[0] == key:
             del self.unsaved_moves[key]
         if not self.routing_db_loaded:
@@ -318,7 +323,7 @@ class RoutingIndexState:
         have had one: it could not be read. An old release's ``yolo: false`` also meant no choice, so it is an off
         against an on only. One old Slack key may be another workspace's in the file; a key that names one of the two
         is that workspace's in both."""
-        if self.file_unread and row.get("yolo") is True:
+        if self.file_unread and _yolo_choice(row):
             return True
         if (off := self.file_yolo_offs.get(key)) is None or row.get("yolo_toggle") is False:
             return False
@@ -327,7 +332,7 @@ class RoutingIndexState:
         scopes, parts = {_scope(off), _scope(row)} - {None}, key.split(":")
         if parts[2:3] == ["slack"] and len(scopes) == 2 and scopes.isdisjoint(parts):
             return False
-        return "yolo_toggle" in off or row.get("yolo") is True
+        return "yolo_toggle" in off or bool(_yolo_choice(row))
 
     def file_offs_over_rows(self, parsed: list[tuple[str, Any, str]]) -> list[tuple[str, Any, str]]:
         """state.db's rows (*parsed*) with each /yolo off of an unfinished sessions.json: that file may be the newer one,
@@ -369,7 +374,8 @@ class RoutingIndexState:
         either (a route without one that is not named here was cleared, by a /new), whose is an old release's
         ``yolo: false`` or says nothing of it (``_off_in_file``), and when, so that it is no version state.db ever
         finished, also where its routes are the same. A route that moved has its off under its old key. Then, whether
-        an earlier file was lost unread, and which key state.db's row of a moved route is still under."""
+        an earlier file was lost unread, and which key state.db's row of a moved route is still under, with the version
+        of the file that said so first."""
         assumed, legacy, unsaid = [], [], {}
         for key, entry in list(self.entries.items()):
             if not entry.yolo and entry.yolo_unconfirmed:
@@ -382,8 +388,9 @@ class RoutingIndexState:
                 elif "yolo_toggle" not in off:
                     legacy.append(key)
         moved = {old: key for old, (key, _) in list(self.unsaved_moves.items())}
+        moved_in = {old: version for old, version in list(self.file_move_versions.items()) if old in moved}
         note = {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy,
-                "yolo_unsaid": unsaid, "unread": self.file_unread, "moved": moved}
+                "yolo_unsaid": unsaid, "unread": self.file_unread, "moved": moved, "moved_in": moved_in}
         return {README: [text, note]}
 
     @staticmethod
@@ -417,11 +424,24 @@ class RoutingIndexState:
             elif choice is False:
                 self.file_yolo_offs[key] = row
 
-    def note_file_moves(self, in_file: dict[str, Any]) -> None:
-        """Keep the moves that the ``readme`` of sessions.json names, which state.db never took."""
-        moved = (self._file_note(in_file) or {}).get("moved")
+    def note_file_moves(self, in_file: dict[str, Any], version: Optional[str], finished: Optional[str]) -> None:
+        """Keep the moves that the ``readme`` of sessions.json (its *version*) names, which state.db never took.
+        *finished*: ``forget_finished_moves``."""
+        note = self._file_note(in_file) or {}
+        moved, moved_in = note.get("moved"), note.get("moved_in")
         self.file_moves = {old: key for old, key in moved.items() if isinstance(key, str)} if isinstance(moved, dict) else {}
         self.unsaved_moves.update((old, (key, 0)) for old, key in self.file_moves.items())
+        first = moved_in if isinstance(moved_in, dict) else {}
+        self.file_move_versions = {old: str(first.get(old) or version) for old in self.file_moves}
+        self.forget_finished_moves(finished)
+
+    def forget_finished_moves(self, finished: Optional[str]) -> None:
+        """Drop each move that a sessions.json brought whose first version is the one state.db *finished*: it has that
+        move, and may have given the old key to another route since."""
+        for old in [old for old, version in self.file_move_versions.items() if version == finished]:
+            del self.file_move_versions[old]
+            self.file_moves.pop(old, None)
+            self.unsaved_moves.pop(old, None)
 
     def moves_saved(self, generation: int) -> None:
         """state.db took the whole index as of *generation*."""

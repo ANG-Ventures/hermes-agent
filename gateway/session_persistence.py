@@ -1065,6 +1065,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         retired_ids = state.retired_during_load
         current = self._routing_data_locked()
         held = state.unparsed_routes
+        state.forget_finished_moves(self._routing_file.finished)
         parsed = state.follow_moves_locked(parsed, current, self._routing_entry_from_json, finished_file=finished_file)
         for key, durable_entry, entry_json in parsed:
             if key in held and (changes := self._held_changes(held[key], baseline.get(key))):
@@ -1158,18 +1159,27 @@ class SessionPersistenceMixin(SessionStoreHost):
         store, grants = self._routing_persistence, self._yolo_grants
         if store is None:
             return False
+        taken_back = False
         try:
-            for key, entry_json in store.routing.load_routing_entries(routing_scope=self._routing_scope()).items():
-                entry_json = self._state.owners_row(entry_json, grants)
+            for key, stored in store.routing.load_routing_entries(routing_scope=self._routing_scope()).items():
+                entry_json = self._state.owners_row(stored, grants)
+                taken_back = taken_back or entry_json is not stored
                 entry = self._routing_entry_from_json(key, entry_json)
                 if entry is not None:
                     entries[key] = entry
                 else:
                     self._keep_unparsed_route(key, entry_json, held=held)
+            self._owe_taken_back(taken_back)
             return True
         except Exception as e:
             logger.warning("gateway.session: state.db routing load failed: %s", e, exc_info=True)
             return False
+
+    def _owe_taken_back(self, switched_off: bool) -> None:
+        """state.db's rows were read, and a ``/yolo`` ON in them *switched_off* because its record is gone: save that, or
+        the record put back later brings the ON back. Not where the records could not be looked up: that is not known."""
+        if switched_off and not self._yolo_grants.doubted():
+            self._state.routing_db_sync_pending = True  # due at once, as in ``_follow_file_moves``
 
     def _keep_unparsed_route(self, key: str, entry_json: str, *, held: Optional[dict[str, Any]] = None) -> None:
         """Hold a row that fails to parse ONLY because its platform's plugin is not registered (installed
@@ -1269,7 +1279,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         releases inbound replay at 30s, so an alias still loaded then made the write guard refuse the user's own chat.
         Returns the retired alias keys, and whether two spellings of one chat are still left."""
         if db_read:
-            self._yolo_grants.settle(entries, held)
+            self._owe_taken_back(self._yolo_grants.settle(entries, held))
         self._seed_chat_model_pins(entries)
         retired_keys: set = set()
         try:
@@ -1277,7 +1287,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         except Exception:
             logger.warning("Legacy session alias redirect failed", exc_info=True)
         if retired_keys and db_read:
-            self._yolo_grants.settle(entries, held)  # an OFF may be noted under the key a route just got
+            self._owe_taken_back(self._yolo_grants.settle(entries, held))  # an OFF may be noted under the key a route just got
         conflicted = self._find_session_key_conflict(entries=entries) is not None
         if conflicted:
             logger.warning("Legacy duplicate session routes await canonical migration")
@@ -1346,7 +1356,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 return retired
             self._name_file_workspaces(data, db_read=db_loaded)
             if not finished:
-                self._state.note_file_moves(data)
+                self._state.note_file_moves(data, file.loaded, file.finished)
             if db_loaded:
                 self._follow_file_moves(entries, held, data)
             self._state.file_offs_over_loaded(entries, held)  # state.db's rows, none if it was not read

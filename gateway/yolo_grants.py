@@ -54,31 +54,46 @@ class YoloGrants:
         # The records given here that state.db has not taken -> when that was given up, inf while the command still runs
         self._unsaved: dict[Optional[str], float] = {}
         self._doubted = False
+        # The folder was missing at a look-up after the first start made it: what comes back in its place may be the old
+        # one, with the record of an ON taken back since, so what is written here meanwhile proves nothing.
+        self._lost = False
+        self._missed = False  # an ON was read as off for want of a record while the folder was lost
         self._said_on: list[str] = []
 
     def _names(self) -> list[str]:
         try:
             return os.listdir(self.folder)
         except FileNotFoundError:
+            self._lost = self._lost or self._settled()
             return []
         except OSError:
             self._doubted = True
             raise
 
+    def _settled(self) -> bool:
+        """Whether a start gave the ONs of an older release their records. One that cannot tell gives none."""
+        try:
+            os.stat(self.settled_mark)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            self._doubted = True
+        return True
+
     def doubted(self) -> bool:
         """Whether an ON may read as off here only because its record could not be looked up or written, now or at any
         time since the start: state.db still has it."""
-        if not self._doubted:
+        if not (self._doubted or self._lost):
             try:
                 self._names()
             except OSError:
                 pass
-        return self._doubted
+        return self._doubted or self._lost
 
     def noted(self, session_key: str) -> bool:
         """Whether an OFF of the chat is noted that no later ON goes over: nothing stored can bring it back."""
         try:
-            return None in self._notes(session_key).values()
+            return None in self._notes(session_key).values() and not self._lost
         except OSError:
             return False
 
@@ -110,15 +125,24 @@ class YoloGrants:
 
     def holds(self, name: object) -> bool:
         """Whether the ON called *name* was not taken back. One that cannot be looked up was."""
-        return self._file_of(name) is not None
+        found = self._file_of(name) is not None
+        self._missed = self._missed or (self._lost and not found)
+        return found
 
     def _file_of(self, name: object) -> Optional[str]:
         if (record := _record(name)) is None:
             return None
         try:
-            return next((file for file in self._names() if _record(file) == record and (self.folder / file).is_file()), None)
+            for file in self._names():
+                if _record(file) == record:
+                    try:
+                        os.stat(self.folder / file)  # not ``is_file``, which reads every error as "not there"
+                    except FileNotFoundError:
+                        continue
+                    return file
         except OSError:
-            return None
+            self._doubted = True
+        return None
 
     def said_at(self, name: Optional[str]) -> Optional[float]:
         """When the ON *name* was said here, if state.db has not taken it since."""
@@ -148,7 +172,7 @@ class YoloGrants:
                note: bool = False) -> bool:
         """Take back every ON of *session_key* but *keep*, with *held*, the one its row names, and *others*. *note*: one
         may be stored that is not known here. True when this alone keeps the chat off after a restart: *held* was there
-        and none is left, or the OFF is noted."""
+        and none is left, or the OFF is noted, and in the folder the next start will read."""
         chat, records = f"{_chat(session_key)}-", {_record(name) for name in (held, *others)} - {None}
         try:
             found = [name for name in self._names()
@@ -160,7 +184,7 @@ class YoloGrants:
         removed = {_record(name) for name in found if self.drop(name)}
         left = left or len(removed) < len(found)
         noted = False
-        if keep is None and (note or left or not self.settled_mark.exists()):
+        if keep is None and (note or left or not self._settled()):
             try:
                 self._touch(f"{chat}off")
                 noted = True
@@ -168,7 +192,7 @@ class YoloGrants:
                 logger.warning("gateway.session: could not note the /yolo off of %s: %s", session_key, exc)
         if removed or noted:
             fsync_directory(self.folder)  # it may be all that is left of this OFF
-        return noted or (_record(held) in removed and not left)
+        return not self._lost and (noted or (_record(held) in removed and not left))
 
     def moved(self, old_keys: Iterable[str], key: str) -> None:
         """The chat of *old_keys* is now *key*'s: its files are found under that."""
@@ -188,12 +212,13 @@ class YoloGrants:
                 if key.startswith(new_prefix):
                     self.moved([old_prefix + key[len(new_prefix):]], key)
 
-    def settle(self, entries: dict[str, SessionEntry], held: dict[str, dict[str, Any]]) -> None:
+    def settle(self, entries: dict[str, SessionEntry], held: dict[str, dict[str, Any]]) -> bool:
         """Let each ON of state.db's routes, just read (*held*: rows of a platform not registered yet), stand only with
         its record, filed under the key the route has now, and against no noted OFF. The first time, those of an older
         release get one. A chat whose row is off keeps no record: an older gateway beside this one may have said it.
-        Names the chats that are ON in the log: a store put back from a copy may bring back an ON."""
-        given: Optional[list[str]] = None if self.settled_mark.exists() else []
+        Names the chats that are ON in the log: a store put back from a copy may bring back an ON. True when it
+        switched one off."""
+        given: Optional[list[str]] = None if self._settled() else []
         standing, off = set(), set()
         on: list[str] = []
         for key, entry in entries.items():
@@ -224,12 +249,19 @@ class YoloGrants:
             logger.info("gateway.session: %d chat(s) have /yolo ON as stored: %s", len(on), ", ".join(on) or "none")
         if given:
             logger.info("gateway.session: %d /yolo ON from an older release got a record: %s", len(given), ", ".join(given))
+        switched = None in standing
+        self._missed = self._missed or (self._lost and switched)
         try:
+            if given is not None or (self._lost and not self._missed):
+                # There from the first start on, so that a missing one is a lost one; lost with no ON, it is made anew.
+                self.folder.mkdir(parents=True, exist_ok=True)
+                self._lost = False
             if given is not None:
                 self.settled_mark.touch(mode=0o600)
             self._tidy(off, {_record(name) for name in standing} - {None})
         except OSError as exc:
             logger.warning("gateway.session: the /yolo records are looked through again at the next start: %s", exc)
+        return switched
 
     def _tidy(self, off: set[str], standing: set[Optional[str]]) -> None:
         """Delete the records of the chats that are *off*, and, once no ON is *standing* that one could be for, the notes."""

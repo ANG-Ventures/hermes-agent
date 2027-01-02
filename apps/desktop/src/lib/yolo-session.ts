@@ -31,7 +31,10 @@ export async function setSessionYolo(
   return active
 }
 
-/** What the session's owner says of its YOLO: the gateway's own words when "off" alone would not be the whole truth. */
+/**
+ * What the session's owner says of its YOLO: the gateway's own words when "off" alone would not be the whole truth.
+ * Changes nothing here: the reply may land after the user opened a draft, and `$yoloActive` would arm that draft.
+ */
 export async function readSessionYolo(
   requestGateway: GatewayRequester,
   sessionId: string,
@@ -44,11 +47,7 @@ export async function readSessionYolo(
     { key: 'yolo', session_id: sessionId }
   )
 
-  const active = result?.value === '1'
-
-  setYoloActive(active)
-
-  return result?.warning || say(active)
+  return result?.warning || say(result?.value === '1')
 }
 
 /**

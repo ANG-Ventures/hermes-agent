@@ -176,7 +176,8 @@ async def test_queue_head_and_overflow_tail_both_replay_in_order_once(home, capl
 
 # Test-owned oracle, deliberately NOT read from production: the only fields a
 # restart may lose. Every other dataclass field must round-trip unchanged.
-_MAY_BE_LOST = {"raw_message", "suppress_public_echo", "deferred_reply_text"}
+# ``arrival`` is the event's place in one process's order: the next process gives it a new one.
+_MAY_BE_LOST = {"raw_message", "suppress_public_echo", "deferred_reply_text", "arrival"}
 
 
 def test_not_carried_set_is_exactly_the_process_bound_fields():
