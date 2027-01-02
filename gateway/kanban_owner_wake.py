@@ -1212,7 +1212,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                     continue
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
-                            else _classify_row(kb, conn, r, pr_health, memo, each is None or each.assess, modes))
+                            else _classify_row(kb, conn, r, pr_health, memo, each, modes))
                     queued += _queue_row(state, slug, r, item, now)
                 except Exception as exc:
                     if passed:  # that row only: named, passed, and read again
@@ -1352,7 +1352,7 @@ def _from_other_chats(items: list[dict]) -> list[dict]:
 
 
 def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
-                  memo: dict, assess: bool, modes: Mapping[str, str]) -> Optional[dict]:
+                  memo: dict, each: Optional[_RowByRow], modes: Mapping[str, str]) -> Optional[dict]:
     if wake_off(r["body"]):
         return None
     try:
@@ -1366,7 +1366,7 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
     if kind == "blocked":
         trig = classify_block(_legacy_block(payload), conn=conn, task_id=r["task_id"],
                               event_id=item["event_id"], mode=modes["waits"])
-        if trig is None and assess and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
+        if trig is None and (each is None or each.assess) and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
             # Admission only: the boomerang classifier still owns the disposition.
             from gateway.kanban_boomerang_wake import enabled
 
@@ -1444,7 +1444,7 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
             home = kanban_db_notify.inherited_home(conn, r["task_id"]).get("home_conversation_id")
             if home:
                 chats = {"home_chat": home, "actor_chat": p.get("actor_conversation_id") or ""}
-                if not assess:      # a scan on the board's home, for a gateway elsewhere
+                if each is not None:    # a scan on the board's home: the gateway that asks has the conversations
                     item.update(chats)
                 elif _from_home_chat({**item, **chats}):
                     return None

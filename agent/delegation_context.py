@@ -467,6 +467,7 @@ def scrub_kanban_env(env: Mapping[str, str] | MutableMapping[str, str]) -> dict[
         del cleaned["HERMES_SESSION_SOURCE"]
     inherited = str(env.get(DELEGATED_CHILD_ENV_MARKER) or "")
     cleaned[DELEGATED_CHILD_ENV_MARKER] = inherited if inherited and inherited != "1" else _fenced_kanban_root()
+    cleaned.pop(KANBAN_HELPER_DOOR_ENV, None)       # an inherited one is another child's
     if door := KANBAN_HELPER_DOOR.get():
         cleaned[KANBAN_HELPER_DOOR_ENV] = door
     return cleaned

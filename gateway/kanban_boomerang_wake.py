@@ -156,8 +156,9 @@ class BoomerangWakeState:
             from hermes_cli import record_switch
             mode = record_switch.mode('owed_wakes')
             if mode != 'off':
-                from gateway.kanban_wake_rows import RowState
-                obj = object.__new__(RowState)
+                from gateway.kanban_wake_rows import HomeRows, RowState
+                from hermes_cli.kanban_board_home import asker
+                obj = object.__new__(HomeRows if mode == 'on' and asker() else RowState)
                 obj.mode = mode
                 return obj
         return object.__new__(cls)

@@ -10,6 +10,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,9 +20,11 @@ from agent.delegation_context import KANBAN_HELPER_DOOR_ENV, delegated_child_con
 from gateway import kanban_boomerang_wake as ah
 from gateway import kanban_home_route as hr
 from gateway import kanban_owner_wake as ow
+from gateway import kanban_owner_wake_away as away
 from gateway import kanban_wake_pool as pool
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
+from gateway.runtime_ownership import ProfileOwnership
 from gateway.session import SessionSource, SessionStore
 from hermes_cli import conversations
 from hermes_cli import kanban_board_home as board_home
@@ -29,6 +32,8 @@ from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+from hermes_cli import kanban_helper_door as door_of
+from hermes_cli.kanban import _slash_parser
 from terminal_backends.local import build_subprocess_env
 from tests.gateway.test_kanban_wake_defer import RecordingAdapter, _tick
 from tests.hermes_cli import kanban_records_board as rec
@@ -42,7 +47,9 @@ TRAIN = {"by": "card-mechanical-wake", "source": "main-train", "episode": "main-
 
 @pytest.fixture
 def rig(hosts, tmp_path, monkeypatch):
-    """A gateway on a with a chat; ``rig.board_on("b")`` puts the board, with two cards and the chat's subscription, there."""
+    """A gateway on a with a chat; ``rig.board_on("b")`` puts the board, with two cards and the chat's subscription, there.
+    b runs a gateway too (the dispatcher is in it), so its ``gateway.lock`` is held all the time."""
+    there = ProfileOwnership()
     for name in ("b", "a"):
         rec.switch(hosts(name), owed_wakes="on")
     a = hosts("a")
@@ -63,7 +70,7 @@ def rig(hosts, tmp_path, monkeypatch):
         return SimpleNamespace(model="m", provider="p", session_id=chat.session_id), ah.MODE_FRESH
     monkeypatch.setattr(ah, "parent_resolver", parent)
     monkeypatch.setattr("agent.agent_runtime_helpers._pre_tool_block_message", lambda *_a, **_k: (None, None))
-    r = SimpleNamespace(a=a, hosts=hosts, adapter=adapter, children=children, work=lambda run: None, mp=monkeypatch,
+    r = SimpleNamespace(a=a, cid=cid, hosts=hosts, adapter=adapter, children=children, work=lambda run: None, mp=monkeypatch,
                         verdict={"action": "acknowledge", "evidence": ["a -> b"], "summary": "read: a flake, nothing to do"})
 
     def delegate(goal, **_kw):
@@ -100,6 +107,7 @@ def rig(hosts, tmp_path, monkeypatch):
         if name != "a":
             kbc.connect().close()       # the copy the board left here: it has none of these cards
             kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", name, _two.REMOTE_CMD, 1))
+            there.reserve([r.board])
     r.board_on = board_on
 
     def tick():
@@ -124,7 +132,9 @@ def rig(hosts, tmp_path, monkeypatch):
         hosts("a")
         return said
     r.comments = comments
-    return r
+    yield r
+    for home in there.homes:
+        there.release(home)
 
 
 def _reads_and_writes(rig, out):
@@ -171,6 +181,12 @@ def test_a_main_train_event_is_read_by_a_helper_and_its_comment_is_on_the_card(r
     assert rig.comments(rig.other) == []
     rig.tick()
     assert len(rig.children) == 1 and rig.adapter.handled == []         # once
+    state = ah.BoomerangWakeState()     # the home closed the claim; its files are the gateway's
+    for delegation in state.handbacks():
+        state.drop_handback(delegation)     # as its delivery does
+    archive = state.archive_path
+    assert [json.loads(line)["outcome"] for line in archive.read_text().splitlines()] == ["acknowledge"]
+    assert not list((rig.board / "gateway").glob("*wake*.json*"))
 
 
 @pytest.mark.parametrize("path", ["notifier", "owner-wake"])
@@ -197,6 +213,28 @@ def test_a_helpers_answer_changes_the_card_on_either_wake_path(rig, path):
     rig.hosts("b")
     with kbc.connect_closing() as conn:
         assert kb.get_task(conn, rig.card).status in ("ready", "todo") and kb.get_task(conn, rig.other).status == "ready"
+
+
+@pytest.mark.parametrize("who", ["another chat", "its own chat"])
+def test_a_comment_is_judged_by_the_chats_of_the_gateway(rig, who):
+    """With helpers on, too: the home has no conversation store, so it names both chats and the gateway compares."""
+    for name in ("b", "a"):
+        rec.switch(rig.hosts(name), owed_wakes="on", card_homes="on")
+    rig.mp.setattr(ow, "resolve_settings", lambda: (True, ("default",)))
+    author = rig.cid if who == "its own chat" else "conv-of-another-chat"
+    rig.board_on("b", "commented", {"status": "blocked", "author": "ace", "actor_conversation_id": author},
+                 subscribed=False)
+    with kbc.connect_closing(rig.board / "kanban.db") as conn:
+        conn.execute("UPDATE task_events SET actor_session_id = 'a-session' WHERE id = ?", (rig.event,))
+    state = ow.WakeState(ow.state_path())
+    state.cursors, state.comment_floor = {"default": rig.event - 1}, {"default": rig.event - 1}
+    got = kco.at_home(
+        "notify-owner-scan", kco.away(), now=time.time(), state={
+            **{name: getattr(state, name) for name in away._SCAN_STATE}, "record": away.RECORD, "within": 60, "assess": True})
+    assert got["left_out"] == {} and got["row_failures"] == {}
+    items = [i for card in got["pending"].values() for i in card["items"]]
+    assert [(i["event_id"], i["home_chat"]) for i in items] == [(rig.event, rig.cid)]
+    assert len(ow._from_other_chats(items)) == (1 if who == "another chat" else 0)
 
 
 @pytest.mark.parametrize("silent", ["every question of a helper", "the grant"])
@@ -245,6 +283,8 @@ def test_the_home_checks_the_grant_itself(rig):
     assert "for" in _serve(rig, good, "comment", rig.other, "x")[1]
     assert "has no `kanban complete`" in _serve(rig, good, "complete", rig.card)[1]
     assert "only" in _serve(rig, good, "--board", "elsewhere", "comment", rig.card, "x")[1]
+    for argv in (("--board", "", "comment"), ("comment", "--board", "")):       # no name: the home's current board
+        assert "only" in _serve(rig, good, *argv, rig.card, "x")[1]
     assert "no grant" in _serve(rig, {**good, "grant": "guess"}, "comment", rig.card, "x")[1]
     assert "no grant" in _serve(rig, {**good, "task_id": rig.other}, "comment", rig.other, "x")[1]
     assert "cannot be read" in _serve(rig, good, "comment")[1]
@@ -271,6 +311,22 @@ def test_the_grant_reaches_every_shell_of_the_helper_and_no_other(rig):
         assert threads.submit(contextvars.copy_context().run, shells).result() == [True, True]
         assert KANBAN_HELPER_DOOR_ENV not in build_subprocess_env()         # the gateway's own commands
     assert shells() == [False, False]
+    rig.mp.setenv(KANBAN_HELPER_DOOR_ENV, json.dumps(_door(rig)))       # a process a helper started, and its own child
+    assert shells() == [False, False]
+
+
+def test_a_helper_in_the_gateways_process_goes_through_its_door_too(rig):
+    """A delegate child is a context of this process before it is a process of its own."""
+    rig.board_on("b")
+    sent = []
+    rig.mp.setattr(sys, "argv", ["hermes", "kanban", "show", rig.card])
+    args = _slash_parser()[0].parse_args(["show", rig.card])
+    with door_of.opened({"board": None, "task_id": rig.card, "event_id": rig.event}, 60), delegated_child_context("child-1"):
+        rig.mp.setattr(kco, "_send",
+                       lambda _pointer, _action, payload, **_kw: sent.append(payload) or SimpleNamespace(returncode=0))
+        assert kco.kanban_entry(args) == 0
+    assert sent[0]["helper"]["task_id"] == rig.card and sent[0]["hand"] is False
+    assert "KANBAN_OPERATOR_TOKEN" not in sent[0]["env"]
 
 
 def test_only_marked_steps_run_on_the_home_and_under_the_askers_switches(tmp_path, monkeypatch):

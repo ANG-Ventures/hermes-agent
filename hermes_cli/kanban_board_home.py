@@ -68,14 +68,16 @@ def rows_on() -> bool:
 # -- the gateway's switches ---------------------------------------------------------------------------------------------
 
 def switches() -> dict:
-    """This computer's switches of the helpers."""
+    """This computer's switches of the helpers, and whose claims they are: this gateway's, by its profile."""
+    from gateway.kanban_watchers_notifier import claimant_id
     from hermes_cli.config import load_config_readonly
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home, profile_name_for_home
     try:
         rows = ((load_config_readonly() or {}).get("kanban") or {}).get("boomerang_wake_rows") or {}
     except Exception:  # health: allow BLE001 -- as row_enabled: an unreadable config leaves every row on
         rows = {}
-    return {"stops": sorted(p.name for p in (get_hermes_home() / "state").glob("boomerang*.disabled")),
+    return {"profile": profile_name_for_home(get_hermes_home()) or "default", "boot": claimant_id(),
+            "stops": sorted(p.name for p in (get_hermes_home() / "state").glob("boomerang*.disabled")),
             "env": {k: v for k, v in os.environ.items() if k.startswith("BOOMERANG_")},
             "rows_off": sorted(k for k, v in rows.items() if v is False) if isinstance(rows, dict) else []}
 
@@ -99,6 +101,11 @@ def asked_by(asker: Optional[dict]) -> Iterator[None]:
             if name.startswith("BOOMERANG_"):
                 os.environ.pop(name, None)
         os.environ.update(own)
+
+
+def asker() -> Optional[dict]:
+    """The :func:`switches` of the gateway this home answers, or None."""
+    return _ASKER.get()
 
 
 def stopped(path: Path) -> bool:

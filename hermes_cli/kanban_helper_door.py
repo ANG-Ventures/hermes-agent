@@ -64,7 +64,7 @@ def refusal(door: dict, args: argparse.Namespace) -> str:
     verb = args.kanban_action
     if verb not in VERBS:
         return f"a card-event helper has no `kanban {verb}` there, only {', '.join(sorted(VERBS))}"
-    named = [b for b in (getattr(args, "board", None), getattr(args, "verb_board", None)) if b]
+    named = [b for b in (getattr(args, "board", None), getattr(args, "verb_board", None)) if b is not None]
     if args.task_id != door["task_id"] or any(b != door["board"] for b in named):
         return f"this helper's grant is for {door['task_id']} on board {door['board']} only"
     if getattr(args, "grant", None):

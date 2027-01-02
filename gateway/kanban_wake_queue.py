@@ -667,8 +667,6 @@ class StartCheck:
 
 @on_board_home()
 def _status_now(board: Optional[str], task_id: str) -> Optional[str]:
-    from gateway import kanban_wake_freshness as fresh
-
     return fresh.read_status(board, task_id)
 
 
