@@ -12,6 +12,7 @@ from typing import Any
 from agent.runtime_scope import bind_state, scope_for_profile
 from gateway.fork_ext.restart_followups import acknowledge_followup
 from gateway.session import SessionSource
+from gateway.wake import GATEWAY_WAKE_META
 from gateway.wake_kind import GOAL, WAKE_SUB_KEY
 from hermes_cli.goals import load_goal
 
@@ -22,12 +23,18 @@ STATUS_DUE = "status due"
 
 def _checkin_sub(record: dict) -> str:
     """The sub-kind of a goal idle wake (``run_goals._goal_idle_wake_sub``), "" for any other record. One that took
-    in another message is that message's only copy, and one held by /stop does not replay as a turn."""
-    event = record.get("event") or {}
+    in another message is that message's only copy, and one held by /stop does not replay as a turn. A wake from
+    ``deliver_wake`` is never one: a control-socket caller may label its job result "goal" and "check-in"."""
+    event = record.get("event")
+    if not isinstance(event, dict):
+        return ""
+    meta = event.get("metadata")
+    if not isinstance(meta, dict) or meta.get(GATEWAY_WAKE_META):
+        return ""
     if (record.get("reason") == "queue_held" or not event.get("internal") or event.get("wake_kind") != GOAL
             or event.get("_absorbed_person_input") or event.get("inbound_merged")):
         return ""
-    sub = str((event.get("metadata") or {}).get(WAKE_SUB_KEY) or "")
+    sub = str(meta.get(WAKE_SUB_KEY) or "")
     return sub if sub in (STATUS_DUE, "park expired") or sub.startswith("check-in") else ""
 
 

@@ -13,6 +13,7 @@ import pytest
 from agent.runtime_scope import bind_profile_scope
 from gateway.fork_ext import restart_followups as rf
 from gateway.platforms.base import MessageEvent, MessageType
+from gateway.wake import deliver_wake
 from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner, make_restart_source
 from hermes_cli.goals import manager as goals
 
@@ -124,6 +125,18 @@ async def test_the_next_start_replays_one_checkin_per_chat_and_everything_else_i
     assert await _next_start() == [
         ("4242", "typed"), ("4242", "check-in and a person's words"), ("4242", "job done"), ("4242", "go on"),
         ("4242", "status 2"), ("7", "other chat")]
+
+
+@pytest.mark.asyncio
+async def test_job_results_labelled_as_goal_checkins_and_an_unreadable_event_all_replay(home):
+    """A control-socket caller picks its wake's labels; it was told "delivered", so each result must run."""
+    runner, adapter, entry = _gateway(draining=True)
+    rf.spool_followup(entry.session_key, "old shape", entry.origin.to_dict(), event=["legacy"])
+    for text in ("job 1 result", "job 2 result"):
+        await deliver_wake(adapter, text=text, source=entry.origin, wake_kind="goal",
+                           metadata={"wake_sub": "check-in"})
+        await _ticks(runner, adapter, 1)
+    assert [text for _chat, text in await _next_start()] == ["old shape", "job 1 result", "job 2 result"]
 
 
 @pytest.mark.asyncio
