@@ -56,6 +56,7 @@ history nor drops held events. A first run with no state starts
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import hashlib
 import json
@@ -908,19 +909,17 @@ class WakeState:
 
     def _restore(self, raw):
         if isinstance(raw, dict):
-            self._row_mirror = raw.get("rows") is True
-            self.cursors = {str(k): int(v) for k, v in (raw.get("cursors") or {}).items()}
-            self.pending = dict(raw.get("pending") or {})
-            self.last_wake = {str(k): float(v) for k, v in (raw.get("last_wake") or {}).items()}
-            self.red_seen = {str(k): float(v) for k, v in (raw.get("red_seen") or {}).items()}
-            self.comment_wake = {str(k): float(v) for k, v in (raw.get("comment_wake") or {}).items()}
-            self.comment_floor = {str(k): int(v) for k, v in (raw.get("comment_floor") or {}).items()}
-            self.moves_woken = {str(k): float(v) for k, v in (raw.get("moves_woken") or {}).items()}
-            self.row_failures = {str(k): int(v) for k, v in (raw.get("owed") or {}).items()}
-            self.unread = {str(k): float(v) for k, v in (raw.get("unread") or {}).items()}
-            self.resume = dict(raw.get("resume") or {})
-            self.cursors.update({str(k): int(v) for k, v in (raw.get("reached") or {}).items()})
-            self._persisted = self._serialize()
+            new = copy.copy(self)   # an unreadable part raises before anything here, a pending wake included, is lost
+            new._row_mirror = raw.get("rows") is True
+            new.cursors = {str(k): int(v) for part in ("cursors", "reached") for k, v in (raw.get(part) or {}).items()}
+            new.pending = dict(raw.get("pending") or {})
+            for part in ("last_wake", "red_seen", "comment_wake", "moves_woken", "unread"):
+                setattr(new, part, {str(k): float(v) for k, v in (raw.get(part) or {}).items()})
+            new.comment_floor = {str(k): int(v) for k, v in (raw.get("comment_floor") or {}).items()}
+            new.row_failures = {str(k): int(v) for k, v in (raw.get("owed") or {}).items()}
+            new.resume = dict(raw.get("resume") or {})
+            new._persisted = new._serialize()
+            vars(self).update(vars(new))
 
     def _serialize(self) -> str:
         # Compare immutable snapshots: pending items can be edited in place.

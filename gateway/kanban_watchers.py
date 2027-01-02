@@ -1803,7 +1803,7 @@ class GatewayKanbanWatchersMixin:
             platform=plat,
             chat_id=sub["chat_id"],
             chat_type=str(sub.get("chat_type") or "") or "group",
-            thread_id=sub.get("thread_id") or None,
+            thread_id=sub.get("thread_id") or None, user_id=sub.get("user_id") or None,
             scope_id=sub.get("scope_id") or None,
         )) or None
 
@@ -1926,11 +1926,10 @@ class GatewayKanbanWatchersMixin:
 
         if wake_mode(self)[0] != "on":
             return self._build_wake_source(plat, adapter, sub, profile=profile)
+        sub = {**sub, "scope_id": sub["scope_id"] or _wake_scope_id(adapter, sub)}
         profile = profile or self._wake_route_profile(plat, sub)
         owner = profile or self._active_profile_name() or "default"
-        source = SessionSource(platform=plat, profile=profile, **{
-            **sub, "scope_id": sub["scope_id"] or _wake_scope_id(adapter, sub),
-        })
+        source = SessionSource(platform=plat, profile=profile, **sub)
         key = self.session_store._generate_session_key(source)
         cid = conversations.of_key(key, profile=owner)
         if not cid:
@@ -1941,13 +1940,12 @@ class GatewayKanbanWatchersMixin:
             if addressed:
                 cid = addressed.conversation_id
         chat = conversations.get(cid) if cid else None
-        if not cid:
-            # A merge removes the loser's address and key, but its session
-            # remains listed under the survivor. Never create a route here.
-            old = self.session_store.lookup_by_session_key(key)
-            if old:
-                chat = conversations.successor(old.session_id, conversations.address_of(source, shared=True),
-                                               set(filter(None, (source.user_id, source.user_id_alt))), profile=owner)
+        old = self.session_store.lookup_by_session_key(chat.session_key if chat and chat.session_key else key)
+        if not chat or not (chat.current_session_id or old):
+            # No route answers at this key. Never create one here. A DM's address names a chat, not a member.
+            member = set() if source.chat_type == "dm" else set(filter(None, (source.user_id, source.user_id_alt)))
+            chat = conversations.successor(old and old.session_id, conversations.address_of(source, shared=True),
+                                           member, profile=owner) or chat
         if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
             raise StoredRouteGone("no live conversation for control wake")
         return self._build_wake_source(plat, adapter, sub, profile=profile, conversation=chat)
