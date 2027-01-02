@@ -284,7 +284,7 @@ class CronScheduler(ABC):
         clobbered, and neither is a job that has since run again.
         """
         from cron.executions import list_executions
-        from cron.extra_fire import refused_fire_owed, slot_used_or_release
+        from cron.extra_fire import drop_spent_request, refused_fire_owed, slot_used_or_release
         from cron.jobs import deciding_rows, load_jobs, mark_job_run
 
         seen: set = set()
@@ -319,10 +319,12 @@ class CronScheduler(ABC):
                 "outcome could be recorded. The script may have completed "
                 "(a no_agent script outlives the gateway) — check its own log "
                 "or output artifacts before assuming it failed.")
-            if refused_fire_owed(job, row["id"]) or not slot_used_or_release(
-                    job_id, row, error=lost, status="unknown"):
+            if refused_fire_owed(job, row["id"]):
+                drop_spent_request(job_id)
                 continue
-            mark_job_run(job_id, False, lost, status="unknown")
+            if not slot_used_or_release(job_id, row, error=lost, status="unknown"):
+                continue
+            mark_job_run(job_id, False, lost, status="unknown", lost_attempt=row)
             reconciled += 1
         if reconciled:
             import logging

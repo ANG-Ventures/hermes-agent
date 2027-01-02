@@ -364,7 +364,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     """
     from cron.executions import get_execution, is_hand_run, latest_attempt
     from cron.extra_fire import (
-        held, refused_fire_owed, refused_since, request_waits, slot_unused, slot_used_or_release)
+        drop_spent_request, held, refused_fire_owed, refused_since, request_waits, slot_unused, slot_used_or_release)
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -458,6 +458,8 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         if not _store_settled(job_id, execution_id, base, doc, stem, outcome):
             return RETRY
         if hand:
+            if owed:
+                drop_spent_request(job_id)
             if unused and not newer:  # a newer attempt's claims and dispatch are its own
                 slot_used_or_release(job_id, attempt)
             logger.info("Job '%s': run %s (by hand, or not for the pending slot) outlived its owner and exited %d; "
@@ -476,7 +478,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
             elif once and attempt and request_waits(job, attempt):  # a run-now asked for since is a run of its own
                 applied = not slot_used_or_release(job_id, attempt, success, error)
             else:
-                applied = mark_job_run(job_id, success, error)
+                applied = mark_job_run(job_id, success, error, lost_attempt=attempt)
         if not applied:
             discard(base)
             return SKIPPED
