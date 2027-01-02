@@ -1019,7 +1019,9 @@ def successor(session_id: str, asked: Address, member: set[str], *, profile: str
             or asked.scope_id not in ("", chat.scope_id)):
         return None
     # Two Slack workspaces can share a channel id and a user id: without the workspace, equal ids prove nothing.
-    own = (asked.scope_id or asked.platform != "slack") and member & {chat.participant_id, chat.participant_alt_id}
+    # A Signal number can move to another account: when both sides name two ids, both must match.
+    ids = {i for i in (chat.participant_id, chat.participant_alt_id) if i}
+    own = (asked.scope_id or asked.platform != "slack") and member & ids and (member <= ids or ids <= member)
     return chat if own or took_in(chat.conversation_id, session_id, profile=profile) else None
 
 

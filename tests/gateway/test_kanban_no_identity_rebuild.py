@@ -331,6 +331,25 @@ def test_control_follows_the_member_to_their_new_key(request):
     assert board.adapter.handled[0].source.user_id_alt == "asked-alt"
 
 
+def test_control_refuses_another_account_that_holds_the_members_number(request):
+    """A Signal number moved to another account: the number matches, the account ids (user_id_alt) do not."""
+    import pytest
+    from dataclasses import replace
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    asked, other = (board.store.get_or_create_session(replace(board.entry.origin, user_id="number", user_id_alt=alt))
+                    for alt in ("account-a", "account-b"))
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="number", user_id_alt="account-a", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(Platform.TELEGRAM, board.adapter, sub, None)
+
+
 def test_control_refuses_the_same_ids_when_the_slack_workspace_is_unknown(request):
     """Two Slack workspaces can share a channel id and a user id: matching ids do not show whose conversation it is."""
     import pytest
