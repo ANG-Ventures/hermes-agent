@@ -155,11 +155,11 @@ class RowState(ah.BoomerangWakeState):
             # Each read asks these boards: one with closed claims only is not among them.
             self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
             self.boards.update(board for board, snapshot in budgets.items() if snapshot)
-            # The report of a deleted card has no claim and no counter in the files. Nor may a counter that a resumed
-            # import finds in the checkpoint of a board: that one is kept. ``again`` writes the files' over it.
+            # The report of a deleted card has no claim and no counter in the files. Nor may an open row or a counter
+            # that a resumed import finds on a board: those are kept. ``again`` puts the files' in their place.
             for board in sorted((listed if again else batches.keys() - {'default'}) - self.boards):
                 found = self._op('boom_read', board)
-                if found and (found[3] or not again and any((found[2] or {}).values())):
+                if found and (found[3] or not again and (found[1] or any((found[2] or {}).values()))):
                     self.boards.add(board)
         for board, snapshot in budgets.items():
             if snapshot != self.budgets.get(board):
