@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from gateway.platforms._shared import answer_lost, request_never_left, thread_archived
 from gateway.platforms.base import SendResult
+from plugins.platforms.discord.send_recovery import DiscordSendRecoveryMixin
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ def _is_archived_thread_error(exc: BaseException) -> bool:
     return getattr(exc, "code", None) in _ARCHIVED_CODES or any(f"error code: {code}" in text for code in _ARCHIVED_CODES)
 
 
-class DiscordSplitSendMixin:
+class DiscordSplitSendMixin(DiscordSendRecoveryMixin):
     """The chunk loop of ``send()`` and its resume, under the ``partial_overflow`` contract of ``_send_with_retry``."""
 
     name: str
@@ -92,19 +93,22 @@ class DiscordSplitSendMixin:
 
     async def _send_chunks(self, channel: Any, target: str, chunks: list[str], delivered: list[str], *,
                            reply_to: Optional[str], metadata: Optional[dict[str, Any]], content: str,
-                           in_post: bool = False, past_refused: bool = False) -> SendResult:
+                           in_post: bool = False, past_refused: bool = False,
+                           places: Optional[list[int]] = None) -> SendResult:
         """Send ``chunks`` in order after the messages already ``delivered``. A failure names what is still owed.
         *in_post*: *channel* is a forum post. With *past_refused*, a part Discord refuses for itself is owed and the
-        ones after it are sent all the same."""
+        ones after it are sent all the same. *places*: where the chunks stand in the whole reply, when parts after
+        them are posted already."""
         prior = len(delivered)
+        places, owed_places = places or list(range(prior, prior + len(chunks))), []
         reference = self._reply_reference_for_send(reply_to, channel)
-        failure, owed, unknown, archived = None, [], False, False
-        send_key = (metadata or {}).get("send_key")  # a holder's: every try of one reply carries the same
+        failure, owed, lost, unknown, archived = None, [], 0, False, False
+        send_key = (metadata or {}).get("send_key")  # every try of one reply carries the same
         for position, chunk in enumerate(chunks):
             chunk_reference = reference if self._reply_to_mode == "all" or not delivered else None
             # Discord posts a nonce once (for a few minutes): a try that arrived and was never answered is not
             # posted again by the next try. Without a key discord.py draws one for each call.
-            once = {"nonce": chunk_nonce(send_key, prior + position)} if send_key else {}
+            once = {"nonce": chunk_nonce(send_key, places[position])} if send_key else {}
             try:
                 try:
                     msg = await channel.send(content=chunk, reference=chunk_reference, **once)
@@ -122,17 +126,23 @@ class DiscordSplitSendMixin:
                 # nor to post again. But a holder's ``only_try`` goes on itself: nobody else posts the rest.
                 may_be_there = in_post and not (metadata or {}).get("only_try")
                 unknown = answer_lost(e) and not failure.retryable and (may_be_there or isinstance(e, TimeoutError))
+                lost += answer_lost(e)
                 archived = _is_archived_thread_error(e)
                 if archived:
                     await self._archived_thread_receipt(channel, target, content, reply_to, metadata)
                 if past_refused and not (unknown or archived) and self._refused_for_itself(failure):
                     owed.append(chunk)
+                    owed_places.append(places[position])
                     continue
                 owed.extend(chunks[position:])
+                owed_places.extend(places[position:])
                 break
             delivered.append(str(msg.id))
+            self._note_posted()
         if failure is not None:
-            self._name_owed_chunks(failure, owed, delivered, unknown=unknown)
+            self._name_owed_chunks(failure, owed, delivered, owed_places, unknown=unknown)
+            if delivered and lost == len(owed):  # no part was refused or left out: each may be there
+                failure.raw_response = {**(failure.raw_response or {}), "owed_unconfirmed": True}
             if archived:
                 failure.raw_response = {**(failure.raw_response or {}), "thread_archived": True}
         self._note_sent(target, delivered, prior, content, metadata)
@@ -154,11 +164,13 @@ class DiscordSplitSendMixin:
         logger.error("[%s] Failed to send Discord message: %s", self.name, exc or type(exc).__name__, exc_info=exc)
         if request_never_left(exc) or _is_discord_transport_error(exc):
             # Connection-shaped failure: runtime-retryable marker so the reconnect sweep can replay it.
+            self._post_refused = True
             return SendResult(success=False, error="send_path_degraded", retryable=True)
         return SendResult(success=False, error=str(exc))
 
     @staticmethod
-    def _name_owed_chunks(result: SendResult, owed: list[str], delivered: list[str], *, unknown: bool) -> None:
+    def _name_owed_chunks(result: SendResult, owed: list[str], delivered: list[str], places: Optional[list[int]], *,
+                          unknown: bool) -> None:
         """``undelivered_chunks`` certainly did not arrive. After a timeout the chunk in flight may have, so none is
         named and nothing goes on by itself."""
         raw: dict[str, Any] = {}
@@ -168,7 +180,7 @@ class DiscordSplitSendMixin:
             raw.update(partial_overflow=True, delivered_chunks=len(delivered), total_chunks=len(delivered) + len(owed),
                        last_message_id=delivered[-1], delivered_message_ids=tuple(delivered))
             if not unknown:
-                raw["undelivered_chunks"] = tuple(owed)
+                raw["undelivered_chunks"], raw["owed_places"] = tuple(owed), places
                 raw["undelivered_text"] = "\n".join(owed)  # for a redelivery by way of ``send()``
         result.raw_response = raw or None
 
@@ -218,13 +230,14 @@ class DiscordSplitSendMixin:
             except Exception as e:  # health: allow BLE001 -- the lookup failed, so nothing more was sent
                 failure = await self._failed_send(e, target)
         if channel is None:
-            self._name_owed_chunks(failure, owed, delivered, unknown=False)
+            self._name_owed_chunks(failure, owed, delivered, raw.get("owed_places"), unknown=False)
             if post:
                 failure.raw_response = {**(failure.raw_response or {}), "thread_id": post}
             return failure
         resumed = await self._send_chunks(
             channel, target, owed, delivered, reply_to=reply_to, metadata=metadata, content=owed[0],
-            in_post=bool(post), past_refused=bool(post) and (past_refused or self._goes_past_a_refused_part))
+            in_post=bool(post), past_refused=bool(post) and (past_refused or self._goes_past_a_refused_part),
+            places=raw.get("owed_places"))
         if post:
             resumed.raw_response = {**(resumed.raw_response or {}), "thread_id": post}
         return await self._record_response_async(

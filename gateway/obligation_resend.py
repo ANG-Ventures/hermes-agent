@@ -35,6 +35,7 @@ MAX_CONCURRENT_RESENDS = 2
 # last send, for a new reply to wait, and for the rows it went past to wait for it. Longer than one request may take
 # on its own (Telegram gives up after 30 s, Matrix after 45 s), with room for a long split reply.
 LINE_DEADLINE_SECONDS = 120.0
+_FAILED_KEPT = 256  # failed tries whose parts are remembered
 _UNWIND_SECONDS = 5.0  # how long a cancelled send may take to end
 _HELD = "resend held back"  # an ordinary error to the ledger, so the retry timer owns the row
 _CUT_OFF = "connection lost during the resend"  # the same, for a request that an adapter still in use lost
@@ -54,6 +55,46 @@ class AttemptNotSaved(Exception):
 def chat_key(platform: Any, profile: Optional[str], chat_id: Any, thread_id: Any) -> Chat:
     """A thread or topic is its own conversation: replies in one wait only for each other."""
     return str(getattr(platform, "value", platform)), profile or "default", str(chat_id), str(thread_id or "")
+
+
+def without_send_key(metadata: Any) -> Any:
+    """For a text that is not the reply: posted under the reply's key, it would stand for the reply's first part."""
+    return {k: v for k, v in metadata.items() if k != "send_key"} if isinstance(metadata, dict) else metadata
+
+
+def keep_failed(runner: Any, obligation_id: str, result: Any) -> None:
+    """Keep what a failed try says of its parts, for the next try of the same reply in this process."""
+    raw = getattr(result, "raw_response", None)
+    if runner is not None and isinstance(raw, dict) and (raw.get("undelivered_chunks") or raw.get("send_key")):
+        kept = runner.__dict__.setdefault("_failed_sends", {})
+        kept[obligation_id] = raw
+        while len(kept) > _FAILED_KEPT:
+            del kept[next(iter(kept))]
+
+
+async def send_again(adapter: Any, row: dict, marker: str, metadata: Optional[dict], failed: dict) -> Any:
+    """Send the parts of a reply that its last try (``keep_failed``) did not get confirmed. Where the platform posts a
+    ``send_key`` once, a part that had arrived is not shown again, so until ``once_until`` no marker is needed."""
+    from gateway.platforms._shared import note_send, request_starts
+    from gateway.platforms.base import SendResult
+    key = {name: failed[name] for name in ("send_key", "once_until") if name in failed}
+    if key:
+        metadata = {**(metadata or {}), "send_key": key["send_key"]}
+    result = None
+    if failed.get("undelivered_chunks"):
+        if adapter.send_path_degraded:  # as its ``send()`` does: nothing is asked, so no attempt is spent
+            note_send(waiting=True)
+            return SendResult(success=False, error="send_path_degraded", retryable=True)
+        await request_starts()
+        result = await adapter._resume_partial_send(
+            row["chat_id"], SendResult(success=False, raw_response=failed), reply_to=None, metadata=metadata)
+    if result is None:
+        once = time.monotonic() < key.get("once_until", 0)
+        result = await adapter.send(
+            chat_id=row["chat_id"], content=("" if once else marker) + row["content"], metadata=metadata)
+    if not result.success:
+        result.raw_response = {**(result.raw_response or {}), **key}
+    return result
 
 
 @dataclass(eq=False)
@@ -347,6 +388,7 @@ class ChatResends:
             logger.info("Redelivered recovered final response to %s:%s (obligation %s, attempt %d)",
                         row["platform"], row["chat_id"], row["obligation_id"], row["attempts"])
             return True
+        keep_failed(runner, row["obligation_id"], result)
         error = str(getattr(result, "error", "") or "send failed")
         # ``waiting``: an adapter published before its send path is proven refused without a request. Its healthy edge
         # claims the row again, and the last attempt must still be there then.
@@ -385,6 +427,8 @@ class ChatResends:
             send = send_relay_obligation(self.runner, adapter, row, content, metadata, send_file)
         elif send_file is not None:
             send = send_file(metadata)
+        elif failed := self.runner.__dict__.get("_failed_sends", {}).get(row["obligation_id"]):  # a cut try reads it again
+            send = send_again(adapter, row, marker, metadata, failed)
         else:
             send = adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
         if (row.get("session_key") or "").startswith("cron:"):

@@ -175,6 +175,53 @@ async def rig(monkeypatch):
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_a_reply_cut_in_the_middle_is_resent_from_the_cut(rig, monkeypatch):
+    """The whole reply was sent again, so its first messages were shown twice (t_309adf95)."""
+    async def cut(*_args, **_kwargs):
+        return SendResult(success=False, error="send_path_degraded", raw_response={
+            "partial_overflow": True, "undelivered_chunks": ("the rest",), "delivered_message_ids": ("1",)})
+
+    async def resume(_chat_id, result, *, reply_to, metadata):
+        rig.wire.sent.extend(result.raw_response["undelivered_chunks"])
+        return SendResult(success=True)
+    monkeypatch.setattr(rig.wire, "_send_with_retry", cut)
+    monkeypatch.setattr(rig.wire, "_resume_partial_send", resume)
+    await rig.live("the beginning, the rest")
+    rig.sweep()
+    await async_wait_until(lambda: rig.wire.sent, what="the resend")
+    assert rig.wire.sent == ["the rest"]
+
+
+@pytest.mark.asyncio
+async def test_a_resend_cut_by_a_teardown_still_goes_on_from_the_part_that_is_missing(rig, monkeypatch):
+    """The replacement adapter sent the whole reply: what had arrived was forgotten when the cut resend began."""
+    async def cut(*_args, **_kwargs):
+        return SendResult(success=False, error="send_path_degraded", raw_response={
+            "partial_overflow": True, "undelivered_chunks": ("the rest",), "delivered_message_ids": ("1",)})
+    began = asyncio.Event()
+
+    async def hang(*_args, **_kwargs):
+        began.set()
+        await asyncio.Event().wait()
+
+    async def resume(_chat_id, result, *, reply_to, metadata):
+        new.sent.extend(result.raw_response["undelivered_chunks"])
+        return SendResult(success=True)
+    old, new = rig.wire, Wire(rig.runner)
+    monkeypatch.setattr(old, "_send_with_retry", cut)
+    monkeypatch.setattr(old, "_resume_partial_send", hang)
+    monkeypatch.setattr(new, "_resume_partial_send", resume)
+    await rig.live("the beginning, the rest")
+    rig.sweep()
+    await began.wait()
+    rig.runner.adapters[TELEGRAM] = new
+    for task in [t for t in old._background_tasks if t.get_name() == "resend-send"]:
+        task.cancel()
+    await async_wait_until(lambda: new.sent, what="the resend by the new adapter")
+    assert new.sent == ["the rest"]
+
+
 # ---- a blocked chat holds no other chat ---------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -1197,6 +1244,29 @@ async def test_a_refusal_before_the_request_spends_one_attempt(rig):
     rig.sweep()
     await rig.state("X1", "failed")
     await attempts_are(1, "X1")
+
+
+@pytest.mark.asyncio
+async def test_the_rest_of_a_reply_waits_for_the_send_path_with_its_last_attempt(rig, monkeypatch):
+    """``send()`` refuses on a path not proven yet, and the attempt is given back. The rest of a cut reply was asked of
+    the platform all the same, and the attempt was gone when the path was proven."""
+    wire, asked = telling(rig), []
+    monkeypatch.setattr(Telling, "send_path_degraded", True, raising=False)
+
+    async def resume(_chat_id, result, *, reply_to, metadata):
+        asked.extend(result.raw_response["undelivered_chunks"])
+        return SendResult(success=not wire.send_path_degraded, error="flood_control:1")
+    monkeypatch.setattr(wire, "_resume_partial_send", resume)
+    failed("X1", "X")
+    set_attempts("X1", 2)
+    rig.runner.__dict__["_failed_sends"] = {"X1": {"undelivered_chunks": ("the rest",)}}
+    await rig.sweep()
+    await rig.state("X1", "failed")
+    assert (asked, attempts("X1")) == ([], 2)
+    monkeypatch.setattr(Telling, "send_path_degraded", False)
+    await rig.sweep()
+    await rig.state("X1", "delivered")
+    assert asked == ["the rest"]
 
 
 @pytest.mark.parametrize("module", ["gateway.platforms", "gateway.obligation_resend"])
