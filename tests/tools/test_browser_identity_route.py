@@ -18,6 +18,11 @@ with open(__file__ + ".calls", "a") as f:
 if "broken.example" in site:
     print("browser_route pick: identity inventory unreadable; no route decided", file=sys.stderr)
     sys.exit(2)
+if "banned.example" in site or "several.example" in site:
+    print("browser_route pick: default login retired", file=sys.stderr)
+    if "banned" in site:
+        print("refuse-builtin")
+    sys.exit(5)
 for host, identity in (("github.com", "id-github-kyzcreig"), ("google.com", "id-google-alex"),
                        ("unflagged.example", "id-ebay-alex")):
     if host in site:  # an identity browser, no refuse-builtin line (also all an older script prints)
@@ -74,6 +79,14 @@ def test_flagged_site_is_refused_with_the_lease_command(opened, path, klass):
     assert f"browserctl with id-ebay-alex --class {klass} -- <cmd>" in result["error"]
     assert "id-ebay-nick" in result["error"]
     assert opened == []
+
+
+def test_flagged_site_with_no_login_to_give_is_refused(opened):
+    result = navigate("https://www.banned.example/cart")
+    assert result["success"] is False
+    assert "default login retired" in result["error"] and "browserctl" not in result["error"]
+    assert opened == []
+    assert navigate("https://several.example/")["success"] is True  # the same refusal without the flag
 
 
 @pytest.mark.parametrize("url", ["https://github.com/o/r", "https://www.google.com/", "https://unflagged.example/"])
