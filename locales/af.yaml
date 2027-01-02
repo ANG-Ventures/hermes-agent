@@ -383,6 +383,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Vaardigheids-herlaai het misluk: {error}"
   reset:
+    failed: "⚠️ `/new` is nie voltooi nie: dit kon nie gestoor word nie."
     header_default: "✨ Sessie herstel! Begin van voor."
     header_new: "✨ Nuwe sessie begin!"
     header_titled: "✨ Nuwe sessie begin: {title}"
@@ -709,8 +710,15 @@ gateway:
   yolo:
     disabled: "⚠️ YOLO-modus **AF** vir hierdie sessie — gevaarlike opdragte sal goedkeuring vereis."
     enabled: "⚡ YOLO-modus **AAN** vir hierdie sessie — alle opdragte word outomaties goedgekeur. Gebruik versigtig."
+    disabled_unsaved: "⚠️ YOLO-modus **AF** vir hierdie sessie, maar dit kon nie gestoor word nie: dit is net af tot die gateway weer begin en kan daarna weer AAN wees."
+    enabled_unsaved: "⚡ YOLO-modus **AAN** vir hierdie sessie, maar dit kon nie gestoor word nie: dit geld net tot die gateway weer begin. Tot dan word alle opdragte outomaties goedgekeur. Gebruik versigtig."
+    enable_refused: "⚠️ YOLO-modus is steeds **AF**: die aanskakeling kon nie gestoor word nie. Gevaarlike opdragte sal goedkeuring vereis."
     admin_only: "Slegs gateway-administrateurs kan YOLO-modus aanskakel."
     shared_refused: "YOLO-modus kan nie in 'n gedeelde klets of draad aangeskakel word nie — ander lede sou dit erf. Gebruik 'n direkte boodskap."
+    status_on: "⚡ YOLO-modus is **AAN** vir hierdie sessie."
+    status_off: "⚠️ YOLO-modus is **AF** vir hierdie sessie."
+    status_unread: "⚠️ YOLO-modus is nou **AF** vir hierdie sessie, maar die gestoorde keuse kon nie gelees word nie: dit kan weer AAN wees sodra dit gelees kan word. Stuur `/yolo off` om dit af te hou."
+    usage: "Gebruik: `/yolo [on|off|status]`. Niks is verander nie."
   shared:
     fallback_model_suffix: " — terugval vir `{primary}`"
     session_db_unavailable: "Sessie-databasis is nie beskikbaar nie."

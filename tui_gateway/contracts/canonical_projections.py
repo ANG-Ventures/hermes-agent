@@ -17,6 +17,8 @@ class CanonicalConfigGetResult(ConfigGetResult):
     key: str | None = None
     scope: str | None = None
     options: list[Literal['normal', 'fast', 'auto', 'cold', 'ultrafast']] | None = None
+    # ``yolo`` reads as off, but its stored choice is not known to be: the sentence to show instead of "off".
+    warning: str | None = None
 
 
 class CanonicalConfigSetParams(ProfileParams):

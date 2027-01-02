@@ -291,7 +291,7 @@ def test_a_yolo_set_during_the_outage_stays(open_store, unread):
     broken = open_store()
     recover = unread(broken)
     _routes(broken)
-    broken._entries[key].yolo = True
+    broken.set_session_yolo(key, True)
     recover()
     _routes(broken)
     assert broken._entries[key].yolo is True
@@ -304,6 +304,8 @@ def _outage_store(open_store, unread, *, file=None, durable=None):
     entry = old.get_or_create_session(_source("1"))
     for name, value in (file or {}).items():
         setattr(entry, name, value)
+    if (file or {}).get("yolo"):  # one nobody said gives way to the row state.db has
+        old.set_session_yolo(entry.session_key, True)
     old.flush()
     old.close_all_db_handles()
     assert _file(old).exists() is (file is not None)
@@ -311,6 +313,8 @@ def _outage_store(open_store, unread, *, file=None, durable=None):
     _routes(store)
     for name, value in (durable or {}).items():
         setattr(store._entries[entry.session_key], name, value)
+    if (durable or {}).get("yolo"):  # an ON is the owner's only with its record
+        store.set_session_yolo(entry.session_key, True)
     store.flush()
     store.close_all_db_handles()
     broken = open_store()
@@ -1410,12 +1414,13 @@ def test_a_yolo_off_before_a_restart_in_the_outage_outranks_the_slack_row_under_
 @pytest.mark.parametrize("durable, sent, restarts, recovered, kept", [
     (True, [False], 1, "after the start", False), (True, [False], 1, "before it", False),
     (None, [False], 1, "after the start", False), (None, [False], 1, "before it", False),
-    (True, [True, False], 2, "after the start", False), (True, [False, True], 1, "after the start", True),
+    (True, [True, False], 2, "after the start", False), (True, [False, True], 1, "after the start", False),
     (True, [], 2, "after the start", True), (True, [], 1, "before it", True), (None, [], 2, "before it", None)])
 def test_a_yolo_off_before_a_restart_in_the_outage_holds_for_a_route_that_never_moved(
         open_store, unread, durable, sent, restarts, kept, recovered):
     """Telegram. The file has the off then, state.db's row does not: also when the next start can read state.db again. An
-    off that the start only assumed is not one, and the file's on is not believed: state.db's own value stands then."""
+    off that the start only assumed is not one, and the file's on is not believed: state.db's own value stands then. An on
+    after an off is in the file alone: the reply said that it lasts until the next restart."""
     store, key, session, recover = _outage_store(
         open_store, unread, file={"yolo": durable}, durable={"yolo": durable, "reasoning_override": {"effort": "high"}})
     store.get_or_create_session(_source("1"))
@@ -1449,6 +1454,219 @@ def test_the_same_yolo_off_again_in_the_outage_is_newer_than_the_finished_file(o
     assert store.set_session_yolo(key, False)
     store, recover = _restarted_in_outage(open_store, unread, store)
     assert _after(open_store, store, key, recover).yolo is False
+
+
+@pytest.mark.parametrize("recovered", ["after the start", "before it"])
+@pytest.mark.parametrize("readable", [False, True])
+@pytest.mark.parametrize("sent", [["off", "new"], ["new"], ["off", "auto reset"]])
+def test_a_yolo_on_does_not_come_back_after_a_new_that_state_db_took_nothing_of(
+        open_store, unread, monkeypatch, sent, readable, recovered):
+    """The old session's row could not be ended, so the chat is on it again after the restart: without its ON. Also where
+    the start could read state.db (*readable*), and only the writes fail."""
+    store, key, old, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})
+    if readable:
+        store.close_all_db_handles()
+        recover()
+        store = open_store()
+        _routes(store)
+    with monkeypatch.context() as down:
+        down.setattr(SessionStore, "_promote_session_reset", lambda *_args, **_kwargs: None)
+        down.setattr(SessionStore, "_create_session_row", lambda *_args, **_kwargs: None)
+        _refuse_saves(store, down)
+        down.setattr(store._routing_persistence.routing, "upsert_routing_entry", store._routing_persistence.routing.replace_routing_entries)
+        for act in sent:
+            if act == "off":
+                store.set_session_yolo(key, False)
+            elif act == "new":
+                store.reset_session(key)
+                store.set_session_yolo(key, None)
+            else:
+                store._entries[key].suspended = True
+                store.get_or_create_session(_source("1"))
+        assert store._entries[key].session_id != old
+        store._state.routing_db_retry_at = float("inf")
+        store.close_all_db_handles()
+    recover()
+    store = open_store()
+    recover = unread(store) if recovered == "after the start" else lambda: None
+    _routes(store)
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.yolo) == (old, False)
+
+
+def test_the_same_yolo_off_again_is_newer_than_the_finished_file_when_only_writes_fail(open_store, monkeypatch):
+    """Off, on, off: state.db refuses both offs, and the second leaves the very routes that the finished file has."""
+    store = open_store()
+    key = store.get_or_create_session(_source("1")).session_key
+    store.set_session_yolo(key, True)
+    for again in (False, True):
+        with monkeypatch.context() as down:
+            _refuse_saves(store, down)
+            store.set_session_yolo(key, False)
+        if not again:
+            store._state.routing_db_retry_at = 0.0
+            _routes(store)
+            assert routing_file_finished(store._routing_persistence, _file(store))
+            store.set_session_yolo(key, True)
+    store.close_all_db_handles()
+    store = open_store()
+    _routes(store)
+    assert _after(open_store, store, key, lambda: None).yolo is False
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_yolo_off_sent_to_an_older_session_is_kept_where_the_row_has_no_choice(open_store, unread, restarted):
+    """No choice would follow a ``--yolo`` launch, which is ON."""
+    key, now = "agent:main:telegram:dm:1", datetime.now()
+    store = open_store()
+    for session in ("a", "b"):
+        store.persistence.sessions.create(NewSession(session_id=session, source="telegram", session_key=key))
+    _seed_rows(store, {key: _row(key, _source("1"), "a", now)}, {key: _row(key, _source("1"), "b", now)})
+    store = open_store()
+    recover = unread(store)
+    store.set_session_yolo(key, False)
+    if restarted:
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.yolo) == ("b", False)
+
+
+@pytest.mark.parametrize("recovered", ["in the same process", "after a restart"])
+def test_a_yolo_off_holds_when_the_route_it_was_sent_to_had_ended(open_store, unread, recovered):
+    """The old file's session had ended, so routing replaces it in the outage; state.db has the chat on another, ON."""
+    key, now = "agent:main:telegram:dm:1", datetime.now()
+    store = open_store()
+    for session in ("a", "b"):
+        store.persistence.sessions.create(NewSession(session_id=session, source="telegram", session_key=key))
+    _seed_rows(store, {key: _row(key, _source("1"), "a", now)}, {key: _row(key, _source("1"), "b", now, yolo=True)})
+    store = open_store()
+    recover = unread(store)
+    store.set_session_yolo(key, False)
+    store.persistence.sessions.end("a", "session_reset")
+    assert store.get_or_create_session(_source("1")).session_id != "a"
+    if recovered == "after a restart":
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    assert _after(open_store, store, key, recover).yolo is False
+
+
+@pytest.mark.parametrize("recovered", ["after the start", "before it"])
+@pytest.mark.parametrize("sent", ["off", "new", None])
+@pytest.mark.parametrize("name", MOVES)
+def test_a_route_moved_before_a_restart_in_the_outage_still_takes_its_row_along(
+        open_store, unread, monkeypatch, name, sent, recovered):
+    """Only sessions.json can say that state.db's row under the old key is this chat's. Left there its ON stays too, and
+    a Discord chat has two spellings, which every later message of it is refused for."""
+    key, origin, move, new_key = MOVES[name]
+    now = datetime.now() - timedelta(minutes=30)
+    store = open_store()
+    store.persistence.sessions.create(NewSession(session_id="s", source=origin.platform.value, session_key=key))
+    _seed_rows(store, {key: _row(key, origin, "s", now)},
+               {key: _row(key, origin, "s", now, yolo=True, reasoning_override={"effort": "high"})})
+    store = open_store()
+    recover = unread(store)
+    _routes(store)
+    move(store)
+    with monkeypatch.context() as down:  # the session's row takes no write either
+        down.setattr(SessionStore, "_promote_session_reset", lambda *_args, **_kwargs: None)
+        down.setattr(SessionStore, "_create_session_row", lambda *_args, **_kwargs: None)
+        if sent == "off":
+            store.set_session_yolo(new_key, False)
+        elif sent == "new":
+            store.reset_session(new_key)
+            store.set_session_yolo(new_key, None)
+    if recovered == "before it":
+        store, recover = _restarted_after_outage(open_store, store, recover), lambda: None
+    else:
+        for _ in range(2):  # the second restart has the move from the first one's file
+            store, recover = _restarted_in_outage(open_store, unread, store)
+    entry = _after(open_store, store, new_key, recover)
+    assert _routes(store) == _rows(open_store()) == {new_key: "s"}
+    assert (entry.yolo, entry.reasoning_override) == (sent is None, {"effort": "high"})
+    if name != "profile rename":  # its source here names no profile
+        assert store.get_or_create_session(entry.origin).session_key == new_key
+
+
+@pytest.mark.parametrize("recovered", ["after the start", "before it"])
+def test_names_used_again_before_a_restart_in_the_outage_keep_each_routes_own_row(open_store, unread, recovered):
+    """old -> new, other -> old, a restart, new -> final: the row under "old" is still the first profile's."""
+    now, keys = datetime.now(), {name: f"agent:{name}:telegram:dm:1" for name in ("old", "other", "new", "final")}
+    _seed_rows(open_store(), {keys[name]: _row(keys[name], _source("1"), name, now) for name in ("old", "other")}, {
+        keys[name]: _row(keys[name], _source("1"), name, now, yolo=name == "old") for name in ("old", "other")})
+    store = open_store()
+    recover = unread(store)
+    for old, new in (("old", "new"), ("other", "old")):
+        assert store.rekey_profile_routing(old, new) == 1
+    store, recover = _restarted_in_outage(open_store, unread, store)
+    assert store.rekey_profile_routing("new", "final") == 1
+    if recovered == "before it":
+        store, recover = _restarted_after_outage(open_store, store, recover), lambda: None
+    recover()
+    _routes(store)
+    assert {key: (entry.session_id, entry.yolo) for key, entry in store._entries.items()} == {
+        keys["final"]: ("old", True), keys["old"]: ("other", False)}
+    store.flush()
+    assert _rows(store) == _routes(store)
+
+
+def test_a_move_that_state_db_took_is_not_made_again(open_store, unread, monkeypatch):
+    """The finished file still names it. Another chat has the old name since, with a row of its own."""
+    old, _, _, new = MOVES["profile rename"]
+    store = open_store()
+    _seed_rows(store, {}, {old: _row(old, _source("1"), "A", datetime.now())})
+    store = open_store()
+    _routes(store)
+    with monkeypatch.context() as down:
+        _refuse_saves(store, down)
+        _rename(store)
+    store.flush()
+    assert routing_file_finished(store._routing_persistence, _file(store))
+    assert json.loads(_file(store).read_text())["_README"][-1]["moved"] == {old: new}
+    _expire(store, new)
+    store._entries[old] = SessionEntry.from_dict(_row(old, _source("1"), "B", datetime.now(), yolo=True))
+    store.flush()
+    for outage in (False, True):
+        store.close_all_db_handles()
+        store = open_store()
+        recover = unread(store) if outage else lambda: None
+        _routes(store)
+        recover()
+        assert _routes(store) == {old: "B"}
+        with monkeypatch.context() as down:
+            _refuse_saves(store, down)
+            store.set_session_metadata(old, "a", 1)
+            store._save_index()
+        assert json.loads(_file(store).read_text())["_README"][-1]["moved"] == {}
+        store.flush()
+
+
+def test_a_discord_fold_that_state_db_refused_is_taken_by_the_retry(open_store, monkeypatch):
+    """Only its first save knew which spelling it retires: every later one was refused for the two of them."""
+    old, origin, _, new = MOVES["alias by adapter"]
+    store = open_store()
+    _seed_rows(store, {}, {old: _row(old, origin, "s", datetime.now())})
+    store = open_store()
+    with monkeypatch.context() as down:
+        _refuse_saves(store, down)
+        _settle_types(store)
+    store._state.routing_db_retry_at = 0.0
+    assert _routes(store) == {new: "s"}
+    assert _rows(store) == {new: "s"}
+
+
+@pytest.mark.parametrize("who, other", [("T1", "T2"), ("T2", "T1")])
+def test_two_slack_workspaces_do_not_share_a_session_when_the_files_row_has_no_origin(open_store, who, other):
+    """No outage at this start. The session's row names *who*, which had claimed it; state.db routes it for *other*."""
+    mine, theirs = (f"agent:main:slack:dm:{team}:D1" for team in (who, other))
+    store = open_store()
+    _slack_sessions(store, s=(mine, who))
+    row = {**_row(mine, _slack(who), "s", datetime.now()), "origin": None}
+    _seed_rows(store, {mine: row}, {theirs: _row(theirs, _slack(other), "s", datetime.now(), yolo=True)})
+    store = open_store()
+    assert _routes(store) == {theirs: "s"}
+    claimer, owner = store.get_or_create_session(_slack(who)), store.get_or_create_session(_slack(other))
+    assert (owner.session_id, owner.yolo) == ("s", True)
+    assert claimer.session_id != "s" and claimer.yolo is None
+    assert store.persistence.sessions.get("s").origin["scope_id"] == other
 
 
 @pytest.mark.parametrize("recovered", [False, True])

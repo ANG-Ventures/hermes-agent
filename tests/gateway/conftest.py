@@ -806,6 +806,20 @@ def _restore_sanitized_argv() -> None:
         _ORIG_ARGV = None
 
 
+# Of the reader's probe 12 (/yolo, two gateways on one store): these drive the gateway before this release, or two at once,
+# as processes of ``zz_w/zz_worker.py`` and ``zz_base/``, which are not in the repository. What they show was accepted:
+# a gateway locks its home from before the load until it exits (``runtime_ownership``), and an older one reads no notes.
+_PROBE_12_PROCESSES = ("test_case2_old_has_it_off", "test_interleaved_200_rounds", "test_rollback_reads_a_note")
+
+
+def pytest_collection_modifyitems(items):
+    if (Path(__file__).resolve().parents[2] / "zz_w" / "zz_worker.py").exists():
+        return
+    for item in items:
+        if item.path.name == "test_zz_probe12.py" and item.originalname in _PROBE_12_PROCESSES:
+            item.add_marker(pytest.mark.skip(reason="needs the older gateway's code in zz_base/ and zz_w/"))
+
+
 def pytest_unconfigure(config):
     """Restore the argv we sanitized in ``pytest_configure`` (INV-6)."""
     _restore_sanitized_argv()

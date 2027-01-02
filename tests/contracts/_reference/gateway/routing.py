@@ -22,6 +22,7 @@ from typing import Any, Optional
 
 from persistence import JsonValue, SessionArtifacts, SessionId, SessionRowMissing
 from persistence.authority.vocabulary import RETRY_HORIZON_S
+from persistence.core.errors import StoredRouteChanged
 from persistence.conversation.sessions import RECOVERABLE_END_REASONS, SessionLineageKind, SessionRecord
 from persistence.gateway.routing import (
     END_REASON_SUPERSEDED_BY_REPAIR,
@@ -192,15 +193,25 @@ class InMemoryRoutingRepository:
         stored = {key: _entry_text(key, route) for key, route in self._index().get(routing_scope, {}).items()}
         assert_unique_routing_entries(decoded(entries), decoded(stored), retired_keys=retired_keys)
 
-    def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "", timings: Optional[dict[str, Any]] = None) -> None:
+    def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "", timings: Optional[dict[str, Any]] = None,
+                             expected: Optional[Mapping[str, Optional[str]]] = None) -> None:
         if not session_key or not entry_json:
             return
+        self._require_stored(routing_scope, expected)
         self._require_unique_routes({session_key: entry_json}, routing_scope)
         if self._route_retired(session_key, entry_json, time.time()):
             return
         self._index().setdefault(routing_scope, {})[session_key] = StoredRoute.of(session_key, entry_json)
 
-    def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "", retired_keys: Iterable[str] = ()) -> set[str]:
+    def _require_stored(self, routing_scope: str, expected: Optional[Mapping[str, Optional[str]]]) -> None:
+        stored = self.load_routing_entries(routing_scope=routing_scope)
+        for key, text in (expected or {}).items():
+            if stored.get(key) != text:
+                raise StoredRouteChanged(key)
+
+    def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "", retired_keys: Iterable[str] = (),
+                                expected: Optional[Mapping[str, Optional[str]]] = None) -> set[str]:
+        self._require_stored(routing_scope, expected)
         self._require_unique_routes(entries, routing_scope, retired_keys)
         now = time.time()
         rows = [(key, text) for key, text in entries.items() if key and text]

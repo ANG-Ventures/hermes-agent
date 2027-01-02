@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -14,8 +15,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.session_persistence import _apply_to_held_row, _held_row_entry
-from gateway.session_routing_state import RESUME_RESET, SessionStoreHost
+from gateway.session_routing_state import RESUME_RESET, SessionStoreHost, _yolo_choice
 from persistence.conversation.sessions import parse_model_config
+from persistence.core.errors import STORE_FAILURES
 from session_rules.session_ids import new_session_id
 from hermes_constants import get_hermes_home
 
@@ -292,7 +294,6 @@ class SessionLifecycleMixin(SessionStoreHost):
         store = self._persistence_for_key(entry.session_key)
         if store is None:
             return False
-        from persistence.core.errors import STORE_FAILURES
         try:
             binding = store.bindings.api_binding(str(origin.chat_id))
             return binding is not None and binding.entry["session_key"] == entry.session_key
@@ -319,6 +320,105 @@ class SessionLifecycleMixin(SessionStoreHost):
                 save = self._routing_save_locked()
         self._persist_routing_data(*save)
         return True
+
+    def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
+        """Persist the lane's ``/yolo`` bypass (None: back to the launch policy). True when that is stored: for an OFF or
+        None also when nothing stored says ON, or when only the records have it (``yolo_grants``): the one its route
+        names is gone, or the OFF is noted, which the next load that can read state.db applies. False when it is not: an
+        ON of a key with no entry, or an OFF that may not reach the stored ON it is meant for. Raises when nothing durable
+        took it. A failed ON is OFF then."""
+        said_off = self._state.said_off
+        try:
+            stored = self._store_session_yolo(session_key, enabled)
+        except Exception:
+            said_off[session_key] = False
+            raise
+        if enabled:
+            said_off.pop(session_key, None)
+        else:
+            said_off[session_key] = stored
+        return stored
+
+    def _store_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
+        grants = self._yolo_grants
+        try:
+            self._ensure_loaded()
+        except Exception:  # a start's own repair of the index could not be saved: that must not keep an OFF from being noted
+            if enabled or not self._loaded:
+                raise
+        with self._lock:
+            held = entry.yolo_grant if (entry := self._entries.get(session_key)) is not None else None
+            doubt = self._doubts_yolo_locked(session_key)
+        if enabled and entry is None:
+            return False
+        # Read before the OFF: state.db's row may be ON though the route here is off.
+        stale = not enabled and self._routing_persistence is not None and self._stored_yolo_is_on(session_key)
+        given: Optional[str] = None
+        revoked = not enabled and grants.revoke(session_key, held, note=doubt)
+
+        def _apply(entry: SessionEntry):
+            # A restart needs it in the file; and a row may be ON that reads as off only for want of its record.
+            changed = (enabled or entry.yolo is not enabled or self._state.awaits_db_reconcile or stale
+                       or grants.doubted())
+            entry.yolo = enabled  # set even when equal: after an outage start this is the user's word, not the file's
+            entry.yolo_grant = given
+            return bool(changed)
+        try:
+            if enabled:
+                given = grants.give(session_key, note=doubt)
+            saved = self._update_entry(session_key, _apply)
+        except Exception as exc:
+            if revoked:
+                logger.warning("gateway.session: /yolo is off for %s, but its route was not saved: %s",
+                               session_key, exc, exc_info=True)
+            grants.revoke(session_key, held, given, note=True)  # state.db still has the ON: also should its record come back
+            with self._lock:
+                if (entry := self._entries.get(session_key)) is not None and entry.yolo and entry.yolo_grant in (held, given):
+                    entry.yolo = False
+            if revoked:
+                return True
+            raise
+        if not enabled:
+            # Without a record gone or a note, one that only sessions.json took would go with that file.
+            in_store = self._routing_file_is_only_copy or self.yolo_on_is_stored()
+            if enabled is None and in_store and not doubt and entry is not None:
+                grants.forget_notes(session_key)
+            return revoked or ((saved or not doubt) and in_store)
+        grants.revoke(session_key, held, keep=given if saved else None)  # not saved: the route went meanwhile
+        grants.not_taken(given)
+        return saved
+
+    def yolo_on_is_stored(self) -> bool:
+        """Whether an ON just set outlives a restart: one that only sessions.json has reads as OFF there."""
+        state = self._state
+        return (self._routing_persistence is not None
+                and not state.awaits_db_reconcile and not state.routing_db_sync_pending and not state.file_unread)
+
+    def yolo_off_doubt(self, session_key: str) -> str:
+        """Why a chat whose /yolo reads as off may be ON again without a word of the owner: ``unread`` (its stored choice
+        could not be looked up), ``unsaved`` (its last OFF or /new was not stored), or "" when it will not."""
+        self._ensure_loaded()
+        grants, state = self._yolo_grants, self._state
+        said = state.said_off.get(session_key)
+        if said or grants.noted(session_key):
+            return ""
+        with self._lock:
+            entry, pending = self._entries.get(session_key), state.routing_db_sync_pending
+            waits = state.awaits_db_reconcile and not self._routing_file_is_only_copy
+            unread = waits or (entry is None and self._doubts_yolo_locked(session_key))
+        if not unread and entry is not None and (pending or grants.doubted()):
+            unread = self._stored_yolo_is_on(session_key)
+        if said is False and (unread or pending):
+            return "unsaved"
+        return "unread" if unread else ""
+
+    def _stored_yolo_is_on(self, session_key: str) -> bool:
+        """Whether state.db's own row of the route is ON; also when that cannot be read."""
+        try:
+            raw = self._routing_persistence.routing.routes_of_key(session_key).get(self._routing_scope())
+            return raw is not None and bool(_yolo_choice(json.loads(raw)))
+        except (*STORE_FAILURES, OSError, ValueError):
+            return True
 
     def _update_entry_metadata(self, session_key: str, mutate) -> bool:
         """``_update_entry`` that saves only the key's current row after releasing ``_lock``, as

@@ -280,6 +280,7 @@ def publish_local_session(authority, sid, prepared, *, route_proof=None):
             # cold restore). An untoggled entry stays None and keeps following the launch policy.
             if current is not None:
                 entry.yolo, entry.yolo_unconfirmed = current.yolo, current.yolo_unconfirmed
+                entry.yolo_grant = current.yolo_grant
             else:
                 store._state.assume_yolo_off_locked(entry, in_file=route in store._routing_file.only_here)
             entry.origin = source

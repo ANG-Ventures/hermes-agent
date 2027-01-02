@@ -80,6 +80,7 @@ import {
   SIDEBAR_MAX_WIDTH,
   sidebarSide
 } from '@/store/layout'
+import { notify } from '@/store/notifications'
 import { $overviewOpen, closeOverviewPane, openOverviewPane, OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { $portalStatusBarOpen, setPortalStatusBarOpen } from '@/store/portal-status-bar'
 import { $profiles } from '@/store/profile'
@@ -861,7 +862,14 @@ registry.register(
     icon: Zap,
     keywords: ['yolo', 'approvals', 'auto-approve', 'bypass', 'dangerous', 'commands'],
     get: () => $yoloActive.get(),
-    set: enabled => void setYoloEnabled(enabled).catch(() => undefined)
+    set: enabled =>
+      void setYoloEnabled(enabled).catch(() =>
+        notify({
+          kind: 'error',
+          title: translateNow('desktop.yoloTitle'),
+          message: translateNow('desktop.yoloToggleFailed')
+        })
+      )
   })
 )
 

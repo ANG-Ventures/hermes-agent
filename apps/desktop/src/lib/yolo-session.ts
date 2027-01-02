@@ -1,8 +1,15 @@
 import { $gateway } from '@/store/gateway'
 import { $activeSessionId, setYoloActive } from '@/store/session'
-import { requestForOwnedSession } from '@/store/session-states'
+import { $sessionStates, requestForOwnedSession } from '@/store/session-states'
 
 export type GatewayRequester = <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
+
+/** What the owner answered last for each session, for one in a side tile: `$yoloActive` is the main chat's. */
+const answered = new Map<string, boolean>()
+
+/** What a bare `/yolo` typed in a side tile's session flips. */
+export const tileSessionYolo = (sessionId: string): boolean =>
+  $sessionStates.get()[sessionId]?.yolo ?? answered.get(sessionId) ?? false
 
 /**
  * Toggle per-session YOLO (approval bypass) via gateway `config.set` — the same
@@ -26,9 +33,33 @@ export async function setSessionYolo(
 
   const active = result?.value === '1'
 
-  setYoloActive(active)
+  answered.set(sessionId, active)
+
+  // The user may have gone to a draft or another session meanwhile: an ON shown there would arm the draft.
+  if ($activeSessionId.get() === sessionId) {
+    setYoloActive(active)
+  }
 
   return active
+}
+
+/**
+ * What the session's owner says of its YOLO: the gateway's own words when "off" alone would not be the whole truth.
+ * Changes nothing here: the reply may land after the user opened a draft, and `$yoloActive` would arm that draft.
+ */
+export async function readSessionYolo(
+  requestGateway: GatewayRequester,
+  sessionId: string,
+  say: (active: boolean) => string
+): Promise<string> {
+  const result = await requestForOwnedSession<{ value?: string; warning?: null | string }>(
+    sessionId,
+    requestGateway,
+    'config.get',
+    { key: 'yolo', session_id: sessionId }
+  )
+
+  return result?.warning || say(result?.value === '1')
 }
 
 /**

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import gateway.session_persistence as session_persistence
+from approval.yolo import off_status, switch_gateway_yolo
 from gateway.session_persistence import routing_file_key
 from gateway.session_routing_state import file_version
 
@@ -46,8 +48,9 @@ async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_pat
         runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
         return store, await initialize_session_authority(runner, profile_id='fixture', instance_id=instance)
 
-    def enabled(authority, sid, route):
-        clear_session(route)  # what a new process starts with
+    def enabled(authority, sid, route, *, started=True):
+        if started:
+            clear_session(route)  # what a new process starts with
         policy = local_adapter(authority).policies[authority.sessions[sid].source.chat_id]
         assert policy.yolo is True
         return _session_yolo(authority, route, policy)
@@ -74,6 +77,9 @@ async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_pat
             new_route = authority.sessions[new].route
             assert enabled(authority, new, new_route) is True
         assert broken.lookup_by_session_key(route).yolo is chosen
+        if chosen is False:  # the older file and the receipt have no choice, and the launch said --yolo
+            assert enabled(authority, sid, route, started=False) is False
+            assert enabled(authority, sid, route) is False
         broken.close_all_db_handles()
 
         again, authority = await start('again')
@@ -264,6 +270,42 @@ async def test_a_lost_route_does_not_bring_a_revoked_launch_yolo_back(start, mir
         assert again == route
         assert enabled is False, f'a lost route revived a revoked --yolo at the {instance} start'
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kept', [True, False])
+async def test_an_off_that_is_only_noted_revokes_the_launch_yolo(tmp_path, monkeypatch, start, kept):
+    """Nobody had switched the session before, so no row says ON. state.db and sessions.json take no write. *kept*:
+    sessions.json outlives the outage. Until a later /new: then the launch decides again."""
+    first, route, enabled = await start('first', write_sessions_json=True)
+    assert enabled is True
+    first.flush()
+    first.close_all_db_handles()
+
+    def refuse(*_args, **_kwargs):
+        raise OSError('no space left on device')
+    start.unread = True
+    second, _, _ = await start('second')
+    with monkeypatch.context() as full_disk:
+        for name in ('replace_routing_entries', 'upsert_routing_entry'):
+            full_disk.setattr(second._routing_persistence.routing, name, refuse)
+        full_disk.setattr(session_persistence, 'write_routing_file', refuse)
+        assert switch_gateway_yolo(route, False, second) == 'disabled' and off_status(route, second) == 'status_off'
+        second.close_all_db_handles()
+    start.unread = False
+    if not kept:
+        (tmp_path / 'sessions' / 'sessions.json').unlink()
+    for instance in ('third', 'fourth', 'fifth'):
+        store, _, enabled = await start(instance)
+        assert enabled is False, f'the {instance} start revived a revoked --yolo'
+        assert off_status(route, store) == 'status_off'
+        if instance != 'fifth':
+            store.close_all_db_handles()
+    assert store.set_session_yolo(route, None)
+    store.close_all_db_handles()
+    sixth, _, enabled = await start('sixth')
+    assert enabled is True
+    sixth.close_all_db_handles()
 
 
 def _edit_row(store, route, **changes):

@@ -6005,6 +6005,7 @@ export const deOverrides = {
     yoloSystem: active => `YOLO ${active ? 'an' : 'aus'} für diese Session`,
     yoloTitle: 'YOLO',
     yoloToggleFailed: 'YOLO konnte nicht umgeschaltet werden',
+    yoloUsage: 'Verwendung: /yolo [on|off|status]. Es wurde nichts geändert.',
     profileStatus: current =>
       `Profil: ${current}. Verwenden Sie /profile <name> oder die Auswahl „Neue Session“, um einen Chat in einem anderen Profil zu starten.`,
     unknownProfile: 'Unbekanntes Profil',

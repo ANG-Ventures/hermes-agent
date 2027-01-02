@@ -15,6 +15,7 @@ from typing import Any, Optional
 from persistence.sqlite._state.errors import StateDbReplacedError
 from persistence import JsonValue, SessionId, SessionRowMissing
 from persistence.core.artifacts import SessionArtifacts
+from persistence.core.errors import StoredRouteChanged
 from persistence.gateway.routing import (
     ORPHAN_ADOPTION_MAX_GAP_S, NeverActivePrune, NeverActiveSession, OrphanReport, RecoveredPeerSession,
     TopicAlreadyLinked, TopicBinding, normalize_topic_profile_name,
@@ -63,6 +64,15 @@ def _topic_binding_from_row(row) -> TopicBinding:
     """
     known = TopicBinding.__dataclass_fields__
     return TopicBinding(**{key: value for key, value in dict(row).items() if key in known})
+
+
+def _require_stored(conn, routing_scope: str, expected: Optional[Mapping[str, Optional[str]]]) -> None:
+    """Inside a write: refuse it when a route the caller compared it with (*expected*) is stored otherwise by now."""
+    for key, text in (expected or {}).items():
+        row = conn.execute("SELECT entry_json FROM gateway_routing WHERE scope = ? AND session_key = ?",
+                           (routing_scope, key)).fetchone()
+        if (row[0] if row is not None else None) != text:
+            raise StoredRouteChanged(key)
 
 
 class SQLiteRoutingRepository:
@@ -126,6 +136,7 @@ class SQLiteRoutingRepository:
 
     def upsert_routing_entry(
         self, session_key: str, entry_json: str, *, routing_scope: str = "", timings: Optional[dict[str, Any]] = None,
+        expected: Optional[Mapping[str, Optional[str]]] = None,
     ) -> None:
         if not session_key or not entry_json:
             return
@@ -139,6 +150,7 @@ class SQLiteRoutingRepository:
                 timings["route_precheck_s"] = time.monotonic() - prework_started
 
             def _do(conn):
+                _require_stored(conn, routing_scope, expected)
                 started = time.monotonic()
                 snapshot_current = _gateway_route_snapshot_current(conn, routing_scope, snapshot)
                 if timings is not None:  # before the check: a refused route reports its mode too
@@ -162,6 +174,7 @@ class SQLiteRoutingRepository:
 
     def replace_routing_entries(
         self, entries: Mapping[str, str], *, routing_scope: str = "", retired_keys: Iterable[str] = (),
+        expected: Optional[Mapping[str, Optional[str]]] = None,
     ) -> set[str]:
         now = time.time()
         routes = [(k, v) for k, v in entries.items() if k and v]
@@ -171,6 +184,7 @@ class SQLiteRoutingRepository:
         keys = json.dumps([k for k, _ in routes])
 
         def _do(conn):
+            _require_stored(conn, routing_scope, expected)
             if not _gateway_route_snapshot_current(conn, routing_scope, snapshot):
                 _assert_unique_gateway_routes(conn, entries, routing_scope, retired_keys=retired_keys)
             # The predicate is re-judged every save (a fence can land between two saves), so an

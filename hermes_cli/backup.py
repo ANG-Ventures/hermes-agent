@@ -151,6 +151,9 @@ _EXCLUDED_PARENT_CHILD = (
     # off-host AND a _safe_copy_db exclusive-lock hang risk, same class as chrome-*.
     # Anchored to managed/ so an unrelated user "user-data" dir is preserved.
     ("managed", "user-data"),           # browser/managed/user-data — Chromium automation profile
+    # The gateway's records of each /yolo ON (gateway/yolo_grants.py). state.db's ON counts only with its record, so
+    # a restored home has /yolo OFF in every chat until the owner says ON again: he may have said OFF since the backup.
+    ("sessions", ".yolo"),
 )
 
 # Path-anchored GLOB excludes: an ancestor sequence with wildcard components.

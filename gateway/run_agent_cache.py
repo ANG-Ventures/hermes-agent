@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.interrupt_compat import _accepts_keyword
+from approval.yolo import clear_gateway_yolo
 from gateway.channel_pin import pin_drops
 from gateway.config import Platform
 from gateway.kanban_wake_freshness import log_steer_dropped
+from gateway.platforms.event import next_arrival
 from gateway.run_shutdown import _log_suppressed
 from gateway.run_turn_setup_guard import (
     DurableCleanupKey, await_bounded_durable_cleanup, cancel_preagent_setup,
@@ -781,7 +783,8 @@ class GatewayAgentCacheMixin:
         store = getattr(self, "session_store", None)
         if store is not None:
             try:
-                store.set_session_yolo(session_key, None)
+                if not clear_gateway_yolo(session_key, store, next_arrival()):
+                    logger.warning("The /yolo of %s may be ON again after a restart: its clear was not stored", session_key)
             except Exception:
                 # Never fails the boundary itself, but a surviving ON would come back after a restart.
                 logger.warning("Failed to clear persisted yolo for session boundary %s", session_key, exc_info=True)

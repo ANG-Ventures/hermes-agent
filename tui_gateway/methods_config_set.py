@@ -362,6 +362,8 @@ def _set_yolo(rid, params, key, value, session):
     # (Shift+click the zap) flips persistent approvals.mode between "off" and "manual".
     scope = _word(params.get("scope") or "session")
     raw = _word(value)
+    if raw and raw not in _BOOL_WORDS:  # only no word toggles: "status" or a typo must not switch approvals off
+        return _err(rid, 4002, "usage: /yolo [on|off|status]")
     if scope == "global":
         from approval.context import _normalize_approval_mode
         appr = _load_cfg().get("approvals")

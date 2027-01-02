@@ -1354,6 +1354,13 @@ until `state.db` answers. It therefore wins over a `/yolo` that is on in `state.
 also after a restart, unless `state.db` has recorded that it replaced this version of
 the file.
 
+Each `/yolo` that is on also has a small record file in `~/.hermes/sessions/.yolo/`. Turning
+it off, `/new` and an automatic reset delete the record, and a `/yolo` without its record
+is read as off after a restart. The first start of a release with these records gives one
+to each `/yolo` that is on then. Do not copy or restore that folder by itself. `hermes backup`
+leaves it out, so after a restore `/yolo` is off in every chat until you send `/yolo on`
+again. At each start the gateway log names the chats that are on.
+
 This is **expected** and does **not** mean your CLI sessions are missing.
 `hermes sessions list`, `/resume`, and the dashboard all read `state.db`,
 which holds **every** session (CLI, TUI, and gateway). The `/save` snapshots

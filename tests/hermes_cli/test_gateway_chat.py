@@ -179,6 +179,7 @@ async def test_yolo_slash_toggles_the_session_bypass_on_the_owner(capsys):
     """`/yolo` in an attached `hermes chat` was refused as an unsupported command, so a `--yolo`
     launch could not be revoked from the classic CLI; it is the owner's session-scoped config.set."""
     from hermes_cli.gateway_chat_view import GatewayChatView
+    from hermes_cli.gateway_client import GatewayClientError
     calls = []
 
     class Peer:
@@ -192,6 +193,12 @@ async def test_yolo_slash_toggles_the_session_bypass_on_the_owner(capsys):
     assert calls == [("config.set", {"session_id": "sid", "key": "yolo", "value": "0"}),
                      ("config.set", {"session_id": "sid", "key": "yolo"})]
     assert "YOLO off for this session" in capsys.readouterr().out
+    calls.clear()
+    assert await view.command("/yolo status") is True
+    assert calls == [("config.get", {"session_id": "sid", "key": "yolo"})]
+    with pytest.raises(GatewayClientError, match="Usage"):
+        await view.command("/yolo of")
+    assert len(calls) == 1
 
 
 def test_every_relocation_hint_names_a_command_that_parses():

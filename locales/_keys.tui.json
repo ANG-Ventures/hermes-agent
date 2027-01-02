@@ -1193,6 +1193,7 @@
   "slashCmd.session.voice.ttsHint",
   "slashCmd.session.yolo.off",
   "slashCmd.session.yolo.on",
+  "slashCmd.session.yolo.usage",
   "slashCmd.setup.setup.done",
   "slashCmd.subscription.billingUnreachable",
   "slashCmd.subscription.manageUrlFailed",

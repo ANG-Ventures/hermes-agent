@@ -1214,6 +1214,7 @@ slashCmd.session.voice.ttsEnabled: "تم تفعيل النطق الصوتي (TTS
 slashCmd.session.voice.ttsHint: "  /voice tts  لتبديل الإخراج الصوتي"
 slashCmd.session.yolo.off: "وضع yolo متوقف"
 slashCmd.session.yolo.on: "وضع yolo مفعّل"
+slashCmd.session.yolo.usage: "الاستخدام: /yolo [on|off|status]"
 slashCmd.setup.setup.done: "اكتمل الإعداد — جارٍ بدء الجلسة…"
 slashCmd.subscription.billingUnreachable: "تعذّر الوصول إلى خدمة الفوترة — تحقق من اتصالك ثم أعد المحاولة."
 slashCmd.subscription.manageUrlFailed: "تعذّر إنشاء رابط الإدارة — هل بوابتك مُهيّأة؟"

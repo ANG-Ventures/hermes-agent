@@ -84,7 +84,7 @@ YOLO mode bypasses **all** dangerous command approval prompts for the current se
 2. **Slash command**: Type `/yolo` during a session to toggle it on/off
 3. **Environment variable**: Set `HERMES_YOLO_MODE=1`
 
-The `/yolo` command is a **toggle** — each use flips the mode on or off:
+`/yolo` alone is a **toggle** — each use flips the mode on or off. `/yolo on` and `/yolo off` set it, `/yolo status` only says which it is, and any other word changes nothing:
 
 ```
 > /yolo

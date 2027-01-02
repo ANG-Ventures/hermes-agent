@@ -152,6 +152,36 @@ class TestIsSessionYoloActiveHelper:
         assert "will require approval" not in joined
 
 
+@pytest.mark.parametrize("was_on", [False, True])
+@pytest.mark.parametrize("word, on", [("on", True), ("OFF", False), ("status", None), ("of", None)])
+def test_only_a_bare_yolo_toggles(word, on, was_on):
+    stand_in = _make_stand_in()
+    if was_on:
+        approval_module.enable_session_yolo(SESSION_KEY)
+    with patch("cli._cprint") as out:
+        HermesCLI._toggle_yolo(stand_in, f"/yolo {word}")
+    assert approval_module.is_session_yolo_enabled(SESSION_KEY) is (was_on if on is None else on)
+    if word == "status":
+        assert ("ON" if was_on else "OFF") in out.call_args.args[0]
+    if word == "of":
+        assert "/yolo [on|off|status]" in out.call_args.args[0]
+
+
+@pytest.mark.parametrize("was_on, said", [(False, "still OFF"), (True, "only until the next gateway restart")])
+def test_a_refusal_of_the_gateway_is_shown(monkeypatch, was_on, said):
+    """Approvals run on the gateway: an ON it did not take is no ON here either."""
+    def refuse(*_args):
+        raise RuntimeError("storage_unavailable")
+    monkeypatch.setattr("hermes_cli.gateway_side.connection_for", lambda _cli: SimpleNamespace())
+    stand_in = SimpleNamespace(session_id=SESSION_KEY, _session_db=SimpleNamespace(set_session_yolo=refuse))
+    if was_on:
+        approval_module.enable_session_yolo(SESSION_KEY)
+    with patch("cli._cprint") as out:
+        HermesCLI._toggle_yolo(stand_in)
+    assert approval_module.is_session_yolo_enabled(SESSION_KEY) is False
+    assert said in out.call_args.args[0]
+
+
 class TestToggleYoloEndToEnd:
     """End-to-end: a dangerous command must auto-approve through the same
     ``check_all_command_guards`` path the terminal tool uses."""

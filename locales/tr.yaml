@@ -383,6 +383,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Beceri yeniden yükleme başarısız: {error}"
   reset:
+    failed: "⚠️ `/new` tamamlanmadı: kaydedilemedi."
     header_default: "✨ Oturum sıfırlandı! Yeniden başlıyoruz."
     header_new: "✨ Yeni oturum başlatıldı!"
     header_titled: "✨ Yeni oturum başlatıldı: {title}"
@@ -709,8 +710,15 @@ gateway:
   yolo:
     disabled: "⚠️ Bu oturumda YOLO modu **KAPALI** — tehlikeli komutlar onay gerektirecek."
     enabled: "⚡ Bu oturumda YOLO modu **AÇIK** — tüm komutlar otomatik onaylanır. Dikkatli kullanın."
+    disabled_unsaved: "⚠️ Bu oturumda YOLO modu **KAPALI**, ancak bu kaydedilemedi: yalnızca gateway yeniden başlayana kadar kapalı, sonrasında yeniden AÇIK olabilir."
+    enabled_unsaved: "⚡ Bu oturumda YOLO modu **AÇIK**, ancak bu kaydedilemedi: yalnızca gateway yeniden başlayana kadar sürer. O zamana kadar tüm komutlar otomatik onaylanır. Dikkatli kullanın."
+    enable_refused: "⚠️ YOLO modu hâlâ **KAPALI**: açılması kaydedilemedi. Tehlikeli komutlar onay gerektirecek."
     admin_only: "YOLO modunu yalnızca gateway yöneticileri açabilir."
     shared_refused: "YOLO modu paylaşılan bir sohbette veya ileti dizisinde açılamaz — diğer üyeler de devralır. Doğrudan mesaj kullanın."
+    status_on: "⚡ Bu oturumda YOLO modu **AÇIK**."
+    status_off: "⚠️ Bu oturumda YOLO modu **KAPALI**."
+    status_unread: "⚠️ Bu oturumda YOLO modu şu anda **KAPALI**, ancak kayıtlı seçim okunamadı: okunabildiğinde yeniden AÇIK olabilir. Kapalı kalması için `/yolo off` gönderin."
+    usage: "Kullanım: `/yolo [on|off|status]`. Hiçbir şey değiştirilmedi."
   shared:
     fallback_model_suffix: " — yedek, asıl model `{primary}`"
     session_db_unavailable: "Oturum veritabanı kullanılamıyor."

@@ -383,6 +383,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Ricaricamento delle skill non riuscito: {error}"
   reset:
+    failed: "⚠️ `/new` non è stato completato: non è stato possibile salvarlo."
     header_default: "✨ Sessione reimpostata! Si ricomincia da zero."
     header_new: "✨ Nuova sessione avviata!"
     header_titled: "✨ Nuova sessione avviata: {title}"
@@ -709,8 +710,15 @@ gateway:
   yolo:
     disabled: "⚠️ Modalità YOLO **OFF** per questa sessione — i comandi pericolosi richiederanno approvazione."
     enabled: "⚡ Modalità YOLO **ON** per questa sessione — tutti i comandi auto-approvati. Usa con cautela."
+    disabled_unsaved: "⚠️ Modalità YOLO **OFF** per questa sessione, ma non è stato possibile salvarlo: è disattivata solo fino al prossimo riavvio del gateway e dopo potrebbe essere di nuovo ON."
+    enabled_unsaved: "⚡ Modalità YOLO **ON** per questa sessione, ma non è stato possibile salvarlo: dura solo fino al prossimo riavvio del gateway. Fino ad allora tutti i comandi sono auto-approvati. Usa con cautela."
+    enable_refused: "⚠️ La modalità YOLO è ancora **OFF**: non è stato possibile salvarne l'attivazione. I comandi pericolosi richiederanno approvazione."
     admin_only: "Solo gli amministratori del gateway possono attivare la modalità YOLO."
     shared_refused: "La modalità YOLO non può essere attivata in una chat o in un thread condiviso: gli altri membri la erediterebbero. Usa un messaggio diretto."
+    status_on: "⚡ La modalità YOLO è **ON** per questa sessione."
+    status_off: "⚠️ La modalità YOLO è **OFF** per questa sessione."
+    status_unread: "⚠️ La modalità YOLO è **OFF** per questa sessione in questo momento, ma non è stato possibile leggere la scelta salvata: potrebbe essere di nuovo ON quando sarà leggibile. Invia `/yolo off` per tenerla disattivata."
+    usage: "Uso: `/yolo [on|off|status]`. Non è stato modificato nulla."
   shared:
     fallback_model_suffix: " — fallback per `{primary}`"
     session_db_unavailable: "Database delle sessioni non disponibile."

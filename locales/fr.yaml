@@ -419,6 +419,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Échec du rechargement des skills : {error}"
   reset:
+    failed: "⚠️ `/new` n'a pas abouti : l'enregistrement a échoué."
     header_default: "✨ Session réinitialisée ! Nouveau départ."
     header_new: "✨ Nouvelle session démarrée !"
     header_titled: "✨ Nouvelle session démarrée : {title}"
@@ -798,8 +799,15 @@ gateway:
   yolo:
     disabled: "⚠️ Mode YOLO **DÉSACTIVÉ** pour cette session — les commandes dangereuses nécessiteront une approbation."
     enabled: "⚡ Mode YOLO **ACTIVÉ** pour cette session — toutes les commandes sont auto-approuvées. À utiliser avec prudence."
+    disabled_unsaved: "⚠️ Mode YOLO **DÉSACTIVÉ** pour cette session, mais cela n'a pas pu être enregistré : il n'est désactivé que jusqu'au prochain redémarrage du gateway et peut être de nouveau ACTIVÉ ensuite."
+    enabled_unsaved: "⚡ Mode YOLO **ACTIVÉ** pour cette session, mais cela n'a pas pu être enregistré : il ne dure que jusqu'au prochain redémarrage du gateway. D'ici là, toutes les commandes sont auto-approuvées. À utiliser avec prudence."
+    enable_refused: "⚠️ Le mode YOLO est toujours **DÉSACTIVÉ** : son activation n'a pas pu être enregistrée. Les commandes dangereuses nécessiteront une approbation."
     admin_only: "Seuls les administrateurs du gateway peuvent activer le mode YOLO."
     shared_refused: "Le mode YOLO ne peut pas être activé dans une discussion ou un fil partagé — les autres membres en hériteraient. Utilisez un message privé."
+    status_on: "⚡ Le mode YOLO est **ACTIVÉ** pour cette session."
+    status_off: "⚠️ Le mode YOLO est **DÉSACTIVÉ** pour cette session."
+    status_unread: "⚠️ Le mode YOLO est **DÉSACTIVÉ** pour cette session en ce moment, mais le choix enregistré n'a pas pu être lu : il peut être de nouveau ACTIVÉ dès qu'il sera lisible. Envoyez `/yolo off` pour qu'il reste désactivé."
+    usage: "Utilisation : `/yolo [on|off|status]`. Rien n'a été modifié."
   shared:
     fallback_model_suffix: " — secours pour `{primary}`"
     session_db_unavailable: "Base de données de sessions indisponible."

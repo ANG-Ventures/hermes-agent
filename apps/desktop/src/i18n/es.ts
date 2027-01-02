@@ -5986,6 +5986,7 @@ export const esOverrides = {
     yoloSystem: active => `YOLO ${active ? 'activado' : 'desactivado'} para esta sesión`,
     yoloTitle: 'YOLO',
     yoloToggleFailed: 'No se pudo alternar YOLO',
+    yoloUsage: 'Uso: /yolo [on|off|status]. No se ha cambiado nada.',
     profileStatus: current =>
       `Perfil: ${current}. Usa /profile <nombre> o el selector de "Nueva sesión" para iniciar un chat en otro perfil.`,
     unknownProfile: 'Perfil desconocido',

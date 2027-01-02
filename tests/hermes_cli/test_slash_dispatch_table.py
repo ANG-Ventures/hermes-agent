@@ -21,7 +21,7 @@ def test_dispatch_return_semantics_and_side_effects():
     with patch.object(HermesCLI, "_toggle_yolo", return_value=None) as m, \
             patch("hermes_cli.plugins.fire_pre_command_hook") as hook:
         assert c.process_command("/yolo") is True
-        m.assert_called_once_with()
+        m.assert_called_once_with("/yolo")
         hook.assert_called_once()
         assert hook.call_args.kwargs["command"] == "yolo"
     assert c._pending_resume_sessions is None  # non-resume command disarms it

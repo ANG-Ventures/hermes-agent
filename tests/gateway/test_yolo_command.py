@@ -334,7 +334,7 @@ async def test_yolo_checks_guard_the_direction_actually_written(monkeypatch):
     key = runner._session_key_for_source(event.source)
     reads = iter([True])  # the handler's read sees the flag still on; every later read sees it cleared
     real = approval.gate.is_session_yolo_enabled
-    monkeypatch.setattr(approval.gate, "is_session_yolo_enabled", lambda k: next(reads, None) or real(k))
+    monkeypatch.setattr("gateway.slash_yolo.is_session_yolo_enabled", lambda k: next(reads, None) or real(k))
 
     response = await runner._handle_yolo_command(event)
 

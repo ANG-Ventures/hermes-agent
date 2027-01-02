@@ -78,6 +78,7 @@ NOT_CARRIED_FIELDS = {
     "source": "stored as the record's top-level source",
     "raw_message": "platform SDK object; dies with the process",
     "suppress_public_echo": "bound to an open platform interaction that dies with the process",
+    "arrival": "the order of one process; the next one counts anew",
     "deferred_reply_text": "bound to an open platform interaction that dies with the process",
 }
 

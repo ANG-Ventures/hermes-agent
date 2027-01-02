@@ -687,7 +687,10 @@ export function useSessionActions({
         // User may have armed YOLO on the new-chat draft before the runtime
         // session existed — apply it to the freshly created session.
         if (yoloArmed) {
-          await setSessionYolo(requestGateway, created.session_id, true).catch(() => undefined)
+          await setSessionYolo(requestGateway, created.session_id, true).catch(() => {
+            setYoloActive(false)
+            notify({ kind: 'error', title: copy.yoloTitle, message: copy.yoloToggleFailed })
+          })
         }
 
         await applyNewSessionTitle(created.session_id, stored, capturedRoute, requestGateway, createOverrides?.voiceChat)
@@ -704,6 +707,7 @@ export function useSessionActions({
     [
       activeSessionIdRef,
       armPendingCreatedSession,
+      copy,
       creatingSessionRef,
       ensureSessionState,
       getRouteToken,

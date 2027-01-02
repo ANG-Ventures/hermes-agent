@@ -6011,6 +6011,7 @@ export const frOverrides = {
     yoloSystem: active => `YOLO ${active ? 'on' : 'off'} pour cette session`,
     yoloTitle: 'YOLO',
     yoloToggleFailed: 'Impossible de basculer YOLO',
+    yoloUsage: 'Utilisation : /yolo [on|off|status]. Rien n’a été modifié.',
     profileStatus: current =>
       `Profil : ${current}. Utilisez /profile <name> ou le sélecteur « Nouvelle session » pour démarrer une conversation dans un autre profil.`,
     unknownProfile: 'Profil inconnu',
