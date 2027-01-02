@@ -1,0 +1,93 @@
+"""A recurring job whose run dies in a hard kill after a fire was refused over it, replayed scan by scan on a fake clock
+(t_b3cc07b0): the boot leaves a queued run-now and a slot that came due during the lost run."""
+from datetime import timedelta
+
+import pytest
+
+from cron import executions, jobs
+from cron.scheduler_provider import InProcessCronScheduler
+from tests.cron.test_marker_fields_gone import _boot, pages  # noqa: F401
+from tests.cron.test_occurrence_shadow import _dispatch, _job, _switch, clock, home  # noqa: F401
+from tests.cron.test_oneshot_run_now_replays import (  # noqa: F401
+    ASKED, LANES, MODES, _finish, _orphan_script, _reboot, _refused, _start, at)
+
+ENDED = pytest.mark.parametrize("ended", [False, True], ids=["script killed", "script ended"])
+
+
+def _recurring(home, mode, lane):  # health: allow F811 -- pytest fixtures
+    _switch(home, mode)
+    fields = {}
+    if lane == "script":
+        (home / "scripts").mkdir()
+        (home / "scripts/a.py").write_text("print(1)", encoding="utf-8")
+        fields = {"script": "a.py", "no_agent": True}
+    return _job(schedule="*/15 * * * *", **fields)
+
+
+def _fires(clock, jid, minutes):  # health: allow F811 -- pytest fixtures
+    """Scan once a minute and finish every run that starts: ``(HH:MM, its one-use prompt)`` of each."""
+    fires = []
+    for _ in range(minutes):
+        if _dispatch():
+            jobs.advance_next_runs([jid])
+            run = _start(jid)
+            fires.append((f"{clock['now']:%H:%M}", run.get("manual_run_prompt")))
+            _finish(jid, run)
+        clock["now"] += timedelta(minutes=1)
+    return fires
+
+
+@MODES
+@LANES
+@pytest.mark.parametrize("scheduled", [False, True], ids=["run-now lost", "slot's run lost"])
+def test_a_queued_run_now_outlives_the_lost_run(home, clock, at, monkeypatch, mode, lane, scheduled):  # health: allow F811 -- pytest fixtures
+    at("08:44:00")
+    jid = _recurring(home, mode, lane)
+    at("08:45:00")
+    if scheduled:
+        assert _dispatch() == [jid]
+        jobs.advance_next_runs([jid])
+    _start(jid, manual=not scheduled)
+    at("08:46:00")
+    jobs.trigger_job(jid, ASKED)
+    at("08:46:10")
+    _refused(monkeypatch, jid, manual=True)
+    at("08:47:00")
+    _reboot(monkeypatch)
+    assert _fires(clock, jid, 15) == [("08:47", ASKED), ("09:00", None)]
+
+
+@MODES
+@ENDED
+def test_a_slot_that_came_due_during_a_lost_script_run_still_runs(home, clock, at, monkeypatch, mode, ended):  # health: allow F811 -- pytest fixtures
+    at("08:50:00")
+    jid = _recurring(home, mode, "script")
+    at("08:53:00")
+    run = _start(jid, manual=True)
+    end_script = _orphan_script(jid, run["execution_id"])
+    at("08:55:00")
+    _refused(monkeypatch, jid, manual=True)
+    at("09:00:30")
+    with monkeypatch.context() as live:
+        live.setattr(jobs, "_claim_owner_is_dead", lambda *_: False)
+        jobs.advance_next_runs(_dispatch())
+    if ended:
+        end_script()
+    at("09:02:00")
+    _reboot(monkeypatch)
+    assert _fires(clock, jid, 14) == [("09:02", None), ("09:15", None)]
+
+
+@MODES
+@LANES
+def test_with_nothing_owed_the_lost_run_is_still_recorded(home, clock, at, monkeypatch, mode, lane):  # health: allow F811 -- pytest fixtures
+    at("08:50:00")
+    jid = _recurring(home, mode, lane)
+    at("08:51:00")
+    _start(jid, manual=True)
+    at("08:52:00")
+    _refused(monkeypatch, jid, manual=True)
+    at("08:53:00")
+    _reboot(monkeypatch)
+    assert jobs.get_job(jid)["last_status"] == "unknown"
+    assert _fires(clock, jid, 10) == [("09:00", None)]

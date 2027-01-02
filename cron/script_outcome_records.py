@@ -363,7 +363,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
     from cron.executions import get_execution, is_hand_run, latest_attempt
-    from cron.extra_fire import request_waits, slot_unused, slot_used_or_release
+    from cron.extra_fire import refused_fire_owed, request_waits, slot_unused, slot_used_or_release
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -392,14 +392,15 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         latest = latest_attempt(job_id)
         # A hand run never grades the job, so a newer attempt or outcome is no reason to drop its output.
         # Nor does a run that left a one-shot's pending slot unused, or a run-now queued since: the job is still to
-        # run there, or has run since.
+        # run there, or has run since. Nor does one that a recurring job's refused fire is owed after.
         attempt = get_execution(execution_id) or (meta if meta.get("claimed_at") else None)
         job = get_job(job_id)
         newer = _newer_attempt(latest, execution_id, meta)
         once = bool(job) and (job.get("schedule") or {}).get("kind") == "once"
         by_hand = bool(meta.get("hand_run")) or is_hand_run(attempt)  # no claim or slot of the job is its own
         unused = once and not by_hand and bool(attempt) and (slot_unused(job, attempt) or request_waits(job, attempt))
-        hand = by_hand or unused or (once and newer)
+        owed = bool(job) and not newer and refused_fire_owed(job, execution_id)
+        hand = by_hand or unused or owed or (once and newer)
         if not hand and newer:
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
             # its own result is the current one.

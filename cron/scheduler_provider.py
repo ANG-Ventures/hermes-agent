@@ -285,7 +285,7 @@ class CronScheduler(ABC):
         clobbered, and neither is a job that has since run again.
         """
         from cron.executions import is_hand_run, is_refused, list_executions
-        from cron.extra_fire import slot_used_or_release
+        from cron.extra_fire import refused_fire_owed, slot_used_or_release
         from cron.jobs import deciding_rows, load_jobs, mark_job_run
 
         seen: set = set()
@@ -315,7 +315,7 @@ class CronScheduler(ABC):
                             and slot.execution_id == row["id"] and slot.due_at == row.get("scheduled_instant")
                             for slot in deciding_rows(job_id))):
                 continue
-            if not slot_used_or_release(job_id, row):
+            if refused_fire_owed(job, row["id"]) or not slot_used_or_release(job_id, row):
                 continue
             mark_job_run(
                 job_id, False,

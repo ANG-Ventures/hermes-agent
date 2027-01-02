@@ -8,6 +8,7 @@ slot on ``fire_claim["extra_slot"]``; every later step (``claim_dispatch``, ``ma
 reads that stamp, so a crash between claim and completion leaves ``next_run_at`` on the slot.
 """
 from datetime import datetime, timedelta
+from itertools import takewhile
 from typing import Any, Optional
 
 from cron import skew_cuts
@@ -181,6 +182,22 @@ def asked_since(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
 
     claimed = _parse_aware(attempt.get("claimed_at"))
     return claimed is not None and queued(job) and not _died_queued(job, claimed)
+
+
+def refused_fire_owed(job: dict[str, Any], execution_id: str) -> bool:
+    """A recurring job whose lost run *execution_id* had a fire refused over it, and that still has a queued run-now or
+    a slot that came due since. Recording the lost run on the job would drop both (``mark_job_run``); the run that is
+    owed records its own outcome."""
+    from cron.executions import is_refused, list_executions
+    from cron.jobs import _parse_aware, _hermes_now
+
+    if (job.get("schedule") or {}).get("kind") == "once":
+        return False
+    due = _parse_aware(job.get("next_run_at"))
+    if not (queued(job) or job.get("pending_slot") or due is not None and due <= _hermes_now()):
+        return False
+    since = takewhile(lambda row: row["id"] != execution_id, list_executions(job_id=job["id"]))  # newest first
+    return any(is_refused(row) for row in since)
 
 
 def _past_grace(job: dict[str, Any], now: datetime) -> bool:
