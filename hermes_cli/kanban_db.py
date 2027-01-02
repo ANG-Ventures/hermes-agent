@@ -12092,7 +12092,7 @@ def reclaim_task(
     death cannot be proven.
     """
     row = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id "
+        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id, card_kind "
         "FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
@@ -12155,6 +12155,7 @@ def reclaim_task(
     # ``unblock_task`` / ``promote_task`` remain the only ways out of blocked.
     held_status = row["status"]
     preserve_status = held_status in ("blocked", "triage", "scheduled")
+    policy = _kdb.work_policy(row)
     with write_txn(conn):
         if _dead_claim_release_voided(conn, task_id, termination):
             # The override (and every dead-claimer release at the bound,
@@ -12177,7 +12178,7 @@ def reclaim_task(
             # verdict is a live worker the verdict never saw (FleetReview
             # 8a8140b0725a on #1404).
             "AND worker_pid IS ?",
-            (held_status if preserve_status else retry_status, task_id, prev_lock,
+            (held_status if preserve_status else policy.requeue_status(retry_status), task_id, prev_lock,
              row["current_run_id"], row["worker_pid"]),
         )
         if cur.rowcount != 1:
@@ -12192,11 +12193,13 @@ def reclaim_task(
             # Make the non-promotion explicit in board history so an operator
             # who reclaims a blocked card can see why it did NOT go ready.
             payload["status_preserved"] = held_status
-        _record_reclaim(
+        run_id = _record_reclaim(
             conn, task_id, termination,
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
             payload=payload,
         )
+        if not preserve_status and not policy.retry:
+            _kdb.park_event(conn, task_id, outcome="reclaimed", retry_status=retry_status, run_id=run_id)
     # Operator intervention — they've looked at the task, so the
     # consecutive-failures counter is now stale. Give the next retry
     # a fresh budget. (_clear_failure_counter opens its own write_txn,
