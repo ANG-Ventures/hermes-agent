@@ -1044,7 +1044,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # reasoning config so its request bytes hit the warm prompt cache (#30532). Route the review to
         # another provider/model for a different effort; a one-time warning says so when the key is set.
         # model_by_main: {part of the main model's name: review model}, on the session's own provider; longest
-        # match wins, over provider/model. {"fable": "opus"} reviews Fable sessions on Opus, others as before.
+        # match wins, over provider/model. {"fable": "opus"} reviews Fable on Opus; a list = routes in order (memory.md).
         "background_review": {"enabled": True, "quiet_seconds": 0, "count_machine_turns": True,
                               "model_by_main": {}, **_aux(120)},
         # No reasoning_effort on MoA blocks by design — configured PER SLOT in the preset

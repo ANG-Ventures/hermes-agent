@@ -18,10 +18,13 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from agent.fable_seat_route import ReviewSeatReserved, lane_off_reserved_seat, report_skipped_review
+from agent.fable_seat_route import ReviewSeatReserved, report_skipped_review
 from agent.i18n import t
 from agent.persistent_reasoning import strip_for_child as _strip_persistent
 from agent.prompt_cache_scope import conversation_id, resolve_prompt_cache_scope_safe
+from agent.review_routes import (
+    lane_runtime, resolve_route_list, review_model_by_main, session_model_runtime, warn_routing_fallback,
+)
 from agent.skill_utils import LARGE_SKILL_MD_BYTES
 from agent.thread_scoped_output import thread_scoped_silence
 from session_rules.recovery import RENAMED_MEMORY_TOOLS
@@ -409,41 +412,14 @@ def load_background_review_settings() -> tuple[bool, dict[str, Any]]:
         return True, {}
 
 
-def _review_model_by_main(agent: Any, task: dict[str, Any]) -> Optional[str]:
-    """The review model ``auxiliary.background_review.model_by_main`` names for this session's main model, or
-    None when no key matches. Keys are case-insensitive parts of the main model's name and the longest match
-    wins, so ``fable-t`` beats ``fable`` whatever the YAML order."""
-    by_main, main = task.get("model_by_main"), str(agent.model or "").lower()
-    if not isinstance(by_main, dict):
-        return None
-    hits = [(str(k).strip().lower(), str(v or "").strip()) for k, v in by_main.items()]
-    hits = [(k, v) for k, v in hits if k and v and k in main]
-    return max(hits, key=lambda hit: len(hit[0]))[1] if hits else None
-
-
-def _same_provider_runtime(agent: Any, parent: dict[str, Any], model: str) -> dict[str, Any]:
-    """``parent`` (the session's live endpoint, credentials and pool) running ``model`` instead. Never re-resolved
-    by provider name: that would lose a per-session endpoint or key. ``max_tokens`` and the request overrides
-    (extra_body, fast tier) were chosen for the main model; AIAgent re-adds the config's extra_body for ``model``."""
-    from hermes_cli.model_switch import model_derived_api_mode
-    from hermes_cli.models import normalize_opencode_base_url
-    requested = getattr(agent, "requested_provider", None) or agent.provider
-    rt = {**parent, "model": model, "requested_provider": requested, "max_tokens": None, "request_overrides": {},
-          "routed": True}
-    # Some providers (OpenCode, Nous) choose the wire format, and with it the URL, per model.
-    if (api_mode := model_derived_api_mode(requested, model, parent["api_key"] or "")) is not None:
-        rt["api_mode"] = "codex_responses" if api_mode == "codex_app_server" else api_mode
-        rt["base_url"] = normalize_opencode_base_url(requested, api_mode, parent["base_url"]) or None
-    return rt
-
-
 def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Resolve provider/model/credentials for the review fork. Default (auto / unset / same as
     parent): the parent's live runtime with ``routed=False`` (codex_app_server -> codex_responses
     downgrade applied). When ``auxiliary.background_review.{provider,model}`` names a different
     concrete model, resolve that runtime and set ``routed=True``. A ``model_by_main`` entry that
     matches the session's main model wins over that pair and changes only the model, unless the
-    session's seat is reserved for Fable: the review then moves to the model's alias lane, or raises ReviewSeatReserved."""
+    session's seat is reserved for Fable: the review then moves to the model's alias lane, or raises ReviewSeatReserved.
+    A ``model_by_main`` list is tried in order (:func:`agent.review_routes.resolve_route_list`)."""
     parent_runtime = agent._current_main_runtime()
     parent_api_mode = parent_runtime.get("api_mode") or None
     parent = {
@@ -456,57 +432,21 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
         "args": list(getattr(agent, "acp_args", []) or []), "routed": False,
     }
     task = _background_review_task_config(task_cfg)
-    task_provider, task_model, task_base_url, task_api_key = (
-        str(task.get(key, "")).strip() or None for key in ("provider", "model", "base_url", "api_key")
-    )
-    by_main = _review_model_by_main(agent, task)
-    moved = lane_off_reserved_seat(agent, by_main) if by_main else None
-    if moved:
-        (task_provider, task_model, task_api_key), task_base_url = moved, None
-    elif by_main:
-        return parent if by_main == agent.model else _same_provider_runtime(agent, parent, by_main)
-    if not (task_provider and task_provider != "auto" and task_model) or (
-        task_provider == (agent.provider or "") and task_model == (agent.model or "")  # same as parent
-        and not (moved and task_api_key)  # but for the alias's own key
+    by_main = review_model_by_main(agent, task)
+    if isinstance(by_main, list):
+        return resolve_route_list(agent, parent, by_main)
+    if by_main:
+        return session_model_runtime(agent, parent, by_main)
+    entry = {key: str(task.get(key, "")).strip() or None for key in ("provider", "model", "base_url", "api_key")}
+    if not (entry["provider"] and entry["provider"] != "auto" and entry["model"]) or (
+        entry["provider"] == (agent.provider or "") and entry["model"] == (agent.model or "")  # same as parent
     ):
         return parent
     try:
-        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
-        from hermes_cli.runtime_provider import resolve_runtime_provider
-        rp = resolve_runtime_provider(**fallback_entry_runtime_kwargs(
-            {"provider": task_provider, "model": task_model, "api_key": task_api_key, "base_url": task_base_url},
-            "auxiliary.background_review"))
-        return {
-            "provider": rp.get("provider") or task_provider, "model": rp.get("model") or task_model,
-            **{key: rp.get(key) for key in ("api_key", "base_url", "api_mode", "credential_pool", "command")},
-            "request_overrides": dict(rp.get("request_overrides") or {}),
-            "args": list(rp.get("args") or []), "routed": True,
-            **({"requested_provider": rp.get("requested_provider") or task_provider} if moved else {}),
-        }
-    except Exception as e:
-        if moved:  # the main model would be the costly one the config moved the review off
-            raise ReviewSeatReserved(f"the seat is reserved for Fable and {task_provider} is not usable: {e}") from e
-        _warn_review_routing_fallback(agent, task_provider, task_model, e)
+        return lane_runtime(entry)
+    except Exception as e:  # health: allow BLE001 -- an unusable route is reported, and the main model reviews
+        warn_routing_fallback(agent, entry["provider"], entry["model"], e, parent)
         return parent
-
-
-def _warn_review_routing_fallback(agent: Any, task_provider: str, task_model: str, error: Exception) -> None:
-    """The configured review route could not be resolved, so the fork runs on the main model. That
-    was a debug-level line nobody saw (#116055): the misrouted model never ran and nothing said so.
-    User-visible notice once per agent (same rail as the reasoning_effort notice); log every time."""
-    error_line = str(error).splitlines()[0] if str(error) else ""
-    logger.warning(
-        "auxiliary.background_review.provider=%r (model %r) could not be resolved: %s — background reviews "
-        "run on the main model %s/%s instead.", task_provider, task_model, error_line, agent.provider, agent.model)
-    message = t("display.review.routing_fallback_warning", task_provider=task_provider, task_model=task_model,
-                error=error_line, provider=agent.provider, model=agent.model)
-    if getattr(agent, "_warned_bg_review_routing", False):
-        return
-    agent._warned_bg_review_routing = True
-    emit = getattr(agent, "_emit_warning", None)
-    if callable(emit):
-        with suppress(Exception):
-            emit(message)
 
 
 def _parent_can_emit_tool_calls(agent: Any) -> bool:
@@ -1198,6 +1138,8 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         "enabled_toolsets": getattr(agent, "enabled_toolsets", None),
         "disabled_toolsets": getattr(agent, "disabled_toolsets", None), "skip_memory": True,
     }
+    if rt.get("fallback_model"):
+        kwargs["fallback_model"] = rt["fallback_model"]  # the later items of a ``model_by_main`` list
     if isinstance(rt.get("max_tokens"), int):
         kwargs["max_tokens"] = rt["max_tokens"]
     if isinstance(rt.get("command"), str) and rt["command"]:
@@ -1535,8 +1477,8 @@ def _plugin_skips_skill_review(
 ) -> bool:
     """``pre_background_review`` plugin hook, fired once per AUTOMATIC review after the fork is
     built and before its first request. ``model``/``provider`` are the fork's resolved runtime
-    (after any aux-route fallback to the main model); the fork is built without a fallback chain,
-    so they are the only model it can call. No base_url/credentials are passed. A callback returning ``{"action": "skip_skills"}``
+    (after any aux-route fallback to the main model): the only model it calls, unless a ``model_by_main``
+    list gives it later routes for when this one has no capacity. No base_url/credentials are passed. A callback returning ``{"action": "skip_skills"}``
     drops skill work: a skill-only review is skipped, a memory/combined review runs memory-only.
     Fails open: a hook error never blocks the review."""
     try:

@@ -231,8 +231,8 @@ VALID_HOOKS: set[str] = {
     # run_dir, run_json_path, report_md_path, dry_run. Observer; returns ignored.
     "post_curator_run",
     # pre_background_review: once per AUTOMATIC memory/skill review (never /refine), after the fork is
-    # built and before its first request. Kwargs: model, provider (the fork's resolved runtime; no
-    # fallback chain), routed, parent_model, parent_provider, review_memory, session_id, platform.
+    # built and before its first request. Kwargs: model, provider (the fork's resolved runtime; later
+    # routes only from a model_by_main list), routed, parent_model, parent_provider, review_memory, session_id, platform.
     # Return {"action": "skip_skills"} to skip a skill-only review or run a memory/combined one
     # memory-only (skill_manage undispatchable). Fail-open.
     "pre_background_review",

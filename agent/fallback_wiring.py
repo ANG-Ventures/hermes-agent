@@ -217,6 +217,12 @@ def key_for(agent: Any) -> StickyKey:
     return StickyKey.build(fss.lineage_root_for_agent(agent), p, m)
 
 
+def _fork_with_own_chain(agent: Any) -> bool:
+    """A persistence-detached fork that brings its own fallback chain: where it moves to is not where the session
+    whose id it shares is, so it leaves that session's episode alone."""
+    return getattr(agent, "_persist_disabled", False) is True and bool(getattr(agent, "_fallback_chain", None))
+
+
 def primary_is_chain_fallback(agent: Any, key: StickyKey) -> bool:
     """True when writing ``key`` would record a FALLBACK route of this session
     as a primary. Two shapes:
@@ -225,14 +231,14 @@ def primary_is_chain_fallback(agent: Any, key: StickyKey) -> bool:
       this route as its fallback;
     * the agent is a persistence-detached fork (``_persist_disabled``: review
       / btw forks share the parent's session id but are built on the parent's
-      LIVE route, with no chain of their own). It may update an existing row,
-      never create one.
+      LIVE route). Without a chain of its own it may update an existing row,
+      never create one; with one it does neither.
 
     Measured: lineage 20261031_172840_87d0796c holds primary_provider=claude-dtlr
     rows (2026-11-01 02:14 / 04:33) written by review forks of a parent that
     was on its dtlr fallback. The configured chain alone is not the test: a
     same-provider ``/model`` switch keeps its own route in the chain."""
-    if getattr(agent, "_persist_disabled", False) is True and _state(key) is None:
+    if _fork_with_own_chain(agent) or (getattr(agent, "_persist_disabled", False) is True and _state(key) is None):
         return True
     want = (key.primary_provider, key.primary_model)
     try:
@@ -688,6 +694,8 @@ def note_success(agent: Any, headers: Optional[Dict[str, str]]) -> None:
         if not key.lineage_root or not key.primary_provider:
             return
         if on_fallback(agent):
+            if _fork_with_own_chain(agent):
+                return
             fp.note_fallback_success(store(), key, now,
                                      str(getattr(agent, "session_id", "") or "") or None,
                                      route=(getattr(agent, "provider", ""),
