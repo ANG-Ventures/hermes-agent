@@ -15,8 +15,6 @@ from hermes_cli import kanban_wakes
 
 logger = logging.getLogger("gateway.kanban_owner_wake")
 
-#: A column of the scan: whether a chat is subscribed to the card, so that the notifier reads its events too.
-SUBSCRIBED = "EXISTS (SELECT 1 FROM kanban_notify_subs s WHERE s.task_id = t.id) AS subscribed"
 #: Kind -> why the owner-wake sends nothing for an event it did not queue; a ``review_requested`` says it itself.
 #: These, and the stuck kinds of a ``wake: off`` card, are the kinds the notifier wakes a chat for. The other kinds
 #: are left out: the event itself shows that it owes no wake (22,000 comments a day on cards that are not parked).
@@ -25,13 +23,21 @@ _WHY = {"blocked": "asks-nobody", "completed": "frees-no-card", "changes_request
 
 
 def note_declined(state: Any, slug: str, r: Any, item: Optional[dict]) -> int:
-    """Keep the scanned event *r*, which wakes nobody, for :func:`log_declined`. Returns 0, the events queued. Not one
-    of a card with a subscription: the notifier reads that one and has its row, perhaps later than this scan. Nor one
-    of an operator-homed card, which goes to the agent inbox (``kanban_operator_home.file_unread_event``)."""
-    from gateway.kanban_owner_wake import CARRIED_KINDS, wake_off
+    """Blocking. Keep the scanned event *r*, which wakes nobody, for :func:`log_declined`. Returns 0, the events queued.
+    Not one of a card with a subscription: the notifier reads that one and has its row, perhaps later than this scan.
+    Nor one of an operator-homed card, which goes to the agent inbox (``kanban_operator_home.file_unread_event``)."""
+    from gateway.kanban_owner_wake import CARRIED_KINDS, read_card, wake_off
+    from hermes_cli import kanban_db as kb
 
     kind = r["kind"]
-    if (kind in CARRIED_KINDS or kind in _WHY) and not r["subscribed"] and not _oph.routes(r["home_sid"]):
+    if (kind not in CARRIED_KINDS and kind not in _WHY) or _oph.routes(r["home_sid"]):
+        return 0
+    try:
+        card = read_card(kb, slug, r["task_id"])
+    except Exception as exc:  # health: allow BLE001 -- a row that cannot be written must not hold up the board's wakes
+        logger.warning("kanban owner-wake: no release-log row for event %s of %s: %s", r["id"], r["task_id"], exc)
+        return 0
+    if card and not card["subs"]:
         why = item["declined"] if item else "wake-off" if wake_off(r["body"]) else _WHY.get(kind, "not-news")
         state.declined.append([slug, r["task_id"], kind, int(r["id"]), str(r["home_sid"] or ""), why])
     return 0

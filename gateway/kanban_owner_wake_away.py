@@ -177,6 +177,8 @@ def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], 
     home_link(runner).scanned(pointer, got.get("left_out") or {})
     if got.get("owed_wakes"):       # a home on older code says it to the notifier only
         home_link(runner).said_mode(pointer, got["owed_wakes"])
+    state.declined = list(got.get("declined") or ())    # a home on older code does not say
+    log_declined(runner, state)
     state.cursors = {str(k): int(v) for k, v in got["cursors"].items()}
     state.comment_floor = {str(k): int(v) for k, v in got["comment_floor"].items()}
     state.row_failures = {str(k): int(v) for k, v in got["row_failures"].items()}
@@ -184,8 +186,6 @@ def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], 
     state.unread = {str(k): float(v) for k, v in got["unread"].items()}
     state.resume = dict(got["resume"])
     _mark_held_away(state)      # what this scan queued is held away too
-    state.declined = list(got.get("declined") or ())    # a home on older code does not say
-    log_declined(runner, state)
     return ow._Board(got["cards"])
 
 
@@ -227,10 +227,10 @@ def home_scan(state: dict, now: float) -> dict:
     if state.get("record") != RECORD:
         return {**state, "cards": {}, "left_out": {"": "board left out: gateway older than home"}}
     within = state.get("within")
-    held = SimpleNamespace(**{name: dict(state.get(name) or {}) for name in _SCAN_STATE}, declined=[])
+    held = SimpleNamespace(**{name: dict(state.get(name) or {}) for name in _SCAN_STATE}, declined=[])   # and this list
     boards = BoardsLeftOut()
     began = time.monotonic()
-    scan(cast(WakeState, held), now, default_pr_health(),      # scan touches _SCAN_STATE and ``declined`` only
+    scan(cast(WakeState, held), now, default_pr_health(),      # scan touches _SCAN_STATE only
          each=_RowByRow(boards, None if within is None else began + within))
     cards: dict = {}
     after, last = held.resume.pop("|card", None), None

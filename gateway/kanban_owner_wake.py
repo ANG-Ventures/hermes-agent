@@ -1194,7 +1194,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
             marks = ",".join("?" for _ in SCAN_KINDS)
             select = (f"SELECT e.id, e.task_id, e.kind, e.payload, e.run_id, e.created_at, "
                       f"{actor} AS actor_sid, {actor_profile} AS actor_profile, "
-                      f"t.session_id AS home_sid, t.title, t.body, t.boomerang_wake, t.result, t.assignee, {_rows.SUBSCRIBED} ")
+                      f"t.session_id AS home_sid, t.title, t.body, t.boomerang_wake, t.result, t.assignee ")
             events = "FROM task_events e JOIN tasks t ON t.id = e.task_id "
             new = f"WHERE e.id > ? AND e.kind IN ({marks}) ORDER BY e.id LIMIT ?"
             params = (cursor, *SCAN_KINDS, SCAN_LIMIT)
