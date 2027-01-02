@@ -153,11 +153,10 @@ class RowState(ah.BoomerangWakeState):
             self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
             self.boards.update(board for board, snapshot in budgets.items() if snapshot)
             # The report of a deleted card has no claim and no counter in the files. Nor may an open row or a counter
-            # that a resumed import finds on a board: those are kept. ``again`` puts the files' in their place, but with
-            # the mark of ``default`` lost ("named") only what the files name: the mirror may be lost too.
+            # that a resumed import finds on a board: those are kept. ``again`` puts the files' in their place.
             for board in sorted(batches.keys() - {'default'} - self.boards):
                 found = self._op('boom_read', board)
-                if found and (found[3] or again is not True and (found[1] or any((found[2] or {}).values()))):
+                if found and (found[3] or not again and (found[1] or any((found[2] or {}).values()))):
                     self.boards.add(board)
         for board, snapshot in budgets.items():
             if snapshot != self.budgets.get(board):
@@ -167,7 +166,7 @@ class RowState(ah.BoomerangWakeState):
             batches.setdefault('default', [])
         # Publish a new board before its first non-import claim. A crash can leave
         # an empty board in the manifest, never a committed but invisible claim.
-        for board in sorted(batches, key=lambda slug: (slug == 'default') == importing):
+        for board in sorted(batches, key=lambda slug: (slug == 'default') == bool(importing)):
             self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing, again=again,
                      shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None,
                      budgets=budgets.get(board))
@@ -253,13 +252,16 @@ class RowState(ah.BoomerangWakeState):
             process_ownership.reserve([self.home])
         first = self._op('boom_read', 'default')
         hot, self._disk_sha = wake_queue.read_state(self.path)
-        again = bool(hot) and not hot.get(ROWS_MARK) and ('named' if first is None else True)
+        unmarked = bool(hot) and not hot.get(ROWS_MARK)
+        again = first is not None and unmarked
         self.budgets = {'default': {}}
         if first is None or again:
             data = super()._read()
             self.refs = {}
             self.boards.update(first[0] if first else ())
-            self._commit(_by_event(data), importing=True, again=again, data=data)
+            self._commit(_by_event(data), again=again, data=data,
+                         # The mirror may be lost like the mark: the files replace only what they name.
+                         importing='named' if first is None and unmarked else True)
             self._log_import({name: self._restart_spent_of(data, name) for name in _BUDGETS})
             self._archived = {}
             first = self._op('boom_read', 'default')

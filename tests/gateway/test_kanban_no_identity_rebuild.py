@@ -447,6 +447,34 @@ def test_a_report_the_files_never_had_is_kept_when_the_import_mark_is_lost(reque
         assert (fresh.retries("t_other"), fresh.retries(board.tid), fresh.retries(tid)) == (1, 1, 1)
 
 
+def test_a_restarted_helpers_report_is_kept_when_the_files_have_only_its_predecessor(request):
+    """The archive keeps the helper that a restart cut; its successor's report is only in the rows."""
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    switch(board.home, owed_wakes="off")   # a row has one key: only the files name a successor
+    state = bw.BoomerangWakeState()
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        cut = _claim_on(board, slug, tid)
+        successor = dict(cut, key=cut["key"] + "#restart1", delegation_id=f"{slug}-second")
+        assert state.claim(cut["key"], cut) and state.claim(successor["key"], successor)
+        state.update_claim(cut["key"], state="terminal", outcome="redispatched_after_restart",
+                           redispatched_as=successor["key"])
+    switch(board.home, owed_wakes="on")
+    state = bw.BoomerangWakeState()
+    for key in list(state.claims()):
+        report = dict(claim_key=key, parts=["turn"], turn="undelivered")
+        state.update_claim(key, state="terminal", outcome="retry", handback=(key.split("|")[0], report))
+    assert set(state.handbacks()) == {"default", "ops"}
+    state.path.unlink()
+    switch(board.home, owed_wakes="off")
+    bw.BoomerangWakeState().bump_retry("t_other")
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        assert set(bw.BoomerangWakeState().handbacks()) == {"default", "ops"}
+
+
 def test_a_failed_claim_on_a_named_board_spends_no_retry(request):
     """An older counter of the card is on ``default``: what a claim spends is still written with the claim."""
     import pytest
