@@ -122,9 +122,11 @@ def _update(home: Path | str, session_key: str, mutate, what: str) -> None:
 
 
 def record_turn_start(home: Path | str, session_key: str, prompt: str, *, attempts: int = 0,
-                      auto_continue: bool = True, notification_category: str | None = None) -> None:
+                      auto_continue: bool = True, notification_category: str | None = None,
+                      typed_row: str | None = None) -> None:
     """Persist the marker for a turn that is about to run. ``attempts`` = how many auto-continues led to
-    this run (0 for a user-initiated turn); the crash-loop breaker reads it back on the next resume."""
+    this run (0 for a user-initiated turn); the crash-loop breaker reads it back on the next resume.
+    ``typed_row``: a person typed *prompt*; the uid of its transcript row, blank when the submit stored none."""
     if not session_key or not prompt:
         return
     now = time.time()
@@ -132,6 +134,8 @@ def record_turn_start(home: Path | str, session_key: str, prompt: str, *, attemp
              "auto_continue": bool(auto_continue), **_writer_identity()}
     if notification_category == "diagnostic":
         entry["notification_category"] = notification_category
+    if typed_row is not None:
+        entry["typed_row"] = typed_row
     # Identity only — never the prompt: this log is read on crash triage and must not carry turn content.
     logger.debug("turn marker recorded for session %s by writer pid %s", session_key, entry["writer_pid"])
     _update(home, session_key, lambda entries: {**_prune(entries, now), session_key: entry}, "record")
@@ -159,6 +163,7 @@ def read_turn_marker(home: Path | str, session_key: str) -> dict[str, Any] | Non
                 "auto_continue": bool(entry.get("auto_continue", True)),
                 # Writer identity when present: extra keys only, so a marker written by an older build still reads.
                 **{k: entry[k] for k in ("writer_pid", "writer_start_time") if entry.get(k) is not None},
+                **({"typed_row": entry["typed_row"]} if isinstance(entry.get("typed_row"), str) else {}),
                 **({"notification_category": "diagnostic"}
                    if entry.get("notification_category") == "diagnostic" else {})}
     except Exception:
