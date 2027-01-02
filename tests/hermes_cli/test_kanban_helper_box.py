@@ -213,7 +213,7 @@ def test_a_helpers_shell_finds_no_login_and_still_answers(req, tmp_path):  # hea
 
 
 def test_a_host_without_bwrap_starts_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr(box.shutil, "which", lambda *_a, **_kw: None)
+    monkeypatch.setattr(box.os, "access", lambda *_a, **_kw: False)
     root = tmp_path / ".hermes-worker" / "loops"
     with pytest.raises(SystemExit, match="no bwrap and no systemd-run here"):
         attach.start(root, root / "f", {"start": {"helper": {"seconds": 1}}})

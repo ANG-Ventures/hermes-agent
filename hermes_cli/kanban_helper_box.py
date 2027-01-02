@@ -38,7 +38,6 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
-import shutil
 import socket
 import struct
 import subprocess
@@ -55,6 +54,7 @@ SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", GATE, *(f"/etc/{n}" for n i
     "profile", "profile.d", "protocols", "services", "ssl", "terminfo", "timezone")))
 #: Under ``~/.hermes-worker``: the code, its interpreter and tools, and the skills.
 WORKER = ("hermes-cli", "uv", "bin", "tools", "share", "skills-shared", "git-hooks")
+BWRAP, SCOPE = "/usr/bin/bwrap", "/usr/bin/systemd-run"      # the system's own, whatever PATH says
 WRITES = ("req", "why")     # of the run's directory
 PROOF = "gate"              # of the run's directory: what the gate said of itself
 PROOF_SECONDS = 30
@@ -75,14 +75,12 @@ _LANE = "import sys; sys.path.insert(0, sys.argv.pop(1)); from hermes_cli.kanban
 
 def require() -> str:
     """Path of ``bwrap``; SystemExit on a host that cannot make a box, before anything of the run exists."""
-    found = {name: shutil.which(name, path="/usr/bin:/bin") if sys.platform == "linux" else None
-             for name in ("bwrap", "systemd-run")}
-    lacks = [name for name, path in found.items() if not path]
+    lacks = [Path(tool).name for tool in (BWRAP, SCOPE) if sys.platform != "linux" or not os.access(tool, os.X_OK)]
     if platform.machine() not in _CALLS:
         lacks.append(f"socket filter for {platform.machine()}")
     if lacks:
         raise SystemExit(f"loop host: no {' and no '.join(lacks)} here, and a card-event helper runs only in a box; nothing was started")
-    return str(found["bwrap"])
+    return BWRAP
 
 
 def socket_filter() -> bytes:
@@ -141,7 +139,7 @@ def boxed(at: Path, command: list[str]) -> list[str]:
     account = os.getuid()  # windows-footgun: ok — a box is made on Linux only
     limits = [word for limit in LIMITS for word in ("-p", limit)]
     # Each of these becomes the next one: the supervisor's child stays one process, and bwrap inherits no more than it.
-    return ["/usr/bin/env", f"XDG_RUNTIME_DIR=/run/user/{account}", "/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", *limits,
+    return ["/usr/bin/env", f"XDG_RUNTIME_DIR=/run/user/{account}", SCOPE, "--user", "--scope", "--quiet", "--collect", *limits,
             "--", "/bin/sh", "-c", _LAUNCH, str(at / FILTER),
             # no-tmp: ok — as above; the login shell's scratch directory is not in the box
             *argv, "--setenv", "TMPDIR", "/tmp", "--chdir", str(home), "--", *command]
