@@ -5,6 +5,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -278,6 +280,32 @@ def check_release(author, body, *, unproven=False):
                 f'comment refused, nothing was posted: `{line.strip()[:160]}` would be stored as a new hold, because '
                 'text follows `release` on its line. To lift the hold, post `merge-hold: release` alone on its line '
                 'and put the reason on the next line. To set a hold, begin its reason with another word than `release`.')
+
+
+def check_merge_hold(task_id, author, body):
+    """Refuse an operator's ``merge-hold:`` comment that names no end a script can check, on a card with no PR an operator
+    reads anyway (hermes-home ``scripts/lib/land_hold_comment.py`` decides, rc 4 and its one line; its off switch is
+    there). It runs as a process of its own: it reads GitHub and the lander's code, which a gateway must not keep loaded
+    from the day it started. No checker, or one that fails, refuses nothing: the lander applies the same rule to the
+    comment when it reads the PR."""
+    from hermes_cli.kanban_close_on_guard import _fleet_root, comment_can_hold
+
+    checker = _fleet_root() / 'scripts' / 'lib' / 'land_hold_comment.py'
+    lines = (_MARKER.fullmatch(line) for line in (body or '').strip().split('\n'))
+    if not any(m and m[1].lower() == 'merge-hold' for m in lines) or not comment_can_hold(author, body) \
+            or not checker.is_file():
+        return
+    try:
+        r = subprocess.run([sys.executable, str(checker), 'check', '--card', task_id], input=body, capture_output=True,
+                           text=True, encoding='utf-8', errors='replace', timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.getLogger(__name__).warning('merge-hold comment on %s not checked: %s', task_id, exc)
+        return
+    if r.returncode == 4 and r.stdout.strip():
+        raise ValueError(r.stdout.strip())
+    if r.returncode or r.stderr.strip():
+        logging.getLogger(__name__).warning('merge-hold comment on %s: rc %s %s', task_id, r.returncode,
+                                            r.stderr.strip()[-300:])
 
 
 def _pr_key(text):
