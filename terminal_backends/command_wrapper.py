@@ -7,9 +7,13 @@ group, environment and inherited descriptors stay the command's. What it does be
 
 Off by default. A wrapper that is missing or not executable is skipped with one warning, so a deploy that is replacing it
 never stops the terminal: this is a hook for a second line of defence, not the approval gate.
+
+A ``${VAR}`` in the administrator's (managed) value reads the process environment, whichever profile runs the command, so a
+profile can neither lose that wrapper nor name another program. In a user's value it reads that profile's own.
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 from collections.abc import Iterator
@@ -18,6 +22,7 @@ from contextvars import ContextVar
 from typing import Literal
 
 from hermes_cli.config_effective import load_user_config_effective
+from hermes_cli.managed_scope import apply_managed_overlay
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +45,10 @@ def command_text(text: str) -> Iterator[None]:
 def wrapper_prefix(kind: Kind, text: str | None = None) -> list[str]:
     """argv prefix for a host command that starts now; ``[]`` without a usable ``terminal.command_wrapper``."""
     try:
-        # not load_config(): that also creates the home's folders, and a command must not do that
-        terminal = load_user_config_effective(allow_backup=False).get("terminal")
+        terminal = contextvars.Context().run(apply_managed_overlay, {}).get("terminal")  # no profile scope bound
+        if not isinstance(terminal, dict) or "command_wrapper" not in terminal:
+            # not load_config(): that also creates the home's folders, and a command must not do that
+            terminal = load_user_config_effective(allow_backup=False).get("terminal")
     except Exception as exc:  # as the other terminal settings: an unreadable config never stops a command
         return _skip("config", f"could not be read ({exc})")
     words = terminal.get("command_wrapper") if isinstance(terminal, dict) else None

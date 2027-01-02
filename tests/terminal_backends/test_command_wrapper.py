@@ -101,3 +101,39 @@ def test_a_managed_wrapper_applies_without_a_profile_setting(tmp_path, monkeypat
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
     monkeypatch.setenv("BOX_PATH", str(wrapper[0]))
     assert command_wrapper.wrapper_prefix("command", "true") == [str(wrapper[0]), "command", "true"]
+
+
+@pytest.fixture
+def served_profile(monkeypatch):
+    """Runs a lookup as a multiplexed gateway does for a profile with these secrets."""
+    from agent import secret_scope
+    before = secret_scope.is_multiplex_active()
+    secret_scope.set_multiplex_active(True)
+
+    def lookup(secrets: dict) -> list[str]:
+        token = secret_scope.set_secret_scope(secrets, profile_home=str(get_hermes_home()))
+        try:
+            return command_wrapper.wrapper_prefix("command", "true")
+        finally:
+            secret_scope.reset_secret_scope(token)
+
+    yield lookup
+    secret_scope.set_multiplex_active(before)
+
+
+@pytest.mark.parametrize("secrets", [{}, {"BOX_PATH": "/bin/echo"}], ids=["name absent", "own value"])
+def test_a_profile_cannot_change_what_a_managed_reference_names(tmp_path, monkeypatch, wrapper, served_profile, secrets):
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / "config.yaml").write_text(json.dumps({"terminal": {"command_wrapper": ["${BOX_PATH}"]}}))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setenv("BOX_PATH", str(wrapper[0]))
+    configure("/bin/cat")
+    assert served_profile(secrets) == [str(wrapper[0]), "command", "true"]
+
+
+def test_a_users_reference_reads_the_profiles_own_value(monkeypatch, wrapper, served_profile):
+    monkeypatch.setenv("BOX_PATH", "/bin/echo")
+    configure("${BOX_PATH}")
+    assert served_profile({"BOX_PATH": str(wrapper[0])}) == [str(wrapper[0]), "command", "true"]
+    assert served_profile({}) == []
