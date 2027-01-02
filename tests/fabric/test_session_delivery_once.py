@@ -163,7 +163,7 @@ def test_a_message_that_was_sent_to_another_computer_is_not_sent_to_this_one_and
             following = turn("and a tea", store.load_transcript(session_id), message_id="m3")
             sent = await sent_to(rig, following, count=count, host="host-c")
             assert [delivery["message"] for delivery in sent["deliveries"]] == ["and a tea"]
-            await async_wait_until(lambda: "and a tea" in users(store.load_transcript(session_id)))
+            await async_wait_until(lambda: "and a tea" in users(store.load_transcript(session_id, repair_alternation=False)))
             assert owed(tmp_path, session_id) == [(waited["owner"], stub.DROPPED + "host-b")]
             following.cancel()
             await asyncio.gather(following, return_exceptions=True)
