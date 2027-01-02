@@ -575,6 +575,10 @@ CLAIM_LOST = "Fire claim lost; execution was not started."
 _HELD_A_CLAIM = "source != ? AND NOT (status='failed' AND coalesce(error, '') IN (?, ?))"
 
 
+def is_refused(record: dict[str, Any]) -> bool:
+    return record.get("status") == "failed" and record.get("error") in (CLAIM_NOT_ACQUIRED, CLAIM_LOST)
+
+
 def create_execution(
     job_id: str, *, source: str, scheduled_instant: Optional[str] = None,
 ) -> dict[str, Any]:

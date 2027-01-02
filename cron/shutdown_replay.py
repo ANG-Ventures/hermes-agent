@@ -360,6 +360,35 @@ def release_orphaned_claims(*, scripts_only: bool = False) -> List[str]:
     return released
 
 
+def _marked_run(job_id: str, marker: Any) -> Tuple[Optional[str], Optional[datetime], Dict[str, Any]]:
+    """The run a marker is for: its id, when the stop cut it, and its attempt with the claim the marker kept."""
+    if not isinstance(marker, dict):
+        return None, None, {}
+    run_id = marker.get("run_id")
+    attempt = _claimed_attempt(job_id, {}, str(run_id)) if run_id else {}
+    if isinstance(marker.get("claim"), dict):
+        attempt["claim"] = marker["claim"]
+    return run_id, _parse(marker.get("marked_at")), attempt
+
+
+def _unused_slot(
+    job: Dict[str, Any], attempt: Dict[str, Any], marked_at: Optional[datetime], now: datetime,
+) -> Optional[str]:
+    """The ``next_run_at`` of a one-shot whose slot the cut run left (``extra_fire.slot_unused``), else None. The run
+    held up a slot that came due before the stop: from the stop on it is late, or missed with ``catch_up: false``. One
+    its owner moved to a time before the run was to start at once, so that runs at this boot, up to the replay's age."""
+    from cron import extra_fire
+
+    if not extra_fire.slot_unused(job, attempt):
+        return None
+    if marked_at is not None and extra_fire.slot_came_by(job, marked_at):
+        if extra_fire.moved_back(job, attempt) and 0 <= (now - marked_at).total_seconds() <= _max_age_s():
+            extra_fire.settle_late(job, now.isoformat())
+        else:
+            extra_fire.settle(job, marked_at.isoformat())
+    return job.get("next_run_at")
+
+
 def consume_replay_markers() -> Dict[str, List[str]]:
     """Boot pass AFTER execution recovery: consume every ``replay_pending`` marker once.
 
@@ -393,19 +422,9 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             if not _is_once(job) or _is_script_lane(job):
                 continue  # definition changed since the stop; do not retire the new job
             name = job.get("name") or job_id
-            run_id = marker.get("run_id") if isinstance(marker, dict) else None
-            marked_at = _parse(marker.get("marked_at")) if isinstance(marker, dict) else None
-            attempt = _claimed_attempt(job_id, {}, str(run_id)) if run_id else {}
-            if isinstance(marker, dict) and isinstance(marker.get("claim"), dict):
-                attempt["claim"] = marker["claim"]
+            run_id, marked_at, attempt = _marked_run(job_id, marker)
             age = (now - marked_at).total_seconds() if marked_at else None
-            unused = extra_fire.slot_unused(job, attempt)
-            if unused and age is not None and extra_fire.slot_came_by(job, marked_at):
-                if extra_fire.moved_back(job, attempt) and 0 <= age <= _max_age_s():
-                    extra_fire.settle_late(job, now.isoformat())
-                else:  # the run held it up until the stop; from there on it is late, or missed (``catch_up: false``)
-                    extra_fire.settle(job, marked_at.isoformat())
-            slot = job.get("next_run_at") if unused else None
+            slot = _unused_slot(job, attempt, marked_at, now)
             if slot and extra_fire.queued(job) and (ahead := _parse(job[extra_fire.RESTORE_KEY])) and ahead > now:
                 extra_fire.reschedule(job, now.isoformat())  # the stop, not its asker, made this run-now late
             if slot and attempt.get("scheduled_instant"):

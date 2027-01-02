@@ -414,12 +414,9 @@ def test_a_reminder_dispatched_but_never_claimed_still_runs(home, clock, at, mon
 
 
 @MODES
-@LANES
-@pytest.mark.parametrize("replay_pass", [True, False])
+@pytest.mark.parametrize("lane, replay_pass", [("agent", True), ("script", True), ("script", False)])
 def test_a_reminder_whose_dispatch_died_twice_is_not_tried_again(home, clock, at, monkeypatch, pages, mode, lane, replay_pass):  # health: allow F811 -- pytest fixtures
     """The owner is told once, in both lanes. The script runner boots without the replay pass."""
-    if lane == "agent" and not replay_pass:
-        pytest.skip("the script runner has no agent jobs")
     jid = _reminder(home, mode, lane)
     for minute in ("09:00", "09:01"):
         at(f"{minute}:00")
@@ -488,8 +485,7 @@ def test_a_run_now_asked_in_the_hold_after_the_slot_keeps_its_prompt(home, clock
 
 
 @MODES
-@pytest.mark.parametrize("first", ["slot", "run-now"])
-@pytest.mark.parametrize("stop", ["drained", "finished"])
+@pytest.mark.parametrize("first, stop", [("slot", "drained"), ("run-now", "drained"), ("run-now", "finished")])
 def test_a_run_now_asked_after_the_slot_keeps_its_prompt_when_the_slot_moves(home, clock, at, monkeypatch, mode, first, stop):  # health: allow F811 -- pytest fixtures
     """Prism 5ec20cf6ad9d: the boot, or the end of the run-now that held it up, puts the slot behind the request."""
     monkeypatch.setattr(dispatch_hold, "_hold_since", {})
@@ -506,8 +502,6 @@ def test_a_run_now_asked_after_the_slot_keeps_its_prompt_when_the_slot_moves(hom
         _drain(jid, run)
         at("09:04:00")
         _reboot(monkeypatch)
-    elif first == "slot":
-        pytest.skip("the end of the slot's own run completes the reminder")
     else:
         _finish(jid, run)
         at("09:04:00")

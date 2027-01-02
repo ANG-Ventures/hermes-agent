@@ -8036,6 +8036,13 @@ def _oneshot_dispatch_limit_reached(job: dict[str, Any], scan: _DueScan) -> bool
     return True
 
 
+def _restore_taken_off(job: dict[str, Any], scan: _DueScan, rows: Optional[list]) -> Optional[str]:
+    """``_restore_unclaimed_slot``, or its form by *rows*, the job's open occurrence rows, where they decide."""
+    if rows is None:
+        return _restore_unclaimed_slot(job, scan)
+    return _restore_dispatch(job, scan, occurrence_store.unclaimed_dispatch(job, rows, scan.now))
+
+
 def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str]:
     """Put an occurrence the dispatcher advanced past but never claimed back on the schedule
     (#107485); returns the restored ``next_run_at`` or None. Restored ONCE: the stamp is dropped
@@ -8117,11 +8124,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
     if _drop_expired_run_now(job, scan):
         return False
     rows = _jobs_lock_state.occ_rows.get(str(job["id"]))
-    if rows is None:
-        restored = _restore_unclaimed_slot(job, scan)
-    else:
-        restored = _restore_dispatch(job, scan, occurrence_store.unclaimed_dispatch(job, rows, now))
-    next_run = restored or job.get("next_run_at") or _recover_missing_next_run(job, scan)
+    next_run = _restore_taken_off(job, scan, rows) or job.get("next_run_at") or _recover_missing_next_run(job, scan)
     if not next_run:
         return False
     # A pinned job's stored instant must be normalized into ITS zone: the cron repair and
