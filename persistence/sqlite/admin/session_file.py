@@ -6,7 +6,8 @@ a name of the heat's own (``heating_path``), and ``publish`` gives it the sessio
 ``session_move.heat`` is their only caller: every other open is of a file that is there and raises
 ``SessionFileMissing`` when it is not. The file holds the tables a turn writes, declared as the home file declares them
 (``schema_statements``), one ``sessions`` row, the session-copy journal and its own version stamp. Which sessions have a
-file is the home file's word (``sessions.file_state``), never the directory's. No turn opens one yet.
+file is the home file's word (``sessions.file_state``), never the directory's. The turns of a session in
+a file reach it through ``_session_router``.
 """
 
 from __future__ import annotations
@@ -52,6 +53,8 @@ logger = logging.getLogger("hermes_state")
 #: Descriptors one connection that writes a session file holds: the file, its WAL and its shared memory.
 FDS_PER_WRITER = 3
 OPEN_FILES_CAP = 64
+#: The automatic checkpoint of a writer is off, and a session in use keeps its writer open for days.
+CHECKPOINT_EVERY_WRITES = 50
 #: ``prepare_home`` refuses a process with fewer free descriptors.
 PREPARE_FREE_FDS = 400
 #: A file checked back in is renamed into ``.trash/`` this long after; a file no registry row names, and a file in
@@ -707,6 +710,7 @@ class _Open:
     conn: Optional[sqlite3.Connection] = None  # opened by the first use, outside the pool's lock
     block: int = 0  # the generation of the file ``conn`` is open on
     uses: int = 0  # under way or waiting now
+    writes: int = 0  # committed since the WAL was last brought into the file
     turn: threading.Lock = field(default_factory=threading.Lock)  # one write transaction on the connection at a time
 
 
@@ -749,6 +753,7 @@ class SessionFilePool:
                     entry.conn.execute("DELETE FROM session_file_retired")
                     yield entry.conn
                     entry.conn.execute("COMMIT")
+                    entry.writes += 1
                 except BaseException as exc:
                     if entry.conn.in_transaction:
                         entry.conn.execute("ROLLBACK")
@@ -757,6 +762,10 @@ class SessionFilePool:
                             f"the file of session {session_id!r} has given out every id of its block; fold the session "
                             "and heat it again: the heat takes the next block")) from exc
                     raise
+                if entry.writes >= CHECKPOINT_EVERY_WRITES:
+                    entry.writes = 0
+                    with suppress(sqlite3.Error):  # committed already: a checkpoint that fails is the next one's work
+                        entry.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
         finally:
             with self._lock:
                 entry.uses -= 1
@@ -800,6 +809,15 @@ class SessionFilePool:
             logger.error("session %s is registered in a file of its own and %s is not there; it is not made again",
                          session_id, path)
             raise
+
+    def drop(self, session_id: str) -> None:
+        """Close the session's file unless a write on it is under way: it was folded, or is about to be replaced."""
+        with self._lock:
+            held = self._open.get(session_id)
+            if held is None or held.uses:
+                return
+            del self._open[session_id]
+        _closed(held)
 
     def close(self) -> None:
         with self._lock:

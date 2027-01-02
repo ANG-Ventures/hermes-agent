@@ -12,6 +12,7 @@ from persistence.conversation.messages import ConversationMessage, NewMessage, R
 from persistence.conversation.sessions import SessionRecord
 
 from .._backend import SQLiteStore, register_repository
+from .._session_router import folded_conversation, session_holder, with_descendants
 from ._store.compression import (
     finalize_orphaned_compression_sessions, get_compression_chain, get_compression_fallback_streak,
     get_compression_ineffective_count, get_compression_lineage, get_compression_overload_streak,
@@ -46,7 +47,7 @@ class SQLiteLineageRepository:
         require_lease_refresh: bool = False, lease_ttl_seconds: float = 300.0, watermark: Optional[MessageId] = None,
         watermark_ceiling: Optional[MessageId] = None,
     ) -> tuple[RowStamp, ...]:
-        holder = self._store.holder()
+        holder = folded_conversation(self._store.holder(), parent_session_id)
         messages = [_message_dict(message) for message in handoff]
         with refusals(holder, parent_session_id):
             try:
@@ -88,27 +89,27 @@ class SQLiteLineageRepository:
             return stamp_legacy_compression_chains(holder)
 
     def set_compression_fallback_streak(self, session_id: SessionId, value: int) -> None:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             set_compression_fallback_streak(holder, session_id, value)
 
     def set_compression_ineffective_count(self, session_id: SessionId, value: int) -> None:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             set_compression_ineffective_count(holder, session_id, value)
 
     def set_compression_overload_streak(self, session_id: SessionId, value: int) -> None:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             set_compression_overload_streak(holder, session_id, value)
 
     def increment_compression_overload_streak(self, session_id: SessionId) -> Optional[int]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             return increment_compression_overload_streak(holder, session_id)
 
     def set_compression_recovery_deadline(self, session_id: SessionId, deadline: Optional[float]) -> None:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             set_compression_recovery_deadline(holder, session_id, deadline)
 
@@ -151,7 +152,7 @@ class SQLiteLineageRepository:
             return _is_compression_child_row(holder, row)
 
     def resolve_resume_target(self, session_id: SessionId) -> SessionId:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), *with_descendants(self._store.holder(), session_id))
         with refusals(holder, session_id):
             return SessionId(resolve_resume_session_id(holder, session_id))
 
@@ -177,28 +178,28 @@ class SQLiteLineageRepository:
         return {SessionId(sid): SessionId(segment) for sid, segment in found.items()}
 
     def ancestor_display_prefix(self, session_id: SessionId) -> tuple[ConversationMessage, ...]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id)
         with refusals(holder, session_id):
             messages = get_ancestor_display_prefix(holder, session_id)
         return tuple(ConversationMessage.from_openai_message(message) for message in messages)
 
     def compression_fallback_streak(self, session_id: SessionId) -> int:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             return get_compression_fallback_streak(holder, session_id)
 
     def compression_ineffective_count(self, session_id: SessionId) -> int:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             return get_compression_ineffective_count(holder, session_id)
 
     def compression_overload_streak(self, session_id: SessionId) -> int:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             return get_compression_overload_streak(holder, session_id)
 
     def compression_recovery_deadline(self, session_id: SessionId) -> float:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             return get_compression_recovery_deadline(holder, session_id)
 

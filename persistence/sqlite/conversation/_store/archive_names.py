@@ -18,6 +18,7 @@ import time
 from typing import Any, Callable, Collection, Optional, Sequence
 
 from persistence.sqlite._schema_ddl import NOT_DELETED_ROW_SQL, names_archive_sql
+from persistence.sqlite._session_router import each_file
 from session_rules.media import retirement_candidates_in_text
 from storage_errors import is_sqlite_lock_error
 
@@ -143,9 +144,15 @@ def archives_named(holder, names: Collection[str]) -> Optional[frozenset[str]]:
     older store is not through, or the noted messages took longer than ``READ_S``. Noted messages and table are read by ONE
     statement: an edit takes a name from the table back to a note, and two reads could miss it in both."""
     wanted, named, deadline = frozenset(names), set(), time.monotonic() + READ_S
+    from . import media
+
     with holder._read_ctx() as conn:
         if _at(conn) != 0:  # once 0, it stays 0
             return None
+        read = set()
+        for session_id, rows in each_file(holder, conn):  # before ``state.db``: one folded meanwhile is read there
+            read.add(session_id)
+            named |= media.archives_named(rows, "session_id=?", session_id)
         cursor = conn.execute(
             "SELECT value, NULL, NULL FROM json_each(?) WHERE EXISTS (SELECT 1 FROM message_archives a CROSS JOIN messages m "
             f"ON m.id = a.message_id WHERE a.name = json_each.value AND m.{NOT_DELETED_ROW_SQL}) UNION ALL "
@@ -158,4 +165,6 @@ def archives_named(holder, names: Collection[str]) -> Optional[frozenset[str]]:
                 named |= _names(texts) if name is None else {name}
         finally:
             cursor.close()  # ends the read
+        for session_id, rows in each_file(holder, conn, but=read):  # heated meanwhile
+            named |= media.archives_named(rows, "session_id=?", session_id)
     return wanted & named

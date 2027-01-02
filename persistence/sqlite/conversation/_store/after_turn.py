@@ -17,7 +17,9 @@ from typing import Any, Optional
 
 from persistence.conversation.sessions import AFTER_TURN_ROWS_PREFIX
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._last_active import _bump_effective_last_active_for_message
+from persistence.sqlite._last_active import _bump_effective_last_active_for_message, in_session_file
+from persistence.sqlite._session_router import home_of, need_rows
+from persistence.sqlite._state.errors import InSessionFile
 from persistence.sqlite._state.keys import prefix_range
 from persistence.sqlite.conversation._store.compression import _compression_tip_on, _session_turn_lease_key_on_conn
 from persistence.sqlite.conversation._store.messages import (
@@ -70,6 +72,7 @@ def append_outside_turn(holder: StoreHolder, session_id: str, role: str, content
 
     def _do(conn):
         _check_transcript_write_guards(holder, conn, session_id, None)  # before either branch: a wait refuses no less
+        need_rows(holder, conn, session_id)
         conversation_id = _session_turn_lease_key_on_conn(holder, conn, session_id)
         lease = conn.execute(_TURN_LEASE_ROW_SQL, (conversation_id,)).fetchone()
         exists = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -88,6 +91,12 @@ def append_outside_turn(holder: StoreHolder, session_id: str, role: str, content
 def release_turn_lease_on_conn(holder: StoreHolder, conn, session_id: str, lease_holder: str) -> None:
     """Delete the conversation's lease row if it names ``lease_holder``, then append the rows that waited for it."""
     conversation_id = _session_turn_lease_key_on_conn(holder, conn, session_id)
+    if in_session_file(conn):
+        home = home_of(holder)  # a row waits there only after a fold, so none is added while this file is written
+        if home._read_retrying_ioerr(lambda reader: _waiting(home, reader, conversation_id)):
+            raise InSessionFile(conn.session_id)
+        conn.execute("DELETE FROM session_turn_leases WHERE conversation_id = ? AND holder = ?", (conversation_id, lease_holder))
+        return
     released = conn.execute("DELETE FROM session_turn_leases WHERE conversation_id = ? AND holder = ?",
                             (conversation_id, lease_holder)).rowcount
     if released > 0:

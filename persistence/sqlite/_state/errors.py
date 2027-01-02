@@ -168,6 +168,15 @@ _STATE_DB_CORRUPT_MSG = (
 )
 
 
+class InSessionFile(Exception):
+    """A transaction met a session whose turn data is in a file of its own and it needs those rows in ``state.db``.
+    Nothing of it is written: the session is folded and the transaction runs again (``_session_router``)."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(f"session {session_id!r} is in a file of its own")
+        self.session_id = session_id
+
+
 _PERSISTENCE_CAUSE_BY_TYPE = (
     (SessionTurnLeaseLostError, "turn_lease"),
     (CompressionSessionClosedError, "compression_closed"),

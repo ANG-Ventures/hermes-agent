@@ -25,6 +25,11 @@ _EFFECTIVE_LAST_ACTIVE_BACKFILL_META_KEY = "effective_last_active_backfill_versi
 _EFFECTIVE_LAST_ACTIVE_BACKFILL_VERSION = "5"
 
 
+def in_session_file(conn) -> bool:
+    """Whether ``conn`` writes a session's own file (``_session_router.FileConnection``)."""
+    return getattr(conn, "in_session_file", False)
+
+
 def _effective_last_active_visible_clause(alias: str = "s") -> tuple[str, list[str]]:
     """SQL predicate for rows whose denormalized recency should be non-NULL."""
     return (
@@ -114,7 +119,7 @@ def _recompute_effective_last_active(
     session_id: Optional[str],
 ) -> Optional[float]:
     """Single scoped recompute chokepoint for the denormalized recency value."""
-    if not session_id:
+    if not session_id or in_session_file(conn):
         return None
     value = _expected_effective_last_active(conn, session_id)
     conn.execute(
@@ -128,7 +133,7 @@ def _recompute_effective_last_active_for_session(
     conn: sqlite3.Connection,
     session_id: Optional[str],
 ) -> None:
-    if not session_id:
+    if not session_id or in_session_file(conn):  # a column of ``state.db``, which the check-in of the file computes
         return
     root_id = _resolve_effective_last_active_root(conn, session_id)
     for sid in dict.fromkeys([session_id, root_id]):
@@ -144,6 +149,8 @@ def _bump_effective_last_active_for_message(
     """Move the recency forward after *rows* messages were inserted, the newest at *message_timestamp*. Call it once
     per batch: every statement gives up the GIL, and in a process with many busy agents getting it back can take
     longer than the whole write, with the writer mutex held (t_bf71cab6)."""
+    if in_session_file(conn):
+        return
     root_id = _resolve_effective_last_active_root(conn, session_id)
     if not root_id:
         return

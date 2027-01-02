@@ -19,6 +19,7 @@ from persistence.sqlite._schema_ddl import LOCAL_POLICY_GLOB_LITERAL, local_poli
 from session_rules.legacy_local import not_client_labels
 from session_rules.local_create import refused_retry_detail, same_create_retry
 
+from .._session_router import rows_of
 from ..gateway._local_lineage import hand_off_conversations, moved_receipts
 from ._runtime import _epoch, _json
 
@@ -402,7 +403,11 @@ def unused_session(conn, session_id):
 def target_has_history(holder, session_id):
     """Whether *session_id* holds a transcript, ledger rows or children, in one read."""
     with holder._read_ctx() as conn:
-        return not unused_session(conn, session_id)
+        if not unused_session(conn, session_id):
+            return True
+        with rows_of(holder, conn, session_id) as rows:  # of a session in a file of its own
+            return rows is not conn and rows.execute(
+                'SELECT 1 FROM messages WHERE session_id=? LIMIT 1', (session_id,)).fetchone() is not None
 
 
 def local_session_ids(holder):

@@ -269,6 +269,21 @@ def _copy(source: sqlite3.Connection, target: sqlite3.Connection, table: str, sq
     return sum(target.execute(insert, [row[index] for index in keep]).rowcount for row in cursor)
 
 
+_HELD_TABLES = ("compression_locks", "session_turn_leases")
+
+
+def _held(holder, conn: sqlite3.Connection, session_id: str) -> dict[str, tuple[str, str]]:
+    """Where ``state.db`` has the compression lock of a session and the turn lease of its conversation: the lease goes
+    with the live segment, the one a turn writes to."""
+    from .._session_router import live_segment
+    from ..conversation._store.compression import _session_turn_lease_key_on_conn
+
+    held = {"compression_locks": ("session_id", session_id)}
+    if live_segment(conn, session_id) == session_id:
+        held["session_turn_leases"] = ("conversation_id", _session_turn_lease_key_on_conn(holder, conn, session_id))
+    return held
+
+
 def _position(file: sqlite3.Connection, path: Path) -> tuple[int, int, int, Optional[int], int, Optional[int]]:
     """``(device, inode, version, mark, generation, heat)``: where the file is, how far it has been written, and
     which file it is."""
@@ -335,6 +350,7 @@ class _Fold:
         self.generation, self.heat = session_file.block_of(file), session_file.heat_of(file)
         self.version = file.execute("SELECT version FROM session_copy_clock").fetchone()[0]
         self.mark = self._mark(self.version)
+        self.changed = False
         self.longest_hold_s, self.writes, self.rows = 0.0, 0, min(_FOLD_FEWEST_ROWS, FOLD_BATCH_ROWS)
 
     def _mark(self, version: int) -> Optional[int]:
@@ -469,6 +485,7 @@ class _Fold:
             del slots[:self.rows]
             self.write(lambda conn, some=some: conn.executemany(
                 "UPDATE messages SET display_identity = ?, display_order = ? WHERE id = ?", some))
+        self.changed = bool(changed)
         self.write(self._rest)
         logger.info("fold of session %s: %d message rows in %d home transactions, the longest held %.3f s",
                     session_id, changed, self.writes, self.longest_hold_s)
@@ -487,7 +504,7 @@ class _Fold:
         conn.execute(f"UPDATE sessions SET {', '.join(f'{name} = ?' for name in owned)} WHERE id = ? AND ("
                      f"{' OR '.join(f'{name} IS NOT ?' for name in owned)})",
                      [*(session[name] for name in owned), session_id, *(session[name] for name in owned)])
-        if before is not None and before[0] != session["last_activity_at"]:
+        if self.changed or before is not None and before[0] != session["last_activity_at"]:
             _recompute_effective_last_active_for_session(conn, session_id)
         conn.execute(_PUT_POSITION, (session_id, *_position(file, self.path)))
 
@@ -504,6 +521,10 @@ class _Fold:
                 return late
             conn.execute("UPDATE sessions SET file_state = NULL WHERE id = ? AND file_state = 'file'", (self.session_id,))
             conn.execute("DELETE FROM session_file_positions WHERE session_id = ?", (self.session_id,))
+            for table in _HELD_TABLES:  # a turn or a compression that is running goes on in ``state.db``
+                names = [name for name in _columns(conn, table) if name in _columns(self.file, table)]
+                conn.executemany(f"INSERT OR REPLACE INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
+                                 [tuple(row) for row in self.file.execute(f"SELECT {', '.join(names)} FROM {table}")])
             # The fold FINISHED, at this version of the file: from here the file is a leftover while it is at
             # exactly this version, and not a write later (``_let_go``).
             session_blocks.settle(conn, self.session_id, self.generation, self.heat, self.version, self.mark)
@@ -893,6 +914,8 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
         rows = _copy(conn, file, "messages", "SELECT * FROM messages WHERE session_id = ? ORDER BY id", (session_id,))
         _copy(conn, file, "tool_attempts", _ATTEMPTS, (session_id,))
         _copy(conn, file, "session_model_usage", _USAGE, (session_id,))
+        for table, (where, key) in _held(holder, conn, session_id).items():
+            _copy(conn, file, table, f"SELECT * FROM {table} WHERE {where} = ?", (key,))
         # After the rows, so each is in the file as the home file has it: the triggers and the journal see what is
         # written from here on, and a row that was there already costs the journal nothing.
         for statement in session_file.schema_statements()[1]:
@@ -907,6 +930,13 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
             if found := differences(conn, reader, session_id, columns=_columns(conn, "sessions"), position=False):
                 raise SessionFileRefused("changed", f"session {session_id!r} was written while it was copied "
                                                     f"({', '.join(found)}): heat it again")
+            # A turn or a compression may be running: what it holds goes with the session, in this transaction.
+            for table, (where, key) in _held(holder, conn, session_id).items():
+                sql = f"SELECT * FROM {table} WHERE {where} = ?"
+                if [tuple(row) for row in conn.execute(sql, (key,))] != [tuple(row) for row in reader.execute(f"SELECT * FROM {table}")]:
+                    raise SessionFileRefused("changed", f"session {session_id!r} was taken or let go by a turn while it "
+                                                        "was copied: heat it again")
+                conn.execute(f"DELETE FROM {table} WHERE {where} = ?", (key,))
             position = _position(reader, made)  # the same file under either name
         if conn.execute("UPDATE sessions SET file_state = 'file' WHERE id = ? AND file_state IS NULL",
                         (session_id,)).rowcount != 1:
@@ -926,6 +956,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
         holder._read_retrying_ioerr(lambda conn: session_blocks.require_home(conn, guards=True))
         if source is not None:
             _insert_session_row(holder, session_id, source)
+        _close_own(holder, session_id)  # the file of an earlier heat, which ``claim`` moves away
         first_id = holder._execute_write(claim)
         if adopted:
             return SessionFileMove(session_id, "adopted", adopted[0], time.monotonic() - started)
@@ -955,6 +986,12 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
                                  "through (%s); it stays where it is", made, session_id, exc)
         on_step("heat:3")
     return SessionFileMove(session_id, "heated", rows, time.monotonic() - started)
+
+
+def _close_own(holder, session_id: str) -> None:
+    """Close this process's own writer of a session's file, which the router keeps open between turns."""
+    if holder.session_files is not None:
+        holder.session_files.drop(session_id)
 
 
 def _put_aside(holder, session_id: str, path: Path, position: tuple, *, suffix: str = "",
@@ -1035,6 +1072,8 @@ def fold(admin: AdminFile, session_id: str, *, offline: bool = False, give_up: b
                 _give_up(admin, session_id, path, damaged)
             raise SessionFileDamaged(session_id, path, health)
         rows, hold_s = _check_in(admin, session_id, path, file, offline, on_step)
+    with admin._writer("fold_session") as holder:
+        _close_own(holder, session_id)
     on_step("fold:4")
     return SessionFileMove(session_id, "folded", rows, time.monotonic() - started, hold_s)
 

@@ -24,6 +24,7 @@ from persistence.authority.admissions import (
 from persistence.core.errors import AuthorityRefusal
 
 from .._schema import _delete_meta, _meta_row
+from .._session_router import rows_of
 from ..gateway.turn_facts import (
     begin, best_effort, discard, end_turn, hold_overtaking, note_admission, open_turn, queue_head, queued_rows,
     set_places, with_facts)
@@ -337,7 +338,10 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         # session): a row above it on this conversation was written by this turn, so settlement can
         # tell this turn's own failed-turn boundary from an earlier turn's (#134889 GW-21), and a
         # branch can stop the child strictly before the running turn's first row.
-        mark = conn.execute('SELECT COALESCE(MAX(id), 0) FROM messages').fetchone()[0]
+        # A session in a file of its own counts in the file's id block, below the ids ``state.db`` gives out.
+        target = _transcript_target(conn, session_id)
+        with rows_of(holder, conn, target) as rows:
+            mark = rows.execute('SELECT COALESCE(MAX(id), 0) FROM messages').fetchone()[0]
         started = []
         for member in (row, *siblings):
             changed = conn.execute("UPDATE session_admissions SET status='started',owner_epoch=?,generation=?,"
@@ -466,7 +470,7 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
         if boundary is not None:
             close_discarded_turn(holder, conn, row, boundary.notice, replace_after=boundary.replace_after,
                                  display_metadata=boundary.display_metadata)
-        best_effort(conn, 'settle', lambda: _end_turn(conn, row, outcome, turn_rows))
+        best_effort(conn, 'settle', lambda: _end_turn(holder, conn, row, outcome, turn_rows))
         for member in members:
             if result is not None:
                 _store_result(conn, member, result)
@@ -479,23 +483,29 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
     return holder._execute_write(write)
 
 
-def _end_turn(conn, row, outcome, known: TurnRows | None) -> None:
+def _end_turn(holder, conn, row, outcome, known: TurnRows | None) -> None:
     turn_id = open_turn(conn, row)
     if turn_id is None:
         return
     user_row, reply_row = known or TurnRows()
     if user_row is None or (reply_row is None and outcome == 'completed'):
-        read = _turn_rows(conn, row, outcome)
+        target = _transcript_target(conn, row['target_session_id'])
+        with rows_of(holder, conn, target) as rows:
+            read = _turn_rows(rows, row, outcome, target)
         user_row = read.user_row if user_row is None else user_row
         reply_row = read.reply_row if reply_row is None else reply_row
     end_turn(conn, turn_id=turn_id, user_row=user_row, reply_row=reply_row)
 
 
-def _turn_rows(conn, row, outcome) -> TurnRows:
+def _transcript_target(conn, session_id):
+    """The segment a turn of the conversation writes its rows to."""
+    from ._local import local_physical_target
+    return _canonical_chain(conn, local_physical_target(conn, session_id))[-1]
+
+
+def _turn_rows(conn, row, outcome, target) -> TurnRows:
     """The turn's question and reply, read from its transcript (``TurnRows``)."""
     from session_rules.turns import FAILED_TURN_DISPLAY_KIND
-    from ._local import local_physical_target
-    target = _canonical_chain(conn, local_physical_target(conn, row['target_session_id']))[-1]
     written = 'FROM messages WHERE session_id=? AND id>? AND active=1'
     args = (target, row['transcript_mark'])
     if conn.execute(f'SELECT 1 {written} AND _compressed_summary=1 LIMIT 1', args).fetchone():
@@ -855,7 +865,7 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         close_discarded_turn(holder, conn, row, None if (
             _captured is not None and row['owner_epoch'] == epoch) else notice)
         _retire_admission_workers(conn, row, row['owner_epoch'])
-        best_effort(conn, 'resolve', lambda: _end_turn(conn, row, outcome, None))
+        best_effort(conn, 'resolve', lambda: _end_turn(holder, conn, row, outcome, None))
         for member in members:
             conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                          (outcome, member['admission_id']))

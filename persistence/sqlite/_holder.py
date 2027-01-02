@@ -38,6 +38,7 @@ from persistence.sqlite._state.health import (
     STORAGE_CORRUPT, mark_storage_corrupt, note_storage_error, storage_corrupt_reason, storage_state,
 )
 from persistence.sqlite._state.errors import (
+    InSessionFile,
     _DELETED_WAL_GENERATION_MSG, _DISK_IO_ERROR_MARKER, _STATE_DB_CORRUPT_MSG, _STATE_DB_GENERATION_KEY,
     _STATE_DB_REPLACED_MSG, DeletedWalGenerationError, SessionCompressionInProgressError, StateDbCorruptError,
     StateDbReplacedError, _is_no_more_rows, classify_persistence_error, is_malformed_schema_error,
@@ -468,6 +469,8 @@ class StoreHolder:
         # Set True when this instance is opened via persistence.sqlite._registry.acquire(). Makes close() a no-op so the
         # registry (not individual callers) controls the connection lifecycle (#90837).
         self._shared_registry_owned = False
+        # The session files of a store opened under ``sqlite-sessions`` (``_session_router.SessionFiles``), else None.
+        self.session_files: Any = None
         initialization_complete = False
         try:
             if read_only:
@@ -1173,6 +1176,10 @@ class StoreHolder:
                 note_refused_write(exc, write_caller_name(), write_started,
                                    mutex_holder_detail(self.db_path, exc.holder, patience_s))
                 raise
+            except InSessionFile as exc:
+                if self.session_files is None or time.monotonic() >= deadline:
+                    raise
+                self.session_files.check_in([exc.session_id])
             except (SessionCompressionInProgressError, CompressionInProgress):
                 # Transient (see _COMPRESSION_BUSY_WAIT_S): a steer landing mid-compression must not abort.
                 # A live foreign compression lock is transient: the compressor publishes in a couple of
@@ -1738,6 +1745,8 @@ class StoreHolder:
         self._read_budget.notify_slot_returned()
         while self._evict_one_idle_read_conn():
             pass
+        if self.session_files is not None:
+            self.session_files.close()
         with self._ckpt_lock, self._lock:
             if self._conn:
                 generation_lost = not self.read_only and (

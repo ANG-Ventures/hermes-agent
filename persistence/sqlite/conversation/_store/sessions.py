@@ -17,6 +17,7 @@ from persistence.sqlite._last_active import (
     _recompute_effective_last_active_for_session, _recompute_effective_last_active_many,
     _resolve_effective_last_active_root,
 )
+from persistence.sqlite._session_router import need_rows, session_holder
 from persistence.sqlite._schema_ddl import (
     _RESET_CHILD_SQL, _RESET_END_REASONS, _legacy_reset_child_sql, _non_continuation_child_sql, _sql_json_extract,
 )
@@ -554,11 +555,18 @@ def reopen_session(holder: StoreHolder, session_id: str) -> None:
     children, skipping explicit fork/delegate provenance and children that predate the parent itself.
     The guard compares against the parent's started_at, not its current ended_at: a parent that was
     reopened and re-ended later still owns reset children from its earlier boundaries."""
+    files = holder.session_files
+    in_file = files is not None and files.generation(session_id) is not None
+    if in_file:  # the rows are in the session's file, every column below is ``state.db``'s
+        retire_undrained_queue_rows(session_holder(holder, session_id, own_row=True), session_id)
+
     def _do(conn):
         # Fork denorm gate: capture the recency root BEFORE any mutation below, so the walk sees
         # the pre-reopen lineage edges.
         root_id = _resolve_effective_last_active_root(conn, session_id)
-        _retire_undrained_queue_rows_conn(conn, session_id)
+        if not in_file:
+            need_rows(holder, conn, session_id)  # heated since: run again
+            _retire_undrained_queue_rows_conn(conn, session_id)
         conn.execute(
             "UPDATE sessions AS child SET model_config = json_set("
             "COALESCE(child.model_config, '{}'), '$._reset_from', child.parent_session_id) "

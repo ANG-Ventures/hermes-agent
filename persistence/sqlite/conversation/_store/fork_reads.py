@@ -11,6 +11,7 @@ from hermes_state_ext import (
 )
 from persistence.conversation.messages import CONTENT_REFUSED_DISPLAY_KIND
 from persistence.sqlite._holder import ReadHolder
+from persistence.sqlite._session_router import each_file
 from persistence.sqlite.conversation._store.sessions import _delegate_from_json
 from persistence.sqlite.conversation._store.messages import _decode_content
 from persistence.sqlite.conversation._store.sql_common import _LISTABLE_CHILD_SQL
@@ -232,13 +233,22 @@ def knows_platform_message_id(
     that index from end to end (1-2 ms over the 30,000 entries of an 8,000,000-row store). Without the hint SQLite
     may read the whole table instead.
     """
-    return holder._read_one(
+    sql = (
         "SELECT 1 FROM messages INDEXED BY idx_messages_platform_msg_id WHERE platform_message_id = ?1 "
         "AND NOT COALESCE(CASE WHEN json_valid(display_metadata) "
         "THEN json_extract(display_metadata, '$.' || ?2) END, 0) "
         "AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id "
-        "AND (?3 IS NULL OR s.transport_profile = ?3)) LIMIT 1",
-        (platform_message_id, unless_flag, transport_profile)) is not None
+        "AND (?3 IS NULL OR s.transport_profile = ?3)) LIMIT 1")
+    asked = (platform_message_id, unless_flag, transport_profile)
+    with holder._read_ctx() as conn:
+        read = set()
+        for session_id, rows in each_file(holder, conn):  # before ``state.db``: one folded meanwhile is read there
+            read.add(session_id)
+            if rows.execute(sql, asked).fetchone() is not None:
+                return True
+        if conn.execute(sql, asked).fetchone() is not None:
+            return True
+        return any(rows.execute(sql, asked).fetchone() is not None for _sid, rows in each_file(holder, conn, but=read))
 
 
 def person_message_rows(holder: ReadHolder, session_id: str) -> list[dict[str, Any]]:

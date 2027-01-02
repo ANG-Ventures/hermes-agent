@@ -10,25 +10,24 @@ from persistence.conversation.usage import (
     UsageTotalsQuery,
 )
 
-from persistence.core.errors import SessionFileRefused
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder, set_token_delta_applier
-from ._store.sessions import get_recent_session_model_route
+from .._session_router import session_holder
+from ._store.sessions import _session_lineage_root_to_tip, get_recent_session_model_route
 from ._store.usage import (
     _LAST_TURN_COUNTERS, _LAST_TURN_FLAGS, _USAGE_UNKNOWN_FLAGS,
     auxiliary_usage_by_task, get_prompt_cache_clock, prompt_cache_generation, record_auxiliary_usage,
     update_session_billing_route, update_token_counts, usage_totals,
 )
 from ._errors import refusals
-from ._store.retirement import FILE_STORES
 
 __all__ = ["SQLiteUsageRepository"]
 
 
 def _apply_usage_delta(holder: StoreHolder, session_id: str, kwargs: dict[str, Any]) -> None:
     """Write one queued delta: ``update_token_counts``."""
-    update_token_counts(holder, session_id, **kwargs)
+    update_token_counts(session_holder(holder, session_id, own_row=True), session_id, **kwargs)
 
 
 def _delta_kwargs(delta: UsageDelta) -> dict[str, Any]:
@@ -75,7 +74,7 @@ class SQLiteUsageRepository:
         output_tokens_unknown: bool = False, cache_read_tokens_unknown: bool = False,
         cache_write_tokens_unknown: bool = False, usage_unknown: bool = False,
     ) -> None:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             record_auxiliary_usage(holder,
                 session_id, task, model=model, billing_provider=billing_provider, billing_base_url=billing_base_url,
@@ -88,14 +87,14 @@ class SQLiteUsageRepository:
 
     def set_billing_route(self, session_id: SessionId, *, provider: str, base_url: str,
                           billing_mode: Optional[str] = None) -> None:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             update_session_billing_route(holder, session_id, provider=provider, base_url=base_url, billing_mode=billing_mode)
 
     # ── reads ─────────────────────────────────────────────────────────────────
 
     def recent_route(self, session_id: SessionId) -> Optional[RouteUsage]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             row = get_recent_session_model_route(holder, session_id)
         if row is None:
@@ -112,7 +111,7 @@ class SQLiteUsageRepository:
         return UsageTotals(tokens=int(totals["tokens"]), cost_usd=float(totals["cost_usd"]))
 
     def auxiliary_usage_by_task(self, session_id: SessionId) -> Mapping[str, AuxiliaryTaskUsage]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), *_session_lineage_root_to_tip(self._store.holder(), session_id))
         with refusals(holder, session_id):
             rows = auxiliary_usage_by_task(holder, session_id)
         return {
@@ -127,7 +126,7 @@ class SQLiteUsageRepository:
         }
 
     def prompt_cache_clock(self, session_id: SessionId) -> Optional[PromptCacheClockRecord]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             row = get_prompt_cache_clock(holder, session_id)
         if not row:
@@ -136,7 +135,7 @@ class SQLiteUsageRepository:
             clock=row["clock"], last_assistant_at=row["last_assistant_at"], generation=row["generation"])
 
     def prompt_cache_generation(self, session_id: SessionId) -> int:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             return prompt_cache_generation(holder, session_id)
 
@@ -145,13 +144,6 @@ class SQLiteUsageRepository:
     def queue_usage(self, session_id: SessionId, delta: UsageDelta) -> None:
         holder = self._store.holder()
         with refusals(session_id=session_id):
-            # Raised here, as a message or a tool attempt of such a session is: the queue's writer can only log, and
-            # the store's guards would refuse the delta there and it would be dropped.
-            if holder in FILE_STORES and holder._read_one(
-                    "SELECT 1 FROM sessions WHERE id = ? AND file_state IS NOT NULL", (session_id,)) is not None:
-                raise SessionFileRefused("state", (
-                    f"session {session_id!r} is in a file of its own and state.db does not take its usage; "
-                    f"`hermes sessions fold {session_id}` checks the file back in"))
             holder.queue_token_counts(session_id, **_delta_kwargs(delta))
 
     def flush_usage(self, timeout: float = 5.0) -> bool:

@@ -30,6 +30,7 @@ from session_rules.legacy_local import same_owner
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
 from .._schema import TITLE_SOURCE_USER
+from .._session_router import activity_holder, folded_conversation, folded_if_compressed, given_up_or_folded, session_holder, session_home
 from .._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from .._state.common import _shape_preview
 from ._store import stored_reads
@@ -401,21 +402,22 @@ class SQLiteSessionRepository:
     # ── writes ──
 
     def create(self, spec: NewSession) -> SessionId:
-        holder = self._store.holder()
+        holder = folded_if_compressed(self._store.holder(), spec.parent_session_id)
         with refusals(holder, spec.session_id), _retired(spec.session_id):
             create_session(holder, **_row_of(spec))
         return SessionId(spec.session_id)
 
     def create_with_transcript(self, spec: NewSession, messages: Sequence[NewMessage], *,
                                parent_place: Optional[tuple[Optional[str], Optional[str]]] = None) -> BatchAppendResult:
-        holder = self._store.holder()
+        holder = folded_if_compressed(self._store.holder(), spec.parent_session_id)
         dicts = [_message_dict(m) for m in messages]
         with refusals(holder, spec.session_id), _retired(spec.session_id):
             create_session_with_messages(holder, self._store.scope.profile_dir, dicts, parent_place=parent_place, **_row_of(spec))
         return BatchAppendResult(outcomes=_row_outcomes(dicts, len(dicts)))
 
     def end(self, session_id: SessionId, reason: str) -> None:
-        holder = self._store.holder()
+        # Ended for a compression, the conversation goes on in another segment, and its lease with it.
+        holder = (folded_conversation if reason == "compression" else session_home)(self._store.holder(), session_id)
         with refusals(holder, session_id):
             end_session(holder, session_id, reason)
 
@@ -439,7 +441,8 @@ class SQLiteSessionRepository:
         include_compression_chain: bool = False,
         media_root: str,
     ) -> tuple[SessionId, ...]:
-        holder = self._store.holder()
+        # With every session the caller's preview covers: it is compared with ``state.db``.
+        holder = given_up_or_folded(self._store.holder(), session_id, *(expected_ids or ()), *(expected_display or ()))
         with refusals(holder, session_id):
             removed = delete_session(holder,
                 session_id,
@@ -462,7 +465,7 @@ class SQLiteSessionRepository:
         include_compression_chain: bool = False,
         media_root: str,
     ) -> DeleteManyOutcome:
-        holder = self._store.holder()
+        holder = given_up_or_folded(self._store.holder(), *session_ids)
         skipped: list[str] = []
         with refusals(holder):
             deleted, removed = delete_sessions(holder,
@@ -472,7 +475,7 @@ class SQLiteSessionRepository:
         return DeleteManyOutcome(deleted=deleted, skipped_guarded=_ids(skipped), removed_ids=_removed(removed))
 
     def delete_if_empty(self, session_id: SessionId, *, media_root: str) -> tuple[SessionId, ...]:
-        holder = self._store.holder()
+        holder = given_up_or_folded(self._store.holder(), session_id)
         with refusals(holder, session_id):
             return _ids(delete_session_if_empty(holder, session_id, media_root=media_root))
 
@@ -528,12 +531,12 @@ class SQLiteSessionRepository:
         raise RetiredSessionError(session_id, "session_deleted")
 
     def reopen(self, session_id: SessionId) -> None:
-        holder = self._store.holder()
+        holder = folded_if_compressed(self._store.holder(), session_id)
         with refusals(holder, session_id):
             reopen_session(holder, session_id)
 
     def retire_undrained_queue_rows(self, session_id: SessionId) -> int:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id)
         with refusals(holder, session_id):
             return int(retire_undrained_queue_rows(holder, session_id) or 0)
 
@@ -550,7 +553,7 @@ class SQLiteSessionRepository:
             return reopen_if_explicitly_closed(holder, session_id, provenance=provenance, patience_s=patience_s)
 
     def discard_unadmitted(self, session_id: SessionId, *, media_root: str) -> tuple[SessionId, ...]:
-        holder = self._store.holder()
+        holder = given_up_or_folded(self._store.holder(), session_id)
         with refusals(holder, session_id):
             return _removed(discard_unadmitted_session(holder, session_id, media_root=media_root))
 
@@ -638,7 +641,7 @@ class SQLiteSessionRepository:
 
     def update_system_prompt(self, session_id: SessionId, system_prompt: Optional[str], *,
                              static_prefix_len: Optional[int] = None) -> None:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             update_system_prompt(holder, session_id, system_prompt, static_prefix_len=static_prefix_len)
 
@@ -648,7 +651,7 @@ class SQLiteSessionRepository:
             return request_prompt_refresh(holder, session_id)
 
     def update_tool_pin(self, session_id: SessionId, tool_pin: Any) -> None:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             update_session_tool_names(holder, session_id, tool_pin)
 
@@ -729,19 +732,19 @@ class SQLiteSessionRepository:
         description: Optional[str] = None,
         provenance: Optional[str] = None,
     ) -> None:
-        holder = self._store.holder()
+        holder = activity_holder(self._store.holder(), session_id)
         with refusals(holder, session_id):
             touch_session_activity(holder, session_id, at, description=description, provenance=provenance)
 
     def clear_activity_labels(self, session_id: SessionId) -> None:
-        holder = self._store.holder()
+        holder = activity_holder(self._store.holder(), session_id)
         with refusals(holder, session_id):
             clear_session_activity_labels(holder, session_id)
 
     # ── reads ──
 
     def get(self, session_id: SessionId) -> Optional[SessionRecord]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             row = get_session(holder, session_id)
         return session_record(row) if row else None
@@ -930,7 +933,7 @@ class SQLiteSessionRepository:
         return any(row[1] == "created_source" for row in rows)
 
     def last_active(self, session_id: SessionId) -> Optional[float]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id), holder._read_ctx() as conn:
             row = conn.execute(
                 f"SELECT {_sql_session_last_active('s')} FROM sessions s WHERE s.id = ?", (session_id,)).fetchone()
@@ -986,7 +989,7 @@ class SQLiteSessionRepository:
         return tuple(_recency_entry(row) for row in rows)
 
     def list_row(self, session_id: SessionId) -> Optional[SessionListRow]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id, own_row=True)
         with refusals(holder, session_id):
             row = get_session_list_row(holder, session_id)
         if row is None:
@@ -1000,7 +1003,7 @@ class SQLiteSessionRepository:
         )
 
     def summary(self, session_id: SessionId, *, compact_rows: bool = False) -> Optional[SessionListEntry]:
-        holder = self._store.holder()
+        holder = session_holder(self._store.holder(), session_id)
         with refusals(holder, session_id):
             row = get_session_rich_row(holder, session_id, compact_rows=compact_rows)
         return _list_entry(holder, row, compact=compact_rows) if row else None
@@ -1101,7 +1104,7 @@ class SQLiteSessionRepository:
         )
 
     def cron_run_identity(self, session_id: SessionId) -> Optional[CronRunIdentity]:
-        holder = self._store.holder()
+        holder = self._store.holder()  # the control ledger and columns of the registry row
         with refusals(holder, session_id):
             found = cron_run_identity(holder, session_id)
         if not found:
