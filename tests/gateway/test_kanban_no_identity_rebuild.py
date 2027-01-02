@@ -1,4 +1,6 @@
 """Wake delivery must not depend on the existence of the old file mirror."""
+import pytest
+
 from gateway import kanban_boomerang_wake as bw, kanban_wake_queue as queue
 from tests.gateway.test_kanban_boomerang_rows import entry
 from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
@@ -259,6 +261,116 @@ def test_control_follows_merge(request):
     params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id="member")
     assert asyncio.run(board.runner()._deliver_control_wake(params))["delivered"]
     assert board.adapter.handled[0].source.user_id == "survivor"
+
+
+def test_control_uses_the_conversation_it_checked(request, monkeypatch):
+    """The survivor is merged into a third member's conversation right after the check."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    ids = {}
+    for name in ("survivor", "third"):
+        route = board.store.get_or_create_session(replace(board.entry.origin, user_id=name))
+        ids[name] = conversations.upsert(route.origin, profile="default", session_key=route.session_key,
+                                         session_id=route.session_id)
+    assert conversations.merge(board.cid, ids["survivor"])
+    took_in = conversations.took_in
+
+    def then_merge(*args, **kwargs):
+        answer = took_in(*args, **kwargs)
+        assert answer and conversations.merge(ids["survivor"], ids["third"])
+        return answer
+
+    monkeypatch.setattr(conversations, "took_in", then_merge)
+    _control_to(board, "member")
+    assert conversations.get(ids["survivor"]).conversation_id == ids["third"]
+    assert [event.source.user_id for event in board.adapter.handled] == ["survivor"]
+
+
+def _same_chat_route(board, **ids):
+    """Another route in the asked chat, and the conversation that lists the asked member's old session under it."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    asked = board.store.get_or_create_session(replace(board.entry.origin, user_id="asked"))
+    other = board.store.get_or_create_session(replace(board.entry.origin, **ids))
+    assert other.session_key != asked.session_key
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    return cid
+
+
+def _control_to(board, user_id):
+    import asyncio
+
+    params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id=user_id)
+    return asyncio.run(board.runner()._deliver_control_wake(params))
+
+
+def test_control_refuses_another_members_chat_in_the_same_group(request):
+    """It lists the asked member's session and took in a third member's conversation, never the asked member's."""
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    cid = _same_chat_route(board, user_id="other")
+    assert conversations.merge(board.cid, cid) and len(conversations.ids_for(cid)) == 2
+    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="asked", user_id_alt="", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(Platform.TELEGRAM, board.adapter, sub, None)
+    assert not _control_to(board, "asked")["delivered"] and not board.adapter.handled
+
+
+def test_control_follows_the_member_to_their_new_key(request):
+    """The member's route is keyed by their other id now; nothing was merged."""
+    board = request.getfixturevalue("rig")
+    _same_chat_route(board, user_id="asked", user_id_alt="asked-alt")
+    assert _control_to(board, "asked")["delivered"]
+    assert board.adapter.handled[0].source.user_id_alt == "asked-alt"
+
+
+@pytest.mark.parametrize("platform, chat_id, shared, account", [
+    ("signal", "group:G", "+15550100", "uuid-"), ("google_chat", "spaces/X", "a@x.test", "users/")])
+def test_control_refuses_another_account_that_holds_the_members_shared_id(request, platform, chat_id, shared, account):
+    """A phone number or a mail address moved to another account: it matches, the account ids (user_id_alt) do not."""
+    from dataclasses import replace
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board, plat = request.getfixturevalue("rig"), Platform(platform)
+    origin = replace(board.entry.origin, platform=plat, chat_id=chat_id, user_id=shared)
+    asked, other = (board.store.get_or_create_session(replace(origin, user_id_alt=account + who)) for who in "ab")
+    assert asked.session_key != other.session_key
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    sub = dict(chat_id=chat_id, chat_type="group", thread_id="", user_id=shared, user_id_alt=account + "a", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(plat, board.adapter, sub, None)
+
+
+def test_control_refuses_the_same_ids_when_the_slack_workspace_is_unknown(request):
+    """Two Slack workspaces can share a channel id and a user id: matching ids do not show whose conversation it is."""
+    from dataclasses import replace
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    origin = replace(board.entry.origin, platform=Platform.SLACK, user_id="asked", scope_id=None)
+    asked = board.store.get_or_create_session(origin)
+    other = board.store.get_or_create_session(replace(origin, scope_id="T_TWO"))
+    assert other.session_key != asked.session_key
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="asked", user_id_alt="", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(Platform.SLACK, board.adapter, sub, None)
 
 
 def test_control_refuses_a_chat_that_only_resumed_the_session(request):

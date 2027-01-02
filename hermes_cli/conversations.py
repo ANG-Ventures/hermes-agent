@@ -1001,6 +1001,30 @@ def ids_for(conversation_id: str) -> frozenset[str]:
             (live, live)))
 
 
+def took_in(conversation_id: str, session_id: str, *, profile: str) -> bool:
+    """Whether a conversation that ran *session_id* was merged into *conversation_id*. A merge wipes the key and address
+    of the merged row, and leaves what it ran."""
+    with _read() as conn:
+        return conn.execute("SELECT 1 FROM conversations WHERE merged_into = ? AND current_session_id = ? "
+                            "AND profile = ?", (conversation_id, session_id, profile)).fetchone() is not None
+
+
+def successor(session_id: str, asked: Address, member: set[str], *, profile: str) -> Optional[Conversation]:
+    """The conversation in the *asked* chat that answers for a route of *member* (their ids) that ran *session_id* and
+    has no conversation now. After a /resume another chat, or another member of the group, lists that session too: only
+    the member's own conversation, or the one theirs was merged into, answers for them."""
+    found = of_session(session_id, profile=profile)
+    chat = get(found) if found else None
+    if (not chat or (chat.platform, chat.chat_id, chat.thread_id) != (asked.platform, asked.chat_id, asked.thread_id)
+            or asked.scope_id not in ("", chat.scope_id)):
+        return None
+    # Two Slack workspaces can share a channel id and a user id: without the workspace, equal ids prove nothing.
+    # A Signal number can move to another account: when both sides name two ids, both must match.
+    ids = {i for i in (chat.participant_id, chat.participant_alt_id) if i}
+    own = (asked.scope_id or asked.platform != "slack") and member & ids and (member <= ids or ids <= member)
+    return chat if own or took_in(chat.conversation_id, session_id, profile=profile) else None
+
+
 def get(conversation_id: str) -> Optional[Conversation]:
     """The conversation *conversation_id* leads to: the survivor for a merged id."""
     with _read() as conn:
