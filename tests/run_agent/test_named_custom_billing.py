@@ -94,7 +94,7 @@ def test_named_entry_is_billed_and_recorded_under_its_key(home, requested):
 
 
 @pytest.mark.parametrize("rejected", [False, True], ids=["accepted", "rejected"])
-def test_the_session_store_names_the_entry_and_still_resumes_on_custom(home, monkeypatch, rejected):
+def test_the_session_store_records_the_call_under_the_entry(home, monkeypatch, rejected):
     from agent.conversation_loop import _account_unaccepted_billed_call
     from agent.dispatch_route import live_route
     from persistence_assembly import open_persistence, profile_scope
@@ -109,10 +109,10 @@ def test_the_session_store_names_the_entry_and_still_resumes_on_custom(home, mon
             agent.run_conversation("hello")
         assert store.usage.flush_usage()
         (row,) = store.usage_analytics.insight_model_usage(started_since=0)
-        assert (row["billing_provider"], row["billing_base_url"], row["billing_name"]) == ("custom", URL, "spark-ds41f")
+        assert (row["billing_provider"], row["billing_base_url"], row["billing_name"]) == ("spark-ds41f", URL, None)
         route, session = store.usage.recent_route("s").route, store.sessions.get("s")
-        assert (route.billing_provider, route.billing_base_url) == ("custom", URL)
-        assert (session.billing_provider, session.billing_base_url) == ("custom", URL)
+        assert (route.billing_provider, route.billing_base_url) == ("spark-ds41f", URL)
+        assert (session.billing_provider, session.billing_base_url) == ("spark-ds41f", URL)
 
 
 def test_a_named_entry_without_a_price_keeps_its_name_and_an_unknown_cost(home):
