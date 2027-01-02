@@ -1383,7 +1383,8 @@ def test_the_last_line_of_a_run_is_its_newest_state_when_tool_calls_overlap(tmp_
     assert attach.did(tmp_path)["did"]["waited_on"].startswith("tool b for ")
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 10 ** 400, -1, True, "4"])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), 10 ** 400, -1, True, "4"],
+                         ids=["nan", "inf", "huge", "negative", "switch", "text"])
 def test_a_count_in_an_answer_that_is_no_count_is_left_out(req, allocator, monkeypatch, tmp_path, bad):
     """``json`` reads NaN, Infinity and a number no float holds; the end line divides by it, after the card has it (75785f9d1e36)."""
     allocator.answers = ["pool-1"]

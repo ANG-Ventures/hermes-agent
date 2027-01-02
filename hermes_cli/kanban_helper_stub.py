@@ -120,7 +120,7 @@ def _counts_of(req: dict, said: dict) -> dict:
     """What a helper says it did, for its record on the card: calls in whole numbers, seconds, and :func:`_named` routes.
     One that is no such number is left out: the log then says ``?``, and no reader has to divide by it."""
     kinds = {"model_calls": (int,), "model_s": (int, float), "tool_calls": (int,), "tool_s": (int, float)}
-    return {k: v for k, kind in kinds.items() if type(v := said.get(k)) in kind and 0 <= v < 1e9} | {
+    return {k: v for k, kind in kinds.items() if isinstance(v := said.get(k), kind) and not isinstance(v, bool) and 0 <= v < 1e9} | {
         "routes": _named(req, said.get("routes"))}
 
 
