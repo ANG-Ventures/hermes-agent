@@ -134,6 +134,7 @@ function harness(rewindRefusal?: Error) {
   const send = vi.fn()
   const panel = vi.fn()
   const page = vi.fn()
+  const setHistoryItems = vi.fn()
 
   const voice = { setVoiceEnabled: vi.fn(), setVoiceRecordKey: vi.fn(), setVoiceTts: vi.fn() }
 
@@ -141,13 +142,13 @@ function harness(rewindRefusal?: Error) {
     voice,
     slashFlightRef: { current: 0 },
     gateway: { gw: { isCanonical: true, request }, rpc: request },
-    transcript: { page, panel, send, sys, setHistoryItems: vi.fn(), trimLastExchange: (items: unknown[]) => items },
+    transcript: { page, panel, send, sys, setHistoryItems, trimLastExchange: (items: unknown[]) => items },
     local: { getHistoryItems: () => messages, getLastUserMsg: () => 'typed elsewhere', maybeWarn: vi.fn() },
     session: { resumeById: vi.fn() },
     composer: { enqueue: vi.fn() }
   }
 
-  return { page, panel, request, send, slash: createSlashHandler(ctx as any), sys, voice }
+  return { page, panel, request, send, setHistoryItems, slash: createSlashHandler(ctx as any), sys, voice }
 }
 
 it('/voice on|off|status run on the owner, mirror its voice mode and print TUI copy, never voice.toggle (T9)', async () => {
@@ -221,6 +222,42 @@ it('/title renames and /undo, /retry rewind through session.mutate with the snap
   // Main's /retry resubmits the rewound turn's own text.
   expect(send).toHaveBeenCalledWith('second question')
   expect(request.mock.calls.some(([method]) => LEGACY.includes(method))).toBe(false)
+})
+
+it("/retry rewinds to the request the owner names, repaints from its rows and sends that request's text", async () => {
+  const { request, send, setHistoryItems, slash } = harness()
+  const answer = request.getMockImplementation()!
+  let rewound = false
+
+  request.mockImplementation(async (method, params) => {
+    if (method === 'session.resume') {
+      return {
+        ...((await answer(method, params)) as object),
+        // A wake opened the last turn: no row of it reads as a person's.
+        ...(rewound ? { messages: [{ role: 'user', text: 'first', row_id: 11 }] } : {}),
+        retry_target: rewound ? null : { row_id: 12, content: 'card t_1 is done' }
+      }
+    }
+
+    if (method === 'session.mutate') {
+      rewound = true
+
+      return { execution_generation: 4, rewound_count: 1, rewound_ids: [12], target_message: { content: 'card t_1 is done' } }
+    }
+
+    return answer(method, params)
+  })
+
+  slash('/retry')
+  await flush()
+  await flush()
+
+  const sent = request.mock.calls.filter(([method]) => method === 'session.mutate').map(([, params]) => params.payload)
+
+  expect(sent).toEqual([{ target_message_id: 12 }])
+  expect(setHistoryItems).toHaveBeenCalledTimes(1)
+  expect(setHistoryItems.mock.calls[0]![0].filter((row: any) => row.role === 'user')).toMatchObject([{ text: 'first' }])
+  expect(send).toHaveBeenCalledWith('card t_1 is done')
 })
 
 it('/undo N sends the count, /redo restores one operation at a time, newest first, until the owner refuses', async () => {

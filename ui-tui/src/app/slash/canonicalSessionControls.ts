@@ -65,6 +65,8 @@ export interface MutationSnapshot {
   messages?: Array<Record<string, unknown>>
   /** The stored rows (content + row_id) behind a display-projected `messages`. */
   stored_messages?: Array<Record<string, unknown>>
+  /** The request /retry sends again, as the owner reads it; null for none. Absent: the owner names none. */
+  retry_target?: { content?: unknown; row_id: number } | null
   revision: number
   execution_generation: number
   /** The viewer attachment the revision read made (`session.resume` attaches). */

@@ -84,3 +84,45 @@ async def test_resume_without_projection_is_unchanged(tmp_path, monkeypatch):
     reply = await native.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': 'old-tui'}})
     assert 'result' in reply, reply
     assert 'display_messages' not in reply['result']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('writer', ['human', 'wake', 'continuation'])
+@pytest.mark.parametrize('joined', [True, False])
+async def test_resume_names_the_request_a_retry_sends_again(tmp_path, monkeypatch, mode, writer, joined):
+    """Only while ``records.message_origin`` is on. The rewind to it hands back the same text."""
+    from session_rules import origin, turns
+    db, native = await _native(tmp_path, monkeypatch)
+    monkeypatch.setattr(native.authority.runner, '_evict_cached_agent', lambda route: None, raising=False)
+    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: mode)
+    asked, head = 'card t_1 is done', f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}'
+    row = {'role': 'user', 'content': asked, 'origin': writer}
+    if joined:
+        row = {'role': 'user', 'content': f'{head}\n\n{asked}', turns.COMPRESSED_SUMMARY_METADATA_KEY: True,
+               'display_metadata': {'origin_spans': [['summary', None, len(head)], [writer, None, len(asked)]]}}
+    answer = {'role': 'assistant', 'content': 'an answer'}
+    seed_session(db, 'chat', 'tui', model='fake-model')
+    ids = seed_messages(db, 'chat', {'role': 'user', 'content': 'old ask', 'origin': 'human'}, answer, row, answer)
+    db.sessions.end('chat', 'tui_shutdown')
+    params = {'session_id': 'chat', 'display_projection': True}
+    result = (await native.dispatch({'id': 1, 'method': 'session.resume', 'params': params}))['result']
+    if mode != 'on':
+        assert 'retry_target' not in result
+        return
+    assert result['retry_target'] == {'row_id': ids[2], 'content': asked}
+    rewound = (await native.dispatch({'id': 2, 'method': 'session.mutate', 'params': {
+        'session_id': result['session_id'], 'request_id': 'r', 'expected_revision': result['revision'],
+        'expected_generation': result['execution_generation'], 'operation': 'rewind',
+        'payload': {'target_message_id': ids[2]}}}))['result']
+    assert rewound['target_message']['content'] == asked
+
+
+@pytest.mark.parametrize('rows', [
+    [], [{'role': 'assistant', 'content': 'hi', 'row_id': 1}],
+    [{'role': 'user', 'content': 'old ask', 'origin': 'human', 'row_id': 1, 'archived': True}]])
+def test_resume_names_no_request_when_there_is_none_to_retry(monkeypatch, rows):
+    from gateway.session_controls import retry_target
+    from session_rules import origin
+    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: 'on')
+    assert retry_target(rows) == {'retry_target': None}

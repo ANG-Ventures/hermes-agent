@@ -161,6 +161,23 @@ def display_projection(history, profile_home, image_urls=True):
     return server._history_to_messages(rows, profile_home=profile_home, image_urls=image_urls)
 
 
+def retry_target(history):
+    """The request ``/retry`` sends again, as the owner reads it: ``{'retry_target': {'row_id', 'content'} or None}``.
+    A client cannot tell from the stored rows: a wake or a continuation can have opened the turn, and a compaction can
+    have joined its summary to the request. Nothing while ``records.message_origin`` is not on: clients then pick the
+    row themselves, as before."""
+    from session_rules import origin, turns
+    if not origin.switched_on():
+        return {}
+    live = [row for row in history if not row.get('archived') and type(row.get('row_id')) is int]
+    found = origin.user_indices(live, retry=True)
+    if not found:
+        return {'retry_target': None}
+    row = live[found[-1]]
+    asked = turns.user_originated_turn_view(row, requests=True)
+    return {'retry_target': {'row_id': row['row_id'], 'content': turns.typed_prompt_content(asked.get('content'), row)}}
+
+
 def model_only(row):
     """A live row the model reads but nobody typed as one message (a micro-compaction merge): never rendered."""
     from session_rules.turns import MODEL_ONLY_DISPLAY_METADATA_KEY
@@ -1015,6 +1032,7 @@ class AuthorityConnection:
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             display['display_messages'] = display_projection(
                 [row for row in history if not model_only(row)], self.authority.profile_id)
+            display.update(retry_target(history))
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
                 **await _resume_transcript(self.authority, ref, snapshot, history, omit), **display,
                 'running': snapshot.handle.execution_state == 'running',

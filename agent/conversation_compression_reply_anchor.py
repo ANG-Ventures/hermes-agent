@@ -368,8 +368,9 @@ def _outdated_requests_end(original_messages: list, compressed: list) -> int:
     """Where the requests in *compressed* end when the engine kept only older ones and dropped the newest, which is still
     owed an answer; 0 otherwise. Always 0 unless ``records.message_origin`` is on: with it off, any kept request counts.
 
-    Only a sure loss counts: each kept request is an older one's text, and none holds the newest one's."""
-    from agent.context_compressor import _restated_request_text
+    Only a sure loss counts: each kept request is an older one's text, none holds the newest one's, and the compressor
+    too would keep the newest (it passes over a typed notice nobody stamped)."""
+    from agent.context_compressor import ContextCompressor, _restated_request_text
     from agent.conversation_compression import _is_turn_request
     from session_rules import origin
 
@@ -381,9 +382,11 @@ def _outdated_requests_end(original_messages: list, compressed: list) -> int:
         return _restated_request_text(origin.as_request(message, facts).content if facts else message.get("content"))
 
     kept = {i: asked(m) for i, m in enumerate(compressed) if _is_turn_request(m)}
-    if not kept or _ended_on_a_finished_reply(original_messages):
+    requests = [m for m in reversed(original_messages) if _is_turn_request(m)]
+    if (not kept or not requests or not ContextCompressor._is_request_turn(requests[0])
+            or _ended_on_a_finished_reply(original_messages)):
         return 0
-    newest, *older = [asked(m) for m in reversed(original_messages) if _is_turn_request(m)] or [""]
+    newest, *older = map(asked, requests)
     lost = bool(newest) and all(newest not in text and text in older for text in kept.values())
     return max(kept) + 1 if lost else 0
 

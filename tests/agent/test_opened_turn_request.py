@@ -180,6 +180,7 @@ def test_a_kept_older_request_does_not_stand_for_a_newer_one(by, joined, before,
 @pytest.mark.parametrize("chat, kept", [
     ([_row(OLD, "human"), DONE, _row(NEWER, "human"), DONE], [0, 1]),  # answered: nothing is owed
     ([_row(OLD, "human"), DONE, _row(NEWER, "human")], [0, 2]),
+    ([_row(OLD, "human"), _row("exited", None, display_kind="process_complete")], [0]),  # a typed notice is no request
     ([_row(OLD, "human"), DONE, _row(OLD, "human")], [0, 1]),  # the same words: nothing says which one was kept
 ])
 def test_a_kept_request_is_enough_when_no_newer_one_is_lost(chat, kept):
