@@ -1,6 +1,7 @@
 """The owner-wake scan when the board is on another computer: how its home reads a board row by row
 (:class:`_RowByRow`), and how a gateway asks that home instead of reading the copy left here (:func:`_scan_boards`).
-Also how a gateway takes over the board's copy of the scan state (:func:`restore_checkpoint`), and its own state file (:func:`restore_file`).
+Also how a gateway takes over its own state file (:func:`restore_file`) and the board's copy of the scan state
+(:func:`restore_checkpoint`).
 Split from ``gateway.kanban_owner_wake`` (its size); what it needs from there is imported where it is used, because
 that module imports this one."""
 from __future__ import annotations
