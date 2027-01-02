@@ -44,7 +44,8 @@ RESUMED_REQUESTS = {"plain", "goal", "system note", "steer", "image", "summary a
 EXTRAS = {
     "": {}, "summary flag": {turns.COMPRESSED_SUMMARY_METADATA_KEY: True},
     "notice": {"display_kind": "internal_notification"}, "gateway notice": {"display_kind": "gateway_notice"},
-    "resume": {"display_kind": "auto_continue"}, "hidden": {"display_kind": "hidden"},
+    "resume": {"display_kind": "auto_continue"},
+    "stored resume": {"display_kind": "auto_continue", "api_content": "as sent", "timestamp": 5.0, "_row_id": 7}, "hidden": {"display_kind": "hidden"},
     "steer": {"display_kind": turns.STEER_DISPLAY_KIND},
     "nudge flag": {"_pre_verify_synthetic": True}, "sidecar": {"api_content": "as sent", "timestamp": 5.0},
     "joined": {turns.MERGED_TURN_PREFIX: "first"}, "broken layout": {"display_metadata": {"origin_spans": [["wake", None, 1]]}},
