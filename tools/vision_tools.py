@@ -602,7 +602,8 @@ def _build_native_vision_tool_result(
     scale_note: Optional[str] = None, crop: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Multimodal tool-result envelope. The text part is intentionally minimal (the model already
-    has the question) but names the image, so several opened in one turn can be told apart; ``text_summary`` is the fallback for providers without multimodal tool results."""
+    has the question) but names the image, so several opened in one turn can be told apart;
+    ``text_summary`` is the fallback for providers without multimodal tool results."""
     text_part = (
         "Image loaded into your context — you can see it natively now. "
         "Use your built-in vision to answer the user."
