@@ -5,6 +5,7 @@ argv and environment the dispatcher gives them. Each waits, the checkout moves, 
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -128,6 +129,25 @@ def install(checkout, tmp_path, monkeypatch):
     return tree, commit, home
 
 
+@pytest.fixture
+def recorded(install):
+    """PM recorded another environment for this checkout, as on the board host: what a process without the gateway's
+    ``HERMES_CHECKOUT_VENV`` is told. The checkout's own venv carries its builder's note."""
+    from pm.environments import committed_venv, own_install_state_dir, site_packages
+
+    tree, commit, _ = install
+    state = own_install_state_dir(tree)
+    other = state / "environments" / "e1" / "venv"
+    site_packages(other).mkdir(parents=True)
+    (other / "pyvenv.cfg").touch()
+    (state / "facts.json").write_text(json.dumps({"packages": {"venv": {"environment": str(other)}}}), encoding="utf-8")
+    assert committed_venv(tree) == other.resolve()
+    note = tree.parent / "venv.rel-a" / ".uv-lock-blob"
+    note.write_text(_git(tree, "rev-parse", f"{commit}:uv.lock") + "\n", encoding="utf-8")
+    yield site_packages(other)
+    note.unlink(missing_ok=True)
+
+
 def _child(module, *args):
     return [sys.executable, "-P", "-m", module, *args], {
         **{k: v for k, v in os.environ.items() if k != "PYTHONPATH"}, "PYTHONPATH": cf.project_root_str()}
@@ -197,6 +217,49 @@ def test_a_detached_unit_that_runs_when_the_checkout_moves_loads_its_own_commit(
         log = spawned[0].job_dir / "child.log"
         raise AssertionError(log.read_text(encoding="utf-8", errors="replace")[-3000:]) from exc
     assert (late, data, prefix) == ("A", "A", str(tree.parent / "venv.rel-a"))
+
+
+@pytest.mark.slow_test(300, reason="a real child starts on a copy of the product's files")
+@pytest.mark.parametrize("route", ["loop-stub", "detached-unit"])
+def test_a_child_of_a_process_without_the_gateways_variable_uses_the_folder_too(
+        install, recorded, tmp_path, monkeypatch, route):
+    """``hermes kanban admit`` in a detached job, which itself runs on the recorded packages (t_0b9e6377)."""
+    tree, commit, home = install
+    monkeypatch.delenv("HERMES_CHECKOUT_VENV", raising=False)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(tree), str(recorded)]))       # as activate_dependencies leaves it
+    monkeypatch.setenv("T_PROBE", str(tmp_path))
+    monkeypatch.setattr("gateway.systemd_scope.restart_safe_gateway_child_argv",
+                        lambda argv, **_: type("D", (), {"argv": argv, "mode": "in_process"}))
+
+    def start(sink):
+        if route == "detached-unit":
+            return _SPAWN_CHILD(record={}, attempt_id="a1", profile_home=home, continuation=None,
+                                live_delegation_id=None).popen
+        argv, env = _child(STUB, "-p", "default")
+        kbd._propagate_module_import_root(argv, env)
+        return subprocess.Popen(argv, env=env, stdout=sink, stderr=sink, cwd=tmp_path)
+
+    late, data, prefix, package = _after_a_deploy(tree, tmp_path, start)
+    release = str(tree.parent / "venv.rel-a")
+    assert (late, data, prefix) == ("A", "A", release) and package.startswith(release)
+    assert (cf.folders_root() / f"gen-{commit[:12]}").is_dir()
+
+
+def test_an_interpreter_that_is_not_proven_to_be_this_checkouts_is_refused(install, recorded, caplog, monkeypatch):
+    tree, _, _ = install
+    monkeypatch.delenv("HERMES_CHECKOUT_VENV", raising=False)
+    assert cf.enter(*_child(STUB))
+    (tree / "venv").unlink()
+    (tree / "venv").symlink_to(tree.parent / "venv.rel-b")
+    monkeypatch.setattr(sys, "executable", str(tree.parent / "venv.rel-a" / "bin" / "python"))
+    _falls_back(caplog, "not in the running venv")      # right packages, but another install's interpreter
+    (tree / "venv").unlink()
+    (tree / "venv").symlink_to(tree.parent / "venv.rel-a")
+    note = tree / "venv" / ".uv-lock-blob"
+    note.write_text("0" * 40 + "\n", encoding="utf-8")
+    _falls_back(caplog, "not built from this commit's uv.lock")
+    note.unlink()
+    _falls_back(caplog, "not in the running venv")      # a venv from before PM has no note
 
 
 def test_switched_off_nothing_is_built(install):
