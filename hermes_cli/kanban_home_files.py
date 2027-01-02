@@ -34,6 +34,7 @@ them, so it leaves no copy and no ``.env`` on the computer that did not become t
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -46,7 +47,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from hermes_cli.fleet_placement import roles_runtime
 
@@ -327,7 +328,10 @@ def _pool_rows(root: Path, sent: dict) -> dict:
         except ValueError as exc:
             raise ValueError(f"the first home's file is damaged: {str(exc).replace(tmp + os.sep, '')}") from None
     rows = {}           # a host in the state file alone has no tracked row to judge its record by: it proves nothing
+    no_word = getattr(doc, "unknown", {})       # these read as draining, but nobody there ordered a drain
     for host, row in doc["hosts"].items():
+        if host in no_word:
+            continue
         try:
             kwp.parse_roles({**doc, "hosts": {host: row}})
         except kwp.PoolError:
@@ -346,7 +350,7 @@ def _drops_a_drain(root: Path, sent: dict) -> str:
         if _sha(path.read_bytes()) in (digest, (read_stamp(root).get("units") or {}).get(ROLES_STATE)):
             return ""                   # still what the first home sent
         own = (roles_runtime.read_state(root / FILES[0]) or {"hosts": {}})["hosts"]
-        drained = {h: r for h, r in own.items() if (r.get("state") or "active") != "active"}
+        drained = {h: r for h, r in own.items() if r.get("state") != "active"}      # [], null or none: a drain too
         theirs = _pool_rows(root, sent) if drained else {}
         lost = sorted(h for h, r in drained.items() for t in [theirs.get(h) or {}]
                       if (t.get("state") or "active") == "active" and roles_runtime._pick(r, t, False) == r)
@@ -354,8 +358,47 @@ def _drops_a_drain(root: Path, sent: dict) -> str:
         return ""
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return f"{path} cannot be compared with what was sent, so it is not written over: {type(exc).__name__}: {exc}"
-    return (f"{path} has a drain of {', '.join(lost)} that the first home does not know; it is not written over. Drain "
+    named = [h if own[h].get("state") == "draining" else f"{h} (its state is {own[h].get('state')!r})" for h in lost]
+    return (f"{path} has a drain of {', '.join(named)} that the first home does not know; it is not written over. Drain "
             "the host on the first home as well, or move this file away") if lost else ""
+
+
+@contextlib.contextmanager
+def _roles_state_lock(root: Path) -> Iterator[None]:
+    """The lock that every writer of ``ROLES_STATE`` holds (hermes-home ``roles_runtime.store``: a drain, a resume)."""
+    path = roles_runtime.state_path(root / FILES[0]).with_suffix(".lock")
+    try:
+        import fcntl
+    except ImportError:                 # native Windows: no fleet-host runs there
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)                    # releases it
+
+
+def _take_file(root: Path, unit: str, sent: dict, held: dict) -> str:
+    """Write or remove one of :data:`FILES` as it was sent; returns why not, or "". The drain state is judged and
+    written under its lock, so a drain made meanwhile is either seen here or written after this."""
+    path, digest, content = root / unit, sent["digests"][unit], sent["content"].get(unit)
+    with _roles_state_lock(root) if unit == ROLES_STATE else contextlib.nullcontext():
+        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else ""
+        if kept:
+            return kept
+        if digest is None:
+            path.unlink(missing_ok=True)        # the first home has none: an old copy is not its answer
+        elif content is not None:
+            _write(path, base64.b64decode(content["b64"]))
+        elif held.get(unit) != digest:
+            return "not sent"
+        elif not path.is_file():
+            del held[unit]                      # so the next send brings it again
+            return "it was sent before and is gone from this computer"
+    return ""
 
 
 def check(root: Path, sent: dict) -> dict:
@@ -400,23 +443,17 @@ def take(root: Path, sent: dict, *, at: Optional[float] = None) -> dict:
     held, want = dict(stamp.get("units") or {}), {}
     for unit, digest in sent["digests"].items():
         content = sent["content"].get(unit)
-        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else ""
-        if kept:
-            want[unit] = kept
-        elif digest is None:
-            if unit in FILES:
-                (root / unit).unlink(missing_ok=True)       # the first home has none: an old copy is not its answer
+        if unit in FILES:
+            why = _take_file(root, unit, sent, held)
+        elif digest is None or not unit.startswith(_PROFILE):
+            continue
         elif content is None:
-            if held.get(unit) != digest:
-                want[unit] = "not sent"
-        elif unit.startswith(_PROFILE):
+            why = "" if held.get(unit) == digest else "not sent"
+        else:
             why = _take_profile(root, unit[len(_PROFILE):], content, str(sent.get("from") or ""))
-            if why:
-                want[unit] = why
-            else:
-                held[unit] = digest
-        elif unit in FILES:
-            _write(root / unit, base64.b64decode(content["b64"]))
+        if why:
+            want[unit] = why
+        else:
             held[unit] = digest
     for unit in held:
         if unit.startswith(_PROFILE) and unit not in sent["digests"]:
@@ -485,6 +522,8 @@ def fault(root: Path) -> str:
     if stamp.get("want"):
         return (f"{guest}, and it waits for {sender} to send " +
                 "; ".join(f"{unit} ({why})" for unit, why in sorted(stamp["want"].items())))
+    if (stamp.get("units") or {}).get(ROLES_STATE) and not (root / ROLES_STATE).is_file():
+        return f"{guest}, and {root / ROLES_STATE}, which says what hosts are drained, is gone; {sender} sends it again"
     if abs(age) > STALE_S:       # a stamp from a clock since set back is no fresher than one that old
         at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(stamp.get("at") or 0)))    # no age: one log line
         return (f"{guest}, and {sender} last confirmed the files its dispatcher reads at {at}, over "

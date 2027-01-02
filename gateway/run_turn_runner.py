@@ -918,8 +918,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
             finally:
                 undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
-                if answered or undelivered or raw == CANCELLED:  # else the wait timed out: he is still reached about it
-                    self._asked.closed()
+                ended = answered or undelivered or raw == CANCELLED  # else the wait timed out: he is still reached about it
+                (self._asked.closed if ended else self._asked.expired)()
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
@@ -2023,7 +2023,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "error": result.get("error"),
             # e.g. "safeguard_refusal": the transcript-skip log names the real class (t_438a9c74).
             "error_code": result.get("error_code"),
-            **{key: result[key] for key in ("silence_turn_id", "input_joined_at") if key in result},
+            **{key: result[key] for key in ("silence_turn_id", "input_joined_at", "refused_turn_boundary_row_id") if key in result},
             **{key: result[key] for key in _FAILURE_DESCRIPTOR_KEYS if key in result},
             "compression_exhausted": result.get("compression_exhausted", False),
             "compression_deferred": result.get("compression_deferred", False),

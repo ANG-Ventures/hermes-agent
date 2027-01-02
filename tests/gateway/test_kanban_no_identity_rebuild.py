@@ -392,6 +392,191 @@ def test_control_refuses_a_chat_that_only_resumed_the_session(request):
     assert not board.adapter.handled
 
 
+def _converse(board, session_id=None, **ids):
+    """A member's route in chat-1 and its conversation, which runs *session_id* (else the route's own)."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    route = board.store.get_or_create_session(replace(board.entry.origin, **ids))
+    return route, conversations.upsert(route.origin, profile="default", session_key=route.session_key,
+                                       session_id=session_id or route.session_id)
+
+
+@pytest.mark.parametrize("merged", [True, False])
+def test_control_refuses_a_shared_id_over_the_session_history(request, merged):
+    """Two other members resumed the asked route's session. A third conversation carries the asked id, but never ran
+    that session: neither it nor they are proven to be the asked member."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    asked = board.store.get_or_create_session(replace(board.entry.origin, user_id="asked"))
+    _converse(board, user_id="asked", user_id_alt="asked-alt")
+    _, second = _converse(board, asked.session_id, user_id="second")
+    _, third = _converse(board, asked.session_id, user_id="third")
+    if merged:
+        assert conversations.merge(third, second)
+    answer = _control_to(board, "asked")
+    assert not answer["delivered"] and "no live conversation" in answer["error"], answer
+    assert not board.adapter.handled
+
+
+@pytest.mark.parametrize("released", [True, False])
+def test_control_refuses_an_id_alone_without_a_route_at_the_asked_key(request, released):
+    """No route is left at the asked key (none was ever saved there, or its conversation gave it up), so no session
+    links the address to the conversation that carries the id now."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    if released:
+        key = board.entry.session_key.replace(":member", ":asked")
+        conversations.upsert(replace(board.entry.origin, user_id="asked"), profile="default", session_key=key, session_id="s")
+        conversations.release(key, profile="default", session_id="s")
+    _converse(board, user_id="asked", user_id_alt="asked-alt")
+    answer = _control_to(board, "asked")
+    assert not answer["delivered"] and answer["error"].startswith("StoredRouteGone:"), answer
+    assert not board.adapter.handled
+
+
+def test_control_refuses_an_id_that_two_accounts_hold(request):
+    """One of them resumed the asked route's session: that does not tell whose the address is."""
+    from dataclasses import replace
+
+    board = request.getfixturevalue("rig")
+    asked = board.store.get_or_create_session(replace(board.entry.origin, user_id="asked"))
+    _converse(board, user_id="asked", user_id_alt="account-a")
+    _converse(board, asked.session_id, user_id="asked", user_id_alt="account-b")
+    answer = _control_to(board, "asked")
+    assert not answer["delivered"] and "no live conversation" in answer["error"], answer
+    assert not board.adapter.handled
+
+
+@pytest.mark.parametrize("match, platform, scope", [("user_id", "telegram", None), ("guild_id", "slack", "T_ONE")])
+def test_control_looks_up_the_profile_as_a_message_of_the_member_does(request, monkeypatch, match, platform, scope):
+    """A profile route can name the member, or a workspace that only the adapter knows here."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from gateway import run
+    from gateway.config import Platform
+    from gateway.profile_routing import ProfileRoute
+    from hermes_cli import conversations
+
+    board, plat = request.getfixturevalue("rig"), Platform(platform)
+    runner = board.runner()
+    runner.config = SimpleNamespace(multiplex_profiles=True, profile_routes=[
+        ProfileRoute(name="r", platform=platform, profile="ops", **{match: scope or "asked"})])
+    monkeypatch.setattr(run, "_multiplex_profile_homes", lambda config: [("default", board.home), ("ops", board.home)])
+    origin = replace(board.entry.origin, platform=plat, user_id="asked", scope_id=scope, guild_id=scope)
+    assert runner._profile_name_for_source(origin) == "ops"
+    route = board.store.get_or_create_session(replace(origin, profile="ops"))
+    conversations.upsert(route.origin, profile="ops", session_key=route.session_key, session_id=route.session_id)
+    board.adapter.scope_id_for_chat = lambda chat_id: scope
+    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="asked", user_id_alt="", scope_id="")
+    source, _ = runner._control_source(plat, board.adapter, sub, None)
+    assert (source.profile, source.user_id, source.scope_id) == ("ops", "asked", scope)
+    with pytest.raises(Exception, match="no live conversation"):   # another member is not routed to that profile
+        runner._control_source(plat, board.adapter, dict(sub, user_id="other"), None)
+
+
+@pytest.mark.parametrize("capped", ["default", "ops"])
+def test_the_contention_gate_weighs_the_profile_that_runs_the_wake(request, monkeypatch, capped):
+    """Only the adapter knows the Slack workspace that routes this chat to ``ops``."""
+    import asyncio
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from gateway import kanban_watchers, run
+    from gateway.config import Platform
+    from gateway.profile_routing import ProfileRoute
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    runner = board.runner()
+    runner.config = SimpleNamespace(multiplex_profiles=True, profile_routes=[
+        ProfileRoute(name="r", platform="slack", profile="ops", guild_id="T_ONE")])
+    monkeypatch.setattr(run, "_multiplex_profile_homes", lambda config: [("default", board.home), ("ops", board.home)])
+    monkeypatch.setattr(kanban_watchers, "_wake_downgrade_reason",
+                        lambda runner, profile, human: "capped" if profile == capped else None)
+    route = board.store.get_or_create_session(replace(
+        board.entry.origin, platform=Platform.SLACK, scope_id="T_ONE", guild_id="T_ONE", profile="ops"))
+    conversations.upsert(route.origin, profile="ops", session_key=route.session_key, session_id=route.session_id)
+    board.adapter.scope_id_for_chat = lambda chat_id: "T_ONE"
+    monkeypatch.setattr(runner, "_kanban_route_adapter", lambda platform, profile: board.adapter, raising=False)
+    answer = asyncio.run(runner._deliver_control_wake(dict(
+        platform="slack", chat_id="chat-1", chat_type="group", user_id=board.entry.origin.user_id, text="wake")))
+    assert (answer["delivered"], answer.get("downgraded")) == ((False, "capped") if capped == "ops" else (True, None)), answer
+
+
+def test_an_unreadable_checkpoint_keeps_every_pending_wake(request):
+    """Its first parts can be read and a later one cannot: none of it replaces what the file has."""
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    state.cursors["default"], state.pending[board.tid] = 42, {"items": [{"event_id": 42}]}
+    state.write_owner_wake_state(10)
+    bad = {"rows": True, "cursors": {"default": 99}, "pending": {}, "last_wake": {"task": "invalid"}}
+    kanban_wakes.local_owner_checkpoint("default", json.dumps(bad))
+    for cursor in (43, 44):   # the next write also replaces the bad copy
+        state = owner.runner_state(board.runner())
+        state.prepare_checkpoint("default")
+        assert (state.cursors, list(state.pending)) == ({"default": cursor - 1}, [board.tid])
+        state.cursors["default"] = cursor
+        state.write_owner_wake_state(11)
+        assert list(json.loads(state.path.read_text())["pending"]) == [board.tid]
+
+
+@pytest.mark.parametrize("bad", [{"pending": []}, {"cursors": []}, {"owed": [], "reached": {"default": 120}}])
+@pytest.mark.parametrize("file", [True, False])
+def test_an_empty_list_in_the_checkpoint_does_not_read_as_nothing_held(request, bad, file):
+    """A list parses as an empty map: it took the file's held wakes and position away without an error."""
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    held = {board.tid: {"items": [{"event_id": 42}]}}
+    if file:
+        state = owner.runner_state(board.runner())
+        state.prepare_checkpoint("default")
+        state.cursors["default"], state.pending = 42, held
+        state.write_owner_wake_state(10)
+    saved = {"rows": True, "cursors": {"default": 99}, "pending": held, **bad}
+    kanban_wakes.local_owner_checkpoint("default", json.dumps(saved))
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    if file:
+        assert (state.cursors, state.pending) == ({"default": 42}, held)
+    else:   # the parts that can be read are all there is
+        assert (state.cursors, state.pending) == (saved["cursors"] or {}, saved["pending"] or {})
+
+
+@pytest.mark.parametrize("bad", ["last_wake", "owed"])
+def test_wakes_only_in_a_partly_unreadable_checkpoint_survive_a_missing_file(request, caplog, bad):
+    """Without the file nothing else has the held wake: it is kept, and is still there after the next write."""
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    saved = {"rows": True, "cursors": {"default": 50}, "reached": {"default": 60}, bad: {"x": "invalid"},
+             "pending": {board.tid: {"items": [{"event_id": 50}]}}}
+    kanban_wakes.local_owner_checkpoint("default", json.dumps(saved))
+    for floor in (1, 2):
+        state = owner.runner_state(board.runner())
+        assert floor == 2 or not state.path.exists()
+        state.prepare_checkpoint("default")
+        # ``reached`` is past the rows still owed; without them the scan starts again from the older position.
+        assert (state.cursors, list(state.pending)) == ({"default": 50}, [board.tid])
+        state.comment_floor["default"] = floor
+        state.write_owner_wake_state(11)
+    assert caplog.text.count("owner checkpoint partly unreadable") == 1
+    assert json.loads(kanban_wakes.local_owner_checkpoint("default", None)[1])["pending"] == saved["pending"]
+
+
 def _named_board(slug):
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
 

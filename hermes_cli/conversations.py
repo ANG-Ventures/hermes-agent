@@ -1009,20 +1009,43 @@ def took_in(conversation_id: str, session_id: str, *, profile: str) -> bool:
                             "AND profile = ?", (conversation_id, session_id, profile)).fetchone() is not None
 
 
-def successor(session_id: str, asked: Address, member: set[str], *, profile: str) -> Optional[Conversation]:
-    """The conversation in the *asked* chat that answers for a route of *member* (their ids) that ran *session_id* and
-    has no conversation now. After a /resume another chat, or another member of the group, lists that session too: only
-    the member's own conversation, or the one theirs was merged into, answers for them."""
-    found = of_session(session_id, profile=profile)
-    chat = get(found) if found else None
-    if (not chat or (chat.platform, chat.chat_id, chat.thread_id) != (asked.platform, asked.chat_id, asked.thread_id)
-            or asked.scope_id not in ("", chat.scope_id)):
-        return None
+def _is_of(chat: Conversation, asked: Address, member: set[str]) -> bool:
+    """Whether *chat*, in the *asked* chat, is the conversation of *member* (the one or two ids the address names)."""
     # Two Slack workspaces can share a channel id and a user id: without the workspace, equal ids prove nothing.
     # A Signal number can move to another account: when both sides name two ids, both must match.
     ids = {i for i in (chat.participant_id, chat.participant_alt_id) if i}
-    own = (asked.scope_id or asked.platform != "slack") and member & ids and (member <= ids or ids <= member)
-    return chat if own or took_in(chat.conversation_id, session_id, profile=profile) else None
+    return bool((asked.scope_id or asked.platform != "slack") and member & ids and (member <= ids or ids <= member))
+
+
+def _ran_itself(chat: Conversation, session_id: str, *, profile: str) -> bool:
+    """Whether *chat*, or a conversation merged into it as its last session, ran *session_id*. A merge also hands over
+    the older sessions of the merged one, and the store does not tell them from its own: those are no proof."""
+    if chat.current_session_id == session_id or took_in(chat.conversation_id, session_id, profile=profile):
+        return True
+    return (len(ids_for(chat.conversation_id)) == 1 and bool(chat.session_key)
+            and has_run(chat.session_key, session_id, profile=profile))
+
+
+def successor(session_id: Optional[str], asked: Address, member: set[str], *, profile: str) -> Optional[Conversation]:
+    """The conversation in the *asked* chat that answers for a route of *member* (their ids) that ran *session_id* and
+    has no conversation now. A conversation that carries their id is looked at first: the session index also follows
+    a /resume by another member. It answers only when it is the one match and is proven theirs. An id alone is no
+    proof: a number or a mailbox can have moved, or be shared. Without a match, only the conversation theirs was
+    merged into answers."""
+    with _read() as conn:
+        here = [Conversation(**dict(row)) for row in conn.execute(
+            f"SELECT {_COLUMNS} FROM conversations c WHERE c.profile = ? AND c.platform = ? AND c.chat_id = ? "
+            "AND c.chat_id <> '' AND c.thread_id = ? AND (? = '' OR c.scope_id = ?) AND c.state = 'live' "
+            "AND c.current_session_id <> ''",
+            (profile, asked.platform, asked.chat_id, asked.thread_id, asked.scope_id, asked.scope_id))]
+    own = [chat for chat in here if _is_of(chat, asked, member)]
+    if own:
+        ids = {own[0].participant_id, own[0].participant_alt_id}
+        linked = session_id and _ran_itself(own[0], session_id, profile=profile)
+        return own[0] if len(own) == 1 and (linked or len(member) == 2 and member == ids) else None
+    found = of_session(session_id, profile=profile) if session_id else None
+    chat = next((chat for chat in here if chat.conversation_id == found), None)
+    return chat if chat and session_id and took_in(chat.conversation_id, session_id, profile=profile) else None
 
 
 def get(conversation_id: str) -> Optional[Conversation]:
