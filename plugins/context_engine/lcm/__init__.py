@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -432,6 +433,32 @@ def _forget_moved(moved, session_ids, budget_s: float, still_deleted) -> bool:
         return moved.forget(session_ids, budget_s, still_deleted)
 
 
+def _store_without_engine(session_id: str, history: list, hermes_home: str, *, platform: str, conversation_id: str) -> None:
+    """Store a turn of a session that has no LCM engine, under its own id, with an engine that lives for this call only
+    (t_843e8f7c). Another agent's engine is never used for it: that mixed two chats (t_5bf22b96)."""
+    from plugins.context_engine import configured_engine
+
+    from .aux_session import _delegate_child
+    from .config import LCMConfig, _hermes_config_yaml, one_config_read
+    from .engine import LCMEngine
+    from .host_uid import first_time
+
+    with one_config_read():
+        # The hook outlives the engine that registered it: LCM can be switched off by now. A delegate child is not stored.
+        if configured_engine(_hermes_config_yaml()) != "lcm" or _delegate_child() is not None:
+            return
+        # By id: each turn compares the history anew, and after the built-in compressor has shortened it, a comparison by
+        # text finds no start and stores the whole of it again every turn.
+        engine = LCMEngine(config=replace(LCMConfig.from_env(), replay_identity="uid"), hermes_home=hermes_home)
+    try:
+        if first_time(engine._store, "no engine", session_id):
+            logger.warning("LCM session=%s has no engine of its own: its turns are stored at their end only", session_id)
+        engine.on_session_start(session_id, platform=platform, conversation_id=conversation_id or None)
+        engine.ingest(history)
+    finally:
+        engine.shutdown()
+
+
 @lru_cache(maxsize=1)
 def _skill_root() -> Path:
     return Path(__file__).resolve().parent / "skills" / "hermes-lcm"
@@ -533,6 +560,7 @@ def register(ctx):
                 active_engine = resolve_active_lcm_engine(
                     session_id=session_id,
                     conversation_id=conversation_id,
+                    hermes_home=hermes_home,
                 )
                 if active_engine is None or getattr(active_engine, "name", None) != "lcm":
                     return None
@@ -630,16 +658,13 @@ def register(ctx):
     #
     # register() runs once per AIAgent build (load_context_engine re-registers
     # into a fresh collector each time), but the plugin manager lives for the
-    # whole process. The hook therefore holds its fallback engine weakly and
-    # replaces any earlier LCM hook instead of stacking: a strong capture kept
-    # every evicted agent's engine, and its three lcm.db connections, alive
-    # forever (default gateway EMFILE, 2026-10-23: 1987 open lcm.db handles).
+    # whole process. The hook therefore holds no engine and replaces any
+    # earlier LCM hook instead of stacking: a strong capture kept every
+    # evicted agent's engine, and its three lcm.db connections, alive forever
+    # (default gateway EMFILE, 2026-10-23: 1987 open lcm.db handles).
     try:
-        import weakref
-
         from hermes_cli.plugins import get_plugin_manager as _get_pm
         _mgr = _get_pm()
-        fallback_engine = weakref.ref(engine)
 
         def _on_post_llm_call(**kwargs):
             history = kwargs.get("conversation_history")
@@ -665,11 +690,15 @@ def register(ctx):
                 active_engine = resolve_active_lcm_engine(
                     session_id=session_id,
                     conversation_id=conversation_id,
-                ) or fallback_engine()
-            if active_engine is None:
-                return
+                    hermes_home=hermes_home,
+                )
 
             try:
+                if active_engine is None:
+                    if session_id:
+                        _store_without_engine(session_id, history, hermes_home,
+                                              platform=platform, conversation_id=conversation_id)
+                    return
                 # Session identity is authoritative for rebinding. Older hosts
                 # can deliver stale lane metadata alongside the correct active
                 # session id; rebinding a clone on conversation_id mismatch
@@ -682,7 +711,9 @@ def register(ctx):
                 )
                 active_engine.ingest(history)
             except Exception as exc:
-                logger.debug("LCM post_llm_call ingest error: %s", exc)
+                # Without an engine nothing stores the turn later, unless one comes back while the history is whole.
+                level = logging.WARNING if active_engine is None else logging.DEBUG
+                logger.log(level, "LCM post_llm_call ingest error: session=%s: %s", session_id, exc)
 
         setattr(_on_post_llm_call, "_lcm_ingest_hook", True)
         hooks = _mgr._hooks.setdefault("post_llm_call", [])
