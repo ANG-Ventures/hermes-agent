@@ -392,6 +392,12 @@ async def note_joined(adapter: Any, event: Any) -> None:
         await note(event)
 
 
+def machine_boot() -> str:
+    """Names this boot of the machine. Not a boot time: setting the clock moves that."""
+    from hermes_cli.kanban_db_connect import _boot_id
+    return _boot_id()
+
+
 def in_durable_queue(adapter: Any, message_id: Any) -> bool:
     """A turn saved under this message's id waits in the durable queue, or runs from it, and no transcript row says so
     yet (``gateway.chat_queue_in_process: false``)."""

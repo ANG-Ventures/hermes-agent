@@ -781,6 +781,7 @@ class GatewaySecondaryReconnectMixin:
                             hand_over_held_inbound(predecessor, adapter)
                             self._sync_voice_mode_state_to_adapter(adapter)
                             logger.info("✓ %s reconnected (profile: %s)", platform.value, profile_name)
+                            await self._send_what_boot_could_not()
                             await self._redeliver_failed_obligations_for_platform(
                                 platform, profile=profile_name
                             )

@@ -17,7 +17,7 @@ import tests.e2e.conftest  # noqa: F401  # its discord.py double has to be in pl
 import discord
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
-from plugins.platforms.discord import restart_backfill_sweep
+from plugins.platforms.discord import restart_backfill_seen, restart_backfill_sweep
 from plugins.platforms.discord.adapter import _DiscordRestartRecoveryState
 from tests.discord.test_restart_backfill import (
     _build_adapter_with_store, _FakeAuthor, _make_msg, _seed_session_for_channel, append_row)
@@ -937,6 +937,70 @@ async def test_a_command_killed_while_it_waited_runs_once_at_the_next_start(home
     assert _texts(adapter) == ["/status"]
 
 
+@pytest.mark.parametrize("typed", ["heard live", "while away"])
+@pytest.mark.parametrize("killed, runs_again", [
+    ("before it acts", True), ("as it acts", False), ("by a power cut", False), ("where no boot has a name", False), ("after the clock was set", True),
+    ("as the append failed", True)])
+@pytest.mark.asyncio
+async def test_a_command_counts_as_finished_only_when_it_acts(home, monkeypatch, typed, killed, runs_again):
+    """It was on disk as finished 45 to 200 ms before a busy event loop let it act: 11 of 711 were lost to a kill there."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987172, dm_with=PERSON)
+    _finished(adapter._restart_recovery, dm.say(_id(600), "seen"))
+    command = dm.say(_id(20), "/status")
+    adapter._ready_event.set()
+    at_the_kill = {}
+
+    async def disk_then_loop(write, *args, _to_thread=asyncio.to_thread):
+        result = await _to_thread(write, *args)
+        at_the_kill.setdefault("before it acts", _files(home))  # written; the loop has not come back to it yet
+        return result
+
+    async def begins(msg):
+        with monkeypatch.context() as patched:
+            patched.setattr(restart_backfill_sweep.asyncio, "to_thread", disk_then_loop)
+            assert await adapter.note_command_starts(SimpleNamespace(message_id=str(msg.id)))
+        at_the_kill["as it acts"] = _files(home)
+        return True
+    adapter._dispatch_incoming_message = begins
+    if typed == "heard live":
+        await adapter._heard_message(command)
+    else:
+        _restarted(adapter)
+        _client(adapter, [], dms=[dm])
+        at_the_kill.clear()
+        await adapter._backfill_missed_messages()
+        at_the_kill.setdefault("as it acts", None)
+
+    adapter._restart_recovery._writer.wait_idle()
+    _put_back(at_the_kill["as it acts" if killed == "as it acts" else "before it acts"])
+    if killed == "by a power cut":  # the line that says it began may be lost with the page cache
+        monkeypatch.setattr("plugins.platforms.discord.restart_backfill_seen.machine_boot", lambda: "the next boot")
+    elif killed == "where no boot has a name":  # Windows: a power cut cannot be told from a kill
+        for path in home.rglob("discord_restart_recovery.json"):
+            path.write_text(path.read_text().replace(restart_backfill_seen.machine_boot(), ""))
+        monkeypatch.setattr("plugins.platforms.discord.restart_backfill_seen.machine_boot", lambda: "")
+    elif killed == "after the clock was set":
+        monkeypatch.setattr("psutil.boot_time", lambda: time.time() + 1)
+    elif killed == "as the append failed":  # the disk took the id and not the end of the line
+        next(iter(home.rglob("*.begun"))).write_text(str(command.id))
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    _admits(adapter)
+    _client(adapter, [], dms=[dm])
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["/status"] * runs_again
+
+
+def _files(home):
+    return {path: path.read_bytes() for path in home.rglob("discord_restart_recovery.*")}
+
+
+def _put_back(files):
+    for path, content in files.items():
+        path.write_bytes(content)
+
+
 @pytest.mark.asyncio
 async def test_a_message_discord_skipped_between_two_heard_ones_runs_at_the_next_start(home):
     """The range from one heard message to the next counted as heard, so one Discord never delivered in between was
@@ -1261,16 +1325,164 @@ async def test_messages_joined_in_a_stored_turn_are_not_run_beside_it(home):
     for message in (first, second):
         await adapter._heard_message(message)
     inbound_record.mark_merged(turn, joined)
-    await adapter.note_joined(turn)  # stored: only the first one's id is in the file
+    await adapter.note_joined(turn)
     state = _restarted(adapter)
     _client(adapter, [chat])
-    adapter.mark_platform_message_held(str(first.id))
+    for message in (first, second):  # the file names both (``drain_notice.note_has``)
+        adapter.mark_platform_message_held(str(message.id))
 
     await adapter._backfill_missed_messages()
     assert _texts(adapter)[2:] == []
 
     adapter.note_inbound_settled(SimpleNamespace(message_id=str(first.id)))
     assert state.unfinished_of([second.id]) == [], "finished with the turn it is in"
+
+
+@pytest.mark.parametrize("first", ["the sweep", "the restored turn"])
+@pytest.mark.parametrize("joins", ["after the write", "during the write"])
+@pytest.mark.asyncio
+async def test_a_photo_that_joined_a_stored_prompt_and_is_not_in_its_file_runs_by_itself(home, monkeypatch, joins, first):
+    """An edited prompt is on disk, a photo joins it in the queue, and the gateway is killed before the turn's row. The
+    start ran the prompt without the photo, and the photo counted as finished with it. ``during the write``: the
+    photo came while the file was written, and the second write, which has it, failed."""
+    from gateway import queue_mgmt
+    from gateway.config import GatewayConfig, Platform
+    from gateway.fork_ext import restart_followups
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageType, ProcessingOutcome
+    from tests.gateway.test_queue_held_spool_roundtrip import KEY, _runner
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987190)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    source = adapter.build_source(chat_id=str(chat.id), chat_type="group", user_id=str(PERSON.id),
+                                  guild_id=str(chat.guild.id))
+
+    def process():
+        runner, _ = _runner()
+        runner.adapters, runner.config = {Platform.DISCORD: adapter}, GatewayConfig()
+        runner._session_key_for_source, runner._is_session_running = (lambda source: KEY), (lambda key: True)
+        adapter._held_platform_message_ids = set()
+        return runner
+    said, photo = chat.say(_id(60), "as first typed"), chat.say(_id(50), "the photo")
+    for message in (said, photo):
+        await adapter._heard_message(message)
+    prompt = MessageEvent(text=said.content, message_id=str(said.id), raw_message=said, source=source)
+    picture = MessageEvent(text="", message_type=MessageType.PHOTO, message_id=str(photo.id), raw_message=photo,
+                           source=source, media_urls=["/p.jpg"], media_types=["image/jpeg"])
+    adapter._pending_messages[KEY] = prompt
+    write, written = restart_followups.spool_followup, []
+
+    def photo_joins_then_the_disk_is_full(**call):
+        if written:
+            return None
+        written.append(write(**call))
+        merge_pending_message_event(adapter._pending_messages, KEY, picture)
+        return written[0]
+    runner = process()
+    queue_mgmt._retype(prompt, "as edited", None)
+    with monkeypatch.context() as patched:
+        if joins == "during the write":
+            patched.setattr(queue_mgmt, "spool_followup", photo_joins_then_the_disk_is_full)
+        await queue_mgmt.save_queue(runner, KEY, adapter)
+    if joins == "after the write":
+        merge_pending_message_event(adapter._pending_messages, KEY, picture)
+    await adapter.on_processing_start(adapter._pending_messages.pop(KEY))  # killed here, before the turn's row
+
+    runner = process()
+    _restarted(adapter)
+    _client(adapter, [chat])
+    adapter._dispatched.clear()
+    await runner._load_restart_followups()
+    [again] = runner._restore_queue
+    assert (again.text, again.media_urls) == ("as edited", []), "the file is without the photo"
+
+    async def restored_turn():
+        await adapter.on_processing_start(again)
+        append_row(db, session_id, role="user", content=again.text, platform_message_id=str(said.id))
+        await adapter.on_processing_complete(again, ProcessingOutcome.SUCCESS)
+    if first == "the sweep":
+        await adapter._backfill_missed_messages()
+        await restored_turn()
+    else:
+        await restored_turn()
+        await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["the photo"]
+    adapter._held_platform_message_ids = set()
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=0.0)  # killed: as the disk has it
+    adapter._dispatched.clear()
+    await adapter._backfill_missed_messages()
+    assert _texts(adapter) == ["the photo"], "no row of its own yet: the next start runs it, and not the prompt"
+
+
+@pytest.mark.asyncio
+async def test_a_live_command_whose_begin_could_not_be_appended_is_on_disk_as_finished_before_it_acts(home, monkeypatch):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987193, dm_with=PERSON)
+    state = adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    state.note_message(dm.say(_id(60), "the first write is not batched"))
+    state.flush()
+    command = dm.say(_id(1), "/undo")
+    adapter._note_heard(command)
+    monkeypatch.setattr(state, "command_begins", lambda ids: _full_disk())
+
+    assert await adapter.note_command_starts(SimpleNamespace(message_id=str(command.id)))
+
+    after_a_kill = dict(_DiscordRestartRecoveryState(persist_interval_s=3600.0).open_chats()[2])[str(dm.id)]
+    assert command.id not in after_a_kill["o"], "the next start runs it again"
+
+
+@pytest.mark.asyncio
+async def test_a_message_split_from_a_restored_prompt_is_written_down_before_the_prompt_can_finish(home, monkeypatch):
+    """The first write failed: the next turn hook writes it, or the prompt's row stands for the photo at a later start."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987192)
+    _admits(adapter)
+    first, second = chat.say(_id(60), "restored"), chat.say(_id(50), "the photo")
+    for message in (first, second):
+        await adapter._heard_message(message)
+    adapter._restart_recovery.joined(first.id, [first.id, second.id])
+    state = _restarted(adapter)
+    adapter.mark_platform_message_held(str(first.id))
+    with monkeypatch.context() as broken:
+        broken.setattr(state, "flush", lambda: False)
+        await adapter.note_joined(SimpleNamespace(message_id=str(first.id)))
+    assert _DiscordRestartRecoveryState(persist_interval_s=0.0).turn_of(second.id) == first.id, "not on disk"
+
+    await adapter.note_joined(SimpleNamespace(message_id=str(first.id)))
+
+    assert _DiscordRestartRecoveryState(persist_interval_s=0.0).turn_of(second.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_what_joins_a_restored_prompt_in_this_process_stays_with_it(home):
+    """It is in the turn that runs here, so nothing takes it out again: a kill after the turn's row ran it twice."""
+    from gateway import inbound_record
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987191)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    stored, later = chat.say(_id(60), "restored"), chat.say(_id(20), "typed now")
+    adapter.mark_platform_message_held(str(stored.id))
+    await adapter._heard_message(later)
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (stored, later))
+    inbound_record.mark_merged(turn, joined)
+    await adapter.on_processing_start(turn)
+    await adapter.note_joined(turn)
+    append_row(db, session_id, role="user", content="both", platform_message_id=str(stored.id))
+    adapter._held_platform_message_ids = set()
+    _restarted(adapter)
+    _client(adapter, [chat])
+    adapter._dispatched.clear()
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == []
 
 
 @pytest.mark.asyncio

@@ -32,7 +32,7 @@ from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
 from hermes_cli.conversations import ConversationStoreUnavailable
 from gateway.session_routing_state import RoutingIndexState, moved_route
-from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, stamp_cut_turn
+from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, kept_for_successor, stamp_cut_turn
 from gateway.session_transcript import SessionTranscriptMixin
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
 from persistence.core.errors import RewindWouldOrphanError, TransientStoreError
@@ -1128,6 +1128,7 @@ class _RouteDecision:
     reset_reason: Optional[str] = None
     reset_had_activity: bool = False
     prev_session_id: Optional[str] = None
+    metadata: dict[str, Any] = field(default_factory=dict)  # what the successor takes over
     # A proven chat owner to hand a delegate-captured route back to (see _RouteChecks), and the
     # captured session the route must still name when the swap happens.
     restore_owner: Optional[str] = None
@@ -1138,6 +1139,7 @@ class _RouteDecision:
         self.reset_reason = reason
         self.reset_had_activity = had_activity
         self.prev_session_id = ended.session_id
+        self.metadata = kept_for_successor(ended)
 
 
 def _offload_store_call(sync):
@@ -1611,6 +1613,7 @@ class SessionStore(
             chat_type=source.chat_type, was_auto_reset=decision.reset_reason is not None,
             auto_reset_reason=decision.reset_reason, reset_had_activity=decision.reset_had_activity,
             prev_session_id=decision.prev_session_id, transport_profile=transport_profile_of(source),
+            metadata=decision.metadata,
         )
         create_kwargs = self._session_create_kwargs(
             session_id=session_id, session_key=session_key, origin=source,

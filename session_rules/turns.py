@@ -2062,6 +2062,16 @@ durable_content = _durable_content
 is_ephemeral_scaffolding = _is_ephemeral_scaffolding
 
 
+# What ``agent/turn_stop_gates.py`` stamps on an answer the same turn continued past, and an unfinished response.
+_DRAFT_FINISH_REASONS = PROVISIONAL_FINISH_REASONS | {"background_completion_pending", "incomplete"}
+
+
+def is_interim_draft(row) -> bool:
+    """A reply the agent stored and then went on from (``agent/turn_stop_gates.py``): the person was not sent it as
+    the answer."""
+    return row.get("finish_reason") in _DRAFT_FINISH_REASONS
+
+
 def is_interrupted_fragment(row) -> bool:
     """A reply the agent cut short (``finish_reason`` interrupted or ``display_metadata.interrupted``)."""
     metadata = row.get("display_metadata")

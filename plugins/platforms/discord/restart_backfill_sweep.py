@@ -31,9 +31,10 @@ suspended mid-turn is finished only once the chat is owed the notice that it was
 message it heard or ran is not given again.
 
 A command, heard live or typed while away, is unfinished until it begins (``note_command_starts``): parked while the
-gateway starts or queued behind a turn when the process died, it is run by the next start. It is written down as
-finished before it acts, so it never runs twice; a kill between the two drops it. One a sweep gives is not run when
-the state cannot be written (the folder is not writable), neither here nor when it begins (``command_starts``).
+gateway starts or queued behind a turn when the process died, it is run by the next start. That it is about to begin
+is on disk first, and that it began is one short append right before it acts, so it never runs twice: a kill before
+the append leaves it to the next start. One a sweep gives is not run when the state cannot be written (the folder is
+not writable), neither here nor when it begins (``command_starts``).
 
 Cost at start, one request in flight at a time through discord.py's rate limiter: a guild chat costs a request
 (one per 100 messages to read) only when it has a message newer than the last one heard there, a span left
@@ -167,6 +168,13 @@ def event_ids(state: Any, event: Any) -> list[Any]:
     return ids + state.joined_into(ids)
 
 
+async def split_from_restored(adapter: Any) -> None:
+    """Before the sweep looks and before a turn's row can exist: ``SeenChatsState.split_from_restored``."""
+    state = adapter._restart_recovery
+    if state.split_from_restored(adapter.platform_message_is_held) and await asyncio.to_thread(state.flush):
+        state.split_saved()
+
+
 def turn_row_id(event: Any) -> Any:
     """The message id by which the transcript row of ``event``'s turn is found. A turn joined behind an unread steer has
     none of its own: the row names the steer's messages in its text, and the first of them stands for the turn."""
@@ -176,17 +184,28 @@ def turn_row_id(event: Any) -> Any:
 
 async def command_starts(adapter: Any, event: Any) -> bool:
     """A typed command is about to act and no transcript will say it ran: on disk first, so no later start runs it.
-    Until here it is unfinished like any message, so one killed while it waited runs at the next start. False when a
+    Until this returns it is unfinished like any message, so one killed while it waited runs at the next start. That
+    took two writes: with the slow one alone it counted as finished while it still waited for its turn on a busy loop
+    (11 commands of a kill run were lost in those 45 to 200 ms). False when a
     sweep gave it and that write failed: the disk still says unfinished, so it would run now and again at the next
     start. It stays unfinished and does not run. One typed live runs all the same: a full disk never blocks /stop."""
-    state, swept, written = adapter._restart_recovery, {}, False
+    state, ids, swept, prepared = adapter._restart_recovery, [], {}, False
     try:
         ids = event_ids(state, event)
         swept = state.swept(ids)
-        written = not state.settled(ids) or await asyncio.to_thread(state.flush)
+        starting = state.unfinished_of(ids)
+        if not starting:
+            return True
+        prepared = await asyncio.to_thread(state.command_about_to_start, starting)
+        if prepared:
+            state.command_begins(starting)
+            return True
     except Exception:
         logger.debug("[%s] could not record a command", adapter.name, exc_info=True)
-    if written or not swept:
+    if not swept:
+        state.settled(ids)
+        if prepared:  # the state can be written and the short append could not: the disk still says unfinished
+            await asyncio.to_thread(state.flush)
         return True
     for mid, cid in swept.items():
         state.take(cid, mid)
@@ -244,7 +263,7 @@ async def _recover_unfinished(sweep: _Sweep, channel: Any, mid: int, msg: Any = 
     turn = sweep.state.turn_of(mid)
     if turn and (sweep.adapter.platform_message_is_held(turn) or in_durable_queue(sweep.adapter, turn)):
         sweep.skipped_held += 1
-        return True  # its turn was stored over the restart and runs from there, with this message in it
+        return True  # its turn was stored over the restart with this message in it (``split_from_restored``)
     answered, present = already_taken(sweep.adapter, None, str(mid))
     if answered and not present and turn:
         answered, present = already_taken(sweep.adapter, None, str(turn))  # it ran inside that turn
@@ -530,6 +549,7 @@ async def run(adapter: Any, *, now: float) -> None:
         sweep = _Sweep(adapter)
         state = sweep.state
         losses = state.connection_losses
+        await split_from_restored(adapter)
         sweep.generation, sweep.floor, chats = state.open_chats()
         floor = sweep.floor
         sweep.oldest, sweep.stale = snowflake_at(now - RUN_WITHIN_S), snowflake_at(now - UNFINISHED_WITHIN_S)

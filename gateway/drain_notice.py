@@ -695,7 +695,8 @@ async def tell_missed(runner: Any, adapter: Any, event: Any) -> None:
     if chat not in state.told:
         try:
             result = await adapter._send_with_retry(
-                chat_id=source.chat_id, content=MISSED, metadata=runner._thread_metadata_for_source(source))
+                chat_id=source.chat_id, content=MISSED,
+                metadata={**(runner._thread_metadata_for_source(source) or {}), "_interim_send": True})  # ends no live stream
             error = None if result.success else (result.error or "refused")
         except Exception as exc:  # health: allow BLE001 -- any adapter's send failure means the same: not told
             error = type(exc).__name__

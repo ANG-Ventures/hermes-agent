@@ -75,3 +75,26 @@ class TestHeartbeatShapedSendDoesNotSeal:
         seals = [o for o in t.ops if o["op"] == "draft" and o.get("final")]
         assert len(seals) == 1
         assert seals[0]["content"] == "partial answer, done."
+
+
+@pytest.mark.asyncio
+async def test_the_missed_message_notice_does_not_end_a_live_stream(tmp_path, monkeypatch):
+    """Sent at a start, while a turn of the same chat may stream already: unmarked, it became that turn's answer."""
+    from types import SimpleNamespace
+
+    from gateway.drain_notice import MISSED, tell_missed
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter, _ = _connected_adapter()
+    t = adapter._transport = RecordingTransport()
+    md = {"thread_ts": "1700.5", "message_id": "1700.501"}
+    await adapter.send_draft("C1", 7, "partial answer", metadata=md)
+    stored = tmp_path / "stored.json"
+    stored.write_text("{}")
+    event = SimpleNamespace(_followup_files=(str(stored),), source=SimpleNamespace(
+        platform="slack", profile=None, chat_id="C1", thread_id="1700.5"))
+    monkeypatch.setattr("gateway.session_identity.transport_profile_of", lambda source: None)
+
+    await tell_missed(SimpleNamespace(_thread_metadata_for_source=lambda source: dict(md)), adapter, event)
+
+    assert [(o["op"], o["content"]) for o in t.ops if o["op"] == "send" or o.get("final")] == [("send", MISSED)]
