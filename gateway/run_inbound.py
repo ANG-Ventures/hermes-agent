@@ -1716,6 +1716,7 @@ class GatewayInboundMixin(
         if self._is_session_running(_quick_key):
             await evict_reaped_agent_off_loop(self, _quick_key)
         if self._is_session_running(_quick_key) and not is_internal:
+            self.expand_busy_alias(event)
             await self._hm_wait_for_stop_to_settle(event, _quick_key)
         if self._is_session_running(_quick_key):
             return await self._hm_handle_running_session_message(event, source, _quick_key)

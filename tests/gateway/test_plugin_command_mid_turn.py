@@ -138,6 +138,17 @@ async def test_a_quick_command_shadowing_a_dispatch_plugin_command_never_runs_mi
     runner._hm_run_plugin_handler.assert_not_called()
 
 
+@pytest.mark.parametrize("target, runs", [("/side_look", True), ("/later", False), ("/mine", False)])
+def test_an_alias_of_a_dispatch_plugin_command_becomes_it_mid_turn(sidecar, target, runs):
+    """``/mine`` is a quick command itself: it waits, as it does when typed."""
+    runner = _busy_runner()
+    runner.config = {"quick_commands": {"look": {"type": "alias", "target": target},
+                                        "mine": {"type": "exec", "command": "echo"}}}
+    event = _event("/look x")
+    runner.expand_busy_alias(event)
+    assert event.text == (f"{target} x" if runs else "/look x")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("masking", [True, False])
 async def test_a_plugins_command_beside_a_running_turn_is_given_no_number(sidecar, masking):

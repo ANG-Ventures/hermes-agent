@@ -680,6 +680,12 @@ def mark_merged(target: Any, *others: Any) -> None:
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if isinstance(rec, dict):
         target.metadata = {**meta, KEY: {**rec, "merged": True}}
+    if (getattr(target, "internal", False) is True and getattr(target, "message_id", None) is None
+            and getattr(target, "merged_message_ids", ())):
+        # A head of the gateway's own (the resume after a restart) has no id: its row then named no message at all,
+        # and the next start gave the person's again. A person's joined prompt without one keeps none: its held ids
+        # name all of its messages.
+        target.message_id = target.merged_message_ids[0]
 
 
 def words_mixed(event: Any) -> bool:

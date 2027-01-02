@@ -2055,7 +2055,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                 await _spool()
             except Exception:
                 logger.debug("adapter follow-up spool sweep failed", exc_info=True)
-        for _key in list(self.__dict__.get("_sessions") or {}):   # pending mid-turn settings: dropped, never replayed
+        for _key in list(self.__dict__.get("_sessions") or {}):   # pending mid-turn settings: dropped, never replayed (a quick command is spooled above)
             if (_st := self._peek_session_state(_key)) is not None and _st.conversation.deferred_settings:
                 logger.info("Shutdown: dropping %d pending setting(s) for %s", len(_st.conversation.deferred_settings), _key)
         self.adapters.clear()
