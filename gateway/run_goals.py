@@ -906,7 +906,9 @@ class GatewayGoalsMixin:
         runner = cast("GatewayRunner", self)
         if (getattr(event, "metadata", None) or {}).get(GATEWAY_WAKE_META):
             return False  # a job result its sender labelled "goal" (``deliver_wake``): no turn of the loop's
-        if not (runner._is_goal_continuation_event(event) or goal_wake_round(getattr(event, "message_id", None))[0]):
+        # An id names a goal wake only on an automation's own event: a person's may be the sender's (an email's Message-ID).
+        if not (runner._is_goal_continuation_event(event)
+                or getattr(event, "internal", False) and goal_wake_round(getattr(event, "message_id", None))[0]):
             return False
         if not check_paused("goal", logger):
             return False
