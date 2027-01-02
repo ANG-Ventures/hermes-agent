@@ -199,6 +199,8 @@ def test_catch_up_still_starts_a_late_run_now_ahead_of_the_slot(home, clock, at,
 @MODES
 @pytest.mark.parametrize("catch_up", [None, False])
 def test_a_run_now_that_ends_after_the_slot_is_not_a_run_of_it(home, clock, at, mode, catch_up):  # health: allow F811 -- pytest fixtures
+    """The reminder says how late it is, or with ``catch_up: false`` it is skipped with its notice."""
+    jobs.drain_missed_oneshot_notices()
     jid = _reminder(home, mode, **({} if catch_up is None else {"catch_up": catch_up}))
     at("08:55:00")
     first = _start(jid, manual=True)
@@ -207,7 +209,14 @@ def test_a_run_now_that_ends_after_the_slot_is_not_a_run_of_it(home, clock, at, 
     at("09:05:00")
     _finish(jid, first)
     at("09:06:00")
-    assert _replay(clock, jid) == [("09:06", None)]
+    due = jobs.get_due_jobs()
+    assert [job[jobs.LATE_FIRE_KEY] for job in due] == ([360] if catch_up is None else [])
+    assert len(jobs.drain_missed_oneshot_notices()) == (catch_up is False)
+    if due:
+        run = _start(jid)
+        assert not run.get("manual_run_prompt")
+        _finish(jid, run)
+        assert _replay(clock, jid) == []
 
 
 @MODES
@@ -481,7 +490,12 @@ def test_a_run_now_asked_in_the_hold_after_the_slot_keeps_its_prompt(home, clock
         if held == "09:01:00":
             jobs.trigger_job(jid, ASKED)
     at("09:04:00")
-    assert _replay(clock, jid) == [("09:04", ASKED)]
+    [due] = jobs.get_due_jobs()
+    assert due[jobs.LATE_FIRE_KEY] == 240
+    run = _start(jid)
+    assert run["manual_run_prompt"] == ASKED
+    _finish(jid, run)
+    assert _replay(clock, jid) == []
 
 
 @MODES
@@ -523,3 +537,200 @@ def test_a_fresh_run_now_over_a_cut_run_is_not_reported_as_a_replay(home, clock,
     report = shutdown_replay.consume_replay_markers()
     assert (report["replayed"], report["merged"]) == ([], [jid])
     assert _replay(clock, jid) == [("09:01", ASKED)]
+
+
+@MODES
+def test_a_late_reminder_says_so_after_a_finished_run_now(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+    """A run-now that ended after the reminder's new time is not a run of it (worse than before #3123)."""
+    at("08:49:00")
+    jid = _reminder(home, mode)
+    first = _start(jid, manual=True)
+    at("08:49:55")
+    _finish(jid, first)
+    at("08:50:00")
+    second = _start(jid, manual=True)
+    at("08:50:10")
+    jobs.update_job(jid, {"schedule": "2026-12-28T08:49:50+00:00"})
+    at("08:50:30")
+    _drain(jid, second)
+    at("13:50:00")
+    _reboot(monkeypatch)
+    [due] = jobs.get_due_jobs()
+    assert due[jobs.LATE_FIRE_KEY] == 5 * 3600 + 10
+
+
+@MODES
+@pytest.mark.parametrize("catch_up", [None, False])
+@pytest.mark.parametrize("to, ends, fires", [
+    ("09:06:10", "09:05:55", [("09:06", None)]),
+    ("09:05:20", "09:05:55", [("09:05", None)]),  # a past time: due at once
+    ("09:05:20", "09:15:00", [("09:15", None)]),
+])
+def test_a_reminder_moved_during_its_own_run_runs_again_at_the_new_time(home, clock, at, mode, catch_up, to, ends, fires):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, mode, **({} if catch_up is None else {"catch_up": catch_up}))
+    at("09:00:20")
+    run = _start(jid)
+    at("09:05:50")
+    jobs.update_job(jid, {"schedule": f"2026-12-28T{to}+00:00"})
+    at(ends)
+    _finish(jid, run)
+    at(f"{fires[0][0]}:55")
+    assert _replay(clock, jid) == fires
+
+
+@MODES
+def test_a_reminder_moved_during_a_run_now_that_had_no_slot_left_runs(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+    """The slot's own run died, and the owner moves the reminder while the run-now asked for since is going."""
+    jid = _reminder(home, mode)
+    at("09:00:00")
+    _start(jid)
+    at("09:00:40")
+    jobs.trigger_job(jid, ASKED)
+    at("09:01:00")
+    _reboot(monkeypatch)
+    run = _start(jid)
+    assert run["manual_run_prompt"] == ASKED
+    at("09:03:00")
+    jobs.update_job(jid, {"schedule": LATER})
+    at("09:03:30")
+    _finish(jid, run)
+    assert _replay(clock, jid) == [("09:04", None)]
+
+
+@MODES
+@pytest.mark.parametrize("case", ["same time", "away and back", "moved by a run-now", "no slot left"])
+def test_an_edit_that_leaves_the_time_as_it_is_does_not_repeat_the_run(home, clock, at, monkeypatch, mode, case):  # health: allow F811 -- pytest fixtures
+    """An editor sends the schedule along with every save."""
+    jid = _reminder(home, mode)
+    if case == "moved by a run-now":
+        at("08:59:50")
+        first = _start(jid, manual=True)
+        at("09:00:30")
+        _finish(jid, first)
+    at("09:00:40")
+    run = _start(jid)
+    if case == "no slot left":
+        jobs.trigger_job(jid, ASKED)
+        at("09:00:50")
+        _reboot(monkeypatch)
+        run = _start(jid)
+    at("09:01:00")
+    if case == "away and back":
+        jobs.update_job(jid, {"schedule": LATER})
+    jobs.update_job(jid, {"schedule": SLOT, "name": "another name"})
+    at("09:01:30")
+    _finish(jid, run)
+    assert _replay(clock, jid) == []
+
+
+@MODES
+@pytest.mark.parametrize("first", ["run-now", "slot"])
+@pytest.mark.parametrize("boot", ["08:14:00", "13:00:00"])
+def test_a_reminder_set_to_a_past_time_during_a_drained_run_runs_without_catch_up(home, clock, at, monkeypatch, mode, first, boot):  # health: allow F811 -- pytest fixtures
+    """Prism 60cc6805f93c: the new time is past, but later than the start of the run."""
+    at("08:00:00")
+    jid = _reminder(home, mode, catch_up=False)
+    if first == "slot":
+        jobs.update_job(jid, {"schedule": "2026-12-28T08:00:00+00:00"})
+    run = _start(jid, manual=first == "run-now")
+    at("08:10:00")
+    jobs.update_job(jid, {"schedule": "2026-12-28T08:08:30+00:00"})
+    at("08:11:00")
+    _drain(jid, run)
+    at(boot)
+    _reboot(monkeypatch)
+    assert _replay(clock, jid) == [(boot[:5], None)]
+
+
+@MODES
+@LANES
+@pytest.mark.parametrize("again", [False, True])  # a second stop, before anything was started
+def test_a_run_now_lost_before_its_fire_claim_keeps_its_prompt(home, clock, at, monkeypatch, pages, mode, lane, again):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, mode, lane)
+    at("09:00:10")
+    jobs.trigger_job(jid, ASKED)
+    at("09:01:40")
+    assert _dispatch() == [jid]
+    executions.create_execution(jid, source="builtin")
+    _reboot(monkeypatch)
+    at("09:05:00")
+    if again:
+        _reboot(monkeypatch)
+    assert pages == []
+    [due] = jobs.get_due_jobs()
+    assert due[jobs.LATE_FIRE_KEY] == 300  # one run for the run-now and the reminder, which is late
+    run = _start(jid)
+    assert run["manual_run_prompt"] == ASKED
+    _finish(jid, run)
+    assert _replay(clock, jid) == []
+
+
+@MODES
+@LANES
+def test_a_run_now_whose_dispatch_died_twice_is_dropped(home, clock, at, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
+    at("08:50:00")
+    jid = _reminder(home, mode, lane)
+    jobs.trigger_job(jid, ASKED)
+    for minute in ("08:51:00", "08:52:00"):
+        at(minute)
+        assert _dispatch() == [jid]
+        executions.create_execution(jid, source="builtin")
+        _reboot(monkeypatch)
+    assert len(pages) == (lane == "agent")
+    assert _replay(clock, jid) == [("09:00", None)]
+
+
+@MODES
+def test_a_lost_run_now_with_no_slot_left_keeps_the_outcome_of_the_reminder(home, clock, at, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, mode)
+    at("09:00:00")
+    run = _start(jid)
+    jobs.trigger_job(jid, ASKED)
+    at("09:00:30")
+    _drain(jid, run, "finished")
+    _reboot(monkeypatch)
+    at("09:01:00")
+    assert _dispatch() == [jid]
+    executions.create_execution(jid, source="builtin")
+    _reboot(monkeypatch)
+    assert jobs.get_job(jid)["last_status"] == "ok"
+    assert pages == []
+    assert _replay(clock, jid) == [("09:01", ASKED)]
+
+
+@MODES
+@pytest.mark.parametrize("boot, scan", [("08:59:58", "09:00:05"), ("08:59:58", "09:01:30"), ("09:00:02", "09:00:05")])
+def test_an_old_run_now_is_not_made_new_by_a_boot_just_before_the_slot(home, clock, at, monkeypatch, mode, boot, scan):  # health: allow F811 -- pytest fixtures
+    """Prism 3d1a04b01e11: else its one-use prompt goes out with the reminder."""
+    monkeypatch.setattr(dispatch_hold, "_hold_since", {})
+    at("08:50:00")
+    jid = _reminder(home, mode)
+    at("08:54:00")
+    run = _start(jid, manual=True)
+    at("08:55:00")
+    jobs.trigger_job(jid, ASKED)
+    for held in ("08:55:30", "08:56:30", "08:57:30", "08:58:30", "08:59:30", "08:59:45"):
+        at(held)
+        dispatch_hold.note_held(clock["now"].timestamp())
+    at("08:59:55")
+    _drain(jid, run)
+    at(boot)
+    _reboot(monkeypatch)
+    at(scan)
+    assert _replay(clock, jid) == [(scan[:5], None)]
+
+
+@MODES
+def test_the_last_of_several_run_nows_asked_over_a_replay_runs(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, mode, catch_up=False)
+    at("09:00:25")
+    run = _start(jid)
+    at("09:02:40")
+    _drain(jid, run)
+    at("09:06:00")
+    _reboot(monkeypatch)
+    for asked, prompt in (("09:06:10", "one"), ("09:07:20", "two"), ("09:07:30", "three")):
+        at(asked)
+        jobs.trigger_job(jid, prompt)
+    at("09:09:00")
+    assert _replay(clock, jid) == [("09:09", "three")]

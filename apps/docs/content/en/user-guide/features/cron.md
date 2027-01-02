@@ -1505,7 +1505,7 @@ Local (built-in ticker) deployments don't need this — the ticker already picks
 
 ### One-shots across a gateway restart
 
-A one-shot whose run time fell while the gateway was down (restart, deploy) fires late on the next tick, with a note prepended to its prompt saying how many minutes late it is. Only a one-shot past due by more than the catch-up window is removed without running; it then gets a loud `⚠️ MISSED` notice delivered to its `deliver:` target. Recurring jobs that missed ticks while the gateway was down run once on the next tick; missed ticks are not replayed.
+A one-shot whose run time fell while the gateway was down (restart, deploy) fires late on the next tick, with a note prepended to its prompt saying how many minutes late it is. Only a one-shot past due by more than the catch-up window is removed without running; it then gets a loud `⚠️ MISSED` notice delivered to its `deliver:` target. A one-shot held up by a manual run of the same job follows the same rules: it fires late with the note, or with `--catch-up off` it is skipped with the notice once it is more than 120 seconds late. Move a one-shot while it is running and it runs again at the new time. Recurring jobs that missed ticks while the gateway was down run once on the next tick; missed ticks are not replayed.
 
 ```yaml
 cron:

@@ -91,10 +91,16 @@ def test_a_one_shot_moved_after_its_run_died_runs_at_the_new_time(home, clock, m
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("lane", ["agent", "script"])
-def test_a_run_now_lost_before_its_fire_claim_leaves_the_slot(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
+def test_a_run_now_lost_before_its_fire_claim_runs_and_leaves_the_slot(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
+    """Its gateway died, so it is late through no fault of its asker: the boot starts it once more, and pages nobody."""
     jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="unclaimed run-now", started=False)
     _boot(monkeypatch, "the next boot")
     assert InProcessCronScheduler().recover_interrupted() == 1
+    assert pages == [] and _dispatch() == [jid]
+    again = InProcessCronScheduler().claim_fire(jid)
+    assert again and again["manual_run_prompt"] == "Dry run only."
+    assert jobs.claim_dispatch(jid) and jobs.mark_job_run(jid, True, expected_fire_owner=again["fire_claim"]["by"])
+    executions.finish_execution(again["execution_id"], success=True)
     _runs_once_at(clock, jid, SLOT, late=False)
 
 
