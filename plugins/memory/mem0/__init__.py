@@ -1828,21 +1828,25 @@ class Mem0MemoryProvider(MemoryProvider):
             norm_hash = self._bgr_norm_hash(fact)
             retires = bool(supersedes) and self._supersedes_retires()
             old, why = client.find_superseded(supersedes) if retires else ([], "")
-            one_save = False   # what it corrects is a memory of one fact
+            one_save, corrects = False, {}   # what it corrects is a memory of one fact
+            if retires:
+                from .hindsight_backend import NOT_FOUND, ONE_SAVE, retire_superseded
             if old:
-                from .hindsight_backend import ONE_SAVE
                 one_save = why == ONE_SAVE or supersedes.startswith("whole:") and not why
+                # Found in the store, so the scan above has not seen them. Not refused: a held correction would stop the replay.
+                old = [{**f, "text": "[withheld: secret-shaped]"} if _secret_scan(f["text"]) else f for f in old]
                 if one_save or supersedes.startswith("fact:"):   # the saved row says what it replaced in words
                     supersedes = old[0]["text"]
-            # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left.
-            again = retires and self._replay_at is not None
+                corrects = {"supersedes_id": old[0]["document_id"]} if one_save else {}   # recall shows the new one first
+            # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left. So may
+            # one that names nothing live: the same call hid it, and its reply was lost.
+            again = retires and (self._replay_at is not None or why == NOT_FOUND)
             hit = [] if supersedes and not again else self._drop_forgotten(self._unwrap_results(
                 client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=5)))
             if again:  # the old fact itself, when the correction repeats its text, is no replacement for it
                 hit = [h for h in hit if h["id"] not in {f["document_id"] for f in old}]
             if hit:
                 out = {"result": "Already stored (exact match); nothing written.", "verdict": "deduped_exact"}
-                from .hindsight_backend import NOT_FOUND, retire_superseded
                 if again and why != NOT_FOUND:  # not found = hidden by the earlier run
                     out.update(retire_superseded(self, client, old, why, hit))
             else:
@@ -1865,7 +1869,7 @@ class Mem0MemoryProvider(MemoryProvider):
                             self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]):
                         old, why = [], "the hourly forget limit is reached"
                     if supersedes:
-                        meta["supersedes"] = supersedes[:500]
+                        meta.update(supersedes=supersedes[:500], **corrects)
                     # Else the old value would live on as a fact of the new one. Of several facts none is replaced yet,
                     # and the call that names one saves this same text, so the same document, again.
                     if one_save:   # the same words on the call that only points and on the one that retires: one document
@@ -1877,7 +1881,6 @@ class Mem0MemoryProvider(MemoryProvider):
                                        **({"wait": True} if old else {}))
                     out = {"result": "Fact stored.", "verdict": "stored_supersedes" if supersedes else "stored"}
                     if retires:
-                        from .hindsight_backend import retire_superseded
                         out.update(retire_superseded(self, client, old, why, saved["results"]))
                     if matched:
                         out.update(matched=matched, score=round(score, 3))

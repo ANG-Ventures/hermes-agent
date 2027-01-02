@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -186,12 +187,23 @@ def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0, named: b
 
 
 def _newer_first(rows: List[dict]) -> List[dict]:
-    """A correction goes right before the memory it corrects, when that one is live too and was ranked higher."""
-    for new in [r for r in rows if r["metadata"].get("supersedes")]:
-        at = rows.index(new)
-        old = next((i for i, r in enumerate(rows[:at]) if r["memory"][:500] == new["metadata"]["supersedes"]), at)
-        rows.insert(old, rows.pop(at))
-    return rows
+    """A correction goes right before the memory it corrects, when that one is live too and was ranked higher; what corrects
+    the correction goes before both. The link is the old memory's id, or its text in a row saved without that id."""
+    out: List[dict] = []
+    placed = set()
+
+    def place(row: dict) -> None:
+        if row["id"] in placed:
+            return
+        placed.add(row["id"])
+        for new in rows:
+            meta = new["metadata"]
+            if meta.get("supersedes_id") == row["id"] or meta.get("supersedes") and meta["supersedes"] == row["memory"][:500]:
+                place(new)
+        out.append(row)
+    for row in rows:
+        place(row)
+    return out
 
 
 def _is_joined(text: str, facts: List[dict]) -> bool:
@@ -880,13 +892,19 @@ class HindsightClient(_DirectRestMem0Client):
 
     # ---- a correction and the fact it replaces ------------------------------
     def _is_one_fact(self, fact: dict) -> bool:
-        """The memory of this live fact is that one fact, and nobody told its claims apart: it never had another, or it is
-        the saved text word for word (a forgotten copy of a save stays in the archive when it is saved again)."""
-        doc = fact["document_id"]
+        """The memory of this live fact is that one fact, and nobody told its claims apart. Not so when another fact of it was
+        hidden since the memory was last stored: the two were live together. One hidden before that is a copy, in whatever
+        words: storing a memory again makes all its facts anew and leaves the archive as it is. A fact that is the whole
+        saved text makes every claim of the memory, whatever was hidden beside it. In doubt: one fact, so nothing is hidden at once."""
+        doc, text = fact["document_id"], " ".join(fact["text"].split())
         if len(self._facts(document_id=doc)[0]) > 1:
             return False
-        return (not self._facts(document_id=doc, state="invalidated", cap=1, page=1)[0]
-                or " ".join(self._saved_text(doc).split()) == " ".join(fact["text"].split()))
+        others = [f for f in self._facts(document_id=doc, state="invalidated")[0] if " ".join(f["text"].split()) != text]
+        stored = (self._request("GET", self._doc_path(doc), missing_ok=True) or {}) if others else {}
+        if not stored.get("updated_at") or " ".join(str(stored.get("original_text") or "").split()) == text:
+            return True
+        last = datetime.fromisoformat(stored["updated_at"])
+        return not any(f.get("invalidated_at") and datetime.fromisoformat(f["invalidated_at"]) > last for f in others)
 
     def find_superseded(self, text: str) -> Tuple[List[dict], str]:
         """([the live fact to retire], "") when ``text`` names exactly one of this agent, else ([], why). It names one fact

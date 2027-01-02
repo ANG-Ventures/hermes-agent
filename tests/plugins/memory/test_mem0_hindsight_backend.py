@@ -5,6 +5,7 @@ about "no calls" counts requests that reached a socket. Drains are driven by han
 """
 
 import http.server
+import itertools
 import json
 import logging
 import re
@@ -125,6 +126,8 @@ class _Hindsight(_Fake):
 
     def __init__(self):
         self.docs, self.facts, self.no_route, self.writing = {}, {}, None, set()
+        self.clock = (f"2027-01-01T00:00:00.{n:06d}+00:00" for n in itertools.count(1))   # the database's: no two changes at once
+        self.written = {}   # document -> when it was stored last
         self.said = {}   # what /ext/fleet/memory-delete adds to its answer
         self.closed = set()   # documents that lost a fact
         self.links = {}   # memory id -> what /ext/fleet/linked answers
@@ -136,7 +139,7 @@ class _Hindsight(_Fake):
 
     def retain(self, item):
         doc = item["document_id"]
-        self.docs[doc] = item
+        self.docs[doc], self.written[doc] = item, next(self.clock)
         self.facts = {k: f for k, f in self.facts.items() if f["document_id"] != doc}
         for line in filter(None, item["content"].split("\n")):
             fid = str(uuid.uuid4())
@@ -223,7 +226,8 @@ class _Hindsight(_Fake):
         if kind == "memories" and method == "PATCH":
             if rest not in self.facts:
                 return 404, {"detail": f"Memory unit '{rest}' not found"}
-            self.facts[rest].update(state=body["state"], invalidation_reason=body.get("reason"))
+            self.facts[rest].update(state=body["state"], invalidation_reason=body.get("reason"),
+                                    invalidated_at=next(self.clock) if body["state"] == "invalidated" else None)
             return 200, self.facts[rest]
         if rest is None:  # the document list, two to a page
             ids = sorted(d for d, i in self.docs.items() if params.get("q", "").lower() in i["content"].lower()
@@ -237,7 +241,7 @@ class _Hindsight(_Fake):
             self.facts = {k: f for k, f in self.facts.items()
                           if f["document_id"] != rest or f["state"] == "invalidated"}
             return 200, {"document_id": self.docs.pop(rest)["document_id"]}
-        return 200, {"id": rest, "original_text": self.docs[rest]["content"]}
+        return 200, {"id": rest, "original_text": self.docs[rest]["content"], "updated_at": self.written[rest]}
 
 
 @pytest.fixture
@@ -1868,26 +1872,81 @@ def test_a_correction_forgets_the_fact_it_names_and_restore_brings_it_back(store
 
 
 @pytest.mark.parametrize("again", [False, True])
-@pytest.mark.parametrize("kind", ["word for word", "one fact was made of it", "forgotten and saved again"])
+@pytest.mark.parametrize("kind", ["word for word", "one fact was made of it", "forgotten and saved again", "forgotten and extracted again",
+                                  "forgotten and extracted again in other words"])
 @pytest.mark.parametrize("named", ["text", "fact id"])
 def test_a_correction_of_one_decision_leaves_a_save_of_three_live(stores, make, named, kind, again):
     """Such a save is one fact: naming it points at it, and does not say that all of it is wrong."""
     _, hs, _ = stores
     three = "The shed gets solar power, the museum room is closed on Tuesdays, and the ferry hull is blue."
-    _save(hs, "old", three, text=three if kind != "one fact was made of it" else "what was typed")
-    fact, = hs.facts
-    if kind == "forgotten and saved again":
-        hs.facts["copy"] = {**hs.facts[fact], "id": "copy", "state": "invalidated", "invalidation_reason": "[FORGOTTEN] x"}
+    typed = three if kind in ("word for word", "forgotten and saved again") else "what was typed"
     p = make("hindsight", supersedes_retires=True)
+    forgets = 0
+    if "forgotten" in kind:
+        _save(hs, "old", f"It was decided: {three}" if "other words" in kind else three, text=typed)
+        assert _call(p, "memory_forget", memory_id="old")["forgotten"] == 1
+        archived, forgets = dict(hs.facts), 1
+    _save(hs, "old", three, text=typed)
+    fact, = hs.facts
+    if forgets:
+        hs.facts.update(archived)   # saving again leaves the archive alone
     for _ in range(1 + again):   # pointing twice is still pointing
         out = p.remember("The shed gets tidal power.", supersedes=three if named == "text" else f"fact:{fact}")
-        assert hs.live("old") == [three] and "retired" not in out and p._velocity_count("forget") == 0
+        assert hs.live("old") == [three] and "retired" not in out and p._velocity_count("forget") == forgets
         assert out["old_save"] == {"id": WHOLE, "memory": three} and "live_facts" not in out
         assert out["not_retired"] in out["result"] and "ferry" not in out["not_retired"]
     (new,) = set(hs.docs) - {"old"}
     assert hs.live(new) == [f'The shed gets tidal power. (Corrects: "{three}")']
     assert p.remember("The shed gets tidal power.", supersedes=WHOLE)["retired"] == {"id": "old", "facts": 1}
     assert hs.live("old") == [] and set(hs.docs) == {"old", new}
+
+
+@pytest.mark.parametrize("named", ["text", "fact id"])
+def test_a_fact_that_is_all_of_the_saved_text_is_only_pointed_at_also_when_another_was_hidden(stores, make, named):
+    """It says every decision of the save, so that it once had a neighbour is no reason to hide it at once."""
+    _, hs, _ = stores
+    three = "The shed gets solar power, the museum room is closed on Tuesdays, and the ferry hull is blue."
+    _save(hs, "old", three, "the ferry hull is blue", text=three)
+    fact, part = hs.facts
+    p = make("hindsight", supersedes_retires=True, hindsight_curate=True)
+    assert _call(p, "memory_forget", memory_id=f"fact:{part}")["forgotten"] == 1
+    out = p.remember("The shed gets tidal power.", supersedes=three if named == "text" else f"fact:{fact}")
+    assert hs.live("old") == [three] and out["old_save"]["id"] == WHOLE
+
+
+@pytest.mark.parametrize("named", ["text", "fact id", "whole id"])
+def test_a_correction_copies_no_secret_out_of_the_memory_it_names(stores, make, named):
+    _, hs, home = stores
+    _save(hs, "old", f"the NAS at .10 takes {SECRET}", text="what was typed")
+    fact, = hs.facts
+    p = make("hindsight", supersedes_retires=True)
+    out = p.remember(NEW, supersedes={"text": "what was typed", "fact id": f"fact:{fact}", "whole id": WHOLE}[named])
+    out.pop("matched")   # the nearest stored fact, as a search returns it
+    (new,) = set(hs.docs) - {"old"}
+    assert hs.live(new) == [f'{NEW} (Corrects: "[withheld: secret-shaped]")']
+    assert SECRET not in json.dumps([out, hs.docs[new]]) + (home / "state" / "background-review-mem0.jsonl").read_text()
+    assert p.remember(NEW, supersedes=WHOLE)["verdict"] in ("stored_supersedes", "deduped_exact")
+    assert hs.live("old") == [] and set(hs.docs) == {"old", new}
+
+
+def test_the_list_of_several_facts_shows_no_secret(stores, make):
+    _, hs, _ = stores
+    _save(hs, "old", OLD, f"it takes {SECRET}", text="what was typed")
+    out = make("hindsight", supersedes_retires=True).remember(NEW, supersedes="what was typed")
+    assert [f["memory"] for f in out["live_facts"]] == [OLD, "[withheld: secret-shaped]"]
+
+
+@pytest.mark.parametrize("named", ["whole id", "fact id", "text of one of several"])
+def test_a_retried_correction_is_stored_once(stores, make, named):
+    """The reply of the call that hid the old fact was lost, and the same call comes again."""
+    _, hs, _ = stores
+    _save(hs, "old", OLD, *(["it runs TrueNAS"] if named != "whole id" else []), text="what was typed")
+    p, fact = make("hindsight", supersedes_retires=True), next(iter(hs.facts))
+    name = {"whole id": WHOLE, "fact id": f"fact:{fact}"}.get(named, OLD)
+    assert p.remember(NEW, supersedes=name)["retired"]["facts"] == 1
+    docs, facts = dict(hs.docs), json.dumps(hs.facts)
+    assert p.remember(NEW, supersedes=name)["verdict"] == "deduped_exact"
+    assert hs.docs == docs and json.dumps(hs.facts) == facts and p._velocity_count("forget") == 1
 
 
 def test_a_statement_of_several_facts_cannot_be_named_whole(stores, make):
@@ -1908,6 +1967,25 @@ def test_a_correction_is_shown_before_the_memory_it_corrects(stores, make, switc
     shown = [r["memory"] for r in _call(make("hindsight", supersedes_retires=switch), "memory_search", query="NAS")["results"]]
     rest = ["the UPS is a PR3000", OLD, "my DNS is AdGuard"]
     assert shown == (rest[:1] + [MARKED] + rest[1:] if switch else [*rest, MARKED])
+
+
+def test_a_correction_is_shown_before_a_memory_that_is_shown_as_it_was_typed(stores, make):
+    _, hs, _ = stores
+    _save(hs, "old", OLD, text="what was typed")
+    hs.whole.add("old")
+    p = make("hindsight", supersedes_retires=True)
+    p.remember(NEW, supersedes="what was typed")
+    assert [r["memory"] for r in _call(p, "memory_search", query="NAS")["results"]] == [MARKED, "what was typed"]
+
+
+@pytest.mark.parametrize("ranked", list(itertools.permutations("ABC")))
+def test_a_chain_of_corrections_is_shown_newest_first_however_it_is_ranked(ranked):
+    """B corrects A and C corrects B: by the id in the row, or by the text alone (a row from before that id was kept)."""
+    for link in ({"B": {"supersedes_id": "A"}, "C": {"supersedes_id": "B"}}, {"B": {"supersedes": "text A"}, "C": {"supersedes": "text B"}}):
+        rows = [{"id": i, "memory": f"text {i}", "metadata": link.get(i, {})} for i in ("x", *ranked, "y")]
+        assert [r["id"] for r in hindsight_backend._newer_first(rows)] == ["x", "C", "B", "A", "y"]
+    loop = [{"id": i, "memory": i, "metadata": {"supersedes_id": {"A": "B", "B": "A", "C": "C"}[i]}} for i in ranked]
+    assert sorted(r["id"] for r in hindsight_backend._newer_first(loop)) == ["A", "B", "C"]
 
 
 @pytest.mark.parametrize("named", [OLD, OLD.replace(" ", "\n "), f"{OLD} | When: today"])

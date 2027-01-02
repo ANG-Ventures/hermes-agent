@@ -422,9 +422,11 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   several: by its `fact:` ID or its text (with or without the ` | When: ...` details). **A memory that is one fact stays**
   when it is named so: a save that the store keeps word for word (`VERBATIM_KINDS`) is one fact, whatever it says, and its text
   or ID only points at it. The new fact is stored as `<fact> (Corrects: "<old text>")`, both are live, a search that
-  finds both shows the new one first, and the reply has `not_retired` and `old_save` (`id`, `whole:<document id>`, and
+  finds both shows the new one first (of a chain of corrections the newest), and the reply has `not_retired` and `old_save` (`id`, `whole:<document id>`, and
   `memory`). The same call with that id as `supersedes` says that nothing else in the old text is still true: it hides the
-  old one and stores nothing twice. **A statement or
+  old one and stores nothing twice, also when it is sent again. A copy that a forget left in the archive before the memory was saved again does not make it a
+  memory of several, and a fact that is the whole saved text is always treated as one. Old text that looks like a secret is not copied:
+  the quote and the reply say `[withheld: secret-shaped]`. **A statement or
   captured turn of several facts is never hidden whole**, named by what was saved or by its facts joined as a search returns
   them: the correction may be about one of them only. That holds too when one fact is live and its others were hidden before.
   The new fact is stored without the quote, the old ones stay live, and the reply has `not_retired` (why) and `live_facts`
