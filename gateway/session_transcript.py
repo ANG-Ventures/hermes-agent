@@ -212,12 +212,13 @@ class SessionTranscriptMixin(SessionStoreHost):
             self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
 
     def append_input(self, session_id: str, message: dict[str, Any], *, unless: Optional[str] = None,
-                     taken_back: bool = True) -> bool:
+                     taken_back: bool = True, sent_to: Optional[str] = None) -> bool:
         """The one way an accepted input (a row with an ``input_mark``) gets into the gateway's record:
         ``append_to_transcript`` comes here with each (``tests/fabric/test_accepted_input_rows.py`` holds it to that).
 
         *unless*: not when the record has a row of this mark; *taken_back*: also one that was taken out of the
-        conversation since. The look here only saves a write. What decides is the look in the write's own transaction
+        conversation since; *sent_to*: the session the input was for, when the chat may have been reset since. The
+        look here saves a write, and is the only one in *sent_to*. What decides is the look in the write's own transaction
         (``append_unless_input_owner``), which a row that waits for the database takes with it: so a look that fails
         here, or a row of the mark that still waits, makes no second row. The answer is whether this call gave the row
         to the store, which is not whether it is in the database: a write that failed waits in the retry queue, in
@@ -225,7 +226,7 @@ class SessionTranscriptMixin(SessionStoreHost):
         ``apps/docs/content/en/developer-guide/gateway-session-lifecycle.md``."""
         if unless is not None:
             try:
-                if self.has_input_owner(session_id, unless, taken_back=taken_back):
+                if self.has_input_owner(sent_to or session_id, unless, taken_back=taken_back):
                     return False
             except TranscriptReadError as error:
                 logger.warning("The look for an accepted input's row in session %s failed (%s): it is looked for again "

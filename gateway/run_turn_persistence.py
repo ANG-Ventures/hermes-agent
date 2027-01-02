@@ -1145,7 +1145,8 @@ class GatewayTurnPersistenceMixin:
                 _placed = getattr(event, "placed_input_owner", None)
                 await self.async_session_store.append_input(
                     session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),
-                    unless=_placed or prepared.persistence_owner, taken_back=False)
+                    unless=_placed or prepared.persistence_owner, taken_back=False,
+                    sent_to=None if _placed else prepared.persistence_session_id)
                 # Tool effects are unknown after an exception.
                 await self._hmwa_close_failed_turn(session_entry.session_id, PARTIAL_FAILED_TURN_NOTICE)
         except Exception:
