@@ -525,9 +525,10 @@ def pending_resume_sessions() -> dict[str, float]:
         return reader.coordination.list_pending_obligation_sessions()
 
 
-def replies_of(session_key: str) -> dict[str, str]:
-    """The conversation's replies, oldest first: obligation id -> ``delivered``, ``owed`` (still to be sent, by this
-    process or the next pass that claims it) or ``lost`` (given up, or refused with no retry left before a restart)."""
+def replies_of(session_key: str) -> dict[str, tuple[str, float]]:
+    """The conversation's replies, oldest first: obligation id -> (fate, when it was saved). The fate is ``delivered``,
+    ``owed`` (still to be sent, by this process or the next pass that claims it) or ``lost`` (given up, or refused
+    with no retry left before a restart). A reply's text and each of its attachments are rows of their own."""
     pid, started = _owner_stamp()
     me, now = RecordedOwner(pid=pid, started_at=started), time.time()
     with _DB_LOCK, _store() as store:
@@ -545,7 +546,7 @@ def replies_of(session_key: str) -> dict[str, str]:
                                     retry_after=row.retry_after) is None):
             return "lost"
         return "owed"
-    return {row.obligation_id: fate(row) for row in rows}
+    return {row.obligation_id: (fate(row), row.created_at) for row in rows}
 
 
 def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:

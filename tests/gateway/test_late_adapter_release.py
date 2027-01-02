@@ -13,6 +13,7 @@ import pytest
 from agent.turn_failure_copy import LOST_REPLY_NOTICE
 from evals.gateway_queue_switch import replay
 from gateway.config import Platform
+from gateway.platforms._shared import note_send, request_starts
 from gateway.platforms.base import SendResult
 from gateway.session_results import execution_result
 from tests.gateway.test_chat_reply_order import HeldAdapter, _chat, _ledger_states
@@ -83,11 +84,21 @@ async def _boot(monkeypatch, *platforms, late=True):
         runner._failed_platforms[platform] = {}
         await runner._install_reconnected_adapter(platform, adapters[platform])
 
-    async def recover():
-        """What ``_install_reconnected_adapter`` runs by itself after a late Relay connection."""
-        from gateway.session_native_recovery_routes import recover_after_late_connection
-        await recover_after_late_connection(runner)
-    return SimpleNamespace(chat=chat, adapters=adapters, seen=seen, connect=connect, recover=recover)
+    return SimpleNamespace(chat=chat, adapters=adapters, seen=seen, connect=connect)
+
+
+def _ledger(statement, *values):
+    for path in _home().rglob('state.db'):
+        with sqlite3.connect(path) as db:
+            return db.execute(statement, values).fetchall()
+
+
+def _another_row(oid, state, seconds):
+    """A second row of the chat, saved *seconds* after the owed reply's."""
+    _ledger("""insert into delivery_obligations (obligation_id, session_key, platform, chat_id, content, state, attempts,
+                   created_at, updated_at, owner_pid, owner_started_at, adapter_profile)
+               select ?, session_key, platform, chat_id, ?, ?, 0, created_at + ?, updated_at, owner_pid,
+                   owner_started_at, adapter_profile from delivery_obligations""", oid, oid, state, seconds)
 
 
 async def _before_held(seen):
@@ -108,7 +119,7 @@ def _owed_reply_is_out(before):
 @pytest.mark.platforms('posix')
 @pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
 @pytest.mark.parametrize('late, next_message', [(False, True), (True, True), (True, False)],
-                         ids=['up-at-boot', 'late-then-next-message', 'late-then-recovery-pass'])
+                         ids=['up-at-boot', 'late-then-next-message', 'late-and-no-message'])
 async def test_no_held_message_starts_before_the_owed_reply_is_out(monkeypatch, durable_chat_queue, late, next_message):
     _owe_a_reply()
     third = await _boot(monkeypatch, TELEGRAM, late=late)
@@ -116,7 +127,8 @@ async def test_no_held_message_starts_before_the_owed_reply_is_out(monkeypatch, 
     if late:
         assert not seen and _ledger_states() == ['attempting']
         await third.connect(TELEGRAM)
-    await (third.chat.say('later', chat='42') if next_message else third.recover())
+    if next_message:
+        await third.chat.say('later', chat='42')
     before = await _before_held(seen)
     assert _owed_reply_is_out(before), f'the reply was still owed: {seen}, ledger {_ledger_states()}'
 
@@ -130,7 +142,6 @@ async def test_two_chats_connect_in_the_opposite_order_and_each_waits_for_its_ow
     third = await _boot(monkeypatch, TELEGRAM, DISCORD)
     for platform, other in ((DISCORD, TELEGRAM), (TELEGRAM, None)):
         await third.connect(platform)
-        await third.recover()
         before = await _before_held(third.seen[platform])
         assert _owed_reply_is_out(before), third.seen
         if other:
@@ -140,7 +151,7 @@ async def test_two_chats_connect_in_the_opposite_order_and_each_waits_for_its_ow
 @pytest.mark.asyncio
 @pytest.mark.platforms('posix')
 @pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
-@pytest.mark.parametrize('next_message', [False, True], ids=['recovery-pass', 'next-message-answered-first'])
+@pytest.mark.parametrize('next_message', [False, True], ids=['no-message', 'next-message-answered-first'])
 async def test_a_refused_owed_reply_still_goes_before_the_held_messages(monkeypatch, durable_chat_queue, next_message):
     monkeypatch.setattr('gateway.delivery_ledger._RETRY_BACKOFF_SECONDS', (0.5, 0.5))
     _owe_a_reply()
@@ -155,7 +166,8 @@ async def test_a_refused_owed_reply_still_goes_before_the_held_messages(monkeypa
     monkeypatch.setattr(adapter, 'send', refuse_once)
     await third.connect(TELEGRAM)
     await async_wait_until(lambda: refused, timeout=15, what='the refused resend')
-    await (third.chat.say('later', chat='42') if next_message else third.recover())
+    if next_message:
+        await third.chat.say('later', chat='42')
     before = await _before_held(third.seen[TELEGRAM])
     assert refused and _owed_reply_is_out(before), third.seen
 
@@ -163,16 +175,55 @@ async def test_a_refused_owed_reply_still_goes_before_the_held_messages(monkeypa
 @pytest.mark.asyncio
 @pytest.mark.platforms('posix')
 @pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
-async def test_a_given_up_reply_is_named_in_the_chat_before_the_held_messages(monkeypatch, durable_chat_queue):
+@pytest.mark.parametrize('file_sent', [False, True], ids=['text-only', 'its-file-is-delivered'])
+async def test_a_given_up_reply_is_named_in_the_chat_before_the_held_messages(monkeypatch, durable_chat_queue, file_sent):
     _owe_a_reply()
-    for path in _home().rglob('state.db'):
-        with sqlite3.connect(path) as db:
-            db.execute('update delivery_obligations set attempts = 3')
+    _ledger('update delivery_obligations set attempts = 3')
+    if file_sent:
+        _another_row('the file', 'pending', 0.001)
     third = await _boot(monkeypatch, TELEGRAM)
-    assert not third.seen[TELEGRAM] and _ledger_states() == ['abandoned']
+    assert not third.seen[TELEGRAM] and _ledger_states() == ['abandoned', 'pending'][:1 + file_sent]
     await third.connect(TELEGRAM)
-    await third.recover()
-    assert await _before_held(third.seen[TELEGRAM]) == [f'⚠️ {LOST_REPLY_NOTICE}']
+    assert await _before_held(third.seen[TELEGRAM]) == ['the file'] * file_sent + [f'⚠️ {LOST_REPLY_NOTICE}']
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+async def test_an_earlier_turns_lost_reply_is_not_named_again(monkeypatch, durable_chat_queue):
+    _owe_a_reply()
+    _another_row('an earlier reply', 'abandoned', -3600)
+    third = await _boot(monkeypatch, TELEGRAM)
+    await third.connect(TELEGRAM)
+    before = await _before_held(third.seen[TELEGRAM])
+    assert len(before) == 1 and _owed_reply_is_out(before), third.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+async def test_an_adapter_that_cannot_send_yet_keeps_the_last_attempt(monkeypatch, durable_chat_queue):
+    """Telegram is published before its send path is proven, and refuses without a request until then."""
+    _owe_a_reply()
+    _ledger('update delivery_obligations set attempts = 2')
+    third = await _boot(monkeypatch, TELEGRAM)
+    adapter, send, refused, degraded = third.adapters[TELEGRAM], third.adapters[TELEGRAM].send, [], True
+
+    async def proven_later(chat_id, content, *args, **kwargs):
+        note_send(waiting=True)
+        if degraded:
+            refused.append(content)
+            return SendResult(success=False, error='send_path_degraded', retryable=True)
+        await request_starts()
+        return await send(chat_id, content, *args, **kwargs)
+    monkeypatch.setattr(adapter, 'tells_request_start', True, raising=False)
+    monkeypatch.setattr(adapter, 'send', proven_later)
+    await third.connect(TELEGRAM)
+    await async_wait_until(lambda: refused and _ledger_states() == ['failed'], timeout=15, what='the local refusal')
+    assert _ledger('select attempts from delivery_obligations') == [(2,)] and not third.seen[TELEGRAM]
+    degraded = False
+    await third.chat.runner._redeliver_failed_obligations_for_platform(TELEGRAM)  # as Telegram's healthy edge does
+    assert _owed_reply_is_out(await _before_held(third.seen[TELEGRAM])), third.seen
 
 
 @pytest.mark.asyncio

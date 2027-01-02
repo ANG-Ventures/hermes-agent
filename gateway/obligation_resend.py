@@ -285,7 +285,7 @@ class ChatResends:
     async def _resend(self, owed: Owed, cut_by=None) -> Optional[bool]:
         """True: delivered. False: not, and the ledger knows why. None: no request was made; the row stays queued.
         ``cut_by`` is the adapter whose teardown ended the send before this one."""
-        from gateway.delivery_ledger import MAX_ATTEMPTS, is_flood_error
+        from gateway.delivery_ledger import MAX_ATTEMPTS, is_flood_error, is_reconnect_only
         from gateway.platforms._shared import SendProgress
         row, runner = owed.row, self.runner
         adapter = await resolve_obligation_adapter(runner, row)
@@ -341,9 +341,11 @@ class ChatResends:
                         row["platform"], row["chat_id"], row["obligation_id"], row["attempts"])
             return True
         error = str(getattr(result, "error", "") or "send failed")
-        if relay_refused_before_sending(adapter, row, result):
+        # ``waiting``: an adapter published before its send path is proven refused without a request. Its healthy edge
+        # claims the row again, and the last attempt must still be there then.
+        if relay_refused_before_sending(adapter, row, result) or (progress.waiting and is_reconnect_only(error)):
             await runner._release_runtime_claim_quiet(
-                row["obligation_id"], "failed to refund unsent relay obligation %s", error=error)
+                row["obligation_id"], "failed to refund unsent obligation %s", error=error)
         else:
             await self._refused(row, error, error_kind=getattr(result, "error_kind", None),
                                 retry_after=getattr(result, "retry_after", None))

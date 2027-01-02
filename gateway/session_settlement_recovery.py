@@ -380,6 +380,18 @@ def _replies(route):
     return replies_of(route) if ledger_enabled() else {}  # an unused ledger never sends what it holds
 
 
+async def _turn_started(authority, turn):
+    """When *turn* began, or None without its record (``records.turn_facts``)."""
+    store = authority_persistence(authority)
+
+    def read():
+        row = store.admissions.get(admission_id=turn)
+        found = row and store.turn_facts.execution(
+            session_id=row.target_session_id, generation=row.generation, head_admission_id=turn)
+        return found[0].started_at if found else None
+    return await store.aio.call(read)
+
+
 async def _tell_reply_lost(authority, ref, turn):
     """Say in the chat that *turn*'s reply was given up, before the messages that waited for it run."""
     from agent.turn_failure_copy import LOST_REPLY_NOTICE
@@ -405,16 +417,24 @@ async def release_once_sent(authority, live, ref, turn):
         moved = resends.moved()
         try:
             replies = await asyncio.to_thread(_replies, live.route)
-        except (OSError, *STORE_FAILURES):
-            logger.warning('Replies owed to stopped chat %s not read', ref.session_id, exc_info=True)
-            return moved
-        before = list(replies) if before is None else before
-        if any(replies.get(reply) == 'owed' for reply in before):
-            return moved
-        if before and replies.get(before[-1]) == 'lost':
+            before = list(replies) if before is None else before
+            known = [replies[reply] for reply in before if reply in replies]
+            if any(fate == 'owed' for fate, _saved in known):
+                return moved
+            if not any(fate == 'lost' for fate, _saved in known):
+                return None
+            # Any part of this turn's reply, not only the last: a delivered file says nothing of its text. An earlier
+            # turn's loss is not this one's. Without the turn's record only the newest part is known to be its own.
+            since = await _turn_started(authority, turn) or known[-1][1]
+            if not any(fate == 'lost' and saved >= since for fate, saved in known):
+                return None
             if not may_tell or runner._adapter_for_source(live.source) is None:
                 return moved
             await _tell_reply_lost(authority, ref, turn)
+        except (OSError, *STORE_FAILURES):
+            logger.warning('Replies owed to stopped chat %s not read', ref.session_id, exc_info=True)
+            return moved
+        return None
 
     async def sent(moved):
         while moved is not None:
