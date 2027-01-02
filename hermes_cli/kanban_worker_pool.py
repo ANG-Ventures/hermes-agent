@@ -5,7 +5,9 @@ KWLB v0.1 (PRD ``plans/2026-10-03_kanban-worker-load-balancing-PRD.md`` §5.1-§
 Hosts come from two files under the fleet root (``<kanban_home>/fleet``):
 
 * ``fleet-roles.json``: role ``kanban-worker`` = ``{"slots": N}`` (schema 1,
-  the same validators as the CI and Prism readers);
+  the same validators as the CI and Prism readers), each host's ``state`` and
+  ``last_change`` from ``<kanban_home>/state/fleet-roles-runtime.json``
+  (``roles_runtime.overlay``, t_7652703f);
 * ``kanban-pool.json``: the kanban sidecar (``priority``, ``capacity_pct``,
   ``studio_only`` (deny-list: every other profile is a pool profile) or the
   legacy ``profiles`` allow-list, ``studio_bound_skills``, ``hosts.<id>.{enabled, absence,
@@ -62,7 +64,9 @@ from hermes_cli import kanban_placement_reasons as _reasons
 from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
 from hermes_cli.config_backend import config_exists
+from hermes_cli.fleet_placement import roles_runtime
 from hermes_cli.kanban_coordinator import fed, key_here
+from hermes_cli.kanban_home_files import retired_names
 from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
 
 logger = logging.getLogger(__name__)
@@ -414,10 +418,9 @@ def _read_json(path: Path):
 
 
 def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[str, ...]:
-    """Pool profiles under the deny-list (t_7b1eca07): every named profile with a
-    ``config.yaml`` under ``profiles_dir``, minus ``studio_only``, sorted. A
-    native-command lane in the result is still refused by ``portable()``."""
-    deny = {s.strip().lower() for s in studio_only or ()}
+    """Pool profiles under the deny-list (t_7b1eca07), sorted: every named profile with a ``config.yaml``, minus
+    ``studio_only`` and what the board's first home stopped sending. ``portable()`` still refuses a native lane."""
+    deny = {s.strip().lower() for s in studio_only or ()} | retired_names(profiles_dir)
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()
                        if not p.name.startswith(".") and config_exists(p / "config.yaml"))
@@ -431,7 +434,10 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
     pool plus a warning."""
     fleet_dir = Path(fleet_dir)
     try:
-        roles_doc = _read_json(fed(fleet_dir / ROLES_FILE))
+        roles_path = fed(fleet_dir / ROLES_FILE)
+        roles_doc = _read_json(roles_path)          # takes a BOM, which roles_runtime.load refuses; read before the state
+        if isinstance(roles_doc, dict) and isinstance(roles_doc.get("hosts"), dict):
+            roles_doc = roles_runtime.overlay(roles_path, roles_doc)
         sidecar = _read_json(fleet_dir / SIDECAR_FILE)
     except (OSError, ValueError) as exc:
         return PoolConfig(warnings=(f"kanban pool: unreadable pool file: {exc}",),
@@ -474,10 +480,10 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
                           refused="sidecar")
     prio: List[str] = sidecar["priority"]
     rows: dict = sidecar["hosts"]
-    gprofiles = tuple(sidecar.get("profiles") or ())
     # studio_only binds EVERY list a host serves, per-host overrides included,
-    # so no row can re-admit a denied profile (Prism 34f523dde2d6).
-    deny = {s.strip().lower() for s in sidecar.get("studio_only") or ()}
+    # so no row can re-admit a denied profile (Prism 34f523dde2d6), nor one the first home stopped sending.
+    deny = {s.strip().lower() for s in sidecar.get("studio_only") or ()} | retired_names(fleet_dir.parent / "profiles")
+    gprofiles = tuple(p for p in sidecar.get("profiles") or () if p.lower() not in deny)
     if "studio_only" in sidecar:
         # Deny-list (t_7b1eca07): every live profile is a pool profile unless the
         # sidecar keeps it on the Studio, so a new profile never lands Studio-bound.

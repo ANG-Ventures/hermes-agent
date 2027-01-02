@@ -189,8 +189,9 @@ async def test_a_file_an_older_holder_kept_is_named_by_the_next_one(held, monkey
     buffer = Buffer(path=tmp_path / "holder-999.db")
     for media_id, path in {"aa": tmp_path / "a.pdf", "bb": tmp_path / "gone.pdf"}.items():
         buffer.note_file(media_id, str(path))
-    named = url.replace("127.0.0.1", "localhost")
-    files = [{"url": f"{named}/relay/media/{media_id}", "kind": "document", "mime": "application/pdf", "filename": name}
+    old = url.replace("127.0.0.1", "localhost")
+    named = old.replace("http", "ws") + "/relay"  # the other way to write it
+    files = [{"url": f"{old}/relay/media/{media_id}", "kind": "document", "mime": "application/pdf", "filename": name}
              for media_id, name in {"aa": "a.pdf", "bb": "gone.pdf"}.items()]
     buffer.add(("discord", "key", "12"), {
         "text": "look", "message_type": "document", "message_id": "7", "media": files,

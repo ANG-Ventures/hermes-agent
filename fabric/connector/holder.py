@@ -53,7 +53,7 @@ from fabric.connector.discord.inbound import DiscordInbound, InboundEvent, disco
 from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
 from fabric.connector.ownership import MAX_OFFERS, ChatOwnership
 from gateway.relay.holder_switch import Holder, dialled
-from gateway.relay.media import file_sha256
+from gateway.relay.media import file_sha256, media_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +136,7 @@ class DiscordHolder:
         adapter.heartbeat_race_rules = True  # no reply waits on this process's reconnect; its restart costs a link
         self._failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.server = ConnectorServer(lambda gateway_id: [secret] if gateway_id == holder.gateway_id else [],
-                                      public_url=dialled(holder.url), forwarded=holder.forwarded)
+                                      public_url=media_base_url(dialled(holder.url)), forwarded=holder.forwarded)
         self.server.media = KeptShelf(buffer)
         self.server.front(holder.bot_id, discord_descriptor(adapter.MAX_MESSAGE_LENGTH, DISCORD_OPS))
         out = DiscordOutbound(adapter, self.server, chats=buffer)

@@ -106,6 +106,16 @@ class TestNativePathRegion:
         )
         assert _decoded_size(url) == (50, 30)
 
+    def test_text_names_the_image_and_the_applied_crop(self, tmp_path):
+        from tools.vision_tools import _vision_analyze_native
+
+        src = _make_png(tmp_path / "img.png", 100, 50)
+        result = asyncio.get_event_loop().run_until_complete(
+            _vision_analyze_native(str(src), "zoom", region=[10, 10, 60, 400])
+        )
+        text = result["content"][0]["text"]
+        assert 'Image: "img.png", cropped to region [10, 10, 60, 50]\n' in text
+
     def test_no_region_behavior_unchanged(self, tmp_path):
         from tools.vision_tools import _vision_analyze_native
 

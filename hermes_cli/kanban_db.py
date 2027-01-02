@@ -97,15 +97,15 @@ from hermes_cli import kanban_records_decisions as _krd
 from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
-from hermes_cli import kanban_records_close as _krc
-from hermes_cli import kanban_records_schema as _krs
+from hermes_cli import kanban_records_close as _krc, kanban_records_schema as _krs
 from hermes_cli import kanban_db_attrs as _attrs
 from hermes_cli.kanban_db_attrs import before_edit, body_before, sync_body, sync_reopened
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import actor_evaluation, actor_mode, actor_registry, ask_once, audit_author
 from hermes_cli.kanban_identity import comments_inside as _comments_inside, harness_made, inherited_card, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
-from hermes_cli.kanban_comment_archive import bring_back, bring_back_parents
+from hermes_cli.kanban_comment_archive import bring_back_parents
+from hermes_cli.kanban_reopen_rows import bring_back_rows
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -12092,7 +12092,7 @@ def reclaim_task(
     death cannot be proven.
     """
     row = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id "
+        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id, card_kind "
         "FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
@@ -12155,6 +12155,7 @@ def reclaim_task(
     # ``unblock_task`` / ``promote_task`` remain the only ways out of blocked.
     held_status = row["status"]
     preserve_status = held_status in ("blocked", "triage", "scheduled")
+    policy = _kdb.work_policy(row)
     with write_txn(conn):
         if _dead_claim_release_voided(conn, task_id, termination):
             # The override (and every dead-claimer release at the bound,
@@ -12177,26 +12178,23 @@ def reclaim_task(
             # verdict is a live worker the verdict never saw (FleetReview
             # 8a8140b0725a on #1404).
             "AND worker_pid IS ?",
-            (held_status if preserve_status else retry_status, task_id, prev_lock,
+            (held_status if preserve_status else policy.requeue_status(retry_status), task_id, prev_lock,
              row["current_run_id"], row["worker_pid"]),
         )
         if cur.rowcount != 1:
             return False
-        payload = {
-            "manual": True,
-            "reason": reason,
-            "prev_lock": prev_lock,
-            "retry_status": retry_status,
-        }
+        payload = {"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status}
         if preserve_status:
             # Make the non-promotion explicit in board history so an operator
             # who reclaims a blocked card can see why it did NOT go ready.
             payload["status_preserved"] = held_status
-        _record_reclaim(
+        run_id = _record_reclaim(
             conn, task_id, termination,
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
             payload=payload,
         )
+        if not preserve_status and not policy.retry:
+            _kdb.park_event(conn, task_id, outcome="reclaimed", retry_status=retry_status, run_id=run_id)
     # Operator intervention — they've looked at the task, so the
     # consecutive-failures counter is now stale. Give the next retry
     # a fresh budget. (_clear_failure_counter opens its own write_txn,
@@ -17756,7 +17754,7 @@ def reopen_task(
         if _task_status(conn, task_id) != "done":
             return False, f"task {task_id} changed state concurrently; retry"
         try:
-            bring_back(conn, [task_id])
+            bring_back_rows(conn, task_id)
         except ValueError as exc:
             return False, f"not reopened: {exc}"
         seen, = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ?", (task_id,)).fetchone()
@@ -18301,7 +18299,7 @@ def invalidate_descendants_for_parent_reopen(
                     conn, row["id"], outcome="reclaimed", status="todo",
                     summary=f"ancestor {task_id} reopened",
                 )
-            bring_back(conn, [row["id"]])
+            bring_back_rows(conn, row["id"])
             if previous_status == "done":
                 _landing.record_close(conn, row["id"], None)
                 _kbn.resubscribe_home(conn, row["id"])

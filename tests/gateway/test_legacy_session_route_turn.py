@@ -195,20 +195,23 @@ def test_unchanged_route_keeps_the_profile_credential_for_that_endpoint(monkeypa
         assert {r['auth'] for r in legacy.requests} == {'Bearer sk-profile-only'}
 
 
-@pytest.mark.parametrize('source', ['cli', 'tui', 'oneshot'])
-def test_billing_only_custom_endpoint_the_profile_moved_off_resumes_on_the_profile_route(monkeypatch, source):
+@pytest.mark.parametrize('source, recorded', [
+    ('cli', 'custom'), ('tui', 'custom'), ('oneshot', 'custom'), ('cli', 'moved-box'), ('cli', 'removed-box')])
+def test_billing_only_custom_endpoint_the_profile_moved_off_resumes_on_the_profile_route(monkeypatch, source, recorded):
     """T21/F1: a pre-upgrade row whose only route is the ``billing_provider='custom'`` +
     ``billing_base_url`` usage stamp, at an endpoint no configured entry serves any more (the server
     moved; config.yaml now points elsewhere). The pre-merge resume ignored that bare ``custom`` stamp
     and used the profile route; adoption must too, instead of freezing the dead endpoint into the
-    policy, where every turn retries until it gives up."""
+    policy, where every turn retries until it gives up. The same for a stamp that holds the entry's name."""
     with FakeLLMServer([Text('profile')], api_key='sk-profile-only') as profile, \
             FakeLLMServer([Text('stale')]) as old:
         home = Path(os.environ['HERMES_HOME'])
         monkeypatch.setattr('gateway.run._hermes_home', home)
-        _write_profile(home, profile.base_url)  # no entry serves the old endpoint
+        _write_profile(home, profile.base_url, extra=(  # no entry serves the old endpoint
+            f'providers:\n  moved-box:\n    base_url: {profile.base_url}\n'
+            if recorded == 'moved-box' else ''))
         policy, (model, runtime) = _adopt_and_resolve(home, {}, source=source, billing={
-            'billing_provider': 'custom', 'billing_base_url': old.base_url})
+            'billing_provider': recorded, 'billing_base_url': old.base_url})
         result = _run_turn(policy, model, runtime)
         assert old.requests == []
         assert result['final_response'] == 'profile'

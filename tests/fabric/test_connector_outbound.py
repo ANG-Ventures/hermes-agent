@@ -5,6 +5,7 @@ same action, the test runs both and compares what Discord was left with.
 """
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -1425,6 +1426,37 @@ def test_two_holders_on_one_file_keep_both_their_notes(tmp_path):
     assert [again.has_taken(one) for one in ("111", "222", "333")] == [True] * 3
 
 
+def test_two_holders_keep_each_others_notes_where_there_is_no_flock(tmp_path, monkeypatch):
+    """Windows has byte locks (``msvcrt``) and no ``fcntl``: the second writer waits there too. Without a lock both read
+    the same end of the notes, and one note was lost."""
+    import fcntl
+    import threading
+    from pm import filesystem
+
+    def locking(fd, mode, _size):  # the byte lock of Windows, on this system's own
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN if mode == "unlock" else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as held:
+            raise OSError(errno.EACCES, "locked") from held
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(LK_NBLCK="lock", LK_UNLCK="unlock", locking=locking))
+    monkeypatch.setattr(filesystem, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+    monkeypatch.setattr("fabric.connector.buffer.fcntl", None, raising=False)
+    path = tmp_path / "holder.db"
+    first, second = Buffer(path=path), Buffer(path=path)
+    entered = threading.Event()
+
+    def enter():
+        with second._notes_aside():
+            entered.set()
+    with first._notes_aside() as notes:
+        other = threading.Thread(target=enter)
+        other.start()
+        assert not entered.wait(0.5)
+        notes.write(b"111\n")
+    other.join(20)
+    assert entered.is_set()
+
+
 @pytest.mark.asyncio
 async def test_a_killed_holders_uploads_are_kept_for_the_next_one_and_not_in_the_temp_folder(held, tmp_path, monkeypatch):
     """Each killed holder left an empty ``connector-uploads-*`` folder in the temp directory."""
@@ -1712,6 +1744,41 @@ async def test_a_forum_post_discord_never_answered_for_is_opened_once(held, host
     held._client.channels[12].create_thread = unanswered
     sent = (host if behind_holder else held)._send_with_retry("12", "a" * 1900 + "\n" + "b" * 1900, base_delay=0.01)
     assert not (await asyncio.wait_for(sent, 20)).success and len(opened) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_forum_post_discord_never_answered_for_is_not_opened_by_the_next_try_of_its_key(held, host, monkeypatch):
+    """The holder's first answer is lost on the link: the gateway asks again under the key, and the same holder, which
+    had forgotten that the post may be there, opened a second one."""
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
+    opened = []
+
+    async def unanswered(**post):
+        opened.append(post)
+        raise TimeoutError
+    held._client.channels[12].create_thread = unanswered
+    first, again = [await _raw(host, op="send", chat_id="12", content="a report", send_key="k") for _ in range(2)]
+    assert len(opened) == 1 and again == first and not first["success"]
+    assert first["partial_overflow"]  # the gateway ends its tries on this
+
+
+@pytest.mark.asyncio
+async def test_a_retry_key_goes_on_only_in_a_post_of_its_own_forum(held, monkeypatch):
+    """The post a key opened was looked up by the key alone: a reply to another forum went on in it."""
+    monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id in (12, 14))
+    client, posts = held._client, {}
+
+    def forum(forum_id, post_id):
+        post = posts[forum_id] = fake_channel(client, Thread, post_id)
+
+        async def create_thread(*, name, content, **_):
+            return SimpleNamespace(id=post_id, thread=post, message=await post.send(content))
+        return SimpleNamespace(id=forum_id, create_thread=create_thread)
+    one, other = forum(12, 77), forum(14, 78)
+    text = "a" * 1900 + "\n" + "b" * 1900
+    for where in (other, one):
+        assert (await held._send_to_forum(where, text, {"send_key": "k"})).success
+    assert [len(posts[forum_id].posted) for forum_id in (12, 14)] == [2, 2]
 
 
 @pytest.mark.asyncio

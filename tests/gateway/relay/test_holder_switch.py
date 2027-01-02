@@ -136,12 +136,14 @@ def test_a_status_read_shows_no_connection_of_a_home_whose_holder_cannot_be_used
     ("https://localhost:18840", "wss://localhost:18840/relay")])
 def test_the_name_localhost_is_dialled_at_the_address_a_holder_listens_on(load, no_relay_registered, url, dialled):
     """The reader of PR 2867, F8: a program that listened on ``[::1]`` answered for the files of the link. Prism
-    525e9a28530d: the turns already queued stay bound to the URL as it was configured."""
+    525e9a28530d: so does every request that shows the bearer; the turns already queued stay bound to the URL as it was
+    configured."""
     import hashlib
     import hmac
     from types import SimpleNamespace
 
     from gateway.platform_registry import platform_registry
+    from gateway.relay.link import _bearer_and_base
     from gateway.relay.media import client_of
     from gateway.relay.ws_transport import _ws_dial_url
     from gateway.session_ingress_context import _relay_connector
@@ -151,7 +153,8 @@ def test_the_name_localhost_is_dialled_at_the_address_a_holder_listens_on(load, 
     made = platform_registry.create_adapter("relay", config.platforms[Platform.RELAY])
     made._transport.is_platform_ready = lambda _platform: True
     assert made._transport._url == dialled
-    assert client_of(made._transport)._base_url == dialled.replace("ws", "http", 1).removesuffix("/relay")
+    base = dialled.replace("ws", "http", 1).removesuffix("/relay")
+    assert client_of(made._transport)._base_url == _bearer_and_base()[1] == base
     secret = os.environ["GATEWAY_RELAY_SECRET"].encode()
     before = json.dumps([_ws_dial_url(url), "aegis", [["discord", "999"]]], sort_keys=True, separators=(",", ":"))
     assert _relay_connector(made, SimpleNamespace(platform=Platform.DISCORD))[1] == hmac.new(

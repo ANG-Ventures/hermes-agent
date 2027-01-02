@@ -599,13 +599,18 @@ def _should_use_native_vision_fast_path() -> bool:
 
 def _build_native_vision_tool_result(
     image_url: str, question: str, image_data_url: str, image_size_bytes: int,
-    scale_note: Optional[str] = None,
+    scale_note: Optional[str] = None, crop: Optional[dict] = None,
 ) -> dict[str, Any]:
     """Multimodal tool-result envelope. The text part is intentionally minimal (the model already
-    has the question); ``text_summary`` is the fallback for providers without multimodal tool results."""
+    has the question) but names the image, so several opened in one turn can be told apart;
+    ``text_summary`` is the fallback for providers without multimodal tool results."""
     text_part = (
         "Image loaded into your context — you can see it natively now. "
-        "Use your built-in vision to answer the user.")
+        "Use your built-in vision to answer the user."
+        f'\n\nImage: "{_image_label(image_url)}"')
+    if crop:
+        x, y = crop["x"], crop["y"]
+        text_part += f", cropped to region [{x}, {y}, {x + crop['width']}, {y + crop['height']}]"
     if isinstance(question, str) and question.strip():
         text_part += f"\n\nQuestion: {question.strip()}"
     if scale_note:
@@ -620,6 +625,23 @@ def _build_native_vision_tool_result(
             "Answer using built-in vision."),
         # Mask, then clip: a card cut at 200 characters is too short to match afterwards (t_abd83687).
         "meta": {"image_url": _masked_url(image_url)[:200], "size_bytes": image_size_bytes, "native_vision": True}}
+
+
+def _image_label(image_url: str) -> str:
+    """Short name of an image source for the model: file name, host + last path part, or "inline image".
+    The name is untrusted: credentials, parameters and query (they can hold tokens) are dropped, and
+    everything that could end the line or the surrounding quotes is replaced."""
+    source = image_url.strip()
+    if source.lower().startswith("data:"):
+        return "inline image"
+    if source.lower().startswith(("http://", "https://")):
+        parsed = urlparse(source)
+        label = f"{parsed.hostname or ''}/{parsed.path.rstrip('/').rpartition('/')[2]}".rstrip("/")
+    else:
+        label = source.replace("\\", "/").rstrip("/").rpartition("/")[2]
+    label = "".join(c if c.isprintable() else " " for c in label).replace('"', "'")
+    # Mask, then clip (see ``meta`` above).
+    return _masked_url(" ".join(label.split()))[:200]
 
 
 def _masked_url(url: str) -> str:
@@ -815,7 +837,8 @@ async def _vision_analyze_native(
         return _build_native_vision_tool_result(
             image_url=image_url, question=question, image_data_url=image_data_url,
             image_size_bytes=prepared.size_bytes,
-            scale_note=_build_scale_note(_scale_info or None, prepared.crop_offset or None))
+            scale_note=_build_scale_note(_scale_info or None, prepared.crop_offset or None),
+            crop=prepared.crop_offset or None)
     except Exception as exc:
         logger.warning("Native vision fast path failed: %s", exc)
         return tool_error(f"Native vision failed: {exc}", success=False)

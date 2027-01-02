@@ -2865,6 +2865,10 @@ CARD_ASK = re.compile(r"(t_[0-9a-f]+)(?:#[0-9a-f]{12})?")
 #: kanban_headroom.report_started). Delegated children (``delegate:<id>#<nonce>``) and the Studio's scheduled jobs book as
 #: ``kanban`` too and never report: t_8da20276 counted 309 and 1,755 such rows in 12 h, none of them started.
 STARTS_REPORTED = {"kanban": CARD_ASK}
+#: t_ed30bf76: a row booked longer ago than this whose start was never reported is charged nothing by the phase rule,
+#: however long a settle window is (t_a1126831). Its asker died or its report was lost (15 such rows in 32 h); the
+#: slowest start seen took 38 s.
+NOT_STARTED_MAX_S = 300.0
 _RULE_CACHE: Dict[str, tuple] = {}
 
 
@@ -2911,13 +2915,13 @@ def reports_starts(row: Mapping) -> bool:
     return asks is not None and (kind == "start" or kind == "capacity" and bool(asks.fullmatch(str(row.get("job_id")))))
 
 
-def _phase_from(row: Mapping) -> Optional[float]:
+def _phase_from(row: Mapping, now: float) -> Optional[float]:
     """admission.Lease.phase_from of a capacity or start row. A row that names no phase (written by an older copy) or
-    whose launcher reports no starts: None."""
+    whose launcher reports no starts: None. One that has waited NOT_STARTED_MAX_S for a start: -inf, long settled."""
     if "phase" not in row or not reports_starts(row):
         return None
     if row["phase"] != "started":
-        return math.inf
+        return -math.inf if _num(row.get("at")) and now - row["at"] > NOT_STARTED_MAX_S else math.inf
     return float(row["phase_at"]) if _num(row.get("phase_at")) else None
 
 
@@ -2955,7 +2959,7 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
         out.append(admission.Lease(host=host, job_class=str(row.get("job_class") or job_class_for(row["consumer"])), need=need,
                                    at=float(row["at"]) if _num(row.get("at")) else float("inf"),
                                    job_id=row.get("job_id"), consumer=row["consumer"], unit_id=row_unit_id(row),
-                                   phase_from=None if rule == "age" else _phase_from(row), by_phase=rule == "phase",
+                                   phase_from=None if rule == "age" else _phase_from(row, now), by_phase=rule == "phase",
                                    **_commit_fields(row),
                                    **_growth_fields(row)))
     return out

@@ -50,6 +50,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
+from gateway.platforms.helpers import in_durable_queue
 from plugins.platforms.discord.restart_backfill_seen import epoch_of, snowflake_at
 from plugins.platforms.discord.restart_backfill_window import already_taken, read_missed_window
 
@@ -225,7 +226,7 @@ async def _recover_unfinished(sweep: _Sweep, channel: Any, mid: int, msg: Any = 
     it. False when the transcript could not answer: nothing more of this chat until it can (INV-9)."""
     sweep.after = 0
     turn = sweep.state.turn_of(mid)
-    if turn and sweep.adapter.platform_message_is_held(turn):
+    if turn and (sweep.adapter.platform_message_is_held(turn) or in_durable_queue(sweep.adapter, turn)):
         sweep.skipped_held += 1
         return True  # its turn was stored over the restart and runs from there, with this message in it
     answered, present = already_taken(sweep.adapter, None, str(mid))

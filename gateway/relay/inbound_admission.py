@@ -6,6 +6,7 @@ import logging
 
 from gateway.relay.holder_switch import discord_holder
 from gateway.relay.transport import RedeliveryNeeded
+from gateway.session_ingress_live_turn import already_in_transcript, command_arrived, forget_command
 from persistence.core.errors import AuthorityRefusal
 from hermes_cli.commands import resolve_command
 from hermes_cli.goal_command import is_goal_control
@@ -115,6 +116,7 @@ def start_relay_command(adapter, event, dedupe_key):
     of one in ``_WAITED_TO_THE_END`` is part of this task there too. Otherwise the message behind it would go to the
     conversation it leaves, and the connector would forget a /new that a gateway stop then cut."""
     _numbered(event)
+    runner = getattr(adapter._message_handler, '__self__', None)
     command = resolve_command(event.get_command() or '')
     overtakes = command is not None and command.name == 'stop'
     waited = not overtakes and _lane(event) in adapter._admission_lanes
@@ -122,6 +124,9 @@ def start_relay_command(adapter, event, dedupe_key):
     async def handle():
         if waited and await _ended_by_a_stop(adapter, event, command):
             return
+        if runner is not None and await asyncio.to_thread(already_in_transcript, runner, event):
+            return  # a skill whose turn a killed gateway had begun: that turn is recovered from its row
+        command_arrived(adapter, runner, event)
         await adapter.handle_message(event)
         # Accepted, such a command was started in the session's task (busy, it has run by now, inline).
         if getattr(event, '_gateway_accepted', False) and command is not None and command.name in _WAITED_TO_THE_END:
@@ -163,6 +168,8 @@ def _start_in_lane(adapter, event, dedupe_key, work, *, overtakes=False, unanswe
         adapter._admission_lanes.commands.pop(dedupe_key, None)
         seen = adapter._seen_inbound
         seen.pop(dedupe_key, None)
+        if done.cancelled() or done.exception() is not None:
+            forget_command(event)
         # Its frame comes again, and must be handled then, not dropped as seen (see ``on_inbound``).
         if not began or (not done.cancelled() and done.exception() is not None and discord_holder() is not None):
             if not began and unanswered is not None:

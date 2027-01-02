@@ -172,6 +172,7 @@ _PLACEMENT_DEFAULT_DESCRIPTION = (
     "leased from the allocator, as the pool worker account with that host's own credentials (the model loop and the "
     "web/browser/kanban/memory tools stay here). Its edits stay on that host unless it pushes. A child that gets no "
     "host waits (10 min unless delegation.pool_wait_seconds says otherwise) and then fails; it never runs here instead. "
+    "A line `requires: docker` in its context keeps it to hosts with that capability. "
     "'studio' = run on this host. Only for a child that must read live state here (the agent home, state.db, logs, "
     "the vault, macOS tools) or your checkout; it needs studio_reason and is refused without one. While the operator "
     "has paused new agents here, every child waits for a pool host and a 'studio' child waits for the resume. "
