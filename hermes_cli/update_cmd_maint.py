@@ -1007,8 +1007,8 @@ def _run_pre_update_backup(args) -> Optional[str]:
 _BYTECODE_COMPILE_SKIP_DIRS = frozenset({"tests", "evals", "venv", "node_modules"})
 
 
-def _compile_checkout_bytecode(root: Path) -> bool:
-    """Precompile runtime Python modules in *root* with the active interpreter.
+def _compile_checkout_bytecode(root: Path, *, force: bool = True) -> bool:
+    """Precompile runtime Python modules in *root* with the active interpreter; not *force*: those without valid bytecode.
 
     ``_clear_bytecode_cache`` wipes ``__pycache__`` after a source swap, and
     ``update_completion.py`` runs with an ephemeral ``-X pycache_prefix`` that
@@ -1032,7 +1032,7 @@ def _compile_checkout_bytecode(root: Path) -> bool:
         if not targets:
             return False
         result = subprocess.run(
-            [sys.executable, "-I", "-m", "compileall", "-f", "-qq", "-j", "0", *targets],
+            [sys.executable, "-I", "-m", "compileall", *(["-f"] if force else []), "-qq", "-j", "0", *targets],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

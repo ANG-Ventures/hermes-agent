@@ -15,7 +15,7 @@ so the model client's address is the one it has everywhere. Bytes are carried as
 without its key, it answers the box too. A network of its own does not cover every kind of socket (``AF_VSOCK`` reaches
 the host from there), so a system call filter (:func:`socket_filter`) lets the box make those of :data:`FAMILIES` only.
 
-The run's directory is read by processes outside the box that follow what is in it, so the box can write two files of
+The run's directory is read by processes outside the box that follow what is in it, so the box can write three files of
 it, each mounted by itself: it cannot put a link in their place. Neither can grow past :data:`FILE_MAX`, as no file of
 the box can. Everything else it writes is in memory, its run's home too, and goes with it. What it holds in memory and
 how many processes it has is limited by a cgroup of its own, which the account's systemd makes (:data:`LIMITS`): a host
@@ -56,7 +56,7 @@ SYSTEM = ("/usr", "/bin", "/sbin", "/lib", "/lib64", GATE, *(f"/etc/{n}" for n i
 #: Under ``~/.hermes-worker``: the code, its interpreter and tools, and the skills.
 WORKER = ("hermes-cli", "uv", "bin", "tools", "share", "skills-shared", "git-hooks")
 BWRAP, SCOPE = "/usr/bin/bwrap", "/usr/bin/systemd-run"      # the system's own, whatever PATH says
-WRITES = ("req", "why")     # of the run's directory
+WRITES = ("req", "why", "did")      # of the run's directory
 PROOF = "gate"              # of the run's directory: what the gate said of itself
 PROOF_SECONDS = 30
 FILTER = "filter"           # of the run's directory: what socket_filter() made

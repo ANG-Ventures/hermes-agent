@@ -688,7 +688,7 @@ class MemoryManager:
         runtime wrote the user side, not ``turn_author``), ``turn_speakers`` (``agent.turn_author.turn_speakers``:
         each message of a user side that several people of a shared chat wrote) and ``turn_shared`` (several people
         write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them, as does ``turn_message``
-        (``gateway.inbound_record.turn_message``: the one chat message the user side is). ``turn_labelled``:
+        (``gateway.inbound_record.turn_message``: the chat message, or messages, the turn holds). ``turn_labelled``:
         whether the gateway put a ``[Name]`` in front of the user side (``_strip_harness_metadata``).
         ``turn_uncounted``: ``note_turn``.
 

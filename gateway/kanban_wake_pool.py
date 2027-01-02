@@ -34,7 +34,8 @@ POOL = "pool"
 TYPES = frozenset({"main_train"})       # main-branch train results
 #: Types whose text only the fleet's own CI writes. Their helper runs with the host's worker login, ssh keys included, as
 #: a worker does. Every other type's helper runs in a box without them and without a network: no ``gh``, no web tool, one
-#: socket to its model lane (``hermes_cli.kanban_helper_box``). A type whose helper has to ask GitHub stays ``studio``.
+#: socket to its model lane (``hermes_cli.kanban_helper_box``). Of GitHub it has the reads of its own card's pull request, made
+#: on the board's home (``hermes_cli.kanban_helper_github``). A type whose helper needs more than that stays ``studio``.
 OWN_TEXT = frozenset({"main_train"})
 #: Handback action of a reading whose card moved on. Not ``surface``: no stale rule may drop it.
 MOVED = "card_moved_since"
@@ -198,8 +199,9 @@ def _refused_by_hook(goal: str) -> None:
 
 
 def _start(entry: dict, state: Any, routing: Any) -> None:
-    """Start this claim's helper (blocking). The child inherits the lock, so it is held for exactly as long as the child
-    lives, whatever becomes of this process."""
+    """Start this claim's helper (blocking), unless it has one: then that one is waited for. The child inherits the lock,
+    so it is held for exactly as long as the child lives, whatever becomes of this process. The grant is minted under
+    the lock, because a newer one ends the one before it, a working helper's too."""
     import fcntl    # here, not at the top: the gateway also runs on Windows, which has none
     from gateway import kanban_boomerang_wake as ah
     from gateway.systemd_scope import restart_safe_gateway_child_argv
@@ -214,11 +216,10 @@ def _start(entry: dict, state: Any, routing: Any) -> None:
     request = _files(entry)
     request.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     routes, effort = _routes(entry, routing), _effort(entry)
-    grant = ask("mint", entry.get("board"), task_id=entry["task_id"], event_id=int(entry["event_id"]), seconds=_limit())
     content = {"home": str(kb.kanban_home()), "board": entry.get("board"), "task_id": entry["task_id"],
                "event_id": int(entry["event_id"]), "event_at": float(entry.get("event_ts") or entry["claimed_at"]),
                "delegation_id": entry["delegation_id"], "goal": goal, "profile": profile,
-               "routes": routes, "effort": effort, "grant": grant,
+               "routes": routes, "effort": effort,
                "boxed": entry.get("boxed") is not False}
     env = _env(profile, resolve_profile_env(profile))
     # A systemd gateway takes its cgroup down with it: the helper gets a scope of its own, where there is one.
@@ -229,7 +230,14 @@ def _start(entry: dict, state: Any, routing: Any) -> None:
     lock = os.open(request.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
     log = os.open(request.with_suffix(".log"), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if request.exists():
+            return
+        content["grant"] = ask("mint", entry.get("board"), task_id=entry["task_id"], event_id=int(entry["event_id"]),
+                               seconds=_limit())
         with open(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as out:
             json.dump(content, out)
         child = subprocess.Popen(
@@ -291,13 +299,14 @@ def _lost(entry: dict) -> NoAnswer:
                        _files(entry).with_suffix(".log").read_text(encoding="utf-8-sig", errors="replace")[-1500:])
     except OSError:
         pass
-    home_side.end_line(kb.kanban_home(), entry, {"ok": False, "why": why, "host": left.get("host")})
+    home_side.end_line(kb.kanban_home(), entry, {"ok": False, "why": why, "host": left.get("host"),
+                                                   "started_at": left.get("started_at")})
     return NoAnswer(why, left)
 
 
 def _ran(record: dict) -> dict:
     """What the wake ledger's row says of the helper that ran; empty when none did."""
-    if not record.get("started_at") or record.get("model_calls") == 0:
+    if not record.get("started_at") or record.get("model_calls") == 0 and not record.get("waited_on"):
         return {}
     routes = record.get("routes") or []
     return {"child_mode": "fresh", "child_started_at": record["started_at"], "child_route": routes[-1] if routes else None,

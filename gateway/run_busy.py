@@ -391,9 +391,9 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
     with lock:
-        for drained_text, entries, words, shared, _parts in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
+        for drained_text, entries, words, shared, parts in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
-                return inbound_record.steer_display_metadata(drained_text, entries, words, shared)
+                return inbound_record.steer_display_metadata(drained_text, entries, words, shared, parts)
     return inbound_record.steer_display_metadata(text, ())
 
 
@@ -638,7 +638,7 @@ class GatewayBusySessionMixin:
         *meta* (``leftover_steer_display_metadata``): the steer keeps its inbound record and message id. One whose chat
         was shared, or could not be counted, keeps that and its writers, also when it was meant for a private turn."""
         own = inbound_record.leftover_source(meta, source)
-        writers = {} if own is source else inbound_record.leftover_writers(meta, own)
+        writers = {"_contributions": inbound_record.leftover_contributions(meta)} if own is source else inbound_record.leftover_writers(meta, own)
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, own, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
