@@ -3,7 +3,7 @@
 A row alone cannot say that its ON still holds: the OFF after it may be in a save that failed, in a sessions.json that
 was deleted since, or in the newer of two copies. So an ON counts only while its file is there, and every OFF and /new
 deletes the file. A delete also works on a full disk and while state.db takes nothing. A row's ON from before these
-files names none, and stands until the next ``/yolo``.
+files names none: it has only the older rules (``_off_in_file``) until the next ``/yolo``.
 """
 
 from __future__ import annotations

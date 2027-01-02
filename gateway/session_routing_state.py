@@ -286,10 +286,10 @@ class RoutingIndexState:
                 self.outage_moved_keys.update(keys)
 
     def _off_in_file(self, key: str, row: dict[str, Any]) -> bool:
-        """Whether sessions.json has a /yolo off for the route of state.db's *row*, which lacks it, or may have had one:
-        it could not be read. An old release's
-        ``yolo: false`` also meant no choice, so it is an off against an on only. One old Slack key may be another
-        workspace's in the file; a key that names one of the two is that workspace's in both."""
+        """Whether sessions.json has a /yolo off for the route of state.db's *row*, which lacks it, or may
+        have had one: it could not be read. An old release's ``yolo: false`` also meant no choice, so it is an off
+        against an on only. One old Slack key may be another workspace's in the file; a key that names one of the two
+        is that workspace's in both."""
         if self.file_unread and row.get("yolo") is True:
             return True
         if (off := self.file_yolo_offs.get(key)) is None or row.get("yolo_toggle") is False:
@@ -316,7 +316,7 @@ class RoutingIndexState:
     def file_offs_over_loaded(self, entries: dict[str, SessionEntry], held: dict[str, dict[str, Any]]) -> None:
         """``file_offs_over_rows`` for a start that could read state.db: its rows as loaded. A full save is owed then,
         which also finishes the file, so that a later /yolo on is not taken back by the next start."""
-        for key in [*entries, *held]:
+        for key in [*entries, *held] if self.file_unread else self.file_yolo_offs:
             if (entry := entries.get(key)) is not None and self._off_in_file(key, entry.to_dict()):
                 entry.yolo = False
             elif key in held and self._off_in_file(key, held[key]):
@@ -339,9 +339,9 @@ class RoutingIndexState:
         """The ``README`` of a sessions.json that state.db did not take: *text*, and behind it what the file says of
         itself (``_file_note`` reads it): whose /yolo nobody chose since the start, which is no choice after a restart
         either (a route without one that is not named here was cleared, by a /new), whose is an old release's
-        ``yolo: false`` or says nothing of it (``_off_in_file``), and when, so that it is no version state.db ever finished, also where its
-        routes are the same. A route that moved has its off under its old key. Last, which key state.db's row of a moved
-        route is still under."""
+        ``yolo: false`` or says nothing of it (``_off_in_file``), and when, so that it is no version state.db ever
+        finished, also where its routes are the same. A route that moved has its off under its old key. Then, whether
+        an earlier file was lost unread, and which key state.db's row of a moved route is still under."""
         assumed, legacy, unsaid = [], [], {}
         for key, entry in list(self.entries.items()):
             if not entry.yolo and entry.yolo_unconfirmed:
