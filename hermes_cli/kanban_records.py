@@ -843,8 +843,9 @@ def setup_parser(p: argparse.ArgumentParser) -> None:
     kanban_records_prs.setup_parser(sub)
     kanban_records_pr_state.setup_parser(sub)
     kanban_records_close.setup_parser(sub)
-    from hermes_cli import kanban_records_rebuild
+    from hermes_cli import kanban_records_landing, kanban_records_rebuild
     kanban_records_rebuild.setup_parser(sub)
+    kanban_records_landing.setup_parser(sub)
     p = sub.add_parser("landing-undo", help="After records.landing went back to off: put released after-merge edges in "
                                             "their old form and clear the landing records, on every board")
     p.add_argument("--apply", action="store_true", help="Back up each board, then change it (default: only count)")
@@ -856,10 +857,13 @@ def setup_parser(p: argparse.ArgumentParser) -> None:
     p.set_defaults(records_run=_cmd_scope_check)
 
 
+_NO_SWITCH = ("rebuild", "scope-check", "landing-rehearse")   # they open their board files themselves, whatever the switches say
+
+
 def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
     """``(exit code, why)`` when the verb writes nothing, so the CLI opens no board for it. Else None, with
     ``args.task_id`` set, from which the CLI finds the board."""
-    if getattr(args, "records_verb", None) in ("rebuild", "scope-check"):
+    if getattr(args, "records_verb", None) in _NO_SWITCH:
         # Dispatch before auto-init: neither a dry run, --into nor a check can migrate the selected board.
         return (0, "")
     mode = record_switch.write_mode(args.records_switch)
@@ -872,7 +876,7 @@ def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
 
 
 def cmd_records(args: argparse.Namespace) -> int:
-    if getattr(args, "records_verb", None) in ("rebuild", "scope-check"):
+    if getattr(args, "records_verb", None) in _NO_SWITCH:
         return args.records_run(args)
     nothing = nothing_to_do(args)
     if nothing is None:
