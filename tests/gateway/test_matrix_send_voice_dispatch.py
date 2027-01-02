@@ -31,56 +31,56 @@ def _spy_send_local_file(adapter):
     return adapter._send_local_file
 
 
-def test_dispatch_call_with_is_voice_false_sends_plain_audio():
+def test_dispatch_call_with_is_voice_false_sends_plain_audio(tmp_path):
     """The exact dispatcher call shape (base.py ``_send_one``) must not raise
     TypeError, and an audio-ext attachment must keep its original format."""
     adapter = _make_adapter()
     spy = _spy_send_local_file(adapter)
 
     result = asyncio.run(adapter.send_voice(
-        chat_id="!room:example.org", audio_path="/tmp/clip.mp3", metadata=None, is_voice=False))
+        chat_id="!room:example.org", audio_path=str(tmp_path / "clip.mp3"), metadata=None, is_voice=False))
 
     assert result.success is True
     spy.assert_awaited_once()
     args, kwargs = spy.call_args
     assert args[0] == "!room:example.org"
-    assert args[1] == "/tmp/clip.mp3"  # original file, no transcode
+    assert args[1] == str(tmp_path / "clip.mp3")  # original file, no transcode
     assert args[2] == "m.audio"
     assert kwargs["is_voice"] is False
 
 
-def test_voice_tagged_attachment_gets_voice_bubble():
+def test_voice_tagged_attachment_gets_voice_bubble(tmp_path):
     adapter = _make_adapter()
     spy = _spy_send_local_file(adapter)
 
     asyncio.run(adapter.send_voice(
-        chat_id="!room:example.org", audio_path="/tmp/clip.ogg", metadata=None, is_voice=True))
+        chat_id="!room:example.org", audio_path=str(tmp_path / "clip.ogg"), metadata=None, is_voice=True))
 
     args, kwargs = spy.call_args
-    assert args[1] == "/tmp/clip.ogg"
+    assert args[1] == str(tmp_path / "clip.ogg")
     assert kwargs["is_voice"] is True  # MSC3245 voice metadata path
 
 
-def test_legacy_caller_without_flag_keeps_voice_bubble():
+def test_legacy_caller_without_flag_keeps_voice_bubble(tmp_path):
     """``play_audio`` (base default) calls send_voice without the flag; TTS
     playback must stay a voice bubble."""
     adapter = _make_adapter()
     spy = _spy_send_local_file(adapter)
 
-    asyncio.run(adapter.send_voice(chat_id="!room:example.org", audio_path="/tmp/tts.ogg"))
+    asyncio.run(adapter.send_voice(chat_id="!room:example.org", audio_path=str(tmp_path / "tts.ogg")))
 
     _args, kwargs = spy.call_args
     assert kwargs["is_voice"] is True
 
 
-def test_voice_bubble_transcodes_non_ogg():
+def test_voice_bubble_transcodes_non_ogg(tmp_path):
     adapter = _make_adapter()
     spy = _spy_send_local_file(adapter)
     with patch("plugins.platforms.matrix.adapter.transcode_to_ogg_opus",
-               MagicMock(return_value="/tmp/clip_converted.ogg")):
+               MagicMock(return_value=str(tmp_path / "clip_converted.ogg"))):
         asyncio.run(adapter.send_voice(
-            chat_id="!room:example.org", audio_path="/tmp/clip.mp3", is_voice=True))
+            chat_id="!room:example.org", audio_path=str(tmp_path / "clip.mp3"), is_voice=True))
 
     args, kwargs = spy.call_args
-    assert args[1] == "/tmp/clip_converted.ogg"
+    assert args[1] == str(tmp_path / "clip_converted.ogg")
     assert kwargs["file_name"] == "clip.ogg"  # keep the caller's basename
