@@ -479,6 +479,34 @@ def test_control_looks_up_the_profile_as_a_message_of_the_member_does(request, m
         runner._control_source(plat, board.adapter, dict(sub, user_id="other"), None)
 
 
+@pytest.mark.parametrize("capped", ["default", "ops"])
+def test_the_contention_gate_weighs_the_profile_that_runs_the_wake(request, monkeypatch, capped):
+    """Only the adapter knows the Slack workspace that routes this chat to ``ops``."""
+    import asyncio
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from gateway import kanban_watchers, run
+    from gateway.config import Platform
+    from gateway.profile_routing import ProfileRoute
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    runner = board.runner()
+    runner.config = SimpleNamespace(multiplex_profiles=True, profile_routes=[
+        ProfileRoute(name="r", platform="slack", profile="ops", guild_id="T_ONE")])
+    monkeypatch.setattr(run, "_multiplex_profile_homes", lambda config: [("default", board.home), ("ops", board.home)])
+    monkeypatch.setattr(kanban_watchers, "_wake_downgrade_reason",
+                        lambda runner, profile, human: "capped" if profile == capped else None)
+    route = board.store.get_or_create_session(replace(
+        board.entry.origin, platform=Platform.SLACK, scope_id="T_ONE", guild_id="T_ONE", profile="ops"))
+    conversations.upsert(route.origin, profile="ops", session_key=route.session_key, session_id=route.session_id)
+    board.adapter.scope_id_for_chat = lambda chat_id: "T_ONE"
+    monkeypatch.setattr(runner, "_kanban_route_adapter", lambda platform, profile: board.adapter, raising=False)
+    answer = asyncio.run(runner._deliver_control_wake(dict(
+        platform="slack", chat_id="chat-1", chat_type="group", user_id=board.entry.origin.user_id, text="wake")))
+    assert (answer["delivered"], answer.get("downgraded")) == ((False, "capped") if capped == "ops" else (True, None)), answer
+
+
 def test_an_unreadable_checkpoint_keeps_every_pending_wake(request):
     """Its first parts can be read and a later one cannot: none of it replaces what the file has."""
     import json
@@ -499,6 +527,31 @@ def test_an_unreadable_checkpoint_keeps_every_pending_wake(request):
         state.cursors["default"] = cursor
         state.write_owner_wake_state(11)
         assert list(json.loads(state.path.read_text())["pending"]) == [board.tid]
+
+
+@pytest.mark.parametrize("bad", [{"pending": []}, {"cursors": []}, {"owed": [], "reached": {"default": 120}}])
+@pytest.mark.parametrize("file", [True, False])
+def test_an_empty_list_in_the_checkpoint_does_not_read_as_nothing_held(request, bad, file):
+    """A list parses as an empty map: it took the file's held wakes and position away without an error."""
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    held = {board.tid: {"items": [{"event_id": 42}]}}
+    if file:
+        state = owner.runner_state(board.runner())
+        state.prepare_checkpoint("default")
+        state.cursors["default"], state.pending = 42, held
+        state.write_owner_wake_state(10)
+    saved = {"rows": True, "cursors": {"default": 99}, "pending": held, **bad}
+    kanban_wakes.local_owner_checkpoint("default", json.dumps(saved))
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    if file:
+        assert (state.cursors, state.pending) == ({"default": 42}, held)
+    else:   # the parts that can be read are all there is
+        assert (state.cursors, state.pending) == (saved["cursors"] or {}, saved["pending"] or {})
 
 
 @pytest.mark.parametrize("bad", ["last_wake", "owed"])

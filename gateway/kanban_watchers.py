@@ -1919,6 +1919,7 @@ class GatewayKanbanWatchersMixin:
         return share_as_stored(self, source), identity
 
     def _control_source(self, plat, adapter, sub, profile):
+        from gateway.control_address import with_workspace
         from gateway.routing_identity import StoredRouteGone
         from gateway.session import SessionSource
         from gateway.kanban_home_link import wake_mode
@@ -1926,7 +1927,7 @@ class GatewayKanbanWatchersMixin:
 
         if wake_mode(self)[0] != "on":
             return self._build_wake_source(plat, adapter, sub, profile=profile)
-        sub = {**sub, "scope_id": sub["scope_id"] or _wake_scope_id(adapter, sub)}
+        sub = with_workspace(self, adapter, sub)
         profile = profile or self._wake_route_profile(plat, sub)
         owner = profile or self._active_profile_name() or "default"
         source = SessionSource(platform=plat, profile=profile, **sub)
@@ -1958,7 +1959,7 @@ class GatewayKanbanWatchersMixin:
         notifier's (stored conversation in row mode), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
         """
-        from gateway.control_address import AddressRefused, control_address
+        from gateway.control_address import AddressRefused, control_address, with_workspace
         from gateway.wake import deliver_wake
 
         def _fail(error: str) -> dict:
@@ -1978,7 +1979,7 @@ class GatewayKanbanWatchersMixin:
         # never downgrades it, dispatcher proc_paused and the lane still do.
         downgrade = await _to_thread_process_service(
             _wake_downgrade_reason, self,
-            self._wake_gate_profile(plat, sub, profile or None),
+            self._wake_gate_profile(plat, await off_loop(self, with_workspace, self, adapter, sub), profile or None),
             params.get("human_owner") is True,
         )
         if downgrade:

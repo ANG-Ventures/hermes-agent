@@ -1017,6 +1017,15 @@ def _is_of(chat: Conversation, asked: Address, member: set[str]) -> bool:
     return bool((asked.scope_id or asked.platform != "slack") and member & ids and (member <= ids or ids <= member))
 
 
+def _ran_itself(chat: Conversation, session_id: str, *, profile: str) -> bool:
+    """Whether *chat*, or a conversation merged into it as its last session, ran *session_id*. A merge also hands over
+    the older sessions of the merged one, and the store does not tell them from its own: those are no proof."""
+    if chat.current_session_id == session_id or took_in(chat.conversation_id, session_id, profile=profile):
+        return True
+    return (len(ids_for(chat.conversation_id)) == 1 and bool(chat.session_key)
+            and has_run(chat.session_key, session_id, profile=profile))
+
+
 def successor(session_id: Optional[str], asked: Address, member: set[str], *, profile: str) -> Optional[Conversation]:
     """The conversation in the *asked* chat that answers for a route of *member* (their ids) that ran *session_id* and
     has no conversation now. A conversation that carries their id is looked at first: the session index also follows
@@ -1032,7 +1041,7 @@ def successor(session_id: Optional[str], asked: Address, member: set[str], *, pr
     own = [chat for chat in here if _is_of(chat, asked, member)]
     if own:
         ids = {own[0].participant_id, own[0].participant_alt_id}
-        linked = session_id and own[0].session_key and has_run(own[0].session_key, session_id, profile=profile)
+        linked = session_id and _ran_itself(own[0], session_id, profile=profile)
         return own[0] if len(own) == 1 and (linked or len(member) == 2 and member == ids) else None
     found = of_session(session_id, profile=profile) if session_id else None
     chat = next((chat for chat in here if chat.conversation_id == found), None)

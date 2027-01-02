@@ -219,6 +219,33 @@ def merged_into_b_while_a_partner_shares_the_number(c):
     return SIGNAL, None
 
 
+def _shared_number_with_a_merged_history(c):
+    """C resumed the asked route's session, left it, and was merged into B, which carries the asked number."""
+    asked = c.route(**SIGNAL, user_id_alt="UUID-A")
+    b = c.conv(c.route(**SIGNAL))
+    third = c.route(**dict(SIGNAL, user_id=OTHER_NUMBER), user_id_alt="UUID-C")
+    merged = c.conv(third, asked.session_id)
+    assert c.conv(third, "later") == merged and conversations.merge(merged, b)
+    return asked
+
+
+def merged_history_while_another_member_runs_the_session(c):
+    asked = _shared_number_with_a_merged_history(c)
+    c.conv(c.route(**dict(SIGNAL, user_id="D"), user_id_alt="UUID-D"), asked.session_id)
+    return dict(SIGNAL, user_id_alt="UUID-A"), None
+
+
+def merged_history_only(c):
+    _shared_number_with_a_merged_history(c)
+    return dict(SIGNAL, user_id_alt="UUID-A"), None
+
+
+def own_number_only_conversation_merged_into_the_full_one(c):
+    asked, own = c.route(**SIGNAL), c.route(**SIGNAL, user_id_alt="UUID-A")
+    assert conversations.merge(c.conv(asked), c.conv(own))
+    return SIGNAL, own
+
+
 CASES = [
     number_reused_old_holder_never_recorded, number_reused_old_holder_pruned, number_reused_old_holder_live,
     number_reused_old_holder_has_a_route_only, number_only_conversation_released, number_only_conversation_live,
@@ -230,6 +257,8 @@ CASES = [
     own_account_id_asked_as_user_id, own_ids_asked_in_the_other_order, slack_same_user_in_another_workspace,
     slack_workspace_unknown, number_in_a_thread_of_the_group, dm_asked_only_the_group_exists, other_id_asked_as_user_id,
     own_conversation_released_then_the_id_is_held, merged_into_b_while_a_partner_shares_the_number,
+    merged_history_while_another_member_runs_the_session, merged_history_only,
+    own_number_only_conversation_merged_into_the_full_one,
 ]
 
 

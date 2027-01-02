@@ -77,7 +77,7 @@ from gateway import kanban_wake_freshness as _fresh
 from gateway import kanban_owner_wake_rows as _rows
 from gateway import wake_digest
 from gateway.kanban_home_link import held_unread, wake_mode
-from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
+from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan, restore_checkpoint  # noqa: F401
 from hermes_cli.kanban_pr_status_kinds import prism_text as _prism_text, split_review
 
 logger = logging.getLogger(__name__)
@@ -899,14 +899,7 @@ class WakeState:
             logger.info("owner checkpoint import: pending=%d cursors=%d", len(self.pending), len(self.cursors))
         elif (self._persisted is None or getattr(self, "_row_mirror", False)
               or json.loads(previous).get("supersedes") == self._file_sha):
-            saved = json.loads(previous)
-            try:
-                self._restore(saved)
-            except (ValueError, TypeError, AttributeError):
-                if self._persisted is not None:   # the file's older position reads those events again
-                    raise
-                self._restore({part: saved.get(part) for part in ("cursors", "pending")})   # nothing else has them
-                logger.warning("owner checkpoint partly unreadable, no state file: kept %d held cards", len(self.pending))
+            restore_checkpoint(self, json.loads(previous))
         elif previous != snapshot:
             # An intervening off/shadow writer owns the new scan position.
             local, _ = kanban_wakes.local_owner_checkpoint(profile, snapshot)
