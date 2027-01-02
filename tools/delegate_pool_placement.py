@@ -18,7 +18,7 @@ terminal backend on a fleet pool host, the same way a spilled kanban worker's do
   parent's ``session:<key>``, so parent and child never share an environment object.
 - A brief with a ``requires: <capability>`` line, or that names a path the fleet's capability map knows (``/mnt/...``),
   is leased only on hosts that have it (:func:`_capable`, t_c524f8b0). A placed child whose final answer starts with
-  ``Blocked on <its host>`` failed (:func:`mark_blocked`).
+  ``Blocked on <its host>``, under any of its names, failed (:func:`mark_blocked`).
 - The lease is released when the child's handles are released (every exit path, the late-completion path too).
 - The workspace outlives the child by ``delegation.workspace_retention_days`` (t_0aab7067). :func:`hand_back` writes the
   delete date to ``<workspace>.keep.json`` and returns the line the parent reads; nothing here deletes files. The pool
@@ -360,11 +360,16 @@ def _capable(hosts: List[Any], brief: str):
 
 def mark_blocked(lease: object, result: Dict[str, Any]) -> Dict[str, Any]:
     """``result`` as a failure when a pool-placed child's final answer starts with ``Blocked on <its host>``, the words
-    its placement note asks for; else ``result`` itself."""
+    its placement note asks for; else ``result`` itself.
+
+    The host's other names (``aliases`` and ``ssh_alias`` in ``config/fleet-hosts.json``, which hold its OS hostname)
+    count only as registered and with the note's colon: ``ci`` and ``gpu`` are also words, as in "Blocked on CI"."""
     text = result.get("final_response")
     if not isinstance(lease, PoolLease) or not isinstance(text, str) or result.get("failed") or result.get("interrupted"):
         return result
-    if not re.match(rf"[\W_]*blocked on[\W_]+{re.escape(lease.host)}(?![\w-])", text, re.I):
+    from hermes_cli.kanban_pause_hold import _host_names  # health: allow PLC0415 -- as in _pool_hosts
+    others = "|".join(map(re.escape, sorted(_host_names(lease.host, {}))))
+    if not re.match(rf"(?i:[\W_]*blocked on[\W_]+)(?:(?i:{re.escape(lease.host)})(?![\w-])|(?:{others})[*_`\"']*:)", text):
         return result
     return {**result, "failed": True, "failure_reason": "host_blocked", "error": " ".join(text.split())[:400]}
 
