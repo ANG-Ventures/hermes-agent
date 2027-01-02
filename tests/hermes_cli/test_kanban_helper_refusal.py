@@ -25,7 +25,7 @@ sys.path.insert(0, @REPO@)      # the pinned test environment has no installed h
 from hermes_cli import kanban_helper_remote as remote, kanban_loop_remote as loop
 from agent import turn_recovery_autorecover as ladder
 ladder.ladder_wait_seconds = lambda *_a: 0.0        # the cycles are counted here, not waited for
-loop.send_transcript_home = lambda *_a: None
+loop.send_transcript_home = lambda *_a, **_kw: None
 home, out = map(Path, sys.argv[1:])
 
 class Link:
@@ -37,7 +37,7 @@ class Link:
             out.write_text(json.dumps(msg))
         return {"text": "THE CARD", "as_of": 1} if op == "card" else None
 
-remote.run(Link(), {"env": {}, "secret_names": [], "helper": {
+remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"grant": "G", "session": "S",
     "goal": "GOAL", "model": "first-model", "provider": "first", "seconds": 600}}, home)
 """
 

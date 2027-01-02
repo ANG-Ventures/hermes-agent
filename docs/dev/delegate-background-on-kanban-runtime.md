@@ -520,7 +520,8 @@ is not consulted, so writing keys into another board's `board.json` changes noth
   foreign lane never has its unit card worked by that lane (pass-2 RC-2). Shape mirrors the
   native-worker branch (`kanban_db.py::_native_worker_argv`).
 - **K2 No respawn.** For the `delegations` slug, every path that would return a running card to
-  `ready` (crash, rate-limited exit, cohort death, stale-heartbeat reclaim, max-runtime) sets it
+  `ready` (crash, rate-limited exit, cohort death, stale-heartbeat reclaim, max-runtime,
+  `kanban reclaim`, which the worker-sweep cron calls) sets it
   `blocked` instead, with the original outcome in the event.
 - **K3 `spawn_now(conn, task_id, *, board)`.** The per-card body of `dispatch_once`'s spawn step,
   extracted (not copied) so both callers share it. Calls `_default_spawn(placement=None)`, skips the

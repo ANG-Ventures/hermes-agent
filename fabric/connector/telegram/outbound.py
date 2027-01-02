@@ -22,7 +22,7 @@ from aiohttp import web
 
 from fabric.connector.core.auth import LinkRefused
 from fabric.connector.core.server import ConnectorServer, Frame, Link
-from fabric.connector.telegram.inbound import ID_MARK
+from gateway.inbound_record import ID_MARK
 from gateway.platforms.base import SendResult
 from gateway.relay.media import MEDIA_MAX_BYTES, filename_from_header
 

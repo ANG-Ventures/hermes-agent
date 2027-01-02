@@ -13,6 +13,7 @@ import pytest
 
 from tests.e2e.core.platforms import _contract as C
 from tests.e2e.core.platforms._holder_rig import running
+from tests.e2e.core.platforms.test_discord_sender_recorded import _stored_records
 from tests.fakes.fake_llm_provider import Text, ToolCall
 from tests.fakes.platforms._standin import wait_until
 
@@ -28,9 +29,18 @@ def rig(tmp_path):
 
 def test_the_gateway_answers_through_the_holder_and_loses_nothing_while_either_is_down(rig):
     drv = rig.drv
-    chat = drv.dm("hello [in:dm]").chat_id
+    dm = drv.dm("hello [in:dm]")
+    chat = dm.chat_id
     rig.wait_answer(chat, "dm")
-    rig.wait_answer(drv.group("hello [in:channel]", mention=True).chat_id, "channel")
+    channel = drv.group("hello [in:channel]", mention=True)
+    rig.wait_answer(channel.chat_id, "channel")
+    for token, one in (("dm", dm), ("channel", channel)):   # the holder's record of the sender is on the gateway's row
+        wait_until(lambda: one.message_id in _stored_records(rig.gw), f"the row of {token}", timeout=30, on_timeout=rig.tail)
+        record = _stored_records(rig.gw)[one.message_id]
+        assert (record.get("from_id"), record.get("chat_id"), record.get("message_id"), record.get("text")) == (
+            drv.user_id, one.chat_id, one.message_id, f"hello [in:{token}]")
+    assert not any("inbound_record" in json.dumps(body) or "from_id" in json.dumps(body["messages"])
+                   for bodies in rig.director.requests.values() for body in bodies)
     assert drv.standin.sessions() == 1, "the gateway connected to Discord too"
 
     # A script or cron job of this profile sends with the bot's own token, as before.

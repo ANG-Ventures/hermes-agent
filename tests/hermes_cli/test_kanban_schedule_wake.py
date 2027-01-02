@@ -25,6 +25,7 @@ import pytest
 from hermes_cli import kanban as kb_cli
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli.kanban_db_schedule import parse_at
 
 
 @pytest.fixture
@@ -188,10 +189,10 @@ def test_cli_schedule_at_parks_and_stamps(kanban_home: Path, capsys) -> None:
 
 
 def test_cli_schedule_at_iso(kanban_home: Path) -> None:
-    assert kb_cli._parse_wake_at("2026-09-27T00:00:00+00:00") == 1790467200
-    assert kb_cli._parse_wake_at("1790467200") == 1790467200
+    assert parse_at("2026-09-27T00:00:00+00:00") == 1790467200
+    assert parse_at("1790467200") == 1790467200
     with pytest.raises(ValueError):
-        kb_cli._parse_wake_at("tomorrow-ish")
+        parse_at("tomorrow-ish")
 
 
 def test_wake_refused_on_non_scheduled(kanban_home: Path) -> None:

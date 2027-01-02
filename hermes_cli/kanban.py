@@ -43,6 +43,7 @@ from hermes_cli.kanban_output import (
 from hermes_cli.kanban_actors import chat_comment_note
 from hermes_cli.kanban_admit import cmd_admit as _cmd_admit
 from hermes_cli.kanban_create_warnings import create_warnings
+from hermes_cli.kanban_db_schedule import park_reminder, parse_at
 from hermes_cli.kanban_studio_allowlist import cmd_studio_override as _cmd_studio_override
 from hermes_cli.kanban_boards import _dispatch_boards
 for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd_repair",
@@ -4353,18 +4354,9 @@ def _cmd_block(args: argparse.Namespace) -> int:
                     print(f"{tid} → triage (unblock loop detected — {verdict}){suffix}")
                 else:
                     print(f"Blocked {tid}{suffix}")
+    if len(failed) < len(ids) and (reminder := park_reminder(until)):
+        print(reminder)
     return 0 if not failed else 1
-
-
-def _parse_wake_at(value: str) -> int:
-    """``--at`` value -> epoch seconds. Accepts epoch digits or ISO-8601
-    (a naive timestamp is local time, like every other human-typed time)."""
-    value = (value or "").strip()
-    if value.isdigit():
-        return kb.validate_wake_at(int(value))
-    from datetime import datetime
-
-    return kb.validate_wake_at(int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()))
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -4381,7 +4373,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         wake_at = int(time.time())
     elif getattr(args, "at", None):
         try:
-            wake_at = _parse_wake_at(args.at)
+            wake_at = parse_at(args.at)
         except ValueError:
             print(f"invalid --at {args.at!r} (epoch seconds or ISO-8601)", file=sys.stderr)
             return 1
@@ -4451,6 +4443,8 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             else:
                 when = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(wake_at))
                 print(f"Wake set {tid} at {when} (dispatcher promotes on its next tick at/after)")
+    if len(failed) < len(ids) and (reminder := park_reminder(wake_at)):
+        print(reminder)
     return 0 if not failed else 1
 
 

@@ -10,8 +10,8 @@ message the row already counts is skipped. So no state is kept here: every sweep
 that ended in the last WATCH_S, and a turn whose process went away is settled by the next Duet turn's sweep.
 
 A kanban worker's process ends with its turn, so nobody sweeps its profile's ledger, where its turn is (one from a pool
-host comes home with its transcript, ``move.take``). The watcher of the root home sweeps the ledgers of all its profiles
-too (:func:`sweep_profiles`, t_738fa86f).
+host comes home with its transcript, ``move.take``). So the process that dispatches the workers sweeps the ledgers of this
+home and all its profiles, on a thread of its own (:func:`on_dispatch_tick`, t_738fa86f, t_a5ed3cd3).
 
 One shim runs on each relay host and each holds only its own amounts, while the door this process dials answers with one of
 them. ``blackbox.duet_late_urls`` lists the others (loopback links), and every sweep asks those too (t_a2386618).
@@ -28,6 +28,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import random
 import sqlite3
 import threading
 import time
@@ -38,12 +39,14 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agent import duet_receipt
-from hermes_constants import get_hermes_home
+from providers import get_provider_profile
+from hermes_constants import get_hermes_home, named_profile_is_live
 
 logger = logging.getLogger(__name__)
 
 EVERY_S = 60.0
 PROFILES_EVERY_S = 600.0   # the profiles' ledgers: every Duet turn of LOOKBACK_S in them is asked about each time
+PASS_S = 300.0             # one pass over them asks no longer than this; below PROFILES_EVERY_S, so no two overlap
 WATCH_S = 1200.0           # a call is open 240 s, its last step may take minutes: keep asking this long after a turn
 LOOKBACK_S = 2 * 86400.0   # the shim keeps an amount 7 days
 IN_LATER_TURN = "in_later_turn"   # the Duet turn went on into a later turn of ours, whose amount has this step's cost too
@@ -53,6 +56,7 @@ _UNSETTLED = ("unknown", "partial", "included")   # included: interrupted before
 
 _lock = threading.Lock()
 _watching: dict[str, float] = {}   # ledger -> when its watcher stops (monotonic); every Duet turn moves it on
+_profiles_due = 0.0                # when the next pass over the profiles may start (monotonic)
 
 
 def _ask(url: str, turn_id: str, host: str | None = None) -> tuple[bool, list[dict[str, Any]]]:
@@ -68,12 +72,15 @@ def _ask(url: str, turn_id: str, host: str | None = None) -> tuple[bool, list[di
     return bool(doc.get("pending")), [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
 
 
+def _loopback(url: Any) -> bool:
+    return isinstance(url, str) and urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1")
+
+
 def _other_urls() -> list[str]:
     """The other relay hosts' shims (``blackbox.duet_late_urls``), loopback ones only."""
     from plugins import blackbox
 
-    urls = (blackbox._config() or {}).get("duet_late_urls") or []
-    return [u for u in urls if isinstance(u, str) and urlsplit(u).hostname in ("127.0.0.1", "localhost", "::1")]
+    return [u for u in (blackbox._config() or {}).get("duet_late_urls") or [] if _loopback(u)]
 
 
 def _receipt(row: dict[str, Any]) -> dict[str, Any]:
@@ -176,33 +183,41 @@ def book(turn_id: str, rows: list[dict[str, Any]], close: bool = False, ledger: 
     return added
 
 
-def sweep(url: str, ledger: Path | None = None) -> None:
+def sweep(url: str, ledger: Path | None = None, away: set[str] | None = None, until: float = float("inf")) -> None:
     """Ask for every Duet turn of this profile's ledger that is unsettled or ended just now (a settled one can have left a
-    later call open). In another ``ledger``, every one: a worker's turn can come home long after it ended. Raises OSError
-    when the shim is away or has no such verb."""
+    later call open). In a given ``ledger``, every one: a worker's turn can come home long after it ended; of this home's
+    own, whose other turns have their watcher, the workers' ones. ``away``: the other hosts' shims that did not answer,
+    shared by the sweeps of one pass. Stops at ``until`` (monotonic). Raises OSError when the shim is away or has no such
+    verb."""
     from plugins.blackbox import store
 
-    now, others, all_asked = time.time(), _other_urls(), True
+    now, others, away = time.time(), _other_urls(), set() if away is None else away
+    settled = "placement_host IS NOT NULL" if ledger == store._db_path() else "1"
     with store._connect(ledger) as conn:
+        # random(): a pass that ends early leaves other turns each time
         turns = conn.execute(
             "SELECT turn_id, ts_end, cost_status FROM turns WHERE ts_start >= ? "
-            "AND (provider = ? OR cost_receipts_json IS NOT NULL) AND (cost_status IN (?, ?, ?) OR ts_end >= ?)",
+            "AND (provider = ? OR cost_receipts_json IS NOT NULL) "
+            f"AND (cost_status IN (?, ?, ?) OR (ts_end >= ? AND {settled})) ORDER BY random()",
             (now - LOOKBACK_S, duet_receipt.PROVIDER, *_UNSETTLED, 0 if ledger else now - WATCH_S)).fetchall()
     for t in turns:
+        if time.monotonic() >= until:
+            return
         try:
             pending, rows = _ask(url, t["turn_id"])
-            for other in list(others):
+            for other in others:
+                if other in away:
+                    continue
                 try:
                     more, found = _ask(other, t["turn_id"], urlsplit(url).netloc)
                 except OSError as exc:   # that host is away: the next sweep asks it again
                     _log_failure("shim %s" % other, exc)
-                    others.remove(other)
-                    all_asked = False
+                    away.add(other)
                     continue
                 pending, rows = pending or more, rows + found
             if pending:   # book all of it at once: a row that looks settled is not asked about for long
                 continue
-            over = all_asked and t["cost_status"] in _UNSETTLED and (t["ts_end"] or now) < now - WATCH_S
+            over = not away and t["cost_status"] in _UNSETTLED and (t["ts_end"] or now) < now - WATCH_S
             added = book(t["turn_id"], rows, over, ledger)
         except Exception as exc:   # this turn's own fault: the others are still asked about
             if isinstance(exc, OSError) and (not isinstance(exc, urllib.error.HTTPError) or exc.code == 404):
@@ -214,12 +229,49 @@ def sweep(url: str, ledger: Path | None = None) -> None:
 
 
 def sweep_profiles(url: str) -> None:
-    """:func:`sweep` the ledger of every profile under this home; a named profile's home has none."""
-    for ledger in sorted(get_hermes_home().glob("profiles/*/blackbox/turns.db")):
+    """One pass: :func:`sweep` this home's own ledger and that of every live profile under it (a named profile's home has
+    none), for at most PASS_S and waiting for a shim that is away once."""
+    from plugins.blackbox import store
+
+    away: set[str] = set()
+    until = time.monotonic() + PASS_S
+    ledgers = [store._db_path(), *get_hermes_home().glob("profiles/*/blackbox/turns.db")]
+    random.shuffle(ledgers)   # a pass that ends early leaves other ledgers each time
+    for ledger in ledgers:
+        home = ledger.parents[1]
+        if home != get_hermes_home() and not named_profile_is_live(home):   # removed, its files still there
+            continue
         try:
-            sweep(url, ledger)
+            sweep(url, ledger, away, until)
         except sqlite3.Error as exc:   # this ledger's own fault; a shim that is away (OSError) ends it for all
             _log_failure("ledger %s" % ledger, exc)
+
+
+def _pass() -> None:
+    try:
+        # before this process's first Duet turn: the door its provider names
+        url = duet_receipt.shim_url() or getattr(get_provider_profile(duet_receipt.PROVIDER), "base_url", None)
+        if _loopback(url):
+            sweep_profiles(url)
+    except Exception as exc:
+        _log_failure("profiles", exc)
+
+
+def on_dispatch_tick(dry_run: bool = False, **_: Any) -> None:
+    """The kanban dispatcher's tick: every PROFILES_EVERY_S a pass in the background, whether or not this process has Duet
+    turns of its own."""
+    global _profiles_due
+    from plugins import blackbox
+
+    if dry_run or not blackbox._config():
+        return
+    with _lock:
+        if time.monotonic() < _profiles_due:
+            return
+        _profiles_due = time.monotonic() + PROFILES_EVERY_S
+    # copy_context: the profile home is a ContextVar
+    threading.Thread(target=contextvars.copy_context().run, args=(_pass,), name="blackbox-duet-late-profiles",
+                     daemon=True).start()
 
 
 def _log_failure(what: str, exc: Exception) -> None:
@@ -230,7 +282,6 @@ def _log_failure(what: str, exc: Exception) -> None:
 
 
 def _watch(url: str, key: str) -> None:
-    profiles_due = 0.0
     while True:
         with _lock:   # with watch(): a turn that ends now either moves the end on or starts the next watcher
             if time.monotonic() >= _watching[key]:
@@ -239,9 +290,6 @@ def _watch(url: str, key: str) -> None:
         time.sleep(EVERY_S)
         try:
             sweep(url)
-            if time.monotonic() >= profiles_due:
-                sweep_profiles(url)
-                profiles_due = time.monotonic() + PROFILES_EVERY_S
         except Exception as exc:
             _log_failure("sweep", exc)
 

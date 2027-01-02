@@ -14,7 +14,10 @@ directory per run. The fence is ``<board>-<card>-<run id>`` (:data:`FENCE`): not
   is handed to the stub: one the loop was told was not answered is never applied later (:func:`_pieces`);
 - ``why``: the loop's own word on why it ended itself;
 - ``did``: a card-event helper's loop adds a line whenever a model call or a tool call begins or ends; the last one is
-  what the stub is told of a run that is ended (:func:`did`). A worker's stays empty: its card has its transcript;
+  what the stub is told of a run that is ended (:func:`did`). A worker's stays empty: its card has its transcript.
+  Of this directory a helper in a box (``kanban_helper_box``) can write only ``req``, ``why`` and this;
+- ``gate``, ``filter``, ``port`` and ``lane``, of such a helper only: the tool gate's proof, its system call filter, the
+  port of its model lane on this host (0: none) and the socket that leads there;
 - ``sound``: removed by whichever writer could not write (removing needs no space); the run then ends, and the stub
   is told why;
 - ``cgroup``: the cgroup of the connection that started the run, where the login shell gave it one (:func:`own_scope`);
@@ -86,6 +89,8 @@ import time
 from pathlib import Path
 from typing import Any, Collection, Iterator, Optional
 
+from hermes_cli import kanban_helper_box
+
 GONE = 93                   # exit code: this host proved the run dead (97 is the worker-key guard's)
 ORPHAN_SECONDS = 15 * 60    # a loop whose stub has proven nothing for this long ends itself
 WATCH_SECONDS = ORPHAN_SECONDS + 20     # and one that has not by then is killed, with all of its run, by its supervisor
@@ -103,6 +108,7 @@ DRAIN_SECONDS = 20          # after the loop itself ended: for a child that stil
 LOG_HEAD = 32 << 20         # of the loop's output the first 32 MiB are kept as they come,
 LOG_TAIL = 8 << 20          # and of the rest the last 8 MiB, written when the output ends
 CHUNK = 1 << 16
+WHY_MAX = 2_000             # characters read of a loop's word on why it ended
 FENCE = re.compile(r"([0-9a-f]{12})-(t_[0-9a-z]{1,16})-([0-9]{1,12}|pid[0-9]{1,10})")     # board, card, run
 _BOOT = "import sys; sys.path.insert(0, sys.argv.pop()); from hermes_cli.kanban_loop_remote import main; main()"
 _SCOPE = re.compile(r"(/.*/fleetwork-session-[^/]+\.scope)(/loop)?")    # the connection's own cgroup, whole or split
@@ -412,6 +418,10 @@ def supervise() -> None:
     signal.signal(signal.SIGTERM, lambda *_: told.append(True))
     adopts, alarm = _adopt(at), _Alarm()
     source, sink = os.pipe()
+    with contextlib.suppress(FileNotFoundError):
+        if port := int((at / "port").read_text(encoding="utf-8-sig")):      # its own process: what the box sends it breaks only it
+            subprocess.Popen(kanban_helper_box.lane_argv(port), cwd=at, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
     # The loop leads its own group: it ends that group itself on a stop. Its input is this process's: the start.
     loop = subprocess.Popen(sys.argv[2:], stdout=sink, stderr=sink, start_new_session=True)  # detached-spawn: ok — see above
     os.close(sink)
@@ -543,7 +553,7 @@ def _watch_ends(at: Path) -> None:
         os.unlink(at / "live")
     _kill_descendants()
     with contextlib.suppress(OSError):
-        if not (at / "why").exists():
+        if not _read_why(at):       # a box has the file from its start
             (at / "why").write_text(f"its stub proved nothing for {ORPHAN_SECONDS // 60} minutes and it did not end "
                                     "itself, so its supervisor killed it", encoding="utf-8")
     with contextlib.suppress(OSError):          # the list of processes could not be read: again at the next look
@@ -600,6 +610,13 @@ def _tidy(root: Path, keep: str, beside: Collection[str] = ()) -> None:
 
 def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     """Start the run's loop unless it has one: the rename is the fence. Returns the supervisor this call started."""
+    helper = head["start"].get("helper")
+    box = bool(helper) and helper.get("boxed") is not False     # it gets no login of this account
+    held, proof = (), b""
+    if box:
+        kanban_helper_box.require()
+        gate, proof = kanban_helper_box.hold_gate()
+        held = (gate,)
     _tidy(root, at.name, head["start"].get("beside", ()))
     new = Path(tempfile.mkdtemp(prefix=".new-", dir=root))
     lock = os.open(new / "lock", os.O_CREAT | os.O_RDWR, 0o600)
@@ -610,6 +627,11 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     for name in ("asked", "answered"):
         os.mkfifo(new / name, 0o600)
     (new / "cgroup").write_text(own_scope(), encoding="utf-8")
+    if box:
+        (new / "why").touch(0o600)
+        (new / kanban_helper_box.FILTER).write_bytes(kanban_helper_box.socket_filter())
+        (new / kanban_helper_box.PROOF).write_bytes(proof)
+        (new / "port").write_text(str(int(helper.get("lane") or 0)), encoding="utf-8")
     os.utime(new / "heard", ns=(0, 0))      # nothing is proven yet: the loop's first tool call waits for a stamp
     log = os.open(new / "log", os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
     try:
@@ -618,10 +640,11 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
         except OSError:                     # the name is taken: this run has its loop already
             _discard(new)
             return None
+        command = kanban_helper_box.boxed(at, loop_argv(at)) if box else loop_argv(at)
         # The loop must outlive this connection. It ends itself ORPHAN_SECONDS after its stub last proved it is there.
         loop = subprocess.Popen(
-            [sys.executable, "-P", "-c", _SUPERVISE, sys.path[0], str(at), *loop_argv(at)], stdin=subprocess.PIPE,
-            stdout=log, stderr=log, pass_fds=(lock,), env={**loop_environ(head["start"]), FENCE_ENV: str(at)},
+            [sys.executable, "-P", "-c", _SUPERVISE, sys.path[0], str(at), *command], stdin=subprocess.PIPE,
+            stdout=log, stderr=log, pass_fds=(lock, *held), env={**loop_environ(head["start"]), FENCE_ENV: str(at)},
             start_new_session=True)  # detached-spawn: ok — see above: outliving the connection is the point
         os.pwrite(lock, str(loop.pid).encode(), 0)
         assert loop.stdin is not None
@@ -630,7 +653,7 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
             loop.stdin.close()
         return loop
     finally:
-        for fd in (lock, log):
+        for fd in (lock, log, *held):
             os.close(fd)
 
 
@@ -662,7 +685,7 @@ def _credit(at: Path, stamp: Any) -> None:
 def did(at: Path) -> dict[str, Any]:
     """``{"did": ...}``, what the run's helper had done by now: its counts, and what it waits on (``kanban_helper_remote.
     Clock``). Empty for a worker's run, and when the file cannot be read: that must not keep a run from its end."""
-    with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         with open(at / "did", "rb") as file:
             file.seek(max(os.fstat(file.fileno()).st_size - CHUNK, 0))
             done = json.loads(file.read().rpartition(b"\n")[0].rpartition(b"\n")[2])      # the last whole line
@@ -673,10 +696,12 @@ def did(at: Path) -> dict[str, Any]:
 
 def _prove(root: Path, fence: str, out, grace: float = 0) -> Optional[str]:
     """:func:`end_run`, and its result to the stub in one line: ``dead`` with the proof, or not dead. What the run had
-    done goes first: its end changes that, and can take longer than the stub waits."""
+    done goes first: its end changes that, and can take longer than the stub waits. A stub that is gone by then does
+    not keep the run from its end."""
     if done := did(root / fence):
-        out.write(json.dumps(done).encode() + b"\n")
-        out.flush()
+        with contextlib.suppress(OSError):
+            out.write(json.dumps(done).encode() + b"\n")
+            out.flush()
     proof = end_run(root, fence, grace)
     word: dict[str, Any] = {"dead": proof is not None, "proof": proof}
     with contextlib.suppress(OSError):
@@ -688,7 +713,8 @@ def _prove(root: Path, fence: str, out, grace: float = 0) -> Optional[str]:
 
 def _read_why(at: Path) -> str:
     with contextlib.suppress(OSError):
-        return (at / "why").read_text(encoding="utf-8-sig").strip()
+        with open(at / "why", encoding="utf-8-sig", errors="replace") as why:      # a box can write megabytes there
+            return why.read(WHY_MAX).strip()
     return ""
 
 

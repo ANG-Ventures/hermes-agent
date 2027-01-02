@@ -3,8 +3,14 @@
 Every caller goes through :func:`ask`, which follows the board-home pointer (``kanban_coordinator``), so nothing here
 assumes which computer that is.
 
-The one write is one ``task_events`` row of kind :data:`KIND` on the card, at most one per wake event
-(``kanban_db_notify.write_helper_answer``). It holds the helper's whole final message, or why there is none. It is a
+A helper is let in by its grant. The gateway has one minted for the wake event right before it starts the helper
+(``mint``): a random token, of which the card keeps the digest, the event and the end of its time (:data:`GRANT`). The
+token goes in the request file and over the connection's input to the helper, which shows it with every request, and
+the home looks it up each time (``check``, and inside the write of the answer). It opens :data:`COMMANDS` on the one
+card it was minted on, and nothing after the event has its answer, or its time is over, or a newer one was minted.
+
+The answer is one ``task_events`` row of kind :data:`KIND` on the card, at most one per wake event
+(``kanban_wakes.write_helper_answer``). It holds the helper's whole final message, or why there is none. It is a
 record, not an action: the gateway reads it and its own executor decides (``gateway.kanban_wake_pool``), so a restarted
 gateway finds the answer of a helper that outlived it.
 
@@ -14,15 +20,21 @@ and placement lines above all, leaves the answer valid.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import secrets
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_coordinator import READ_TOOLS
 from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
 
 KIND = "boomerang_helper_answer"
+GRANT = "boomerang_helper_grant"
 #: The board tools a helper has. Not ``kanban_list``: it promotes cards whose parents are done before it lists.
 TOOLS = READ_TOOLS - {"kanban_list"}
+COMMANDS = TOOLS | {"answer"}
 FINAL_MAX = 60_000          # characters of a final message kept, from its end: the verdict block is last
+REASON_MAX = 1_000          # and of the reason there is none
 #: Status-event kinds that say where or when a card runs, not what it is: the card stays in the status it had.
 _PLACEMENT = frozenset({"placement_reroute", "door_held", "door_fault", "workspace_refused", "assigned"})
 MATTERS = (STATUS_CHANGING_KINDS - _PLACEMENT) | {"commented"}
@@ -58,17 +70,56 @@ def _state(board: Optional[str], task_id: str) -> dict:
     return {"as_of": as_of, "status": snap["status"], "pr": snap["pr"], "head": snap["head"]}
 
 
-def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int = 0, record: Optional[dict] = None) -> Any:
-    """``kanban_coordinator.READERS["helper"]``: one of the four calls, on the computer that holds the board."""
+def _view(board: Optional[str], task_id: str) -> str:
+    """``kanban_show`` for a helper, as JSON: the card, its own attachments, runs, send-backs, comments and newest events.
+    Not what a worker reads besides: its parents' results, and its assignee's runs on other cards."""
+    from tools import kanban_tools as kt
+    from hermes_cli.kanban_db_context import own_card
+    found = own_card(task_id, board=board)
+    if found is None:
+        return json.dumps({"error": "the card is gone"})
+    task, text, spans, events = found
+    out = {"task": kt._fields(task, kt._TASK_FIELDS), "runs": [], "comments": [], "events": [
+        {**kt._fields(e, kt._EVENT_FIELDS), "payload": kt._cap_jsonish(e.payload, kt._SHOW_EVENT_PAYLOAD_CHARS)} for e in events[-kt._SHOW_MAX_EVENTS:]],
+        "worker_context": text}
+    kt._bounded_show(out, spans)
+    del out["runs"], out["comments"]        # both are in the text
+    return json.dumps(out, ensure_ascii=False, default=str)
+
+
+def _digest(grant: Any) -> str:
+    return hashlib.sha256(str(grant or "").encode()).hexdigest()
+
+
+def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int = 0, record: Optional[dict] = None,
+            grant: str = "", seconds: float = 0, command: str = "", card: str = "") -> Any:
+    """``kanban_coordinator.READERS["helper"]``: one of the calls, on the computer that holds the board. ``task_id`` and
+    ``event_id`` are the wake event's; ``card`` is the card a helper asks about. ``check`` answers why not, or None."""
+    if op == "mint":
+        from hermes_cli.kanban_wakes import mint_helper_grant
+        token = secrets.token_urlsafe(32)
+        mint_helper_grant(task_id, int(event_id), GRANT, KIND, _digest(token), seconds, board=board)
+        return token
+    if op == "check":
+        from hermes_cli.kanban_wakes import helper_grant_refusal
+        if command not in COMMANDS:
+            return f"a card-event helper has no {command or 'such command'}"
+        if card != task_id:
+            return f"this helper's grant is for {task_id} only"
+        return helper_grant_refusal(task_id, int(event_id), GRANT, KIND, _digest(grant), board=board)
+    if op == "show":
+        return _view(board, task_id)
     if op == "state":
         return _state(board, task_id)
     if op == "write":
         from hermes_cli.kanban_db import redact_review_value
-        from hermes_cli.kanban_db_notify import write_helper_answer
+        from hermes_cli.kanban_wakes import write_helper_answer
         value = {**redact_review_value(record or {}), "claim_event_id": int(event_id)}      # it stays on the card
         if isinstance(value.get("final"), str):
             value["final"] = value["final"][-FINAL_MAX:]
-        return write_helper_answer(task_id, int(event_id), KIND, value, board=board)
+        if isinstance(value.get("why"), str):
+            value["why"] = value["why"][:REASON_MAX]
+        return write_helper_answer(task_id, int(event_id), GRANT, KIND, _digest(grant), value, board=board)
     if op == "read":
         return next((e.payload for e in _events(board, task_id)
                      if e.kind == KIND and (e.payload or {}).get("claim_event_id") == int(event_id)), None)

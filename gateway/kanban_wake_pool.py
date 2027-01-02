@@ -32,6 +32,10 @@ logger = logging.getLogger("gateway.kanban_boomerang_wake")
 
 POOL = "pool"
 TYPES = frozenset({"main_train"})       # main-branch train results
+#: Types whose text only the fleet's own CI writes. Their helper runs with the host's worker login, ssh keys included, as
+#: a worker does. Every other type's helper runs in a box without them and without a network: no ``gh``, no web tool, one
+#: socket to its model lane (``hermes_cli.kanban_helper_box``). A type whose helper has to ask GitHub stays ``studio``.
+OWN_TEXT = frozenset({"main_train"})
 #: Handback action of a reading whose card moved on. Not ``surface``: no stale rule may drop it.
 MOVED = "card_moved_since"
 LOOK_SECONDS = 1.0
@@ -74,7 +78,7 @@ def _settings() -> tuple[frozenset[str], str]:
 
 
 def claim_fields(board: Optional[str], task_id: str, event_id: int, kind: str) -> dict:
-    """``{"runs_on": "pool", "pool_profile": ...}`` for an event whose helper runs on the pool, else ``{}`` (blocking).
+    """``{"runs_on": "pool", "pool_profile": ..., "boxed": ...}`` for an event whose helper runs on the pool, else ``{}`` (blocking).
     The profile goes on the claim: the helper starts under the chat's profile, which may have a config of its own."""
     if kind != "mechanical_wake":
         return {}
@@ -88,7 +92,7 @@ def claim_fields(board: Optional[str], task_id: str, event_id: int, kind: str) -
         logger.warning("kanban boomerang-wake: type of event %s not read (%s); its helper runs here", event_id, exc)
         return {}
     name = event_type(*found) if found else None
-    return {"runs_on": POOL, "pool_profile": profile} if name in types else {}
+    return {"runs_on": POOL, "pool_profile": profile, "boxed": name not in OWN_TEXT} if name in types else {}
 
 
 def _routes(entry: dict, routing: Any) -> list[dict]:
@@ -151,9 +155,12 @@ def _commit() -> str:
     """The commit a helper's process starts at: this checkout's, or right after a deploy the one before it, while no
     host has the new one. It starts itself again at the other one when its host has that."""
     from hermes_cli.kanban_helper_stub import builds
+    from hermes_cli.kanban_loop_host import green_hosts
     from hermes_cli.kanban_loop_stub import runtime_commit
     here = runtime_commit() or ""
     there = list(builds().values())
+    if not there and (ready := len(green_hosts())):
+        raise NoAnswer(f"the {ready} ready pool hosts have a build from before the helper's grant; a deploy has to reach one first")
     if not there:
         raise NoAnswer("no pool host is ready with this gateway's code or the deploy before it")
     return here if here in there else max(sorted(set(there)), key=there.count)
@@ -191,12 +198,14 @@ def _refused_by_hook(goal: str) -> None:
 
 
 def _start(entry: dict, state: Any, routing: Any) -> None:
-    """Start this claim's helper (blocking). The child inherits the lock, so it is held for exactly as long as the child
-    lives, whatever becomes of this process."""
+    """Start this claim's helper (blocking), unless it has one: then that one is waited for. The child inherits the lock,
+    so it is held for exactly as long as the child lives, whatever becomes of this process. The grant is minted under
+    the lock, because a newer one ends the one before it, a working helper's too."""
     import fcntl    # here, not at the top: the gateway also runs on Windows, which has none
     from gateway import kanban_boomerang_wake as ah
     from gateway.systemd_scope import restart_safe_gateway_child_argv
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_helper_record import ask
     from hermes_cli.profiles import resolve_profile_env
     profile = entry.get("pool_profile")
     if not profile:
@@ -205,10 +214,12 @@ def _start(entry: dict, state: Any, routing: Any) -> None:
     _refused_by_hook(goal)
     request = _files(entry)
     request.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    routes, effort = _routes(entry, routing), _effort(entry)
     content = {"home": str(kb.kanban_home()), "board": entry.get("board"), "task_id": entry["task_id"],
                "event_id": int(entry["event_id"]), "event_at": float(entry.get("event_ts") or entry["claimed_at"]),
                "delegation_id": entry["delegation_id"], "goal": goal, "profile": profile,
-               "routes": _routes(entry, routing), "effort": _effort(entry)}
+               "routes": routes, "effort": effort,
+               "boxed": entry.get("boxed") is not False}
     env = _env(profile, resolve_profile_env(profile))
     # A systemd gateway takes its cgroup down with it: the helper gets a scope of its own, where there is one.
     command = restart_safe_gateway_child_argv(
@@ -218,7 +229,14 @@ def _start(entry: dict, state: Any, routing: Any) -> None:
     lock = os.open(request.with_suffix(".lock"), os.O_CREAT | os.O_RDWR, 0o600)
     log = os.open(request.with_suffix(".log"), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if request.exists():
+            return
+        content["grant"] = ask("mint", entry.get("board"), task_id=entry["task_id"], event_id=int(entry["event_id"]),
+                               seconds=_limit())
         with open(os.open(request, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as out:
             json.dump(content, out)
         child = subprocess.Popen(
