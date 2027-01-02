@@ -1185,16 +1185,6 @@ def read_sendback(task_id: str, event_id: int, *, board: Optional[str] = None) -
     return found
 
 
-def write_helper_answer(task_id: str, event_id: int, kind: str, record: dict, *, board: Optional[str] = None) -> bool:
-    """Append the one ``kind`` event that answers the wake on ``event_id``. False when it has one: the first stands."""
-    with _kbc.connect_closing(board=board) as conn, _kb.write_txn(conn):
-        for row in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, kind)):
-            if json.loads(row["payload"] or "{}").get("claim_event_id") == event_id:
-                return False
-        _kb._append_event(conn, task_id, kind, record)
-    return True
-
-
 def record_attachment_read(conn: sqlite3.Connection, task_id: str, attachment_id: int, *, by: str,
                            user: str = "") -> None:
     """One ``attachment_read`` event: who was handed the bytes, never what they are or where they lie (t_4948f32a).
@@ -1375,7 +1365,7 @@ def claim_unseen_events_for_sub(
 
 
 def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=None,
-                   recipient=None, event_ids=(), boot_id=None, reason=None):
+                   recipient=None, event_ids=(), boot_id=None, reason=None, reopen=True):
     """Board-home operation. A reference is the id and generation this delivery owns."""
     from hermes_cli import kanban_wakes as wakes
 
@@ -1383,7 +1373,8 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
         if action == "claim":
             held = {}
             waiting = False
-            wakes.reopen_unstarted(conn, task_id=task_id, recipient=recipient, event_ids=event_ids)
+            if reopen:
+                wakes.reopen_unstarted(conn, task_id=task_id, recipient=recipient, event_ids=event_ids)
             for row in wakes.open_for(conn, recipient=recipient, task_id=task_id):
                 if row.cause_event_id not in event_ids or row.state == "deferred":
                     continue
@@ -1420,6 +1411,31 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
 def claim_text(old_cursor: int, new_cursor: int, stamp: Optional[str]) -> Optional[str]:
     """The ``open_claim`` that ``claim_unseen_events_for_sub`` recorded for ``stamp`` with these cursors."""
     return f"{old_cursor}:{new_cursor}:{stamp}" if stamp else None
+
+
+def _result_names_files(conn: sqlite3.Connection, task_id: str) -> bool:
+    """False when the card's current ``result`` was written by a chat member who may not name files of this machine
+    (``kanban_slash_surface.handoff_payload``): the notifier reads the result when it sends, whoever wrote it last."""
+    for row in conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('completed', 'edited') "
+                            "ORDER BY id DESC", (task_id,)):
+        payload = _kb._json_dict(row["payload"])
+        if row["kind"] == "completed" or "result_len" in payload:   # a title edit leaves the result alone
+            return payload.get("deliver_files") is not False
+    return True
+
+
+def task_and_result_files(conn: sqlite3.Connection, task_id: str) -> tuple[Any, bool]:
+    """The card, and whether files its result names may be sent, from one snapshot: a result written in between would
+    vouch for the text read before it."""
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        task = _kb.get_task(conn, task_id)
+        return task, not (task and task.result) or _result_names_files(conn, task_id)
+    finally:
+        if own and conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def give_up_claim(

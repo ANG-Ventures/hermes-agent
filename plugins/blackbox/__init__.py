@@ -60,6 +60,9 @@ _DEFAULTS = {
     # outbound request and post to #logs once per session when already-sent
     # history / system prompt / tools change between consecutive requests.
     "prefix_guard": True,
+    # Loopback URLs (…/v1) of the other relay hosts' Duet shims, asked for late amounts beside the one the door picks
+    # (duet_late.py, t_a2386618).
+    "duet_late_urls": [],
 }
 
 _lock = Lock()
@@ -1104,6 +1107,7 @@ def register(ctx) -> None:
     ctx.register_hook("post_tool_call", _on_post_tool_call)
     ctx.register_hook("on_session_end", _on_session_end)
     ctx.register_hook("on_turn_abandoned", _on_turn_abandoned)
+    ctx.register_hook("on_kanban_dispatch_tick", duet_late.on_dispatch_tick)
     # The slash command lives in commands.py; the loader only calls this
     # package-level register(), so delegate explicitly or /cost never wires in.
     try:

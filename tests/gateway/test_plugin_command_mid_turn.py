@@ -5,6 +5,7 @@ from a temp ``HERMES_HOME``."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -76,12 +77,8 @@ def _busy_runner():
     return runner
 
 
-@pytest.mark.asyncio
-async def test_the_busy_handler_reads_the_routed_profiles_plugins(monkeypatch):
-    """A shared bot routes the chat to profile ``routed``; only that profile has the opted-in command.
-    The adapter's busy guard runs before routing (ambient profile: no such plugin), so the lookup
-    belongs to the busy handler, which runs in the routed profile's scope."""
-    from gateway.run import _async_profile_runtime_scope
+def _routed_sidecar(monkeypatch) -> Path:
+    """The home of profile ``routed``, which alone has the plugin."""
     routed = Path(os.environ["HERMES_HOME"]) / "profiles" / "routed"
     plugin_dir = routed / "plugins" / "sidecar"
     plugin_dir.mkdir(parents=True)
@@ -90,12 +87,45 @@ async def test_the_busy_handler_reads_the_routed_profiles_plugins(monkeypatch):
     (routed / "config.yaml").write_text(yaml.safe_dump({"plugins": {"enabled": ["sidecar"]}}), encoding="utf-8")
     monkeypatch.setattr(plugins_mod, "_plugin_manager", None)
     monkeypatch.setattr(plugins_mod, "_plugin_managers_by_home", {})
+    return routed
 
+
+@pytest.mark.asyncio
+async def test_the_busy_handler_reads_the_routed_profiles_plugins(monkeypatch):
+    """A shared bot routes the chat to profile ``routed``; only that profile has the opted-in command.
+    The adapter's busy guard runs before routing (ambient profile: no such plugin), so the lookup
+    belongs to the busy handler, which runs in the routed profile's scope."""
+    from gateway.run import _async_profile_runtime_scope
+    routed = _routed_sidecar(monkeypatch)
     runner = _busy_runner()
     assert await runner._handle_active_session_busy_message(_event("/side-look x"), "k") is False  # ambient: queued
     async with _async_profile_runtime_scope(routed):
         assert await runner._handle_active_session_busy_message(_event("/side-look x"), "k") is True
     assert runner.replies == ["side: x"]
+
+
+@pytest.mark.asyncio
+async def test_an_alias_of_the_routed_profiles_plugin_command_runs_mid_turn(monkeypatch):
+    """The adapter's guard sees the launch profile's plugins, so the alias waited (t_72469414)."""
+    from gateway.run import _async_profile_runtime_scope
+    from gateway.session import build_session_key
+    from tests.gateway.test_deferred_settings import _Adapter
+    routed = _routed_sidecar(monkeypatch)
+    runner = _busy_runner()
+    runner.config = {"quick_commands": {"look": {"type": "alias", "target": "/side-look"}}}
+
+    async def scoped(event, key):
+        async with _async_profile_runtime_scope(routed):
+            return await runner._handle_active_session_busy_message(event, key)
+
+    adapter, event = _Adapter(), _event("/look x")
+    adapter.gateway_runner = runner
+    adapter.set_busy_session_handler(scoped)
+    key = build_session_key(event.source)
+    adapter._active_sessions[key] = asyncio.Event()
+    await adapter._handle_message_while_active(event, key)
+    assert runner.replies == ["side: x"]
+    assert runner._session_state(key).conversation.deferred_settings == []
 
 
 def _spellings(registered: str) -> set[str]:
@@ -128,13 +158,25 @@ async def test_every_spelling_idle_dispatch_runs_also_runs_mid_turn_gated_on_the
 @pytest.mark.asyncio
 async def test_a_quick_command_shadowing_a_dispatch_plugin_command_never_runs_mid_turn(sidecar):
     """Idle dispatch runs the quick command named ``side-look``, not the plugin's: mid-turn the same
-    owner decides, and a quick command never dispatches beside the turn (queued as on main)."""
+    owner decides, and a quick command never dispatches beside the turn (it waits for the chat to be idle)."""
     runner = _busy_runner()
     runner.config = {"quick_commands": {"side-look": {"type": "exec", "command": "echo quick"}}}
     busy = _event("/side-look x")
     assert await runner._hm_busy_slash_or_photo(busy, busy.source, "k") == (False, None)
-    assert await runner._handle_active_session_busy_message(_event("/side-look x"), "k") is False
+    assert await runner._handle_active_session_busy_message(_event("/side-look x"), "k") is True
+    assert [e.text for e in runner._session_state("k").conversation.deferred_settings] == ["/side-look x"]
     runner._hm_run_plugin_handler.assert_not_called()
+
+
+@pytest.mark.parametrize("target, runs", [("/side_look", True), ("/later", False), ("/mine", False)])
+def test_an_alias_of_a_dispatch_plugin_command_becomes_it_mid_turn(sidecar, target, runs):
+    """``/mine`` is a quick command itself: it waits, as it does when typed."""
+    runner = _busy_runner()
+    runner.config = {"quick_commands": {"look": {"type": "alias", "target": target},
+                                        "mine": {"type": "exec", "command": "echo"}}}
+    event = _event("/look x")
+    runner.expand_busy_alias(event)
+    assert event.text == (f"{target} x" if runs else "/look x")
 
 
 @pytest.mark.asyncio

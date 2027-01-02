@@ -334,9 +334,6 @@ _pf86="$(awk 'BEGIN { for (name in ENVIRON) if (tolower(name) == "programfiles(x
 #     HERMES_GIT_SHA build-arg the workflow bakes in).
 #   * HERMES_E2E_REQUIRE_TUI turns a missing Ink TUI build into a failure in
 #     tests/e2e/core/terminal instead of a skip (set by the e2e CI job).
-#   * KANBAN_FROZEN_DIFFERENTIAL_REQUIRED turns missing kanban slice-1 history into a
-#     failure of test_frozen_pre_slice_runtime_differential (set by the CI slice that
-#     fetched that history, tests.yml).
 #   * CI / GITHUB_ACTIONS tell suites they run on a disposable runner (e.g.
 #     tests/e2e/core/upgrade runs the real updater unsandboxed only there).
 #   * HERMES_E2E_WINDOWS_INSTALL opts tests/e2e/core/windows_update into running
@@ -381,7 +378,7 @@ for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_WORKERS_FORCE
   HERMES_TEST_WORKER_SLOT \
   SSL_CERT_FILE SSL_CERT_DIR UV_LINK_MODE HERMES_GATEWAY_LOCK_DIR HERMES_E2E_REQUIRE_TUI CI GITHUB_ACTIONS \
   HERMES_E2E_WINDOWS_INSTALL HERMES_E2E_MACHINE_ROOT HERMES_E2E_PROFILES_ROOT HERMES_E2E_ARTIFACTS \
-  PLACEMENT_CANONICAL PLACEMENT_CANONICAL_REF PLACEMENT_CANONICAL_SKIP KANBAN_FROZEN_DIFFERENTIAL_REQUIRED \
+  PLACEMENT_CANONICAL PLACEMENT_CANONICAL_REF PLACEMENT_CANONICAL_SKIP \
   HERMES_E2E_STRICT_ACCEPTANCE HERMES_E2E_UPGRADE_BASE HERMES_E2E_N1_REF \
   HERMES_E2E_INSTALL_REF HERMES_E2E_GIT_OBJECTS HERMES_E2E_KEEP_ROOT \
   HERMES_TEST_SSH_HOST HERMES_TEST_SSH_USER HERMES_TEST_SSH_PORT \

@@ -1,6 +1,7 @@
 """Fence an unsettled claim in a live owner without inventing a terminal result."""
 import asyncio
 import logging
+from contextlib import suppress
 
 from gateway.session_ingress_context import TurnNotStarted
 from gateway.session_persistence import authority_persistence
@@ -356,8 +357,8 @@ def _releases(result):
 
 async def finish_release(authority, live, ref):
     """This owner's first read of a hold an earlier one left: the turn that was to release it may have been settled
-    with the process gone before its reply was out. Boot is sending that reply now: the release waits for it beside
-    the drain, which leaves the held rows queued meanwhile. A restart before then finds the same record again."""
+    with the process gone before its reply was out. The release waits for that reply beside the
+    drain, which leaves the held rows queued meanwhile. A restart before then finds the same record again."""
     from gateway.session_results import admission_result
     store = authority_persistence(authority)
 
@@ -370,33 +371,120 @@ async def finish_release(authority, live, ref):
         await release_once_sent(authority, live, ref, found[0])
 
 
+# How often a stopped chat that waits for an owed reply reads the ledger again when nothing woke it.
+_OWED_REREAD_S = 60.0
+
+
+def _replies(route):
+    from gateway.delivery_ledger import ledger_enabled, replies_of
+    return replies_of(route) if ledger_enabled() else {}  # an unused ledger never sends what it holds
+
+
+async def _turn_started(authority, turn):
+    """When *turn* began, or None without its record (``records.turn_facts``)."""
+    store = authority_persistence(authority)
+
+    def read():
+        row = store.admissions.get(admission_id=turn)
+        found = row and store.turn_facts.execution(
+            session_id=row.target_session_id, generation=row.generation, head_admission_id=turn)
+        return found[0].started_at if found else None
+    return await store.aio.call(read)
+
+
+async def _tell_reply_lost(authority, ref, turn):
+    """Say in the chat that *turn*'s reply was given up, before the messages that waited for it run."""
+    from agent.turn_failure_copy import LOST_REPLY_NOTICE
+    from gateway.session_authority import admission_row
+    from gateway.session_unattended_unknown import _NOTICE_SEND_TIMEOUT_S, _tell_chat
+    row = await authority_persistence(authority).aio.admissions.get(admission_id=turn)
+    with suppress(TimeoutError):
+        await asyncio.wait_for(_tell_chat(authority, ref, admission_row(row), LOST_REPLY_NOTICE), _NOTICE_SEND_TIMEOUT_S)
+
+
 async def release_once_sent(authority, live, ref, turn):
-    """Release the hold of *turn*, answered before this boot, when the replies boot still resends to its chat are out.
+    """Release the hold of *turn*, answered before this boot, when no reply is owed to its chat any more. The ledger
+    says so, not the resend queue: a chat whose adapter is down at boot has no resend queued until it connects.
     A turn that recovery settled is ``interrupted``, so ``finish_release`` does not take it up after one more restart
     during this wait: its messages then stay held until the chat's next completed answer or /queue run."""
     from gateway.obligation_resend import chat_resends
     runner = authority.runner
-    sending = chat_resends(runner).unsettled(live.route)
-    if not sending:
-        return await release_hold_of(authority, live, ref, turn, 0)
+    resends, before = chat_resends(runner), None
+
+    async def still_owed(may_tell=True):
+        """The event to wait for, or None once the replies owed at the first read are out, or named in the chat as lost."""
+        nonlocal before
+        moved = resends.moved()
+        try:
+            replies = await asyncio.to_thread(_replies, live.route)
+            before = list(replies) if before is None else before
+            known = [('lost', replies[reply][1]) if reply in resends.left_over and replies[reply][0] == 'owed'
+                     else replies[reply] for reply in before if reply in replies]
+            if any(fate == 'owed' for fate, _saved in known):
+                return moved
+            if not any(fate == 'lost' for fate, _saved in known):
+                return None
+            # Any part of this turn's reply, not only the last: a delivered file says nothing of its text. An earlier
+            # turn's loss is not this one's. Without the turn's record only the newest part is known to be its own.
+            since = await _turn_started(authority, turn) or known[-1][1]
+            if not any(fate == 'lost' and saved >= since for fate, saved in known):
+                return None
+            if not may_tell or runner._adapter_for_source(live.source) is None:
+                return moved
+            await _tell_reply_lost(authority, ref, turn)
+        except (OSError, *STORE_FAILURES):
+            logger.warning('Replies owed to stopped chat %s not read', ref.session_id, exc_info=True)
+            return moved
+        return None
+
+    async def sent(moved):
+        while moved is not None:
+            if (moved := await still_owed()) is not None:
+                with suppress(TimeoutError):  # a reply that another process still sends wakes nobody here
+                    await asyncio.wait_for(moved.wait(), _OWED_REREAD_S)
+
+    # The first read is the drain's: the notice, a send, is left to the task.
+    if live.route not in resends.stopped_chats and (moved := await still_owed(may_tell=False)) is not None:
+        task = resends.stopped_chats[live.route] = asyncio.create_task(sent(moved), name='owed-to-stopped-chat')
+        runner._track_task_in(runner._background_tasks, task)
+        task.add_done_callback(lambda _task: resends.stopped_chats.pop(live.route, None))
+    await release_when_sent(authority, live, ref, turn, 0)
+
+
+async def release_when_sent(authority, live, ref, turn, stops):
+    """``release_hold_of``, behind the wait ``release_once_sent`` began: a fresh message may be answered meanwhile, and
+    its answer does not start the held messages before the reply the chat was owed first."""
+    runner = authority.runner
+    resends = getattr(runner, '__dict__', {}).get('_chat_resends')
+    owed = resends and resends.stopped_chats.get(live.route)
+    if not owed:
+        return await release_hold_of(authority, live, ref, turn, stops)
 
     async def once_sent():
-        await asyncio.wait(sending)
-        if runner._draining:
+        await asyncio.wait({owed})
+        if runner._draining or owed.cancelled():
             return  # a stop ends the sends too: the next owner sends the reply and then releases
-        await release_hold_of(authority, live, ref, turn, 0)
+        # A later message may have taken the release over during the wait and failed. *turn* earned it all the same.
+        earned = authority.sessions.get(ref.session_id) is live
+        await release_hold_of(authority, live, ref, None if earned else turn, stops)
     runner._track_task_in(runner._background_tasks, asyncio.create_task(once_sent(), name='release-stopped-chat'))
 
 
 async def release_hold_of(authority, live, ref, turn, stops):
-    """Release the hold that *turn* was to release, unless a later Stop (*stops*, or the store's word) kept it."""
+    """Release the hold that *turn* was to release, unless a later Stop (*stops*, or the store's word) kept it.
+    *turn* None: whichever turn is to release it now. A Stop leaves none."""
     from gateway import session_queue_hold
     from gateway.session_runtime_workers import tracked_write
     if live.hold_stops != stops:
         return
+    admissions = authority_persistence(authority).admissions
+
+    def write():
+        releaser = turn or admissions.hold_releaser(session_id=ref.session_id)
+        return releaser is not None and admissions.release_queue_hold(
+            epoch=authority.epoch, session_id=ref.session_id, turn=releaser)
     try:
-        await tracked_write(authority, lambda: authority_persistence(authority).admissions.release_queue_hold(
-            epoch=authority.epoch, session_id=ref.session_id, turn=turn),
+        await tracked_write(authority, write,
             lambda released: released and session_queue_hold.release(authority, ref, stops=stops, stored=True), ordered=True)
     except (AuthorityRefusal, *STORE_FAILURES):
         # The answer already committed. Do not strand its sender on a failed release.
@@ -515,7 +603,7 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
         # Last, with the reply out. A stop that did not wait for it leaves this to the next owner (``finish_release``).
         if ('past_hold' in row and settled['outcome'] == 'completed' and not reply_waits_over(authority)
                 and _releases((captured or {}).get('result') or {})):
-            await release_hold_of(authority, live, ref, admission_id, row['past_hold'])
+            await release_when_sent(authority, live, ref, admission_id, row['past_hold'])
         return True
     finally:
         # A resolution that raced this drain handed its collection here (``_resolved_unknown``):

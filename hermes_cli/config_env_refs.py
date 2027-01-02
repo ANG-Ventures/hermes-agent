@@ -30,9 +30,10 @@ def process_env_key(name: str) -> str:
 
 @contextmanager
 def refs_read_from(env: Mapping[str, str]) -> Iterator[None]:
-    """Resolve unscoped refs on this context against *env* instead of ``os.environ``: ``reload_env``
-    settles config.yaml's terminal settings on the env it is about to publish, so a ref to a ``.env``
-    value it just changed must read the new value, not the one still live."""
+    """Resolve refs on this context that would read ``os.environ`` (unscoped ones, and process globals in a
+    scope) against *env* instead: ``reload_env`` settles config.yaml's terminal settings on the env it is
+    about to publish, so a ref to a ``.env`` value it just changed must read the new value, not the one still
+    live; and a pool host's own globals are not this process's (``kanban_loop_stub.lane_login``)."""
     token = _STAGED_ENVIRON.set(env)
     try:
         yield
@@ -48,14 +49,16 @@ def _env_ref_lookup(name: str) -> Optional[str]:
     ``os.environ`` value (#84079). Unscoped under multiplexing, a served profile's ref (home override naming
     another home: cron recovery, log routing, sqlite settings) takes that profile's own value, and a name it
     does not hold stays unexpanded like ``get_secret`` fails closed, never the launch value (#133044, #141266).
-    Globals still read ``os.environ``."""
+    Globals still read ``os.environ``, or what ``refs_read_from`` put in its place."""
     ss = sys.modules.get("agent.secret_scope")
+    staged = _STAGED_ENVIRON.get()
     if ss is None or ss.current_secret_scope() is None:
         if ss is not None and ss.is_multiplex_active() and not is_global_env(name) and (
                 ss.override_names_routed_home()):
             return ss.override_home_secret(name)
-        staged = _STAGED_ENVIRON.get()
         return os.environ.get(name) if staged is None else staged.get(process_env_key(name))
+    if staged is not None and is_global_env(name):
+        return staged.get(process_env_key(name))
     return ss.resolve_secret(name)  # untraced: which check loads the config is chance (``trace_secret_reads``)
 
 

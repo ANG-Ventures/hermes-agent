@@ -2,6 +2,7 @@
 import logging
 from typing import Optional
 
+from gateway import inbound_record
 from gateway.platforms.base_media_flags import pad_inline_flags
 
 logger = logging.getLogger(__name__)
@@ -21,9 +22,12 @@ async def localize_inbound_media(event, get_media_client) -> None:
         types = list(getattr(event, "media_types", None) or []) + [""] * len(urls)
         names = list(getattr(event, "media_filenames", None) or []) + [""] * len(urls)
         flags = pad_inline_flags(event)
+        # From a sealed link (a Discord holder): each file's SHA-256, "" for one it did not name. None: another relay.
+        sealed = getattr(event, "_relay_media_sha256", None)
         client = get_media_client()
         localized: list[tuple[str, str, str, Optional[bool]]] = []
-        for url, mime, name, inlined in zip(urls, types, names, flags):
+        here: dict[str, str] = {}   # a file's address -> where it is now; one that is lost is in neither
+        for url, mime, name, inlined, sha256 in zip(urls, types, names, flags, sealed or [""] * len(urls)):
             if not isinstance(url, str) or not url:
                 continue
             if client is None:
@@ -31,14 +35,25 @@ async def localize_inbound_media(event, get_media_client) -> None:
                 # a re-host (it would 401 downstream) rather than guess.
                 if "/relay/media/" not in url:
                     localized.append((url, mime, name, inlined))
+                    here[url] = url
+                continue
+            if sealed is not None and not sha256 and "/relay/media/" in url:
+                logger.error("relay media: the holder named no SHA-256 for a file, which is not taken. It is of an "
+                             "older version: update the gateway and the holder together")
                 continue
             # The path is a random temp name; the original name rides beside it.
-            got = await client.download_with_name(url, suggested_name=name or None)
+            got = await client.download_with_name(url, suggested_name=name or None,
+                                                  **({"sha256": sha256, "mime": mime} if sha256 else {}))
             if got:
                 localized.append((got[0], mime, got[1], inlined))
-            elif not client.is_relay_media_url(url):
+                here[url] = got[0]
+            elif not sha256 and not client.is_relay_media_url(url):
                 # A public URL still has value as a URL; a dead re-host does not.
                 localized.append((url, mime, name, inlined))
+                here[url] = url
+        if event._made_of:
+            event._made_of = tuple(one._replace(files=tuple(here[url] for url in one.files if url in here))
+                                   for one in inbound_record.sent(event))
         legacy_unflagged = not getattr(event, "media_text_inlined", None)
         event.media_urls, event.media_types, event.media_filenames, event.media_text_inlined = (
             [entry[i] for entry in localized] for i in range(4))

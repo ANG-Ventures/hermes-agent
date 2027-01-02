@@ -222,3 +222,25 @@ def test_origin_header_constant_matches_the_producer():
     from session_rules.fork_markers import STEER_ORIGIN_HEADER
 
     assert _steer_payload(1, 2, "x").splitlines()[0] == STEER_ORIGIN_HEADER
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_joined_the_resume_turn_is_not_replayed_by_the_next_start(_tmp_home):
+    """Typed while a restart's resume waited, it merged into that event, and a second kill came before the answer: the
+    turn's row named no message, so the next start stored and ran it again (t_41c4d142)."""
+    from gateway.platforms.event import MessageEvent
+
+    from gateway.platforms.base import merge_pending_message_event
+    adapter, store, db = _build_adapter_with_store(_tmp_home)
+    author = _FakeAuthor(11111)
+    channel = _FakeChannel(987601, [])
+    msg = _make_msg(1561360611428802611, author, channel, content="and the second router")
+    channel._messages = [msg]
+    session_id = _seed_session_for_channel(adapter, store, db, channel, author)
+    resume = MessageEvent(text="", source=None, internal=True)
+    merge_pending_message_event({"k": resume}, "k", MessageEvent(text=msg.content, source=None, message_id=str(msg.id)),
+                                merge_text=True)
+    append_row(db, session_id=session_id, role="user", content=resume.text, platform_message_id=resume.message_id)
+    _wire_client(adapter, channel)
+    await adapter._backfill_missed_messages()
+    assert adapter._dispatched == []

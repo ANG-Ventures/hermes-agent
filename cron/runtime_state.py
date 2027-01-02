@@ -90,7 +90,8 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #   cron/unreachable_retry.py plan_retry / clear_state           unreachable_retry
 #   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr, quota_hold_deadline
 #   request_restart_requeue / _apply_restart_requeue             restart_requeue, restart_requeue_count
-#   trigger_job                                                  manual_run_at, manual_run_prompt
+#   trigger_job                                                  manual_run_at, manual_run_prompt, manual_run_restore_at
+#   cron/extra_fire.py, cron/occurrence_store.py, _apply_restart_requeue  manual_run_restore_at (null: no slot under it)
 #   cron/scheduler_delivery.py (update_job per delivery)         last_delivery_unverified,
 #                                                                last_delivery_queued
 #   cron/monitor.py check_monitor                                monitor_state
@@ -104,7 +105,7 @@ RUNTIME_FIELDS = frozenset({
     "fire_claim", "run_claim", "pending_slot", "last_dispatch",
     "last_run_at", "next_run_at", "last_status", "last_error", "last_failure", "last_delivery_error",
     "last_delivery_unverified", "last_delivery_queued", "last_fire_error",
-    "failure_streak", "error_repeat_streak", "manual_run_at", "manual_run_prompt",
+    "failure_streak", "error_repeat_streak", "manual_run_at", "manual_run_prompt", "manual_run_restore_at",
     "preflight_alerted", "restart_requeue", "restart_requeue_count", "interval_fire_at",
     "interval_fire_tick",
     "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "quota_hold_deadline", "monitor_state",

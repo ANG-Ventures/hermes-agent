@@ -32,6 +32,7 @@ from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _er
                register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
+from .turn_search import TurnEnded
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ _RETIRE_TIMEOUT_S = 120.0   # it moves them one after the other
 _NOT_A_NOTE = re.compile(r"superseded_by:|.*\[(?:SCRUBBED|secret-scrubbed)\]", re.S)
 _RETIRED_BY = re.compile(r"[\w.:+-]{1,100}")   # what it takes as a name; it refuses the whole request for any other
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
+_WHOLE = "whole:"       # and a document id, only in a correction: all of that memory is replaced
 
 
 # the 409 of a retain whose document lost a fact (hindsight/ext/fleet_tables.py, CLOSED)
@@ -68,6 +70,9 @@ _LOST_A_FACT = re.compile(r"document .+ lost a fact to a delete and takes no new
 NOT_FOUND = "no live stored fact has that text"  # find_superseded
 SEVERAL = ("that text holds several facts: call again with the same fact and, as supersedes, "
            "the id in live_facts of the one that is wrong")   # also printed by a window's close, so never with a text
+ONE_SAVE = ("that memory is stored as one text, which may say more than your fact corrects. Both stay, and yours is marked as "
+            "its correction. Only if nothing else in the old text is still true, call again with the same fact and, as "
+            "supersedes, the id in old_save")
 
 
 def _bank(config: Dict[str, Any], user_id: str) -> str:
@@ -180,6 +185,15 @@ def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0, named: b
     return list(rows.values())
 
 
+def _newer_first(rows: List[dict]) -> List[dict]:
+    """A correction goes right before the memory it corrects, when that one is live too and was ranked higher."""
+    for new in [r for r in rows if r["metadata"].get("supersedes")]:
+        at = rows.index(new)
+        old = next((i for i, r in enumerate(rows[:at]) if r["memory"][:500] == new["metadata"]["supersedes"]), at)
+        rows.insert(old, rows.pop(at))
+    return rows
+
+
 def _is_joined(text: str, facts: List[dict]) -> bool:
     """``text`` is two or more of ``facts`` joined, in any order, and nothing else."""
     used = 0
@@ -203,6 +217,7 @@ class HindsightClient(_DirectRestMem0Client):
         self._bank_path = f"/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}"
         self._curate = curates(config)
         self._atomic = config.get("hindsight_atomic_delete") is True
+        self._corrects = Mem0MemoryProvider._truthy(config.get("supersedes_retires", False))
         self._key_file = key_file if Mem0MemoryProvider._truthy(config.get("hindsight_key_refresh", False)) else None
 
     def _rotated_key(self, sent: str) -> str:
@@ -372,8 +387,8 @@ class HindsightClient(_DirectRestMem0Client):
             headers["X-Fleet-Answer-Within-Ms"] = str(max(0, int((answer_by - time.monotonic()) * 1000)))
         response = self._request("POST", "/ext/fleet/recall", body=body, deadline=deadline, headers=headers)
         late = (response.get("fleet") or {}).get("late")
-        return {"results": _fact_rows(response.get("results") or [], int(top_k or 0), _FACTS_PER_ROW,
-                                      named=self._curate), **({"late": str(late)} if late else {})}
+        rows = _fact_rows(response.get("results") or [], int(top_k or 0), _FACTS_PER_ROW, named=self._curate)
+        return {"results": _newer_first(rows) if self._corrects else rows, **({"late": str(late)} if late else {})}
 
     def search_meta_filtered(self, query, meta_filters, top_k=5):
         """The two metadata lookups the plugin makes: one row per live fact, id = document id.
@@ -864,18 +879,33 @@ class HindsightClient(_DirectRestMem0Client):
                              missing_ok=True) is not None
 
     # ---- a correction and the fact it replaces ------------------------------
+    def _is_one_fact(self, fact: dict) -> bool:
+        """The memory of this live fact is that one fact, and nobody told its claims apart: it never had another, or it is
+        the saved text word for word (a forgotten copy of a save stays in the archive when it is saved again)."""
+        doc = fact["document_id"]
+        if len(self._facts(document_id=doc)[0]) > 1:
+            return False
+        return (not self._facts(document_id=doc, state="invalidated", cap=1, page=1)[0]
+                or " ".join(self._saved_text(doc).split()) == " ".join(fact["text"].split()))
+
     def find_superseded(self, text: str) -> Tuple[List[dict], str]:
-        """([the live fact to retire], "") when ``text`` names exactly one of this agent, else ([], why). It names it
-        by its ``fact:`` id, by its text, with or without the " | When: ..." details the extraction appends, or by
-        the saved statement that it is the only fact of. A statement (or captured turn) that holds or held other facts,
-        named by what was saved or by its facts joined as a search returns them, says nothing of which one is wrong:
-        (its live facts, SEVERAL), and none may go."""
+        """([the live fact to retire], "") when ``text`` names exactly one of this agent, else ([], why). It names one fact
+        of several by its ``fact:`` id or by its text, with or without the " | When: ..." details the extraction appends.
+        A statement (or captured turn) that holds or held other facts, named by what was saved or by its facts joined as
+        a search returns them, says nothing of which one is wrong: (its live facts, SEVERAL), and none may go. Nor does
+        the text or fact id of a memory that is one fact say that all of it is wrong: ([it], ONE_SAVE), until it is
+        named by its ``whole:`` id."""
         want = " ".join(text.split())
         mine = {"tags": f"agent_id:{self._agent_id}", "tags_match": "any_strict"}
+        if want.startswith(_WHOLE):
+            live = self._facts(document_id=want[len(_WHOLE):], **mine)[0]
+            if not live:
+                return [], NOT_FOUND
+            return live, "" if self._is_one_fact(live[0]) else SEVERAL
         if want.startswith(_FACT):
             fact = self._fact(want) or {}
             live = [f for f in self._facts(document_id=fact["document_id"], **mine)[0] if f["id"] == fact["id"]] if fact else []
-            return live, "" if live else NOT_FOUND
+            return live, NOT_FOUND if not live else ONE_SAVE if self._is_one_fact(live[0]) else ""
         # The filter is an ILIKE: spaces match any run, the text's own wildcards match themselves.
         like = "%".join(re.sub(r"([\\%_])", r"\\\1", w) for w in want.split())
         facts, all_facts = self._facts(cap=_NAMED_CAP, page=_NAMED_CAP, q=like, **mine)
@@ -898,11 +928,10 @@ class HindsightClient(_DirectRestMem0Client):
             return [], (f"{len(named)} stored memories have that text" if named
                         else NOT_FOUND)
         live, = named
+        if self._is_one_fact(live[0]):
+            return live, ONE_SAVE
         # One fact is left of a statement whose others were hidden: the whole text may mean one of those.
-        if len(live) > 1 or not has_that_text(live[0]) and self._facts(
-                document_id=live[0]["document_id"], state="invalidated", cap=1, page=1, **mine)[0]:
-            return live, SEVERAL
-        return live, ""
+        return live, SEVERAL if len(live) > 1 or not has_that_text(live[0]) else ""
 
     def retire(self, facts: List[dict], by: str) -> int:
         """Forget ``facts``, all of one document, and record the document that replaced them.
@@ -962,7 +991,10 @@ class HindsightClient(_DirectRestMem0Client):
 
 def retire_superseded(provider: Mem0MemoryProvider, client: HindsightClient, old: list, why: str, saved: list) -> Dict[str, Any]:
     """Forget what a stored correction replaces; the reply's fields. The correction is stored by
-    now, so a failure here is reported and never raised. ``old`` with a ``why``: find_superseded's SEVERAL."""
+    now, so a failure here is reported and never raised. ``old`` with a ``why``: find_superseded's SEVERAL or ONE_SAVE."""
+    if why == ONE_SAVE:
+        return {"result": f"Fact stored. Nothing was retired: {why}.", "not_retired": why,
+                "old_save": {"id": f"{_WHOLE}{old[0]['document_id']}", "memory": old[0]["text"]}}
     if old and why:
         return {"result": f"Fact stored. Nothing was retired: {why}.", "not_retired": why,
                 "live_facts": [{"id": f"{_FACT}{f['id']}", "memory": f["text"]} for f in old]}
@@ -1017,6 +1049,8 @@ class RecallClient(_DirectRestMem0Client):
                 for row in response["results"]:
                     row["id"] = row["metadata"].get("mem_id") or f"{self._ONLY}{row['id']}"
                 return response
+            except TurnEnded:   # nobody waits any more: no fault of Hindsight's, and mem0 need not be asked
+                raise
             except Exception as e:
                 self._breaker._record_failure()
                 logger.warning("hindsight recall failed, this one reads mem0: %s", _error_fields(e))

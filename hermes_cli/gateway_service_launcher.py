@@ -61,7 +61,7 @@ def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
     # Every ExecStart= must be ours: systemd runs them all (oneshot) or the last one wins (simple), and a
     # foreign line in either position means someone other than this CLI shaped the unit.
     for line in lines:
-        # A quoted executable may contain spaces (a checkout under "/home/ace/Hermes Project/").
+        # A quoted executable may contain spaces (a checkout under "/home/me/Hermes Project/").
         argv = re.findall(r'"([^"]*)"|(\S+)', line)
         args = [quoted or bare for quoted, bare in argv]
         if not args:

@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 from gateway.config import GatewayConfig, Platform
-from gateway.kanban_watchers import resolve_wake_participant
+from gateway.kanban_watchers import _WakeRoutingIdentity, resolve_wake_identity
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
 from hermes_cli import kanban_db as kb
@@ -545,4 +545,5 @@ def test_a_stale_participant_from_another_turn_cannot_be_inherited(
     ],
 )
 def test_resolver_contract(row_user, live, expected):
-    assert resolve_wake_participant(row_user, live) == expected
+    identities = [_WakeRoutingIdentity(value, "", "") for value in live]
+    assert (resolve_wake_identity(row_user, None, None, identities).participant or None) == expected

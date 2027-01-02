@@ -103,8 +103,8 @@ class RemoteHostUnreachable(RuntimeError):
 
 _SSH_TRANSPORT_RC = 255
 _BOARD_ROOT_RC = 86
-# t_69e47673: a card's workspace on a POOL host is created 0770 (kanbanw + the board root's setgid group, never
-# world-searchable): nothing but the worker uid reads it, and a 0775 tree put ~2M dirs inside the ci-box prism lane
+# t_69e47673: a card's workspace on a POOL host is created 0770 (the worker login + the board root's setgid group, never
+# world-searchable): nothing but the worker uid reads it, and a 0775 tree put ~2M dirs inside a CI host's prism lane
 # reset walk; a 0770 dir is pruned at depth 1. `mkdir -m` is umask-independent and touches the LAST component only,
 # so an existing dir (a re-run, the board root) keeps its mode. The Studio local-uid hop keeps the umask (its access
 # is the scratch-root ACL, kanbanw-studio-provision.sh).
@@ -118,8 +118,8 @@ def _mkdir_mode(host: PoolHost) -> str:
 def _inherit_root_acl(w: str, b: str) -> str:
     """t_b6205005: the board root's NAMED default ACL entries onto an existing workspace that lacks them.
 
-    `mkdir -p` leaves an existing dir as it is, so a workspace made before the root got its default ACL (ace-ai and
-    ace-media, 2026-11-20 ~06:00, ``user:ace:rwx``) keeps no entry for the worker's terminal user on a re-run: the
+    `mkdir -p` leaves an existing dir as it is, so a workspace made before the root got its default ACL (two
+    pool hosts, 2026-11-20 ~06:00, a ``user:<login>:rwx`` entry) keeps no entry for the worker's terminal user on a re-run: the
     identity probe's ``cd`` was refused (rc 126) and t_18dd8603 gave up. Applied once per such dir (it is skipped
     when the first entry is present and not masked), access ``rwX`` recursively, default on every dir. Best effort:
     no getfacl/setfacl (macOS) or no default ACL on the root = nothing to do. Never through a symlink (Prism
@@ -148,7 +148,7 @@ def _repair_alternates(w: str) -> str:
     A clone made by ``hermes kanban clone`` borrows objects from ``<root>/mirrors/<owner>/<repo>.git/objects``
     through ``objects/info/alternates``. Clones made while pool workers ran as kanbanw point at
     /home/kanbanw/.hermes/mirrors, which the owner login (Option A, 2026-11-20) cannot read: every git command in
-    a retried card's checkout then fails (2026-11-20: 71 such files on ci-box, 21 on ace-ai, 164 on ace-media).
+    a retried card's checkout then fails (2026-11-20: 71, 21 and 164 such files on three hosts).
     Each unreadable entry of that shape is rewritten to the same ``<owner>/<repo>.git/objects`` under the first
     readable mirror root of this login. One line per touched entry goes to stdout, prefixed ``ALTERNATES_TAG``:
     ``repointed`` (HEAD's tree resolves), ``incomplete`` (repointed, HEAD's tree still missing: the new mirror
@@ -225,7 +225,7 @@ def prepare_remote_workspace(host: PoolHost, workspace: str,
 
 class WorkerGitIdentityRefused(RuntimeError):
     """The pool host's worker shell would commit as an identity the fleet's pr-commit-identity policy refuses, and
-    the host ALONE resolves a refused one (t_db46f06b): a HOST fault. 10-27 23:04 ace-media's kanbanw ~/.gitconfig
+    the host ALONE resolves a refused one (t_db46f06b): a HOST fault. 10-27 23:04 one host's worker ~/.gitconfig
     turned into ``ci <ci@example.invalid>`` and every worker placed there produced a PR that could never land
     (hermes-home#7516, #7520), found 40 min later in CI."""
 
@@ -263,7 +263,7 @@ class WorkerIdentityProbeError(RuntimeError):
 
 class WorkerWorkspaceAccessDenied(WorkerIdentityProbeError):
     """The worker's terminal user cannot ``cd`` into the card's workspace (t_b6205005: an ACL-less workspace on
-    ace-ai, ``cd: ...: Permission denied``, rc 126). A host/workspace fault, never the card's: the run is closed
+    a pool host, ``cd: ...: Permission denied``, rc 126). A host/workspace fault, never the card's: the run is closed
     ``infrastructure: true`` (no retry charged, spaced retries) and the host is paged once."""
 
     def __init__(self, host: str, board: Optional[str], workspace: str, detail: str):

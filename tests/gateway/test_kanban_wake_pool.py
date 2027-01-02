@@ -35,7 +35,7 @@ def verdict(action="surface", summary="read it"):
     return ("Delegation ID " + req["delegation_id"] + "\\n<<<BOOMERANG-VERDICT nonce=" + nonce + ">>>\\n"
             + json.dumps({"action": action, "evidence": ["x -> y"], "summary": summary}) + "\\n<<<END-VERDICT>>>")
 def write(**record):
-    return ask("write", req["board"], event_id=req["event_id"],
+    return ask("write", req["board"], event_id=req["event_id"], grant=req["grant"],
                record={"delegation_id": req["delegation_id"], "host": "pool-1", **record}, **at)
 def answer(action="surface", summary="read it"):
     return write(ok=True, final=verdict(action, summary), **{k: card[k] for k in ("as_of", "status", "pr", "head")})
@@ -126,7 +126,7 @@ def test_the_answer_is_applied_by_the_executor_once(rig):
     assert _claim()["outcome"] == "acknowledge"
     with kb.connect_closing() as conn:
         kinds = [e.kind for e in kb.list_events(conn, tid)]
-    assert kinds.count(ah.RECEIPT_KIND) == 1 and kinds.count(rec.KIND) == 1
+    assert kinds.count(ah.RECEIPT_KIND) == kinds.count(rec.KIND) == kinds.count(rec.GRANT) == 1
 
 
 def test_a_token_in_an_answer_is_masked_on_the_card_and_the_answer_still_applies(rig):
@@ -188,6 +188,45 @@ def test_a_start_that_was_cut_before_it_began_is_made_by_the_next_gateway(rig):
         assert _claim()["state"] == "running" and not _turns(rig)
         rig["mp"].setattr(pool, "_start", real)
         await ah.reconcile(rig["runner"])
+        await _settle()
+    asyncio.run(go())
+    assert _claim()["outcome"] == "acknowledge"
+
+
+def test_a_second_start_of_one_claim_leaves_the_helper_at_work_its_grant(rig):
+    """It minted a newer grant before it found the lock taken, and the answer of the helper at work was then refused
+    (77db510ac1b4)."""
+    rig["helper"]("wait('go'); answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        entry = _claim()
+        await async_wait_until(lambda: pool._at_work(entry))
+        with contextlib.suppress(OSError):
+            pool._start(entry, ah.BoomerangWakeState(), None)
+        (rig["files"] / "go").touch()
+        await _settle()
+    asyncio.run(go())
+    assert _claim()["outcome"] == "acknowledge"
+    with kb.connect_closing() as conn:
+        assert [e.kind for e in kb.list_events(conn, tid)].count(rec.GRANT) == 1
+
+
+def test_a_start_that_finds_another_ones_helper_waits_for_its_answer(rig):
+    """Both looked before either had started one. The later one closed the event with \"could not be started\"."""
+    rig["helper"]("wait('go'); answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+    real = pool._start
+
+    def twice(*args):
+        real(*args)
+        (rig["files"] / "go").touch()
+        real(*args)
+    rig["mp"].setattr(pool, "_start", twice)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
         await _settle()
     asyncio.run(go())
     assert _claim()["outcome"] == "acknowledge"
@@ -443,6 +482,14 @@ def test_every_other_type_and_setting_is_todays_path(rig, placement, payload):
     assert "runs_on" not in entry and "event_type" not in entry
 
 
+@pytest.mark.parametrize("own, boxed", [(pool.OWN_TEXT, False), (frozenset(), True)])
+def test_a_helper_keeps_the_hosts_login_only_for_text_of_our_own_ci(rig, own, boxed):
+    rig["mp"].setattr(pool, "OWN_TEXT", own)
+    _go(rig, "write(ok=False, why=str(req['boxed']))")
+    (turn,) = _turns(rig)
+    assert f"no helper answer: {boxed}" in turn
+
+
 def test_on_studio_the_board_is_not_asked_for_the_type(rig):
     rig["cfg"]["placement"] = {"main_train": "studio"}
     rig["mp"].setattr(rec, "ask", lambda *_a, **_k: pytest.fail("asked"))
@@ -461,8 +508,10 @@ def test_the_helpers_model_is_never_a_flagship(rig, monkeypatch):
 
 def test_one_record_per_event_and_what_matters(rig):
     tid, eid = _start(rig)
-    assert rec.ask("write", None, task_id=tid, event_id=eid, record={"ok": True, "final": "a" * (rec.FINAL_MAX + 9)})
-    assert not rec.ask("write", None, task_id=tid, event_id=eid, record={"ok": False})
+    at = dict(task_id=tid, event_id=eid)
+    grant = rec.ask("mint", None, **at, seconds=60)
+    assert rec.ask("write", None, **at, grant=grant, record={"ok": True, "final": "a" * (rec.FINAL_MAX + 9)})
+    assert not rec.ask("write", None, **at, grant=grant, record={"ok": False})
     assert len(rec.ask("read", None, task_id=tid, event_id=eid)["final"]) == rec.FINAL_MAX
 
     def newest(*kinds):
@@ -472,7 +521,7 @@ def test_one_record_per_event_and_what_matters(rig):
                     kb._append_event(conn, tid, kind, {})
         return rec.ask("state", None, task_id=tid)["as_of"]
     at = newest()
-    assert newest("heartbeat", "allocation_wait", "placement_reroute", rec.KIND) == at
+    assert newest("heartbeat", "allocation_wait", "placement_reroute", rec.KIND, rec.GRANT) == at
     for kind in ("changes_requested", "blocked", "completed"):
         assert newest(kind) > at
         at = newest()

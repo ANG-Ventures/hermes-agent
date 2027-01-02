@@ -2190,7 +2190,7 @@ def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
 # mirrors is durable, never while the transaction can still roll back. An entry
 # exists ONLY while an outer ``write_txn`` is open on that connection (created
 # at BEGIN, popped at COMMIT/ROLLBACK), so nothing can outlive the transaction
-# it was queued in (Prism 907d56fc45e5). Held strongly: its id cannot be reused. Third: ``journal_board``'s answer.
+# it was queued in (Prism 907d56fc45e5). Held strongly: its id cannot be reused. Third: ``journal_board``'s answer, then ``newest_event``'s.
 _POST_COMMIT: dict = {}
 
 
@@ -2212,7 +2212,7 @@ def on_commit(conn: sqlite3.Connection, fn) -> None:
 
 
 def _post_commit_open(conn) -> None:
-    _POST_COMMIT[id(conn)] = (conn, [], [])
+    _POST_COMMIT[id(conn)] = (conn, [], [], _kb._krec.newest_event(conn))
 
 
 def _post_commit_mark(conn) -> int:

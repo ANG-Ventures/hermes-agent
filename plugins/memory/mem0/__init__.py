@@ -46,7 +46,7 @@ from .temporal_parse import created_at_in_window, local_now, parse_temporal_wind
 from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall, gbrain_tools
-from .turn_search import EXCHANGE, MarksSent, _TurnSearch, host_load, mark_received
+from .turn_search import EXCHANGE, MarksSent, _TurnSearch, connect, deadline_passed, host_load, mark_received, stop_with_turn
 from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, source_message, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -235,7 +235,7 @@ class _RequestDeadline:
         class _Watched(MarksSent, base):  # type: ignore[misc, valid-type]
             def connect(self):
                 def _create(*a, **k):
-                    sock = socket.create_connection(*a, **k)
+                    sock = connect(*a, **k)
                     watch.add(sock)
                     return sock
                 self._create_connection = _create
@@ -266,7 +266,7 @@ def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=N
                       extra_handlers: tuple = (), timeout: float = 30) -> bytes:
     """Open ``req`` and read its whole body, or raise TimeoutError at ``deadline`` (monotonic).
     HTTPError/URLError propagate as from urlopen."""
-    watch = _RequestDeadline(deadline)
+    watch = stop_with_turn(_RequestDeadline(deadline))
     try:
         timeout = min(timeout, max(0.05, deadline - time.monotonic()))
         opener = urllib.request.build_opener(
@@ -281,14 +281,14 @@ def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=N
             except Exception:
                 body = b""
             if watch.fired:
-                raise TimeoutError("request deadline passed") from e
+                raise deadline_passed() from e
             raise urllib.error.HTTPError(e.url, e.code, e.msg, e.hdrs, io.BytesIO(body)) from None
         except Exception as e:
             if watch.fired:
-                raise TimeoutError("request deadline passed") from e
+                raise deadline_passed() from e
             raise
         if watch.fired:  # a shut socket can end a body early without an error
-            raise TimeoutError("request deadline passed")
+            raise deadline_passed()
         mark_received()
         return raw
     finally:
@@ -1735,7 +1735,8 @@ class Mem0MemoryProvider(MemoryProvider):
     # (cosine >= dedup_cosine_threshold against what search returns) -> write. A fact that CHANGES a
     # stored one is written only with ``supersedes`` naming the stored text, so recall shows both and
     # the newer row says what it replaces; nothing is overwritten or deleted. With
-    # ``supersedes_retires`` (backend hindsight) the one stored fact it names is forgotten instead. Cosine cannot tell a
+    # ``supersedes_retires`` (backend hindsight) the one stored fact it names is forgotten instead; a memory
+    # that is one fact only when it is named whole. Cosine cannot tell a
     # paraphrase from a value flip (2026-06-27 calibration: both land 0.6-0.99), which is why a
     # near-match is returned to the reviewer to decide rather than guessed at here.
 
@@ -1827,8 +1828,12 @@ class Mem0MemoryProvider(MemoryProvider):
             norm_hash = self._bgr_norm_hash(fact)
             retires = bool(supersedes) and self._supersedes_retires()
             old, why = client.find_superseded(supersedes) if retires else ([], "")
-            if old and supersedes.startswith("fact:"):   # the saved row says what it replaced in words
-                supersedes = old[0]["text"]
+            one_save = False   # what it corrects is a memory of one fact
+            if old:
+                from .hindsight_backend import ONE_SAVE
+                one_save = why == ONE_SAVE or supersedes.startswith("whole:") and not why
+                if one_save or supersedes.startswith("fact:"):   # the saved row says what it replaced in words
+                    supersedes = old[0]["text"]
             # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left.
             again = retires and self._replay_at is not None
             hit = [] if supersedes and not again else self._drop_forgotten(self._unwrap_results(
@@ -1863,7 +1868,9 @@ class Mem0MemoryProvider(MemoryProvider):
                         meta["supersedes"] = supersedes[:500]
                     # Else the old value would live on as a fact of the new one. Of several facts none is replaced yet,
                     # and the call that names one saves this same text, so the same document, again.
-                    if supersedes and not old:
+                    if one_save:   # the same words on the call that only points and on the one that retires: one document
+                        content = f'{fact} (Corrects: "{supersedes[:300]}")'
+                    elif supersedes and not old:
                         content = f'{fact} (Supersedes: "{supersedes[:300]}")'
                     # Waiting: the old fact goes only once the new one can be found.
                     saved = client.add([{"role": "user", "content": content}], **filters, infer=False,

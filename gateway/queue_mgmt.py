@@ -31,17 +31,22 @@ later active items.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
 from agent.i18n import t
 from gateway import inbound_record, inbox_log
+from gateway.drain_notice import EDITED, HELD, kept, stored_again, waits_in_queue
+from gateway.fork_ext.restart_followups import followup_path, spool_followup
+from gateway.kanban_wake_freshness import log_steer_dropped
 from gateway.platforms.base_delivery_ledger import reply_still_sending
 from gateway.platforms.event import MessageType
-from gateway.platforms.helpers import note_inbound_settled
+from gateway.platforms.helpers import note_inbound_settled, note_joined
 from gateway.run_inbound_transcription import GatewayInboundTranscriptionMixin
 from session_rules.fork_markers import steer_origin_ids
 from hermes_cli.queue_verbs import QueueOp, parse_queue_payload
@@ -229,12 +234,177 @@ def drop_items(runner: Any, op: str, key: str, items: Any) -> None:
     items = list(items or ())
     log_items(runner, op, key, items)
     for event in items:
+        log_steer_dropped(event, f"the message it was joined to was dropped: {op}")
         try:
             if getattr(event, "message_id", None) is None and (steered := steer_origin_ids(getattr(event, "text", None))):
-                event.merged_message_ids = tuple(steered)
+                event.merged_message_ids = (*steered, *getattr(event, "merged_message_ids", ()))
             note_inbound_settled(runner._delivery_adapter_for(getattr(event, "source", None)), event)
+            _forget_saved(runner, event)
         except Exception:
             logger.debug("queue_mgmt settle failed for %s (%s)", key, op, exc_info=True)
+
+
+# A hard kill loses both stores, and a platform that reads its chats again after a restart (Discord) then runs each
+# message as first typed. So what /stop holds and what /queue edit changed is in the restart spool before the reply
+# says so, and the next process takes it from there (``gateway.drain_notice``).
+
+def _forget_saved(runner: Any, event: Any) -> None:
+    """*event* is dropped, or runs without its files: no later start takes it from them."""
+    files, event._followup_files = getattr(event, "_followup_files", ()), ()
+    state = kept(runner)
+    for path in files:
+        state.in_work.pop(path, None)
+        state.queued.discard(path)
+        Path(path).unlink(missing_ok=True)
+
+
+def _unsaved(runner: Any, key: str, adapter: Any) -> Optional[tuple[Any, str]]:
+    """The next ``(event, reason)`` whose state in the queue is not on disk. Those of one store get rising times in
+    their order, by which the next process restores them. A prompt ahead of an edited one is stored with it: given
+    again by its platform, or stored at the stop, it would come after that one."""
+    active = active_items(runner, key, adapter)
+    while active and not (getattr(active[-1], "_queue_edited", False) or getattr(active[-1], "_queue_saved", None)):
+        active.pop()
+    for reason, events in ((HELD, held_list(runner, key) or ()), (EDITED, active)):
+        last = 0.0
+        for event in events:
+            edited, saved = getattr(event, "_queue_edited", False), getattr(event, "_queue_saved", None)
+            if is_person_item(runner, event) or (reason == EDITED and (edited or saved)):
+                last = event._hermes_kept_ts = max(getattr(event, "_hermes_kept_ts", None) or time.time(), last + 2e-6)
+                if edited or saved != (reason, event.text, last):
+                    return event, reason
+    return None
+
+
+def _to_store(runner: Any, key: str, event: Any, reason: str) -> Optional[dict[str, Any]]:
+    """What ``_save`` writes for *event*, as it is now; None when it cannot be stored. The new file is among the event's
+    files at once: its turn can begin before the write is done, and the turn's row must name that file, or no later
+    start can tell that the prompt ran."""
+    since = getattr(event, "_hermes_kept_ts", None)
+    call = runner._followup_to_spool(key, event, None, reason=reason)
+    if call is not None:  # an edit keeps its place
+        event._hermes_kept_ts = call["now"] = since or call["now"]
+        call["path"] = followup_path(call["now"])
+        event._followup_files = (*event._followup_files, str(call["path"]))
+        call["holds"] = _holds(event)
+    return call
+
+
+def _holds(event: Any) -> tuple[Any, int]:
+    """Changes when a message joins *event*."""
+    return getattr(event, "merged_message_ids", ()), len(event.media_urls or ())
+
+
+def _joined_since(runner: Any, key: str, event: Any, holds: Any, call: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """What to write over the file of *call* when a message joined *event* during the write; None when none did. Its turn
+    may have begun, so no later save would, and on Discord that message has no file of its own."""
+    path = str(call["path"])
+    if path not in event._followup_files or holds == _holds(event):
+        return None
+    again = runner._followup_to_spool(key, event, None, reason=call["reason"])
+    if again is not None:  # not a file that is only named so far
+        again.update(now=call["now"], path=call["path"], holds=_holds(event),
+                     replaces=tuple(p for p in again["replaces"] if p != path and Path(p).exists()))
+    return again
+
+
+async def _write(runner: Any, key: str, event: Any, call: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Write what ``_to_store`` gave. Returns what the file says; None when there is none."""
+    written = None
+    while call is not None:
+        holds = call.pop("holds")
+        if await asyncio.to_thread(spool_followup, **call) is None:
+            break  # one written before is still whole
+        written, call = call, _joined_since(runner, key, event, holds, call)
+    return written
+
+
+def _takes_over(runner: Any, event: Any, path: str, call: dict[str, Any]) -> bool:
+    """*path* is written, with what *call* says, and the files it replaces go. False, and it goes itself, when *event*
+    was dropped, joined into another or stored by the stop during the write."""
+    if path not in event._followup_files:
+        kept(runner).queued.discard(path)
+        Path(path).unlink(missing_ok=True)
+        return False
+    # One that a release has named and not written yet is not there.
+    event._followup_files = tuple(p for p in event._followup_files if p != path and Path(p).exists())
+    stored_again(runner, event, path, call)
+    return True
+
+
+async def _save(runner: Any, key: str, event: Any, reason: str, call: Optional[dict[str, Any]]) -> None:
+    path = str(call["path"]) if call else ""
+    await note_joined(runner._delivery_adapter_for(event.source), event)
+    async with kept(runner).lock:  # a load in between would take the new file for one of a dead process
+        written = await _write(runner, key, event, call)
+        if written is not None:
+            kept(runner).queued.add(path)
+    last = written or call
+    text, since = (last["text"], last["now"]) if last else (event.text, getattr(event, "_hermes_kept_ts", None))
+    event._queue_saved, event._queue_edited = (reason, text, since), event.text != text  # also if it failed: no retry
+    if written is None:
+        event._followup_files = tuple(p for p in event._followup_files if p != path)
+        logger.error("queue_mgmt op=save_failed session=%s reason=%s: a hard kill would run the prompt as first typed",
+                     key, reason)
+        return
+    if not _takes_over(runner, event, path, written):
+        return
+    if any(e is event for e in held_list(runner, key) or ()):
+        return
+    event._queue_saved = (EDITED, text, since)
+    await waits_in_queue(runner, key, event)  # also when its turn has begun: the file goes once that answered it
+
+
+async def save_queue(runner: Any, key: str, adapter: Any) -> None:
+    """On disk when this returns: each prompt of the chat that /stop holds, and the new text of each edited one.
+    Never raises."""
+    try:
+        async with kept(runner).queue_lock:
+            while (found := _unsaved(runner, key, adapter)) is not None:
+                await _save(runner, key, *found, _to_store(runner, key, *found))
+    except Exception:
+        logger.warning("queue_mgmt save failed for %s; a hard kill would run the prompts as first typed", key,
+                       exc_info=True)
+
+
+def _in_background(runner: Any, work: Any) -> None:
+    """For the callers that cannot wait."""
+    try:
+        runner._retain_background_task(asyncio.get_running_loop().create_task(work))
+    except RuntimeError:  # no loop
+        work.close()
+
+
+def _now_held(runner: Any, key: str, adapter: Any, events: Any) -> None:
+    """/stop took *events* out of the queue: no idle chat ends them (``drain_notice._settle``), and they go to disk
+    as held."""
+    for path in [path for event in events for path in getattr(event, "_followup_files", ())]:
+        kept(runner).in_work.pop(path, None)
+    if events:
+        _in_background(runner, save_queue(runner, key, adapter))
+
+
+def _now_released(runner: Any, key: str, adapter: Any, events: Any, *, joined: bool = False) -> None:
+    """*events* left the held store to run: one on disk is in work from here, so a later start runs it. Several joined
+    into one turn (*joined*) become one file: their own would each run again beside it, and one without would be lost."""
+    events = [e for e in events if getattr(e, "_followup_files", ())]
+    calls = [_to_store(runner, key, e, EDITED) if len(e._followup_files) > 1 or joined else None for e in events]
+
+    async def _mark() -> None:
+        async with kept(runner).queue_lock:
+            for event, call in zip(events, calls):
+                if not event._followup_files or any(e is event for e in held_list(runner, key) or ()):
+                    continue
+                if call and str(call["path"]) not in event._followup_files:
+                    continue  # ``save_queue`` stored it meanwhile
+                if call:
+                    await _save(runner, key, event, EDITED, call)
+                else:
+                    await waits_in_queue(runner, key, event)
+    for event in events:
+        event._queue_saved = (EDITED, event.text, None)
+    if events:
+        _in_background(runner, _mark())
 
 
 def held_list(runner: Any, key: str) -> Optional[list[Any]]:
@@ -327,10 +497,20 @@ def hold_user_items(runner: Any, key: str, adapter: Any, *, keep_startup_replays
         if users:
             logger.info("queue_mgmt op=hold session=%s moved=%d held=%d", key, len(users), len(held_store))
             log_items(runner, "hold", key, users)
+            _now_held(runner, key, adapter, users)
         return len(held_list(runner, key) or [])
     except Exception:
         logger.warning("queue_mgmt hold failed for %s; queue left as-is", key, exc_info=True)
         return 0
+
+
+async def hold_and_save(runner: Any, key: str, adapter: Any, *, reply_stopped: Optional[bool] = None) -> None:
+    """``hold_user_items`` (``hold_idle_stop`` with *reply_stopped*), on disk before /stop replies that they are held."""
+    if reply_stopped is None:
+        hold_user_items(runner, key, adapter)
+    else:
+        hold_idle_stop(runner, key, adapter, reply_stopped=reply_stopped)
+    await save_queue(runner, key, adapter)
 
 
 def hold_leftover_steer(runner: Any, key: str, event: Any, *, generation: Any = None, front: bool = False) -> bool:
@@ -363,6 +543,7 @@ def hold_leftover_steer(runner: Any, key: str, event: Any, *, generation: Any = 
             return False
     logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=leftover", key, len(held))
     log_items(runner, "hold", key, [event])
+    _now_held(runner, key, None, [event])
     return True
 
 
@@ -481,6 +662,7 @@ def _unpark(runner: Any, key: str, event: Any) -> bool:
     for i, e in enumerate(held):
         if e is event:
             del held[i]
+            _now_released(runner, key, None, [event])
             return True
     return False
 
@@ -542,6 +724,7 @@ def reclaim_inflight(runner: Any, key: str, *, only: Any = None) -> int:
         held.insert(0, event)
         logger.info("queue_mgmt op=hold session=%s moved=1 held=%d from=inflight", key, len(held))
         log_items(runner, "hold", key, [event])
+        _now_held(runner, key, None, [event])
         return 1
     except Exception:
         logger.warning("queue_mgmt inflight reclaim failed for %s", key, exc_info=True)
@@ -721,6 +904,25 @@ def _refuse_system(runner: Any, items: list[Any], *indices: int) -> Optional[str
     return None
 
 
+def _retype(ev: Any, text: str, by: Any) -> None:
+    from agent.redact_cards import mask_user_message_content
+    if ev.message_id is None and (steered := steer_origin_ids(ev.text)):
+        # Only the old text named them.
+        ev.message_id, ev.merged_message_ids = steered[0], (*steered, *getattr(ev, "merged_message_ids", ()))
+    ev.text = mask_user_message_content(text)  # D19: text only; attachments stay
+    ev._queue_edited = True  # on disk before the reply (``manage``)
+    ev._said = inbound_record.retyped(ev, by)   # session_model consent reads the edit
+    ev._written = ()
+    inbound_record.mark_edited(ev)
+
+
+async def manage(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any) -> str:
+    """``apply_management`` for a chat: what it changed is on disk before the reply says so."""
+    reply = apply_management(runner, op, key, adapter, by=by)
+    await save_queue(runner, key, adapter)
+    return reply
+
+
 def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any = None) -> str:
     """list / rm / edit / move / clear / help. Returns the reply (always non-empty, I4). *by* is the message that
     carried the verb: whose words an edit is (``inbound_record.retyped``)."""
@@ -777,11 +979,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any =
         ev = items[idx - 1]
         kept_media = bool(getattr(ev, "media_urls", None))
         try:
-            from agent.redact_cards import mask_user_message_content
-            ev.text = mask_user_message_content(op.text)  # D19: text only; attachments stay
-            ev._said = inbound_record.retyped(ev, by)   # session_model consent reads the edit
-            ev._written = ()
-            inbound_record.mark_edited(ev)
+            _retype(ev, op.text, by)
         except Exception:
             return t("gateway.queue.unavailable")
         if not _write_store(runner, key, adapter, which, items):
@@ -923,9 +1121,12 @@ def restage_held(runner: Any, key: str, adapter: Any, *, trigger: str = "queue_r
         return None
     if held:
         del held[:]
+    for event in plain if merged else ():
+        event._followup_files = ()  # the joined one has them
     logger.info("queue_mgmt op=release session=%s released=%d mode=%s armed=%d trigger=%s", key, released,
                 release_mode(runner), len(system) + len(users), trigger)
     log_items(runner, "release", key, people + system)
+    _now_released(runner, key, adapter, users, joined=merged)
     if merged:
         # Prism da666476e0b3: the merged turn carries only the head's id; one line per absorbed message.
         for e in plain[1:]:
@@ -1130,7 +1331,7 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[list[Any]
         users_overflow = [e for e in overflow if not is_system_event(runner, e)]
         if reason in USER_RESET_REASONS:   # a kept mid-turn setting is dropped by the clear: count it
             note_reset_drop(runner, key, len(held) + len(users_overflow) + len(state.conversation.deferred_settings))
-            drop_items(runner, "reset_drop", key, held + users_overflow)
+            drop_items(runner, "reset_drop", key, held + users_overflow + list(state.conversation.deferred_settings))
             try:   # a stopped turn's late leftover is then dropped and counted, not held (PR-B)
                 state.persistent.user_reset_generation = int(state.persistent.invalidated_run_generation)
                 runner.__dict__.setdefault("_queue_reset_pending", set()).add(key)
@@ -1149,6 +1350,7 @@ def before_scope_clear(runner: Any, key: str, reason: str) -> Optional[list[Any]
             logger.info("queue_mgmt op=auto_reset session=%s carried %d active item(s) into held",
                         key, len(users_overflow))
         log_items(runner, "auto_reset", key, carried)
+        _now_held(runner, key, None, [e for e in carried if is_person_item(runner, e)])
         return carried or None
     except Exception:
         logger.warning("queue_mgmt before_scope_clear failed for %s (%s); clearing without carry",

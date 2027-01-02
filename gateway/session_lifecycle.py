@@ -109,6 +109,15 @@ def auto_continue_freshness_window() -> float:
         return float(_AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT)
 
 
+def awaits_unanswered_notice(entry: SessionEntry) -> bool:
+    """A breaker suspended this chat while its cut turn was still marked to resume: the turn will not run, and its
+    sender has not been told yet (``stuck_loop_counts.tell_unanswered`` clears the mark once the notice is stored).
+    Bounded like a resume, so a mark left by an older build is not answered days later."""
+    marked_at, window = entry.last_resume_marked_at, auto_continue_freshness_window()
+    return bool(entry.suspended and entry.resume_pending and entry.user_stopped_at is None and marked_at is not None
+                and (window <= 0 or time.time() - marked_at.timestamp() <= window))
+
+
 def _reset_resume(entry: SessionEntry) -> None:
     for field, value in RESUME_RESET.items():
         setattr(entry, field, value)
@@ -435,6 +444,13 @@ class SessionLifecycleMixin(SessionStoreHost):
 
         self._update_all_entries_locked(_suspend)
         return suspended
+
+    def owes_unanswered_notice(self, platform_message_id: str) -> bool:
+        """Whether a suspended chat holds this message and its sender has been told nothing yet
+        (``awaits_unanswered_notice``): its row alone does not finish it."""
+        with self._lock:
+            held = [entry.session_id for entry in self._entries.values() if awaits_unanswered_notice(entry)]
+        return any(self.has_platform_message_id_answerable(sid, platform_message_id)[1] for sid in held)
 
     def recover_interrupted_turns(self, max_age_seconds: int = 60 * 60) -> int:
         """Promote crash-left turn markers into ``resume_pending`` (unclean startup only).

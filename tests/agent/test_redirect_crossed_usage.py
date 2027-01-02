@@ -73,6 +73,7 @@ def test_redirect_crossed_attempt_is_booked_without_mutating_context_anchor(run,
 
 def test_redirect_survives_none_response_and_billing_errors(monkeypatch):
     agent = MagicMock()
+    agent._interrupt_requested = False
     agent._disable_streaming = True
     agent.thinking_callback = None
     agent._pending_redirect = "Do B instead"

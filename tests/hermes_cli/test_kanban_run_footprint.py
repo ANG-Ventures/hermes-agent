@@ -159,7 +159,7 @@ def test_the_incident_run_is_recorded_at_its_real_peak(host):
 
 
 def test_reclaimable_cache_is_not_recorded_as_memory_the_run_needed(host):
-    """t_51264630: a worker session on ci-box peaked at 17.47 GiB, 14.96 of it page cache."""
+    """t_51264630: a worker session on a CI host peaked at 17.47 GiB, 14.96 of it page cache."""
     host.ended("session-1.scope", int(17.47 * GIB), 9_000_000_000)
     host.sampled("session-1.scope", "s", 5_000_000, 2 * GIB, f"e {int(17.47 * GIB)}")
     got = measure(host)
@@ -258,7 +258,7 @@ def test_gpu_memory_of_a_split_scope_counts_both_parts(host):
 
 
 def test_samplers_that_share_a_scope_do_not_keep_each_other_up(host):
-    """t_5de799a4, gpu-box 2026-12-25: 22 samplers of different runs in one login session, each taking the others
+    """t_5de799a4, a pool host 2026-12-25: 22 samplers of different runs in one login session, each taking the others
     for work, none ever ending. Any other process still keeps them all, even a bash that looks almost like one."""
     unit, runs = "session-11.scope", ("run7", "run8")
     procs = host.tmp / "cg" / host.path(unit)[1:] / "cgroup.procs"
@@ -476,7 +476,7 @@ def test_the_read_does_not_depend_on_the_accounts_login_shell(host):
 @pytest.mark.parametrize("login_shell", ["bash", "sh"])
 @pytest.mark.parametrize("worker", ["loop", "native lane"])
 def test_a_worker_that_runs_on_the_host_is_recorded_not_only_its_last_attach(host, monkeypatch, worker, login_shell):
-    """t_338ca78b, run 139275 on msa2-3: the loop held over 1 GB in the one connection the stub opened, which nobody
+    """t_338ca78b, run 139275 on a pool host: the loop held over 1 GB in the one connection the stub opened, which nobody
     registered. The stub's own ssh for a kanban_attach at the end was, so the run was recorded at 0.01 GB."""
     from hermes_cli.kanban_loop_stub import ssh_argv
     from hermes_cli.kanban_native_worker import host_argv

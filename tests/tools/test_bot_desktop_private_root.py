@@ -1,5 +1,5 @@
 """The per-login sandbox desktop root is private (t_7dd130bf): under a 0002 umask a bare ``mkdir -p`` left
-``/tmp/hermes-bot-desktop-<login>`` 775 on ace-ai and nas-fleet. The real shell runs against a tmp dir."""
+``/tmp/hermes-bot-desktop-<login>`` 775 on two pool hosts. The real shell runs against a tmp dir."""
 from __future__ import annotations
 
 import os

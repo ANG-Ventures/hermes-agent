@@ -26,8 +26,9 @@ A message this gateway heard live is never read back, by age or by position. One
 row (a command, a typed answer to a question, a typed approval, one a gate refused, one dropped by ``/new``,
 ``/queue clear``, ``/mute`` or the emergency stop) is not run by a later start; one it had not finished is, inside
 ``UNFINISHED_WITHIN_S``: a message counts as finished only when the transcript holds it or the gateway said it
-consumed, refused or dropped it, not when it was parked, queued or handed to a turn. Within one process a message
-it heard or ran is not given again.
+consumed, refused or dropped it, not when it was parked, queued or handed to a turn. One whose chat a breaker
+suspended mid-turn is finished only once the chat is owed the notice that it was not answered. Within one process a
+message it heard or ran is not given again.
 
 A command, heard live or typed while away, is unfinished until it begins (``note_command_starts``): parked while the
 gateway starts or queued behind a turn when the process died, it is run by the next start. It is written down as
@@ -50,6 +51,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
+from gateway.platforms.helpers import in_durable_queue
 from plugins.platforms.discord.restart_backfill_seen import epoch_of, snowflake_at
 from plugins.platforms.discord.restart_backfill_window import already_taken, read_missed_window
 
@@ -137,8 +139,10 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
             logger.warning("[%s] backfill: a command typed while away was not run: the restart-recovery state "
                            "could not be written", adapter.name)
             return _SETTLED
-    else:
-        state.take(msg.channel.id, msg.id)  # unfinished from here: a kill before its row has the next start run it
+    elif state.take(msg.channel.id, msg.id):  # unfinished from here: a kill before its row has the next start run it
+        if not await asyncio.to_thread(state.flush):
+            logger.warning("[%s] backfill: the restart-recovery state could not be written; a kill soon after this can "
+                           "lose a message that was queued with message %s", adapter.name, msg_id)
     # The FULL normal handler (INV-4): the same dedup / self / system / bot / allowlist / mention gates as a live
     # message. ``reinject_attempts`` counts attempts: a gate can refuse without raising.
     try:
@@ -163,6 +167,13 @@ def event_ids(state: Any, event: Any) -> list[Any]:
     return ids + state.joined_into(ids)
 
 
+def turn_row_id(event: Any) -> Any:
+    """The message id by which the transcript row of ``event``'s turn is found. A turn joined behind an unread steer has
+    none of its own: the row names the steer's messages in its text, and the first of them stands for the turn."""
+    message_id = getattr(event, "message_id", None)
+    return message_id if message_id is not None else next(iter(getattr(event, "merged_message_ids", ())), None)
+
+
 async def command_starts(adapter: Any, event: Any) -> bool:
     """A typed command is about to act and no transcript will say it ran: on disk first, so no later start runs it.
     Until here it is unfinished like any message, so one killed while it waited runs at the next start. False when a
@@ -184,26 +195,32 @@ async def command_starts(adapter: Any, event: Any) -> bool:
     return False
 
 
+def _session_of(store: Any, source: Any) -> Optional[str]:
+    store._ensure_loaded()
+    entry = store._entries.get(store._generate_session_key(source))
+    return entry.session_id if entry is not None else None
+
+
 async def settle_turn(adapter: Any, event: Any) -> None:
     """A turn's handler returned for ``event``: its messages are finished once the transcript holds the turn's
     row. One that only waits (parked while the gateway starts, queued behind a turn) or whose turn left no row
     stays unfinished, and a later start that finds no row runs it. A message typed in the chat meanwhile and
     steered or redirected into the turn is finished once the turn's session holds it: its row names it only in
     its text, which no lookup finds after ``/new`` (6 of 6 answered again 16 minutes later)."""
-    state, store, turn_id = adapter._restart_recovery, getattr(adapter, "_session_store", None), getattr(event, "message_id", None)
+    state, store, turn_id = adapter._restart_recovery, getattr(adapter, "_session_store", None), turn_row_id(event)
     if turn_id is None or store is None:
         return
     done = state.unfinished_of(event_ids(state, event))
-    if done and await asyncio.to_thread(already_taken, adapter, None, str(turn_id)) != (True, True):
+    source, session_id = getattr(event, "source", None), None
+    if done and getattr(event, "message_id", None) is None:  # a row that names it only in its text: its session is asked
+        session_id = _session_of(store, source)
+    if done and await asyncio.to_thread(already_taken, adapter, session_id, str(turn_id)) != (True, True):
         done = []
     joined = len(done) > 1  # no row names a message the turn was joined from: on disk at once
-    source = getattr(event, "source", None)
     others = [mid for mid in state.held_in([getattr(source, "chat_id", None), getattr(source, "thread_id", None)])
               if mid not in done]
     if others:
-        store._ensure_loaded()
-        entry = store._entries.get(store._generate_session_key(source))
-        session_id = entry.session_id if entry is not None else None
+        session_id = _session_of(store, source)
         for mid in others if session_id else ():
             if await asyncio.to_thread(store.has_platform_message_id_answerable, session_id, str(mid)) == (True, True):
                 done.append(mid)
@@ -225,12 +242,15 @@ async def _recover_unfinished(sweep: _Sweep, channel: Any, mid: int, msg: Any = 
     it. False when the transcript could not answer: nothing more of this chat until it can (INV-9)."""
     sweep.after = 0
     turn = sweep.state.turn_of(mid)
-    if turn and sweep.adapter.platform_message_is_held(turn):
+    if turn and (sweep.adapter.platform_message_is_held(turn) or in_durable_queue(sweep.adapter, turn)):
         sweep.skipped_held += 1
         return True  # its turn was stored over the restart and runs from there, with this message in it
     answered, present = already_taken(sweep.adapter, None, str(mid))
     if answered and not present and turn:
         answered, present = already_taken(sweep.adapter, None, str(turn))  # it ran inside that turn
+    if present and any(sweep.adapter._session_store.owes_unanswered_notice(str(one)) for one in (mid, turn) if one):
+        sweep.skipped_held += 1
+        return True  # its turn was cut, will not resume, and nobody was told: unfinished until the chat is
     if answered and (present or mid <= sweep.stale):
         sweep.left_out += not present and mid <= sweep.oldest
         sweep.given_up += not present and mid > sweep.oldest

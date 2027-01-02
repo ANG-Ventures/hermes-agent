@@ -1,6 +1,6 @@
 """A process with a test/scratch HERMES_HOME must not rebind the install's launchers (t_968b018f).
 
-ACE-AI 10-18 17:56: a pytest run with HERMES_HOME=tmp_path/home shelled out to the real
+A pool host, 10-18 17:56: a pytest run with HERMES_HOME=tmp_path/home shelled out to the real
 `hermes`; the launcher self-heal resolved the store under the TEST home and rewrote the
 checkout's shared .hermes/bin/hermes to exec tmp_path/.../python3. Once pytest pruned
 tmp_path, every `hermes` on the host exited 127 for ~7 h.
@@ -205,7 +205,7 @@ def test_tmpdir_home_repairs_dead_launcher_in_fresh_process():
 
 
 def _stand_in(tmp_path: Path, real_home: Path, monkeypatch) -> Path:
-    """A private home whose tools/ links to the real store (ci-box 11-25, t_926efa60)."""
+    """A private home whose tools/ links to the real store (a CI host 11-25, t_926efa60)."""
     stand_in = tmp_path / "stand-in" / "wh"
     stand_in.mkdir(parents=True)
     (stand_in / "tools").symlink_to(real_home / "tools")

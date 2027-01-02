@@ -55,6 +55,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_card_prs_impl ON card_prs(repo, number)
 CREATE INDEX IF NOT EXISTS idx_card_prs_pr ON card_prs(repo, number);
 CREATE INDEX IF NOT EXISTS idx_card_prs_task ON card_prs(task_id);
 
+-- Who worked on a PR: one row for each PR that a run's hand-back declared. card_prs says which card has the PR now.
+CREATE TABLE IF NOT EXISTS pr_authors (
+    run_id      INTEGER NOT NULL,
+    repo        TEXT NOT NULL,      -- lower case, as in card_prs
+    number      INTEGER NOT NULL,
+    task_id     TEXT NOT NULL,
+    profile     TEXT,               -- the run's
+    own         INTEGER NOT NULL,   -- 1: named as the run's own work (pr_url, own_prs); 0: under pr or pr_urls only
+    source      TEXT NOT NULL,      -- handback | rebuilt | imported
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (run_id, repo, number)
+);
+CREATE INDEX IF NOT EXISTS idx_pr_authors_task ON pr_authors(task_id);
+CREATE INDEX IF NOT EXISTS idx_pr_authors_pr ON pr_authors(repo, number);
+
 CREATE TABLE IF NOT EXISTS review_cycles (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id      TEXT NOT NULL,
@@ -358,8 +373,8 @@ COLUMNS = (
 )
 
 # Rows keyed by a card's ``task_id``: they go with the card when it is hard-deleted.
-CARD_TABLES = ("card_prs", "review_cycles", "review_assignments", "pr_verdicts", "decisions", "close_conditions", "pr_holds",
-               "task_waits", "task_attrs", "run_workers", "owed_wakes")
+CARD_TABLES = ("card_prs", "pr_authors", "review_cycles", "review_assignments", "pr_verdicts", "decisions", "close_conditions",
+               "pr_holds", "task_waits", "task_attrs", "run_workers", "owed_wakes")
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set:
@@ -375,9 +390,10 @@ def _add_columns(conn: sqlite3.Connection, columns) -> None:
             add_column_if_missing(conn, table, name, ddl)
 
 
-def migrate_holds(conn: sqlite3.Connection) -> None:
-    """For the record rebuild, which replays holds into a board or snapshot it opened without :func:`migrate`."""
-    _add_columns(conn, [c for c in COLUMNS if c[0] == "pr_holds"])
+def migrate_for_rebuild(conn: sqlite3.Connection) -> None:
+    """The columns the record rebuild needs, on a board or an old snapshot it opened without :func:`migrate`. A run that
+    gets ``role`` here has none: then its claim event tells whose it was."""
+    _add_columns(conn, [c for c in COLUMNS if c[0] in ("pr_holds", "task_runs")])
 
 
 def migrate(conn: sqlite3.Connection) -> None:
@@ -511,6 +527,15 @@ def ensure_identity(conn: sqlite3.Connection, slug: Optional[str]) -> None:
 
 
 def delete_card_rows(conn: sqlite3.Connection, task_id: str) -> None:
+    # The operator still owns an undelivered report after the card stops existing.
+    # Keep only its payload, never a dispatchable claim or lease.
+    reports = conn.execute("SELECT id, detail FROM owed_wakes WHERE task_id=? AND holder='boomerang' "
+                           "AND (EXISTS (SELECT 1 FROM json_each(detail, '$.handbacks')) OR "
+                           "EXISTS (SELECT 1 FROM json_each(detail, '$.dead_letters')))", (task_id,)).fetchall()
+    if reports:
+        conn.execute("CREATE TABLE IF NOT EXISTS retired_reports (id TEXT PRIMARY KEY, detail TEXT)")
+        conn.executemany("INSERT INTO retired_reports VALUES (?, json_set(json_remove(?, '$.claim'), "
+                         "'$.removed_at', CAST(strftime('%s','now') AS INTEGER)))", reports)
     for table in CARD_TABLES:
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
     conn.execute("DELETE FROM task_link_releases WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
@@ -521,7 +546,9 @@ def scrub_local(conn: sqlite3.Connection) -> None:
     """Board export and import: drop what names this machine, its chats or its sessions. An exported board may
     predate the tables."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    for table in ("run_workers", "workspaces", "owed_wakes", "pr_changes", "pr_links"):
+    conn.execute("PRAGMA secure_delete=ON")  # remove payload bytes from freed pages of the archive too
+    for table in ("run_workers", "workspaces", "owed_wakes", "pr_changes", "pr_links", "boomerang_shadow",
+                  "boomerang_imports", "wake_checkpoints", "retired_reports"):
         if table in tables:   # the pr_* rows belong to a default board; an import never lands as one
             conn.execute(f"DELETE FROM {table}")
     if "pr_holds" in tables:   # a card's hold stays with its card
@@ -561,6 +588,7 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE pr_holds SET set_proof = 'imported', lifted_at = NULL, lifted_by = NULL, "
                  "lifted_head = NULL, lift_reason = NULL, operator_heads = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
+    conn.execute("UPDATE pr_authors SET source = 'imported'")
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
     conn.execute("DELETE FROM board_identity")
     ensure_identity(conn, slug)

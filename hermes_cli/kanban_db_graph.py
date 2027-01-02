@@ -378,6 +378,22 @@ def question_to_answer(conn: sqlite3.Connection, task_id: str, run_id: int, read
     return asked
 
 
+def add_run_event(board: str, task_id: str, run_id: int, kind: str, **payload: Any) -> None:
+    """Write one event on a run of the board whose file is ``board``, in a transaction of its own."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(Path(board)) as conn, _kb.write_txn(conn):
+        _kb._append_event(conn, task_id, kind, payload, run_id=run_id)
+
+
+def board_run_event(board: str, run_id: int, kind: str) -> dict:
+    """:func:`newest_run_event` of the board whose file is ``board``."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(Path(board), readonly=True) as conn:
+        return newest_run_event(conn, run_id, kind)
+
+
 def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:
     """Payload of the run's newest event of ``kind``; empty when it has none."""
     row = conn.execute("SELECT payload FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",

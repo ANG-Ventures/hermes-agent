@@ -25,9 +25,11 @@ from hermes_cli.goals import judge_goal
 from hermes_cli.kanban_identity import actor_evaluation, ask_once, harness_of, inherited_card, safe_comment_provenance, verified_profile_author
 from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
+from utils.url_safety import create_ssrf_safe_client, is_safe_url
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
+from hermes_cli.kanban_db_schedule import park_reminder
 from hermes_cli import kanban_coordinator
 from hermes_cli.kanban_lazy import Module
 from hermes_cli.kanban_off_turn import OffTurn
@@ -474,6 +476,8 @@ def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
     store = kb.SqliteRecordStore(conn)
     run = store.latest_run(tid)
     landed = store.get_task(tid)
+    if landed and landed.status == "scheduled" and (reminder := park_reminder(landed.next_eligible_at)):
+        extra["reminder"] = reminder
     return _ok(task_id=tid, run_id=run.id if run else None,
                status=landed.status if landed else default_status, **extra)
 
@@ -1281,8 +1285,8 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
-            _check(False, (task.last_failure_error if task else None) or
-                   f"could not complete {tid}: "
+            # Never tasks.last_failure_error: it can be an older attempt's. This call's own PR refusal is in the explanation.
+            _check(False, f"could not complete {tid}: "
                    f"{store.explain_complete_refusal(tid, expected_run_id=_worker_run_id(tid))}")
         from hermes_cli import kanban_handback_new_head as _nh
         # From THIS run's ended row, before the card's status: a successor can be claimed or reach
@@ -1333,9 +1337,6 @@ def _handle_block(args: dict, **kw) -> str:
                 until = kb.parse_wake_at(str(until_raw))
             except ValueError:
                 raise _Reject(f"invalid until {until_raw!r} (+<N>[smhd], epoch seconds or ISO-8601)")
-        # The goal loop treats ANY blocked status as terminal, so kanban_block
-        # would be an escape hatch around the completion judge: goal_mode tasks
-        # may only block on genuine external blockers.
         # Goal-mode block gate (Issue #38696, sibling of the kanban_complete judge gate in #38367).
         # kanban_block is a second exit path out of the goal loop — run_kanban_goal_loop() treats ANY
         # `blocked` status as terminal, identically to `done`, regardless of kind. Without this, a worker
@@ -1358,8 +1359,7 @@ def _handle_block(args: dict, **kw) -> str:
         landed = store.get_task(tid)
         extra: dict = {"block_kind": landed.block_kind}
         if landed.status == "scheduled":
-            extra["until"] = landed.next_eligible_at
-            extra["note"] = kb.format_deferred_until(landed.next_eligible_at)
+            extra.update(until=landed.next_eligible_at, note=kb.format_deferred_until(landed.next_eligible_at))
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 
 
@@ -1612,12 +1612,11 @@ _MAX_ATTACH_URL_REDIRECTS = 5
 def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[str]]:
     """Fetch ``url`` over http(s) capped at ``max_bytes`` -> ``(data, content_type)``.
     Every hop is SSRF-checked (redirects followed manually) so a model-controlled URL, or a
-    public host 302ing, cannot reach loopback/private/cloud-metadata ranges. ``ValueError``
+    public host 302ing, cannot reach loopback/private/cloud-metadata ranges; the client checks
+    again as it connects, so a name that rebinds in between is refused too. ``ValueError``
     for bad scheme, blocked target, too many redirects, or a body over the cap (checked
     while streaming, so nothing oversize is buffered)."""
     from urllib.parse import urljoin, urlparse
-    import httpx
-    from utils.url_safety import is_safe_url
     current_url = url
     for _ in range(_MAX_ATTACH_URL_REDIRECTS + 1):
         scheme = (urlparse(current_url).scheme or "").lower()
@@ -1628,8 +1627,8 @@ def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[st
                 f"URL blocked by SSRF protection (private/internal address): {current_url}")
         chunks: list[bytes] = []
         total = 0
-        with httpx.stream("GET", current_url, headers={"User-Agent": "hermes-kanban/attach"},
-                          timeout=30, follow_redirects=False) as resp:
+        with create_ssrf_safe_client(headers={"User-Agent": "hermes-kanban/attach"}, timeout=30) as client, \
+                client.stream("GET", current_url) as resp:
             if resp.is_redirect:
                 location = resp.headers.get("location")
                 if not location:

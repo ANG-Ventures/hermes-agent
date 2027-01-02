@@ -25,7 +25,7 @@ from gateway.drain_notice import drop_unwanted_notices, hand_over, restart_notic
 from gateway.obligation_resend import chat_resends
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.relay.obligation_replay import relay_fronted_platforms, relay_obligation_adapter
+from gateway.relay.obligation_replay import deliverable_targets
 from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE,
@@ -595,21 +595,7 @@ class GatewayStartupMixin:
             from gateway.delivery_ledger import ledger_enabled, sweep_recoverable
             if not await asyncio.to_thread(ledger_enabled):
                 return []
-            # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
-            # a disconnected bot's retry budget because another bot on that platform is online.
-            _adapters_map = getattr(self, "adapters", None) or {}
-            _profile_adapters = getattr(self, "_profile_adapters", None) or {}
-            _pval = lambda p: getattr(p, "value", str(p))
-            _deliverable_targets: set[tuple[str, str | None]] = {(_pval(p), "default") for p in _adapters_map}
-            _relay_targets = {str(p.value) for p in relay_fronted_platforms(_adapters_map.get(Platform.RELAY))
-                              if relay_obligation_adapter(self, p) is not None}
-            _deliverable_targets.update((p, "default") for p in _relay_targets)
-            # Legacy rows (no adapter_profile) are unambiguous only without multiplexing; else fail closed.
-            if not _profile_adapters:
-                _deliverable_targets.update((_pval(p), None) for p in _adapters_map)
-                _deliverable_targets.update((p, None) for p in _relay_targets)
-            for _profile, _adapters in _profile_adapters.items():
-                _deliverable_targets.update((_pval(p), _profile) for p in _adapters)
+            _deliverable_targets = deliverable_targets(self)
             claimed = await asyncio.to_thread(
                 sweep_recoverable, None, spend=False,
                 deliverable_platforms={platform for platform, _ in _deliverable_targets},
@@ -695,7 +681,7 @@ class GatewayStartupMixin:
             await self._arm_flood_timers_for_waiting_rows()
 
     def _queue_claimed_obligations(self, claimed: list) -> list:
-        """Queue boot's claimed rows in their chats (idempotent). An adopted row is not due: its timer sends it."""
+        """Queue claimed rows in their chats (idempotent). An adopted row is not due: its timer sends it."""
         return chat_resends(self).add([row for row in claimed if not row.get("adopted")])
 
     async def _redeliver_claimed_obligations(self, claimed: list) -> int:
@@ -717,9 +703,10 @@ class GatewayStartupMixin:
     async def _redeliver_failed_obligations_for_platform(
         self, platform: Platform, *, profile: Optional[str] = None, relay_adapter=None,
     ) -> int:
-        """Replay one adapter identity's transient failures after reconnect: the startup sweep cannot
-        claim live-owner rows, so ``send_path_degraded`` responses would otherwise stay failed until
-        the next restart. Best-effort. Returns how many replies it queued; it does not wait for their sends."""
+        """Replay what one adapter identity owes after reconnect: this process's transient failures, which the
+        startup sweep cannot claim, and the replies a dead gateway left, which it skipped when this adapter was
+        down at boot. Either would otherwise wait for the next restart. Best-effort. Returns how many replies it
+        queued; it does not wait for their sends."""
         return await chat_resends(self).run_pass((platform.value, profile or "default"), lambda: (
             self._queue_failed_obligations(platform, profile, relay_adapter)))
 
@@ -727,21 +714,31 @@ class GatewayStartupMixin:
         claim, owned = None, []
         try:
             try:
-                from gateway.delivery_ledger import ledger_enabled, sweep_failed_for_runtime
+                from gateway.delivery_ledger import ledger_enabled, sweep_failed_for_runtime, sweep_recoverable
                 if not await asyncio.to_thread(ledger_enabled):
                     return 0
+                bot = platform.value, profile or "default"
+                connected = {(p, owner) for p, owner in deliverable_targets(self) if (p, owner or "default") == bot}
+
+                def sweep() -> list:
+                    rows = sweep_failed_for_runtime(platform.value, profile=profile, spend=False,
+                                                    relay_reconnected=relay_adapter is not None)
+                    if connected:
+                        try:
+                            rows += sweep_recoverable(spend=False, deliverable_targets=connected)
+                        except Exception:  # the rows above are claimed: they must still go out
+                            logger.warning("the dead gateway's %s replies were not claimed", platform.value, exc_info=True)
+                    return rows
                 # Cancelling this task cannot stop the worker thread committing the claim: shield it so
                 # a stop landing mid-claim still learns which rows it now owns.
-                claim = asyncio.ensure_future(asyncio.to_thread(
-                    sweep_failed_for_runtime, platform.value, profile=profile, spend=False,
-                    relay_reconnected=relay_adapter is not None,
-                ))
+                claim = asyncio.ensure_future(asyncio.to_thread(sweep))
                 claimed = await asyncio.shield(claim)
             except Exception:
                 logger.debug("runtime delivery ledger sweep failed after %s reconnect", platform.value, exc_info=True)
                 return 0
             if not claimed:
                 return 0
+            # An adopted row (a dead gateway's, inside its flood wait) is not sent here: the timer armed below sends it.
             # Clear before any send so the reconnect path cannot both redeliver AND resume the same turn.
             sendable = await self._clear_resume_pending_for_claimed_obligations(claimed, require_success=True)
             sendable_ids = {row["obligation_id"] for row in sendable}
@@ -761,11 +758,10 @@ class GatewayStartupMixin:
             await asyncio.to_thread(lambda: [release_runtime_claim(
                 row["obligation_id"], row.get("last_error") or "send_path_degraded") for row in owned])
             raise
-        resends = chat_resends(self)
-        resends.add(sendable)
-        resends.fill((platform.value, profile or "default"))
+        queued = self._queue_claimed_obligations(sendable)
+        chat_resends(self).fill(bot)
         await self._arm_flood_timers_quiet()  # rows this pass skipped as not yet due
-        return len(sendable)
+        return len(queued)
 
     def _resume_pending_candidates(self, platform=None) -> Optional[list]:
         from gateway.run_restored_delivery import resume_pending_candidates
@@ -1555,6 +1551,9 @@ class GatewayStartupMixin:
             stuck = await asyncio.to_thread(self._suspend_stuck_loop_sessions)
             if stuck:
                 logger.warning("Auto-suspended %d stuck-loop session(s)", stuck)
+        with _log_suppressed(logging.WARNING, "Unanswered-message notices failed: %s"):
+            from gateway.stuck_loop_counts import tell_unanswered
+            await tell_unanswered(self)
         # Reap F2 restart-initiator breadcrumbs from a prior boot or past the TTL: a crumb whose boot_id
         # != current is from a restart that already happened, and a turn whose gate never ran would
         # otherwise leave its crumb on disk.

@@ -90,7 +90,7 @@ def test_output_path_is_mp3_for_non_opus_platforms(platform):
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores directory modes")
 def test_output_path_is_writable_beside_another_users_voice_dir(tmp_path, monkeypatch):
     """A shared host: another user already created the temp voice dir (the offbox sweep ran as
-    `fleetw` beside `ace`'s /tmp/hermes_voice, 0775), so every auto voice reply failed EACCES.
+    a worker login beside the owner's /tmp/hermes_voice, 0775), so every auto voice reply failed EACCES.
     Our path must be ours and writable."""
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     foreign = tmp_path / "hermes_voice"

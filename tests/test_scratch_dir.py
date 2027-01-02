@@ -542,6 +542,24 @@ def test_secure_file_refuses_a_link_and_the_user_file_variant_secures_its_target
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o600 and link.is_symlink()
 
 
+@pytest.mark.platforms("posix")  # POSIX file modes
+@pytest.mark.require_symlinks
+@pytest.mark.parametrize("managed, mode", [("home", 0o640), ("dotfiles", 0o600)])
+def test_a_linked_config_gets_the_mode_policy_of_the_home_it_is_in(tmp_path, chmod_in_force, managed, mode):
+    """The folder a config.yaml links into is not a home: a marker there, or none, says nothing."""
+    from hermes_cli import config
+
+    for name in ("home", "dotfiles"):
+        (tmp_path / name).mkdir()
+    (tmp_path / managed / ".managed").write_text("nixos")
+    target, link = tmp_path / "dotfiles" / "config.yaml", tmp_path / "home" / "config.yaml"
+    target.touch()
+    os.chmod(target, 0o640)
+    link.symlink_to(target)
+    config._secure_user_file(link)
+    assert stat.S_IMODE(os.stat(target).st_mode) == mode and link.is_symlink()
+
+
 def test_prune_reaps_process_living_in_idle_entry_and_spares_live_tree(tmp_path):
     """A process whose cwd is inside an idle entry is gone by the time the entry is
     (a lane's headless browsers survived for days with a deleted cwd); one living in a

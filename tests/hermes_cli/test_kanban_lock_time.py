@@ -198,12 +198,8 @@ def test_the_dispatcher_sees_the_heartbeat_at_once_and_keeps_the_claim(board):
                                   "AND kind = 'heartbeat'", (tid, row["current_run_id"])).fetchone()[0] == 1
 
 
-@pytest.mark.parametrize("mode, synced_under_lock", [
-    ("wal", [False]),               # one fsync for both lines, before add_comment returned
-    ("delete", [True, True]),       # each before COMMIT: a power loss can still undo a commit there
-])
-def test_a_comment_is_journaled_under_the_lock_and_synced_by_journal_mode(
-        board, slow_disk, monkeypatch, mode, synced_under_lock):
+@pytest.mark.parametrize("mode", ["wal", "delete"])
+def test_a_comment_is_journaled_under_the_lock_and_synced_after_it(board, slow_disk, monkeypatch, mode):
     conn, tid = board
     assert conn.execute(f"PRAGMA journal_mode={mode}").fetchone()[0] == mode
     appended, real = [], kanban_journal.append
@@ -215,7 +211,7 @@ def test_a_comment_is_journaled_under_the_lock_and_synced_by_journal_mode(
     monkeypatch.setattr(kanban_journal, "append", append)
     kb.add_comment(conn, tid, "ace", "hello")
     assert appended == [True, True]     # the event and the body, in commit order
-    assert slow_disk == synced_under_lock
+    assert slow_disk == [False]         # one fsync for both lines, before add_comment returned
     assert [e["kind"] for e in kanban_journal.read_entries(kb._journal_board_slug(conn))][-2:] == [
         "commented", "comment_body"]
 

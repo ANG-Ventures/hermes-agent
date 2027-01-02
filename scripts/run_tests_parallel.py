@@ -137,7 +137,7 @@ def effective_cpu_count(cgroup_root: Path = _CGROUP_ROOT) -> tuple[int, str]:
     CFS-capped container: ``docker run --cpus 2`` on a 24-core box still
     reports 24 because ``--cpus`` sets a *quota*, not a cpuset. Sizing the
     worker pool off that number oversubscribes the quota by the ratio of the
-    two (6x on the ACE-AI CI runners), and the resulting CFS throttling blows
+    two (6x on the self-hosted CI runners), and the resulting CFS throttling blows
     every wall-clock window and sqlite busy-timeout in the suite.
 
     Resolution order, first hit wins:
@@ -441,10 +441,6 @@ def _plugin_dependent_tests(plugin_name: str, repo_root: Path) -> list[Path]:
 # Marks a packed list. No real path list starts with it: test paths are relative ``tests/...``.
 _PACKED_PATHSPEC = "zlib+b64,"
 
-# Test files whose slice needs the kanban slice-1 commits fetched first (tests.yml reads the row's
-# ``kanban_history`` key: an ``if:`` expression cannot look inside a packed list).
-_KANBAN_HISTORY_TEST = "tests/hermes_cli/test_kanban_integrated_unset_backend_gate.py"
-
 
 def _pack_pathspec(files: list[str]) -> str:
     """The colon-joined list, deflated: what a CI matrix row carries and ``_split_pathspec`` reads back.
@@ -459,8 +455,6 @@ def _pack_pathspec(files: list[str]) -> str:
 def _slice_row(index: int, name: str, files: list[str], runs_on: str) -> dict[str, object]:
     """One CI matrix row."""
     row: dict[str, object] = {"index": index, "name": name, "files": _pack_pathspec(files), "runs_on": runs_on}
-    if _KANBAN_HISTORY_TEST in files:
-        row["kanban_history"] = True
     return row
 
 

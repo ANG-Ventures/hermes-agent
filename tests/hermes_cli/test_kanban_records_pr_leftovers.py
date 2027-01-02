@@ -34,6 +34,7 @@ def card(c, *links, metadata=None, profile="worker", **kw):
     tid = kb.create_task(c, title="card", assignee=profile, **kw)
     assert kb.claim_task(c, tid)
     c.execute("UPDATE task_runs SET metadata=? WHERE task_id=?", (json.dumps(metadata or {}), tid))
+    prs.record_authors(c, kb.get_task(c, tid).current_run_id)   # as the hand-back that wrote the metadata would
     for ref, role, source in links:
         prs._link(c, tid, ref, role=role, source=source)
     c.commit()

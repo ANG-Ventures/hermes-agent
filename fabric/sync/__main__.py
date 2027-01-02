@@ -14,8 +14,8 @@ A home whose .env, or this process, puts LCM's store or its payload files elsewh
 After the central store was put back or replaced: start the loop again, it asks the receiver about every session.
 
 FILE is JSON:
-  {"enabled": false, "host": "ci-box", "receiver": "http://nas:18830", "keys": "/etc/fabric/keys.json",
-   "state": "/var/lib/fabric-session-sync/state.db", "homes": ["/home/ace/.hermes"], "single_writer": true,
+  {"enabled": false, "host": "host-a", "receiver": "http://nas:18830", "keys": "/etc/fabric/keys.json",
+   "state": "/var/lib/fabric-session-sync/state.db", "homes": ["/home/me/.hermes"], "single_writer": true,
    "grants": "/var/lib/fabric-session-sync/grants.json"}
 ``homes`` are profile homes, each with its state.db. ``keys`` is the receiver's key file (key id -> hex); its first key
 signs. ``grants`` (optional) is the file the gateway's lease client keeps (``LeaseClient``'s ``grants_file``), or on a

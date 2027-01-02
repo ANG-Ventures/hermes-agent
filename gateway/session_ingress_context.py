@@ -61,7 +61,7 @@ def _relay_connector(adapter, source):
         raise AuthorityRefusal('permission_denied')
     if not transport.is_platform_ready(source.platform.value):
         raise RelayLinkDown(transport, source.platform.value)
-    identity = json.dumps([transport._url, transport._gateway_id, transport._identities],
+    identity = json.dumps([transport._named_url, transport._gateway_id, transport._identities],
                           sort_keys=True, separators=(',', ':'))
     connector = hmac.new(transport._upgrade_secret.encode(), identity.encode(), hashlib.sha256).hexdigest()
     return transport, connector

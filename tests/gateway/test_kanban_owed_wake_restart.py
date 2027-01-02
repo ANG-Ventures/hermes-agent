@@ -176,9 +176,12 @@ def test_control_metadata(rig):
     from tests.gateway.test_control_socket_wake import RecordingAdapter, _human_turn, _params, _runner
     from gateway import kanban_wake_freshness as fresh
 
-    _human_turn(rig.store)
+    from hermes_cli import conversations
+
+    entry = _human_turn(rig.store)
+    conversations.upsert(entry.origin, profile="default", session_key=entry.session_key, session_id=entry.session_id)
     adapter = RecordingAdapter()
-    params = _params(text="opaque", card_id=rig.tid, obligation_ids=["ob_123456789abc"])
+    params = _params(text="opaque", user_id=entry.origin.user_id, card_id=rig.tid, obligation_ids=["ob_123456789abc"])
     assert asyncio.run(_runner(rig.store, adapter)._deliver_control_wake(params))["delivered"]
     event, = adapter.handled
     assert event.metadata["obligation_ids"] == params["obligation_ids"]

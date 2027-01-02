@@ -608,7 +608,13 @@ def replace_queued_text(holder, epoch, session_id, admission_id, text):
             raise AuthorityRefusal('stale_generation')
         payload = json.loads(row['payload_json'])
         payload['text'] = text
-        payload.get('native_text_v1', {}).pop('one_message', None)  # its message did not say the new text
+        native = payload.get('native_text_v1', {})
+        for note in ('one_message', 'sent'):    # its message, or messages, did not say the new text
+            native.pop(note, None)
+        if native.get('event', {}).get('message_id'):   # as ``inbound_record.mark_edited``
+            native.pop('delivery_id', None)
+        if 'inbound_record' in native:   # likewise: it keeps the words he sent
+            native['inbound_record']['edited'] = True
         conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
                      (_sqlite_payload_json(payload), admission_id))
     holder._execute_write(write)
