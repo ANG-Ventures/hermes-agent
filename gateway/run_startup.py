@@ -1073,7 +1073,7 @@ class GatewayStartupMixin:
                  e.transport_profile)
                 for e in store._entries.values()
                 if e.active_turn_token and e.active_turn_started_at and e.origin
-                and not (e.suspended and e.user_stopped_at)  # a breaker's suspension drops no stored reply
+                and not e.user_stopped_at  # the person's /stop owes nothing; a breaker's suspension drops no stored reply
             ]
         ledgered = 0
         for key, session_id, token, started_at, origin, profile in marked:
