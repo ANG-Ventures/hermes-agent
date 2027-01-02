@@ -81,9 +81,7 @@ def _expected_effective_last_active(
     conn: sqlite3.Connection,
     session_id: str,
 ) -> Optional[float]:
-    """Fresh CTE oracle for one row's stored recency/visibility value."""
-    if not _row_exists(conn, session_id):
-        return None
+    """Fresh CTE oracle for one row's stored recency/visibility value; None for a row that is hidden or missing."""
     if not _is_effective_last_active_visible(conn, session_id):
         return None
     # CROSS JOIN pins the order (chain first), so each step is an index lookup.
@@ -116,7 +114,7 @@ def _recompute_effective_last_active(
     session_id: Optional[str],
 ) -> Optional[float]:
     """Single scoped recompute chokepoint for the denormalized recency value."""
-    if not session_id or not _row_exists(conn, session_id):
+    if not session_id:
         return None
     value = _expected_effective_last_active(conn, session_id)
     conn.execute(
@@ -141,7 +139,11 @@ def _bump_effective_last_active_for_message(
     conn: sqlite3.Connection,
     session_id: str,
     message_timestamp: float,
+    rows: int = 1,
 ) -> None:
+    """Move the recency forward after *rows* messages were inserted, the newest at *message_timestamp*. Call it once
+    per batch: every statement gives up the GIL, and in a process with many busy agents getting it back can take
+    longer than the whole write, with the writer mutex held (t_bf71cab6)."""
     root_id = _resolve_effective_last_active_root(conn, session_id)
     if not root_id:
         return
@@ -150,12 +152,11 @@ def _bump_effective_last_active_for_message(
     # persisted message can legitimately carry a timestamp older than the
     # pre-created session row (gateway/desktop replay path), so a pure
     # monotonic bump would leave effective_last_active stuck at started_at.
-    # Bounded probe (upstream's append-work contract): we only need "0/1 row vs more".
-    message_count = len(conn.execute(
-        "SELECT 1 FROM messages WHERE session_id = ? LIMIT 2",
-        (session_id,),
-    ).fetchall())
-    if message_count <= 1:
+    # Bounded probe (upstream's append-work contract): we only need "were there rows before these".
+    if conn.execute(
+        "SELECT 1 FROM messages WHERE session_id = ? LIMIT 1 OFFSET ?",
+        (session_id, rows),
+    ).fetchone() is None:
         _recompute_effective_last_active_for_session(conn, session_id)
         return
     if not _is_effective_last_active_visible(conn, root_id):
