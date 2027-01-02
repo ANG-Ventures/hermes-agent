@@ -139,8 +139,10 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
             logger.warning("[%s] backfill: a command typed while away was not run: the restart-recovery state "
                            "could not be written", adapter.name)
             return _SETTLED
-    else:
-        state.take(msg.channel.id, msg.id)  # unfinished from here: a kill before its row has the next start run it
+    elif state.take(msg.channel.id, msg.id):  # unfinished from here: a kill before its row has the next start run it
+        if not await asyncio.to_thread(state.flush):
+            logger.warning("[%s] backfill: the restart-recovery state could not be written; a kill soon after this can "
+                           "lose a message that was queued with message %s", adapter.name, msg_id)
     # The FULL normal handler (INV-4): the same dedup / self / system / bot / allowlist / mention gates as a live
     # message. ``reinject_attempts`` counts attempts: a gate can refuse without raising.
     try:
@@ -165,6 +167,13 @@ def event_ids(state: Any, event: Any) -> list[Any]:
     return ids + state.joined_into(ids)
 
 
+def turn_row_id(event: Any) -> Any:
+    """The message id by which the transcript row of ``event``'s turn is found. A turn joined behind an unread steer has
+    none of its own: the row names the steer's messages in its text, and the first of them stands for the turn."""
+    message_id = getattr(event, "message_id", None)
+    return message_id if message_id is not None else next(iter(getattr(event, "merged_message_ids", ())), None)
+
+
 async def command_starts(adapter: Any, event: Any) -> bool:
     """A typed command is about to act and no transcript will say it ran: on disk first, so no later start runs it.
     Until here it is unfinished like any message, so one killed while it waited runs at the next start. False when a
@@ -186,26 +195,32 @@ async def command_starts(adapter: Any, event: Any) -> bool:
     return False
 
 
+def _session_of(store: Any, source: Any) -> Optional[str]:
+    store._ensure_loaded()
+    entry = store._entries.get(store._generate_session_key(source))
+    return entry.session_id if entry is not None else None
+
+
 async def settle_turn(adapter: Any, event: Any) -> None:
     """A turn's handler returned for ``event``: its messages are finished once the transcript holds the turn's
     row. One that only waits (parked while the gateway starts, queued behind a turn) or whose turn left no row
     stays unfinished, and a later start that finds no row runs it. A message typed in the chat meanwhile and
     steered or redirected into the turn is finished once the turn's session holds it: its row names it only in
     its text, which no lookup finds after ``/new`` (6 of 6 answered again 16 minutes later)."""
-    state, store, turn_id = adapter._restart_recovery, getattr(adapter, "_session_store", None), getattr(event, "message_id", None)
+    state, store, turn_id = adapter._restart_recovery, getattr(adapter, "_session_store", None), turn_row_id(event)
     if turn_id is None or store is None:
         return
     done = state.unfinished_of(event_ids(state, event))
-    if done and await asyncio.to_thread(already_taken, adapter, None, str(turn_id)) != (True, True):
+    source, session_id = getattr(event, "source", None), None
+    if done and getattr(event, "message_id", None) is None:  # a row that names it only in its text: its session is asked
+        session_id = _session_of(store, source)
+    if done and await asyncio.to_thread(already_taken, adapter, session_id, str(turn_id)) != (True, True):
         done = []
     joined = len(done) > 1  # no row names a message the turn was joined from: on disk at once
-    source = getattr(event, "source", None)
     others = [mid for mid in state.held_in([getattr(source, "chat_id", None), getattr(source, "thread_id", None)])
               if mid not in done]
     if others:
-        store._ensure_loaded()
-        entry = store._entries.get(store._generate_session_key(source))
-        session_id = entry.session_id if entry is not None else None
+        session_id = _session_of(store, source)
         for mid in others if session_id else ():
             if await asyncio.to_thread(store.has_platform_message_id_answerable, session_id, str(mid)) == (True, True):
                 done.append(mid)
