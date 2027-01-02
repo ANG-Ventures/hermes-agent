@@ -31,7 +31,7 @@ logger = logging.getLogger("gateway.session")
 # Spacing between retries of a whole-index save that reached sessions.json but not state.db.
 ROUTING_DB_RETRY_INTERVAL_S = 5.0
 ROUTING_UNREAD_SAY_S = 300.0
-OUTAGE_NOTE = "_outage"  # the key of ``outage_note`` in sessions.json; no reader takes a "_" key for a route
+README = "_README"  # the one key of sessions.json that is no route: other programs refuse a file with a second one
 
 # What a route's resume mark is made of, unset.
 RESUME_RESET: dict[str, Any] = dict(
@@ -154,7 +154,7 @@ class RoutingIndexState:
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
     # A key state.db's row is still under -> its route's key now, and the generation when it moved; until a save lands
     unsaved_moves: dict[str, tuple[str, int]] = field(default_factory=dict)
-    file_moves: dict[str, str] = field(default_factory=dict)  # those of the loaded sessions.json, by its ``outage_note``
+    file_moves: dict[str, str] = field(default_factory=dict)  # those of the loaded sessions.json, by its ``readme``
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
     file_yolo_offs: dict[str, dict[str, Any]] = field(default_factory=dict)  # the loaded sessions.json's rows with a /yolo off
     # The routed Slack sessions' latest compression continuations, as of the last read of state.db's routes.
@@ -290,12 +290,13 @@ class RoutingIndexState:
                 continue
             self.mark_db_sync(failed=True)
 
-    def outage_note(self) -> dict[str, Any]:
-        """What a sessions.json that state.db did not take says of itself: whose /yolo nobody chose since the start,
-        which is no choice after a restart either (a route without one that is not named here was cleared, by a /new),
-        whose is an old release's ``yolo: false`` (``_off_in_file``), and when, so that it is no version state.db ever
-        finished, also where its routes are the same. A route that moved has its off under its old key. Last, which key
-        state.db's row of a moved route is still under."""
+    def readme(self, text: str) -> dict[str, Any]:
+        """The ``README`` of a sessions.json that state.db did not take: *text*, and behind it what the file says of
+        itself (``_file_note`` reads it): whose /yolo nobody chose since the start, which is no choice after a restart
+        either (a route without one that is not named here was cleared, by a /new), whose is an old release's
+        ``yolo: false`` (``_off_in_file``), and when, so that it is no version state.db ever finished, also where its
+        routes are the same. A route that moved has its off under its old key. Last, which key state.db's row of a moved
+        route is still under."""
         assumed, legacy = [], []
         for key, entry in list(self.entries.items()):
             if not entry.yolo and entry.yolo_unconfirmed:
@@ -305,29 +306,34 @@ class RoutingIndexState:
                 elif "yolo_toggle" not in off:
                     legacy.append(key)
         moved = {old: key for old, (key, _) in list(self.unsaved_moves.items())}
-        return {OUTAGE_NOTE: {
-            "saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy, "moved": moved}}
+        note = {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy, "moved": moved}
+        return {README: [text, note]}
+
+    @staticmethod
+    def _file_note(in_file: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """What sessions.json says of itself (``readme``); None for one that state.db took, or an older release's."""
+        readme = in_file.get(README)
+        note = readme[-1] if isinstance(readme, list) and readme else None
+        return note if isinstance(note, dict) else None
 
     def note_file_offs(self, in_file: dict[str, Any]) -> None:
-        """Keep the rows of sessions.json that have a /yolo off, by what its ``outage_note`` says of them. In a file with
-        that note a route with no choice is a clear state.db did not take: like an old release's, an off against an on only."""
-        note = in_file.get(OUTAGE_NOTE)
-        assumed, legacy = ((note.get(name) or () for name in ("yolo_assumed", "yolo_legacy"))
-                           if isinstance(note, dict) else ((), ()))
+        """Keep the rows of sessions.json that have a /yolo off, by what its ``readme`` says of them. In a file with that
+        note a route with no choice is a clear state.db did not take: like an old release's, an off against an on only."""
+        note = self._file_note(in_file)
+        assumed, legacy = ((note or {}).get(name) or () for name in ("yolo_assumed", "yolo_legacy"))
         self.file_yolo_offs = {}
         for key, row in in_file.items():
-            if key == OUTAGE_NOTE or key in assumed or not isinstance(row, dict):
+            if key in assumed or not isinstance(row, dict):
                 continue
             choice = row.get("yolo_toggle", row.get("yolo"))
-            if key in legacy or (choice is None and isinstance(note, dict)):
+            if key in legacy or (choice is None and note is not None):
                 self.file_yolo_offs[key] = {name: value for name, value in row.items() if name != "yolo_toggle"}
             elif choice is False:
                 self.file_yolo_offs[key] = row
 
     def note_file_moves(self, in_file: dict[str, Any]) -> None:
-        """Keep the moves that the ``outage_note`` of sessions.json names, which state.db never took."""
-        note = in_file.get(OUTAGE_NOTE)
-        moved = note.get("moved") if isinstance(note, dict) else None
+        """Keep the moves that the ``readme`` of sessions.json names, which state.db never took."""
+        moved = (self._file_note(in_file) or {}).get("moved")
         self.file_moves = {old: key for old, key in moved.items() if isinstance(key, str)} if isinstance(moved, dict) else {}
         self.unsaved_moves.update((old, (key, 0)) for old, key in self.file_moves.items())
 

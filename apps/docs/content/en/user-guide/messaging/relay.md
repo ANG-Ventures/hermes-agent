@@ -212,11 +212,12 @@ back write `connection: local`; removing the file does not do it.
 A gateway that is killed during a turn runs that turn's message again at its next start, whatever
 `records.turn_facts` says. It does not when you stopped the turn, when the turn had already run a tool that changes
 something, or after the attempts of `agent.auto_resume_max_attempts` (four times as many while the model was never
-asked the message): the chat is then told. A command that waited for a running turn is not run again.
+asked the message): the chat is then told. A command that had not begun is run at the next start; one that had begun is
+not run again.
 
 Before you go back to `connection: local` after a kill, start the gateway once more behind the holder and let it
-answer. A message it took from the holder is bound to that connection: with `connection: local` it stays stored and
-is not run, and no notice says so, until the gateway is behind the holder again.
+answer. A message it took from the holder is bound to that connection: with `connection: local` it is not run. The
+chat is told how many were not answered, and they are closed: going back to the holder does not run them either.
 
 A message the gateway fails to take is kept by the holder and given again each time the gateway connects. When the
 gateway has reported five failures for the same message, over ten minutes or more, and has taken another message

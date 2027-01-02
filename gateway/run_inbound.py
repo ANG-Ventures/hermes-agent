@@ -1059,6 +1059,8 @@ class GatewayInboundMixin(
             _handled, _result = await self._busy_skill_turn(event, source, _quick_key)
         if _handled:
             return _result
+        if not self._draining and self._waits_for_idle(event):
+            return self._defer_quick_command(_quick_key, event)
 
         effective_busy_input_mode = ("interrupt" if self._clarify_takeover(event, _quick_key)
                                      else replay_busy_mode(event, self._effective_busy_input_mode(source)))

@@ -29,6 +29,7 @@ from utils.url_safety import create_ssrf_safe_client, is_safe_url
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
+from hermes_cli.kanban_db_schedule import park_reminder
 from hermes_cli import kanban_coordinator
 from hermes_cli.kanban_lazy import Module
 from hermes_cli.kanban_off_turn import OffTurn
@@ -475,6 +476,8 @@ def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
     store = kb.SqliteRecordStore(conn)
     run = store.latest_run(tid)
     landed = store.get_task(tid)
+    if landed and landed.status == "scheduled" and (reminder := park_reminder(landed.next_eligible_at)):
+        extra["reminder"] = reminder
     return _ok(task_id=tid, run_id=run.id if run else None,
                status=landed.status if landed else default_status, **extra)
 
@@ -1334,9 +1337,6 @@ def _handle_block(args: dict, **kw) -> str:
                 until = kb.parse_wake_at(str(until_raw))
             except ValueError:
                 raise _Reject(f"invalid until {until_raw!r} (+<N>[smhd], epoch seconds or ISO-8601)")
-        # The goal loop treats ANY blocked status as terminal, so kanban_block
-        # would be an escape hatch around the completion judge: goal_mode tasks
-        # may only block on genuine external blockers.
         # Goal-mode block gate (Issue #38696, sibling of the kanban_complete judge gate in #38367).
         # kanban_block is a second exit path out of the goal loop — run_kanban_goal_loop() treats ANY
         # `blocked` status as terminal, identically to `done`, regardless of kind. Without this, a worker
@@ -1359,8 +1359,7 @@ def _handle_block(args: dict, **kw) -> str:
         landed = store.get_task(tid)
         extra: dict = {"block_kind": landed.block_kind}
         if landed.status == "scheduled":
-            extra["until"] = landed.next_eligible_at
-            extra["note"] = kb.format_deferred_until(landed.next_eligible_at)
+            extra.update(until=landed.next_eligible_at, note=kb.format_deferred_until(landed.next_eligible_at))
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 
 

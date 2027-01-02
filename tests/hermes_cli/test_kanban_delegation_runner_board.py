@@ -210,8 +210,15 @@ def _max_runtime(conn):
     return [tid]
 
 
+def _reclaimed(conn):
+    """``kanban reclaim``: how the worker-sweep cron, which races the crash sweep above, ends a dead worker's run."""
+    tid = _running(conn, "reclaimed", pid=99999840)
+    assert kb.reclaim_task(conn, tid, reason="worker sweep: PID 99999840 is not alive")
+    return [tid]
+
+
 REQUEUE_PATHS = {"crash": _crash, "rate_limited": _rate_limited, "cohort": _cohort,
-                 "stale": _stale, "max_runtime": _max_runtime}
+                 "stale": _stale, "max_runtime": _max_runtime, "reclaimed": _reclaimed}
 
 
 @pytest.mark.parametrize("path", sorted(REQUEUE_PATHS))

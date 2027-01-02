@@ -444,7 +444,7 @@ def status(root: Path) -> dict:
 @contextlib.contextmanager
 def _fleet_as_sent(root: Path, token: str) -> Iterator[Path]:
     """``<root>/fleet`` as the pool will read it once the files the move ``token`` staged here are in place
-    (``kanban_home_files.stage``): a view with the staged roles and the staged profiles' ``config.yaml``, links to
+    (``kanban_home_files.stage``): a view with the staged roles, their state and the staged profiles' ``config.yaml``, links to
     everything else. Without staged files, the directory itself. Nothing under ``root`` is written but the view."""
     from hermes_cli import kanban_home_files as khf
     from hermes_cli.kanban_worker_pool import ROLES_FILE
@@ -461,6 +461,12 @@ def _fleet_as_sent(root: Path, token: str) -> Iterator[Path]:
                 (fleet / held.name).symlink_to(held)
         if unit in sent["content"]:
             (fleet / ROLES_FILE).write_bytes(base64.b64decode(sent["content"][unit]["b64"]))
+        state = Path(tmp) / khf.ROLES_STATE         # read beside fleet/; a drained host must not read as active here
+        state.parent.mkdir()
+        if khf.ROLES_STATE in sent["content"]:
+            state.write_bytes(base64.b64decode(sent["content"][khf.ROLES_STATE]["b64"]))
+        elif khf.ROLES_STATE not in sent["digests"] and (root / khf.ROLES_STATE).exists():
+            state.symlink_to(root / khf.ROLES_STATE)
         for held in (root / "profiles").glob("*"):
             if not khf.retired(held):       # sent again: its settings are the staged ones
                 (profiles / held.name).symlink_to(held)

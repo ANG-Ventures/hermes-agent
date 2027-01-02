@@ -48,6 +48,17 @@ def parse_until_iso(text: str) -> Optional[int]:
         return None
 
 
+def parse_at(value: str) -> int:
+    """``--at`` value -> epoch seconds. Accepts epoch digits or ISO-8601
+    (a naive timestamp is local time, like every other human-typed time)."""
+    from hermes_cli import kanban_db as _kb
+
+    value = (value or "").strip()
+    if value.isdigit():
+        return _kb.validate_wake_at(int(value))
+    return _kb.validate_wake_at(int(datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()))
+
+
 def _marker_token(value: str) -> str:
     return re.split(r"[\s,;]", value.strip(), maxsplit=1)[0].strip("`'\"()[]<>")
 
@@ -283,6 +294,15 @@ def _remind_idle_apollo(conn: sqlite3.Connection, now: int, cfg: dict) -> None:
         with _kb.write_txn(conn):
             for tid in _kb.idle_apollo_todos(conn, cutoff, remaining(), candidates):
                 _kb._append_event(conn, tid, "schedule_elapsed", {"woken_at": now, "idle_todo": True})
+
+
+def park_reminder(wake_at: Optional[int]) -> str:
+    """What the reply to a park on a future date says, for the command and the tool alike; "" for
+    a wake that is due now or an event wait. Text only: it never refuses or changes the park."""
+    if wake_at is None or wake_at <= time.time():
+        return ""
+    return ("Owner's rule (2026-12-07): a card parked on a date is brought forward whenever possible. "
+            "What makes this one wait, and can it start now?")
 
 
 @_home_session_guarded("schedule")

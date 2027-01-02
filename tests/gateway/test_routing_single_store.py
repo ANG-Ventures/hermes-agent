@@ -1615,7 +1615,7 @@ def test_a_move_that_state_db_took_is_not_made_again(open_store, unread, monkeyp
         _rename(store)
     store.flush()
     assert routing_file_finished(store._routing_persistence, _file(store))
-    assert json.loads(_file(store).read_text())["_outage"]["moved"] == {old: new}
+    assert json.loads(_file(store).read_text())["_README"][-1]["moved"] == {old: new}
     _expire(store, new)
     store._entries[old] = SessionEntry.from_dict(_row(old, _source("1"), "B", datetime.now(), yolo=True))
     store.flush()
@@ -1630,7 +1630,7 @@ def test_a_move_that_state_db_took_is_not_made_again(open_store, unread, monkeyp
             _refuse_saves(store, down)
             store.set_session_metadata(old, "a", 1)
             store._save_index()
-        assert json.loads(_file(store).read_text())["_outage"]["moved"] == {}
+        assert json.loads(_file(store).read_text())["_README"][-1]["moved"] == {}
         store.flush()
 
 
@@ -1662,6 +1662,27 @@ def test_two_slack_workspaces_do_not_share_a_session_when_the_files_row_has_no_o
     assert (owner.session_id, owner.yolo) == ("s", True)
     assert claimer.session_id != "s" and claimer.yolo is None
     assert store.persistence.sessions.get("s").origin["scope_id"] == other
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_an_outage_save_leaves_only_routes_beside_the_readme(open_store, unread, recovered):
+    """The fleet's strict reader of the file (hermes-home's ``mirror_routes``) takes ``_README`` out and refuses the whole
+    file for any other value that is no route. The file stays as the outage left it after state.db is back."""
+    store, key, _, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})
+    store.set_session_yolo(key, False)
+    store.flush()
+    if recovered:
+        recover()
+        for _ in range(2):
+            store.get_or_create_session(_source("2"))
+            store.flush()
+            store.close_all_db_handles()
+            store = open_store()
+            _routes(store)
+    assert "saved_at" in _file(store).read_text()  # this is the outage's version of the file
+    saved = json.loads(_file(store).read_text())
+    assert saved.pop("_README") and key in saved
+    assert [name for name, row in saved.items() if not (isinstance(row, dict) and row.get("session_id"))] == []
 
 
 def test_a_yolo_on_after_the_files_off_was_taken_over_stays(open_store, unread):
