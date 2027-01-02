@@ -297,7 +297,7 @@ def check_merge_hold(task_id, author, body):
         return
     try:
         r = subprocess.run([sys.executable, str(checker), 'check', '--card', task_id], input=body, capture_output=True,
-                           text=True, timeout=60)
+                           text=True, encoding='utf-8', errors='replace', timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         logging.getLogger(__name__).warning('merge-hold comment on %s not checked: %s', task_id, exc)
         return
