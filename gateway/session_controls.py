@@ -166,16 +166,17 @@ def retry_target(history):
     A client cannot tell from the stored rows: a wake or a continuation can have opened the turn, and a compaction can
     have joined its summary to the request. Nothing while ``records.message_origin`` is not on: clients then pick the
     row themselves, as before."""
-    from session_rules import origin, turns
+    from session_rules import origin, retry, turns
     if not origin.switched_on():
         return {}
-    live = [row for row in history if not row.get('archived') and type(row.get('row_id')) is int]
+    live = [retry.as_opener(row) for row in history if not row.get('archived') and type(row.get('row_id')) is int]
     found = origin.user_indices(live, retry=True)
     if not found:
         return {'retry_target': None}
     row = live[found[-1]]
     asked = turns.history_before_user_originated_turn([row], 0, requests=True)[1]
-    return {'retry_target': {'row_id': row['row_id'], 'content': asked.get('content')}}
+    content = retry.without_replay_frame(asked.get('content'), row)
+    return {'retry_target': {'row_id': row['row_id'], 'content': content}}
 
 
 def model_only(row):

@@ -260,6 +260,39 @@ it("/retry rewinds to the request the owner names, repaints from its rows and se
   expect(send).toHaveBeenCalledWith('card t_1 is done')
 })
 
+it('/retry sends the text it validated, not the stored row, also when the first reply was lost', async () => {
+  for (const lost of [false, true]) {
+    const { request, send, slash } = harness()
+    const answer = request.getMockImplementation()!
+    let dropped = lost
+
+    request.mockImplementation(async (method, params) => {
+      if (method === 'session.resume') {
+        return { ...((await answer(method, params)) as object), retry_target: { row_id: 12, content: 'the request' } }
+      }
+
+      if (method === 'session.mutate') {
+        if (dropped) {
+          dropped = false
+          throw new Error('socket closed')
+        }
+
+        return { execution_generation: 4, rewound_count: 1, target_message: { content: 'the request\n\n[a host note]' } }
+      }
+
+      return answer(method, params)
+    })
+
+    for (let sends = lost ? 2 : 1; sends; sends -= 1) {
+      slash('/retry')
+      await flush()
+      await flush()
+    }
+
+    expect(send.mock.calls).toEqual([['the request']])
+  }
+})
+
 it('/undo N sends the count, /redo restores one operation at a time, newest first, until the owner refuses', async () => {
   const { request, slash, sys } = harness()
   const receipts = [{ rewound_ids: [14] }, { rewound_ids: [12, 13] }, { restored_count: 2 }, { restored_count: 0 }]

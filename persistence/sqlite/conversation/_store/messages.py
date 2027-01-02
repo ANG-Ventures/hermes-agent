@@ -10,6 +10,7 @@ import time
 from typing import Any, MutableMapping, Optional
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY, steer_origin_names
 from session_rules.origin import reading
+from session_rules.retry import as_opener
 from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turns import (
@@ -2088,9 +2089,8 @@ def _split_rewind_target(holder: StoreHolder, target_row: dict[str, Any], expect
     non-user-originated / missing composite carrier; ``RuntimeError``: live payload changed."""
     if not target_row.get("active"):
         raise ValueError("rewind target is not active")
-    handoff, live_view = split_user_originated_turn({
-        **target_row, "content": _decode_content(target_row.get("content")),
-        "display_metadata": _decode_display_metadata(target_row.get("display_metadata"))}, requests=True)
+    handoff, live_view = split_user_originated_turn(as_opener({**target_row, "content": _decode_content(target_row.get("content")),
+        "display_metadata": _decode_display_metadata(target_row.get("display_metadata"))}), requests=True)
     if live_view is None:
         raise ValueError("rewind target is not a user-originated turn")
     live_content = live_view.get("content")
