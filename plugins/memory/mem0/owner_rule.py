@@ -19,7 +19,7 @@ _SUFFIX_RE = re.compile(rf" \[(?:{re.escape(LABEL)}|source: [^\[\]]+)\]\s*$")
 
 
 def _root() -> str:
-    """The fleet home, whose config/owner-rules.jsonl holds the ``sr_`` rule ids."""
+    """The fleet home, whose owner-rule registers hold the ``sr_`` rule ids."""
     from hermes_constants import get_default_hermes_root
     return str(get_default_hermes_root())
 

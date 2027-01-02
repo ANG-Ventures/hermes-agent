@@ -80,14 +80,21 @@ def test_a_replayed_fact_is_stored(stores, make):
     assert p.remember(UNCITED)["verdict"] == "stored"
 
 
-def test_a_register_id_counts_only_when_the_register_holds_it(stores, make):
-    _, _, home = stores
+@pytest.mark.parametrize("folder", ["config", "state/config"])
+def test_a_register_id_counts_only_when_a_register_holds_it(stores, make, folder):
+    """A rule is recorded in state/config/ and reaches config/ with a later release (t_db607006): either file is enough."""
+    _, hs, home = stores
     p = make("hindsight")
     text = "Ace ruled that every rule carries its source (sr_cite_rules)."
     assert "error" in _call(p, "memory_conclude", conclusion=text)
-    (home / "config").mkdir()
-    (home / "config" / "owner-rules.jsonl").write_text(json.dumps({"op": "record", "id": "sr_cite_rules"}) + "\n", encoding="utf-8")
+    for name, rule in (("config", "sr_an_older_rule"), ("state/config", "sr_another_rule"), (folder, "sr_cite_rules")):
+        (home / name).mkdir(parents=True, exist_ok=True)
+        with open(home / name / "owner-rules.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"op": "record", "id": rule}) + "\n")
+    assert "error" in _call(p, "memory_conclude", conclusion=text.replace("sr_cite_rules", "sr_nobody_recorded"))
     assert _call(p, "memory_conclude", conclusion=text)["result"] == "Fact stored."
+    (doc,) = hs.docs.values()
+    assert doc["metadata"][owner_rule.SOURCE_KEY] == "sr_cite_rules"
 
 
 def _recall(p):

@@ -465,7 +465,7 @@ the message that proves it. The matcher, `ruling_citation.py`, is the text part 
 
 - **Save.** `memory_conclude` and `memory_remember` refuse an uncited claim before anything is searched, queued or sent. The
   source goes in the same sentence: a Discord message id, `Telegram msg <n>`, a message link, or an `sr_` id that
-  `<fleet home>/config/owner-rules.jsonl` holds. Another memory's id is not a source. It is also kept in the metadata (`owner_rule_source`), because the facts
+  `<fleet home>/state/config/owner-rules.jsonl` (new rules on this host) or `<fleet home>/config/owner-rules.jsonl` holds. Another memory's id is not a source. It is also kept in the metadata (`owner_rule_source`), because the facts
   Hindsight extracts from the text can lack the id. Writes held or queued before the check are not checked again.
   `RULING_CITATION_LINT=0` turns the refusal off, as it does for cards. Automatic capture is not refused: it cannot be
   asked for an id.
