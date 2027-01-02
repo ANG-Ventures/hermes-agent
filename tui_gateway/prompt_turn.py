@@ -225,7 +225,7 @@ def _admit_prompt_turn(
 
 
 def _record_turn_marker(session: dict, text: Any, *, auto_continue: bool = True,
-                        notification_category: str | None = None) -> str:
+                        notification_category: str | None = None, turn_author: dict | None = None) -> str:
     """Write the durable crash marker; returns the session key it was written under (compression
     can rotate session_key mid-turn).  A surviving marker means the process died mid-turn.
     The key is published before the disk write so an interrupt racing startup can retire
@@ -234,11 +234,16 @@ def _record_turn_marker(session: dict, text: Any, *, auto_continue: bool = True,
     marker_key = str(session.get("session_key") or "")
     marker_attempt = int(session.pop("_auto_continue_attempt", 0) or 0)
     marker_text = session.pop("_auto_continue_prompt", None) or text
+    typed_row = session.pop("_auto_continue_typed_row", None)
+    if typed_row is None and turn_author is None and session.get("_prompt_origin") == "human":
+        staged = session.get("_submit_user_row") or {}
+        typed_row = str(staged.get("message_uid") or "") if staged.get(_SUBMIT_ROW_RAW_KEY) == text else ""
     if isinstance(marker_text, str) and marker_text.strip():
         with session["history_lock"]:
             session["_active_turn_marker_key"] = marker_key
         record_turn_start(marker_home, marker_key, marker_text, attempts=marker_attempt,
                           auto_continue=auto_continue,
+                          **({"typed_row": typed_row} if typed_row is not None else {}),
                           **({"notification_category": "diagnostic"}
                              if notification_category == "diagnostic" else {}))
         with session["history_lock"]:
@@ -1439,7 +1444,7 @@ def _run_prompt_submit(
         st = _TurnRun(
             session["agent"], session.pop("one_turn_model_restore", None), terminal_callback,
             receipt_committed=terminal_callback is None)
-        st.marker_key = _record_turn_marker(session, text, auto_continue=terminal_callback is None,
+        st.marker_key = _record_turn_marker(session, text, auto_continue=terminal_callback is None, turn_author=turn_author,
             notification_category=(display_metadata or {}).get("notification_category"))
         goal_followup = None
         try:

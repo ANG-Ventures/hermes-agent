@@ -60,6 +60,49 @@ def _auto_continue_note(prompt: str) -> str:
             f"finish the task. The interrupted request was:]\n\n{prompt}")
 
 
+def _typed_row_is_stored(rows: list[dict], uid: str, prompt: str) -> bool:
+    """Whether the transcript holds the message a crashed turn ran for: by its row's uid, also where a compaction folded
+    it into another row, else (the submit stored none, the turn may have) by its text behind the last finished reply."""
+    from agent.conversation_compression_reply_anchor import _ended_on_a_finished_reply
+    from agent.redact_cards import mask_user_message_content
+    from agent.route_note_ingest import relabel_route_note_text
+    from session_rules.turns import ABSORBED_MESSAGE_UIDS, flatten_message_text, message_uid_or_none, uid_list
+    if uid and any(uid == message_uid_or_none(row) or uid in uid_list(row.get(ABSORBED_MESSAGE_UIDS)) for row in rows):
+        return True
+    asked = mask_user_message_content(relabel_route_note_text(prompt)).strip()
+    for row in reversed(rows):
+        if _ended_on_a_finished_reply([row]):
+            return False
+        if row.get("role") == "user" and not row.get("display_kind") and asked in flatten_message_text(row.get("content")):
+            return True
+    return False
+
+
+def _restore_typed_row(session: dict, marker: dict) -> str | None:
+    """Store the message a crash lost, in front of the note that resumes it; returns its row's uid, None when no person
+    typed it. Without the row, the note holds the only copy, and a compaction takes the request before it, which was
+    already answered, for the unfinished one."""
+    uid = marker.get("typed_row")
+    if uid is None:
+        return None
+    try:
+        rows = _load_durable_truncation_history(session, repair_alternation=False)
+        if (rows is None or _typed_row_is_stored(rows, uid, marker["prompt"])
+                or _ensure_session_db_row(session) is False
+                or (row := _write_submit_user_row(session, marker["prompt"], None, writer=("human",))) is None):
+            return uid
+    except Exception:
+        logger.warning("auto-continue: the interrupted message could not be stored again", exc_info=True)
+        return uid
+    for key in (_SUBMIT_ROW_RAW_KEY, _SUBMIT_ROW_SESSION_KEY):  # for a turn that adopts the row; this one has its note
+        row.pop(key, None)
+    with session["history_lock"]:
+        session["history"] = [*session.get("history", ()), row]
+        session["history_version"] = int(session.get("history_version", 0)) + 1
+    logger.info("auto-continue: stored the interrupted message of session %s again", session.get("session_key"))
+    return row["message_uid"]
+
+
 def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> dict | None:
     """Kick off a continuation turn for a crash-interrupted session (session.resume cold paths). Returns a descriptor
     for the resume payload when scheduled, else None. The turn runs on a background thread after the deferred agent
@@ -128,6 +171,8 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
             from gateway.warning_notifications import render_notification
             diagnostic = marker.get("notification_category") == "diagnostic"
             with _session_profile_runtime_scope(session):
+                session["_auto_continue_typed_row"] = _restore_typed_row(session, marker)
+
                 def announce():
                     _emit("status.update", sid, {"kind": "process", "text": "Resuming interrupted turn…"})
                     _emit("message.start", sid)
