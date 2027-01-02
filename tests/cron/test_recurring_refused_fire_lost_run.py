@@ -1,12 +1,13 @@
 """A recurring job whose run dies in a hard kill after a fire was refused over it, replayed scan by scan on a fake clock
 (t_b3cc07b0): the boot leaves a queued run-now and a slot that came due during the lost run."""
+import json
 from datetime import timedelta
 
 import pytest
 
-from cron import executions, jobs
-from cron.scheduler_provider import InProcessCronScheduler
-from tests.cron.test_marker_fields_gone import _boot, pages  # noqa: F401
+from cron import jobs
+from cron.scheduler_provider import _settle_script_outcomes
+from tests.cron.test_marker_fields_gone import pages  # noqa: F401
 from tests.cron.test_occurrence_shadow import _dispatch, _job, _switch, clock, home  # noqa: F401
 from tests.cron.test_oneshot_run_now_replays import (  # noqa: F401
     ASKED, LANES, MODES, _finish, _orphan_script, _reboot, _refused, _start, at)
@@ -90,4 +91,26 @@ def test_with_nothing_owed_the_lost_run_is_still_recorded(home, clock, at, monke
     at("08:53:00")
     _reboot(monkeypatch)
     assert jobs.get_job(jid)["last_status"] == "unknown"
+    assert _fires(clock, jid, 10) == [("09:00", None)]
+
+
+@MODES
+def test_a_counted_script_gets_its_real_outcome_also_when_the_next_slot_is_due(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+    at("08:50:00")
+    jid = _recurring(home, mode, "script")
+    at("08:51:00")
+    run = _start(jid, manual=True)
+    end_script = _orphan_script(jid, run["execution_id"])
+    at("08:52:00")
+    _refused(monkeypatch, jid, manual=True)
+    at("08:53:00")
+    _reboot(monkeypatch)
+    assert jobs.get_job(jid)["last_status"] == "unknown"
+    record = home / "cron/script-runs" / f"{run['execution_id']}.json"  # stamped with the real clock
+    record.write_text(json.dumps(json.loads(record.read_text(encoding="utf-8")) | {
+        "started_at": clock["now"].timestamp() - 120}), encoding="utf-8")
+    at("09:00:00")
+    end_script()
+    _settle_script_outcomes()
+    assert jobs.get_job(jid)["last_status"] == "ok"
     assert _fires(clock, jid, 10) == [("09:00", None)]

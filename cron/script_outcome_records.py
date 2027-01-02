@@ -392,14 +392,15 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         latest = latest_attempt(job_id)
         # A hand run never grades the job, so a newer attempt or outcome is no reason to drop its output.
         # Nor does a run that left a one-shot's pending slot unused, or a run-now queued since: the job is still to
-        # run there, or has run since. Nor does one that a recurring job's refused fire is owed after.
+        # run there, or has run since. Nor does one that a recurring job still owes a fire after (``refused_fire_owed``).
         attempt = get_execution(execution_id) or (meta if meta.get("claimed_at") else None)
         job = get_job(job_id)
         newer = _newer_attempt(latest, execution_id, meta)
         once = bool(job) and (job.get("schedule") or {}).get("kind") == "once"
         by_hand = bool(meta.get("hand_run")) or is_hand_run(attempt)  # no claim or slot of the job is its own
         unused = once and not by_hand and bool(attempt) and (slot_unused(job, attempt) or request_waits(job, attempt))
-        owed = bool(job) and not newer and refused_fire_owed(job, execution_id)
+        already_counted = bool(job) and _newer_run_recorded(job, meta)
+        owed = bool(job) and not newer and not already_counted and refused_fire_owed(job, execution_id)
         hand = by_hand or unused or owed or (once and newer)
         if not hand and newer:
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
@@ -412,10 +413,9 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         if job is None:
             discard(base)
             return SKIPPED
-        # Recorded after this run started = restart recovery (or the shutdown mark) already
+        # ``already_counted``: recorded after this run started = restart recovery (or the shutdown mark) already
         # counted this run via mark_job_run. With the attempt still the newest, that write is
         # about THIS run.
-        already_counted = _newer_run_recorded(job, meta)
         if already_counted and not hand and not is_recovery_stamp(job):
             # The run was recorded by its owner (it finished after the reap had marked its row
             # unknown, or died between mark_job_run and finish_execution) or by a newer run: that
