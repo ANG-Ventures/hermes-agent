@@ -94,8 +94,8 @@ def read_state(roles_path) -> dict | None:
     except ValueError as exc:
         raise ValueError(f"{p}: {exc}") from None      # the file to repair, which is not the tracked one
     if not isinstance(doc, dict) or doc.get("schema") != 1 or not isinstance(doc.get("mirror"), bool) \
-            or not isinstance(doc.get("hosts"), dict) or not all(isinstance(r, dict) for r in doc["hosts"].values()):
-        raise ValueError(f"{p}: not a fleet-roles state document")
+            or not isinstance(doc.get("hosts"), dict) or not all(_fields(r) for r in doc["hosts"].values()):
+        raise ValueError(f"{p}: not a fleet-roles state document")      # a row with no field is damage: none is written
     return doc
 
 
