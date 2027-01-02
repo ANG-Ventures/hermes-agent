@@ -711,11 +711,12 @@ def refuses_rows(monkeypatch, times):
 
 
 @pytest.mark.parametrize("ends", ["before the turn is written", "after it", "in an error"])
-@pytest.mark.parametrize("times", [1, 99], ids=["once", "past the turn"])
+@pytest.mark.parametrize("times", [1, 2, 99], ids=["once", "twice", "past the turn"])
 def test_a_sent_message_the_store_did_not_take_waits_until_its_row_is_there(tmp_path, monkeypatch, times, ends):
     """Prism 04232d978bbb. The turn's end let the copy on disk go before anything had written the row: a gateway
     that ended between the two lost the message. Whoever writes the row writes it under the message's mark, so the
-    copy that waits on is not a second row."""
+    copy that waits on is not a second row. Prism 316d73161d71 (twice): a third try wrote the row after the turn's
+    result was told that there is none, and the result added it again."""
     async def steps(rig, store, key, session_id, turn):
         works, want = refuses_rows(monkeypatch, times), [("user", "buy one ticket")]
         if ends == "in an error":
@@ -903,7 +904,9 @@ def test_new_does_not_call_a_message_unsent_whose_row_is_being_written(tmp_path,
 
 
 def test_a_sent_message_that_comes_again_is_still_sent_unless_it_has_something_new(tmp_path):
-    """Merged with card t_7891cf7e: the new delivery takes the place of the one that waits."""
+    """Merged with card t_7891cf7e: the new delivery takes the place of the one that waits. Prism 5c18767ba6d4: not of
+    one that was sent, when it has something new: that one's copy can be the only one of its row, and `/new` removes
+    what was not sent."""
     def entry(*parts):
         return {**waiting_entry("look", "+".join(parts)), "deliveries": [
             {"id": "+".join(parts), "message": "look", "parts": [{"id": part, "what": "a part"} for part in parts]}]}
@@ -911,4 +914,105 @@ def test_a_sent_message_that_comes_again_is_still_sent_unless_it_has_something_n
     same = fabric_turn.hold(tmp_path, "s1", entry("text", "one"))
     assert [(held["owner"], held.get("sent")) for held in same] == [("text+one", True)]
     more = fabric_turn.hold(tmp_path, "s1", entry("text", "one", "two"))
-    assert [(held["owner"], held.get("sent")) for held in more] == [("text+one+two", None)]
+    assert [(held["owner"], held.get("sent")) for held in more] == [("text+one", True), ("text+one+two", None)]
+    assert "One message" in fabric_turn.unsent_on_leaving(tmp_path, "s1")
+    assert [(held["owner"], held.get("sent")) for held in fabric_turn.waiting(tmp_path, "s1")] == [("text+one", True)]
+
+
+@pytest.mark.parametrize("earlier", ["never given to the store", "in the retry queue", "in the retry queue all the turn",
+                                     "never sent"])
+def test_a_message_that_comes_again_once_its_chat_runs_here_is_one_row(tmp_path, monkeypatch, earlier):
+    """Prism 78e015bd4525. `/host clear`, then the platform delivers the message again: the turn that runs here had it
+    in the history it was handed and as its own message, and the record got a second row."""
+    async def steps(rig, store, key, session_id, turn):
+        unlock = locked(monkeypatch)
+        if earlier == "never sent":
+            await killed_while_it_waits(rig, store, session_id, turn, "pay the invoice once")
+        else:
+            await stopped_while_its_send_returns(rig, turn)
+            await async_wait_until(lambda: queued(store), what="the row's failed write")
+        if earlier != "in the retry queue all the turn":
+            unlock()
+        if earlier == "never given to the store":
+            store = restarted(rig, tmp_path)
+        host_pin.clear(store, key)
+
+        async def left(*_where):
+            return "left"
+        rig.hosts._leave = left
+        history, persist = [], {"display_metadata": {"gateway_input_owner": "of-the-admission"}}
+        assert await turn("pay the invoice once", history, persist=persist) is None
+        assert users(history) == []         # the turn that runs here has it as its own message
+        unlock()
+        store._append_transcript_message(session_id, {      # as that turn's agent writes it: past the retry queue
+            "role": "user", "content": "pay the invoice once", "display_metadata": persist["display_metadata"]})
+        store.append_to_transcript(session_id, {"role": "assistant", "content": "paid"})
+        history = []
+        assert await turn("one more", history, message_id="m2") is None
+        assert spoken_rows(store.load_transcript(session_id, repair_alternation=False)) == [
+            ("user", "pay the invoice once"), ("assistant", "paid")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_the_row_of_an_ended_conversation_goes_to_the_database_of_its_profile(tmp_path, monkeypatch):
+    """Prism f0b7adabe930. A gateway that serves two profiles looked for an ended conversation of the second one in the
+    first one's database, and wrote its row there."""
+    from dataclasses import replace
+
+    from persistence_assembly import open_persistence, profile_scope
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    root = tmp_path / ".hermes"
+    work = root / "profiles" / "work"
+    work.mkdir(parents=True)
+    (work / "config.yaml").write_text("{}\n")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    def gateway():
+        return SessionStore(root / "sessions", GatewayConfig(multiplex_profiles=True))
+    store = gateway()
+    chat_of_work = store.get_or_create_session(replace(ALICE, profile="work"))
+    assert chat_of_work.session_key.startswith("agent:work:")
+    session_id = chat_of_work.session_id
+    entry = fabric_turn._entry(session_id, "pay the invoice once", "m1", None)
+    fabric_turn.hold(work, session_id, entry)
+    fabric_turn._keep_sent(work, session_id, [entry])
+    store.reset_session(chat_of_work.session_key)
+    store.close_all_db_handles()
+    store, scope = gateway(), set_hermes_home_override(str(work))      # the gateway restarts, and runs a turn of work
+    try:
+        fabric_turn._write_ended(store, work)
+        assert fabric_turn.waiting(work, session_id) == []
+        assert queued(store) == [] and not list(work.glob("pending_messages/*.json"))
+    finally:
+        reset_hermes_home_override(scope)
+        store.close_all_db_handles()
+    its = open_persistence(profile_scope(home=work), eager=True)
+    try:
+        assert its.messages.has_gateway_input_owner(session_id, entry["owner"])
+    finally:
+        its.close()
+
+
+def test_an_ended_conversation_gets_its_row_also_when_the_next_turn_is_refused(tmp_path, monkeypatch):
+    """Prism 0b08c53dd61b, third round. Only the end of a turn that ran looked for the messages of conversations that
+    `/new` ended: with the chat's computer away they kept waiting."""
+    async def steps(rig, store, key, session_id, turn):
+        unlock = locked(monkeypatch)
+        await stopped_while_its_send_returns(rig, turn)
+        await async_wait_until(lambda: queued(store), what="the row's failed write")
+        unlock()
+        fresh = store.reset_session(key).session_id
+        store = restarted(rig, tmp_path)
+        host_pin.set_session_pin(store, key, "host-b")
+        rig.hosts._processes.clear()
+        rig.conns.clear()
+        refused = await fabric_turn.run_off_host(
+            rig.runner, history=[], event_message_id=None, scheduled_heartbeat=False, message="hello", persist=None,
+            inbound_message_id="m2", source=ALICE, session_id=fresh, session_key=key, run_generation=1,
+            context_prompt="")
+        assert refused is not None and refused["api_calls"] == 0 and "user_row_written" not in refused
+        assert stored(store, session_id) == [("user", "pay the invoice once")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)

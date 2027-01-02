@@ -733,6 +733,9 @@ class GatewayTurnPersistenceMixin:
             # agent's own live dict, which it flushed itself.
             if row is _user_row and _row_written:
                 return  # a turn on a pool computer: its message was written when it was sent (fabric_turn)
+            _mark = (row.get("display_metadata") or {}).get("gateway_input_owner")
+            if not agent_persisted and "user_row_written" in agent_result and _mark and await store.input_state(sid, _mark):
+                return  # whoever writes the row of a placed message looks for its mark first (fabric_turn.WAITING_DIR)
             await store.append_to_transcript(sid, row, skip_db=agent_persisted)
             if row.get("role") == "user":
                 appended_user_rows.append(row)
