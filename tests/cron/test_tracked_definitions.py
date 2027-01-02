@@ -375,7 +375,9 @@ def test_a_link_is_not_its_target(tracked, tmp_path):
         cj.update_job(FILE, {"workdir": str(tmp_path / "v1")})
 
 
-def test_a_dashboard_save_with_an_untouched_script_keeps_its_live_change(tracked, monkeypatch):
+@pytest.fixture
+def dashboard_save(tracked, monkeypatch):
+    """Saves *updates* of FILE the way the dashboard route does; ``scripts/alias.sh`` is a link to ``job.sh``."""
     from hermes_cli import profiles, web_models
     from hermes_cli.web_routers import cron as web_cron
 
@@ -384,11 +386,30 @@ def test_a_dashboard_save_with_an_untouched_script_keeps_its_live_change(tracked
     monkeypatch.setattr(profiles, "_get_profiles_root", lambda: home / "profiles")
     (home / "scripts").mkdir()
     (home / "scripts/job.sh").write_text("echo\n")
-    tracked.write_text(json.dumps({"jobs": [_definition(FILE, script="./job.sh")]}))
+    (home / "scripts/alias.sh").symlink_to("job.sh")
+    return lambda **updates: web_cron._update_cron_job_sync(FILE, web_models.CronJobUpdate(updates=updates), "default")
+
+
+@pytest.mark.parametrize("script", ["./job.sh", "alias.sh", "{home}/scripts/job.sh"])
+def test_a_dashboard_save_with_an_untouched_script_keeps_its_live_change(tracked, dashboard_save, script):
+    script = script.format(home=tracked.parent.parent)
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, script=script)]}))
     before = tracked.read_bytes()
-    saved = web_cron._update_cron_job_sync(
-        FILE, web_models.CronJobUpdate(updates={"script": "./job.sh", "deliver": "origin"}), "default")
-    assert saved["deliver"] == "origin" and tracked.read_bytes() == before
+    assert dashboard_save(script=script, deliver="origin")["deliver"] == "origin" and tracked.read_bytes() == before
+
+
+def test_a_dashboard_save_from_a_link_to_its_target_is_refused(tracked, dashboard_save):
+    from fastapi import HTTPException
+
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, script="alias.sh")]}))
+    with pytest.raises(HTTPException, match="Not changed: script"):
+        dashboard_save(script="job.sh", deliver="origin")
+
+
+def test_a_dashboard_save_in_the_other_modes_stores_the_file_behind_a_link(tracked, dashboard_save, monkeypatch):
+    _mode(monkeypatch, "both")
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, script="alias.sh")]}))
+    assert dashboard_save(script="alias.sh", deliver="origin")["script"] == "job.sh"
 
 
 def test_a_run_count_is_runtime(tracked):
