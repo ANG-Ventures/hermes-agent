@@ -1545,7 +1545,8 @@ class GatewayStartupMixin:
         # The gateway owns delegation state: replay durable completions the previous
         # process never delivered. Explicit here, never at tools import (clients).
         with _log_suppressed(logging.WARNING, "Could not restore async delegation completions: %s"):
-            from agent.subagents.background import restore_undelivered_completions
+            from agent.subagents.background import relaunch_claim_pending, restore_undelivered_completions
+            relaunch_claim_pending.set()   # cleared once the recovery below claimed them
             restore_undelivered_completions(process_registry.completion_queue)
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.
@@ -1956,6 +1957,9 @@ class GatewayStartupMixin:
             await asyncio.to_thread(self._recover_async_delegations_once)
         except Exception:
             logger.error("Async delegation restart recovery failed during gateway startup", exc_info=True)
+        finally:
+            from agent.subagents.background import relaunch_claim_pending
+            relaunch_claim_pending.clear()
         # Surface state.db init failures to messaging platforms before the user loses data.
         # See #88235.
         await self._send_session_db_warning_notifications()

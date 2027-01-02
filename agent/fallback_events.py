@@ -902,6 +902,22 @@ def pending_trigger_class(agent: Any) -> Optional[str]:
     return trig[0] if trig else None
 
 
+#: Why a fork child's unserved first call ended, when the lane answered HTTP 402 (t_60632505). A reason, not a
+#: trigger class: no route changes, so no cooldown or sticky rule reads it.
+OUT_OF_CREDITS = "out_of_credits"
+
+
+def pending_out_of_credits(agent: Any, reason: Any) -> bool:
+    """True when the stashed failing call is a billing HTTP 402. A spent usage window is a plan limit, not
+    credits (the same split as ``fallback_policy._confirmed_reason_cause``). Peeked, not consumed."""
+    pending = getattr(agent, "_pending_fallback_error", None)
+    if not isinstance(pending, dict) or pending.get("status") != 402 or _reason_value(reason) != "billing":
+        return False
+    from agent.error_classifier import _NOUS_USAGE_WINDOW_402_CODE, _extract_error_code
+
+    return _extract_error_code(pending.get("body") or {}) != _NOUS_USAGE_WINDOW_402_CODE
+
+
 def quota_seat_on_relay(agent: Any) -> bool:
     """True when the failing call is a seat-level quota (``quota_seat``) on a
     pool relay provider. Such a limit is the relay's to rotate around: the

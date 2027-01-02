@@ -55,14 +55,15 @@ class _Chat:
         gate.resolve_gateway_approval_card(self.key, self.answer, data["request_id"], actor_id=self.answerer,
                                            extra=self.extra)
 
-    def call(self, reason="load the new config", cron_session="", owner_message=None, **session):
+    def call(self, reason="load the new config", cron_session="", owner_message=None, waiting_commit=None, **session):
         tokens = set_session_vars(platform=self.source.platform.value, chat_id="123", chat_type=self.chat_type, user_id=self.user, user_name="Ace",
                                   actor_id=self.user, actor_name="Ace", session_key=self.key,
                                   cron_session=cron_session, **session)
         gate.register_gateway_notify(self.key, self._ask)
         try:
             return json.loads(registry.dispatch("gateway_restart", {
-                "reason": reason, **({} if owner_message is None else {"owner_message": owner_message})}))
+                "reason": reason, **({} if owner_message is None else {"owner_message": owner_message}),
+                **({} if waiting_commit is None else {"waiting_commit": waiting_commit})}))
         finally:
             gate.unregister_gateway_notify(self.key)
             clear_session_vars(tokens)
@@ -88,11 +89,11 @@ if args[0] == "record":
     given = dict(a[2:].split("=", 1) for a in args if a.startswith("--") and "=" in a)
     refuses = os.path.join(here, "refuses")
     if os.path.exists(refuses):
-        sys.exit(f"restart-approval: refused: --message {given['message']}: {open(refuses).read()}")
+        sys.exit(f"restart-approval: refused: --message {given.get('message')}: {open(refuses).read()}")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     json.dump({"scope": [arg("--scope")], "expires": time.time() + 600, "consumed": [], "given": given,
-               "owner": env.get("HERMES_SESSION_KEY"), "message": {"ref": given["message"]}, "source": "quote",
-               "verified": given["message"] if arg("--scope") == "default" else None}, open(path, "w"))
+               "owner": env.get("HERMES_SESSION_KEY"), "message": {"ref": given["message"]} if "message" in given else None,
+               "source": given.get("source", "quote"), "verified": given.get("message") if arg("--scope") == "default" else None}, open(path, "w"))
     print(path)
     sys.exit(0)
 if "--peek" not in args and os.path.exists(os.path.join(here, "swap.json")):  # recorded since the peek, same file name
@@ -203,6 +204,41 @@ def test_a_message_the_gate_refuses_files_nothing_and_its_reason_reaches_the_age
     assert "restart-approval: refused: --message telegram:42: it is over 24 hours old" in error
     assert "venue: telegram" in error and "Nothing was filed" in error
     assert chat.requests() == [] and not gate_file.record.exists()
+
+
+def test_waiting_code_restarts_by_the_gates_standing_rule_with_no_message_and_no_prompt(tmp_path, monkeypatch, no_prompt):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    gate_file.record.unlink()
+    assert chat.call(waiting_commit=" abc1234 ").get("status") == "filed"
+    record = json.loads(gate_file.record.read_text(encoding="utf-8"))
+    assert record["given"] == {"source": "rule:own-gateway", "waiting": "abc1234", "reason": "load the new config",
+                               "recorded-by": "Ace (telegram:77)"}
+    assert record["owner"] == chat.key and gate_file.consumed() == ["default"]
+    assert [request.approval_record for request in chat.requests()] == ["record.json"]
+
+
+@pytest.mark.parametrize("when", ["record", "spend"])
+def test_a_rule_the_gate_does_not_release_files_nothing_and_its_reason_reaches_the_agent(tmp_path, monkeypatch, no_prompt, when):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    gate_file.record.unlink()
+    if when == "record":
+        (gate_file.dir / "refuses").write_text("at most one restart an hour", encoding="utf-8")
+    else:
+        (gate_file.dir / "swap.json").write_text(gate_file.text(held=True), encoding="utf-8")
+    error = chat.call(waiting_commit="abc1234")["error"]
+    assert ("at most one restart an hour" if when == "record" else "HELD by another executor") in error
+    assert "Nothing was filed" in error and chat.requests() == []
+
+
+def test_his_message_goes_before_the_standing_rule(tmp_path, monkeypatch, no_prompt):
+    chat = _Chat(tmp_path, monkeypatch)
+    gate_file = _Gate(chat)
+    gate_file.record.unlink()
+    assert chat.call(owner_message="telegram:42", waiting_commit="abc1234").get("status") == "filed"
+    assert json.loads(gate_file.record.read_text(encoding="utf-8"))["given"]["message"] == "telegram:42"
+    assert len(gate_file.records()) == 1
 
 
 def test_an_unspent_record_is_spent_once_and_the_named_message_is_not_recorded_too(tmp_path, monkeypatch, no_prompt):

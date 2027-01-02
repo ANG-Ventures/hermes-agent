@@ -60,8 +60,9 @@ def live_alerts_home(store: Any, home_sid: Optional[str],
 
     try:
         if task_id and wake_mode(runner)[0] == "on":
-            from hermes_cli import kanban_wakes
-            card = kanban_wakes.gateway_op("card", board, task_id=task_id)
+            from hermes_cli import kanban_db, kanban_wakes
+            with kanban_db.pin_first_board_resolution():   # claimed in this tick
+                card = kanban_wakes.gateway_op("card", board, task_id=task_id)
             entry = _ow.resolve_owner(store, str(home_sid or ""), read_row,
                                       conversation_id=(card or {}).get("home_conversation_id"), recorded=True)
         else:
@@ -116,7 +117,7 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
     from gateway.wake import WakeRefused
 
     import asyncio
-    from hermes_cli import conversations, kanban_wakes
+    from hermes_cli import conversations, kanban_db, kanban_wakes
 
     kinds = sorted(kinds)
     mode, known = await asyncio.to_thread(wake_mode, runner)
@@ -138,7 +139,7 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
             if recorded and not held:
                 return
     card = {"board": board, "task_id": task_id, "title": title, "event_ids": [i for i, _ in events if not held or str(i) in held],
-            "items": [{"kind": k, "trigger": k, "event_ts": event_ts} for k in kinds]}
+            "items": [{"kind": k, "trigger": k, "event_ts": event_ts} for k in kinds], "db_pin": kanban_db.claim_pin()}
     try:
         taken = await _ow.deliver_turn(runner, entry, text, [card])
     except WakeRefused:

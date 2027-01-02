@@ -1341,3 +1341,24 @@ def test_every_wake_runs_once_or_is_carried_by_one_that_does(cap, steps):
         assert all(texts.count(f"<{k}>") == 1 for k in tickets)
 
     asyncio.run(go())
+
+
+def test_a_claim_whose_board_is_refused_does_not_stop_the_recovery_of_the_next_ones(request, caplog):
+    """Prism e295fc7810b9: the middle claim was made under another pin than this gateway's."""
+    env, state, entries = request.getfixturevalue("wake_env"), ah.BoomerangWakeState(), []
+    for n, pin in enumerate(({}, {"db_pin": str(kb.kanban_db_path().with_name("other.db"))}, {})):
+        tid = _card(env, title=f"card {n}")
+        _worker_close(tid)
+        entries.append(_claimed_entry(env, tid, state=ah.STATE_EXECUTING, queued_at=time.time() + n - 10, **pin))
+    first, refused, third = entries
+    for entry in entries:
+        _kill(env, entry)
+    with caplog.at_level("WARNING", logger="gateway.kanban_wake_queue"):
+        assert _reconcile(env) == 2
+    assert [e["task_id"] for e in env["dispatched"][3:]] == [first["task_id"], third["task_id"]]
+    assert [state.get_claim(e["key"]).get("outcome") for e in entries] == [
+        "redispatched_after_restart", None, "redispatched_after_restart"]
+    assert state.get_claim(refused["key"])["state"] == ah.STATE_EXECUTING
+    assert f"{refused['task_id']} receipt not read" in caplog.text
+    state.update_claim(refused["key"], db_pin=str(kb.kanban_db_path()))     # its board is the gateway's again
+    assert _reconcile(env) == 1 and env["dispatched"][-1]["task_id"] == refused["task_id"]

@@ -149,6 +149,8 @@ class FakeLLMServer:
         # Optional: derive reported ``usage.prompt_tokens`` from each request body (so token-driven
         # logic such as compaction triggers sees a realistic, growing count instead of a constant).
         self.prompt_tokens_fn = prompt_tokens_fn
+        # Sent with every scripted answer (a relay names the seat that served it in one).
+        self.answer_headers: dict[str, str] = {}
         self.requests: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -382,7 +384,7 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
                     "model": MODEL_ID,
                     "choices": [{"index": 0, "message": message, "finish_reason": finish}],
                     "usage": usage,
-                })
+                }, server.answer_headers)
                 return
             self._start_sse()
             self._sse(_chunk({"role": "assistant", "content": ""}))
@@ -421,6 +423,8 @@ def _handler_for(server: FakeLLMServer) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            for k, v in server.answer_headers.items():
+                self.send_header(k, v)
             self.end_headers()
 
         def _sse(self, payload: dict[str, Any]) -> None:

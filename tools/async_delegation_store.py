@@ -34,6 +34,7 @@ from agent.subagents.runner_output import (
     isinstance_safe,
 )
 from hermes_constants import get_hermes_home
+from tools.delegate_tool_fork import is_fork_task
 from tools.delegation_store import spill, units
 from tools.delegation_store.caller_stack import capture_caller_stack
 from tools.delegation_store.choose import (
@@ -1843,6 +1844,8 @@ def _restart_payload(
         "goal": goals[0] if len(goals) == 1 else f"{len(goals)} parallel subagents",
         "goals": goals,
         "is_batch": len(goals) > 1 or (record.get("source") or {}).get("kind") == "batch",
+        # Forks wait for the session's next answer and may be refused: the notice may not promise a result.
+        "forks": any(is_fork_task(task) for task in tasks),
     }
 
 

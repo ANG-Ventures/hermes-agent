@@ -148,7 +148,7 @@ platform_toolsets:
 
 Plugins can create new toolsets in code by registering tools under a toolset name with `ctx.register_tool()` (see [Plugin toolsets](#plugin-toolsets)).
 
-A `"*"` row applies to every platform that has no row of its own, including a platform added later. Without it, such a platform gets its built-in default toolset. A platform's own row always wins and is not merged with `"*"`, and saving a platform in `hermes tools` gives it its own row and leaves `"*"` as it is. If `"*"` gives no MCP servers (an empty list or `no_mcp`), that new row gets `no_mcp` too. Quote the key, because a bare `*` is YAML syntax:
+A `"*"` row applies to every platform that has no row of its own, including a platform added later. Without it, such a platform gets its built-in default toolset. A platform's own row always wins and is not merged with `"*"`, and saving a platform in `hermes tools` gives it its own row and leaves `"*"` as it is. If `"*"` gives no MCP servers (an empty list or `no_mcp`), that new row gets `no_mcp` too. A name in `"*"` that stands for several toolsets (`debugging`, `all`) is written out as the toolsets `hermes tools` shows for the platform; an MCP server with the same name as such a preset is not carried over. Quote the key, because a bare `*` is YAML syntax:
 
 ```yaml
 platform_toolsets:

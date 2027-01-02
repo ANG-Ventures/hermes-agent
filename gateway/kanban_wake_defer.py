@@ -36,6 +36,9 @@ between the downgrade and the fire still fires. :func:`record` raises when the
 row cannot be made durable, so the notifier rewinds its claim instead of
 advancing the cursor past a wake that lives only in memory (Prism ac41fdbadf47).
 
+A row deferred under a ``HERMES_KANBAN_DB`` pin keeps that file as ``db_pin`` and is imported on no other file. When the
+pin is not back after :data:`PIN_NOTICE_S`, its chat gets one plain line that says so (:func:`_tell_pin_left`).
+
 Log lines (grep ``kanban wake deferred``):
 
 * ``kanban wake deferred for <task> on <platform>/<chat>: <reason> (cursor N); fires when the gate clears or after <ceiling>s``
@@ -65,13 +68,15 @@ from gateway.inbound_record import off_loop
 from gateway.kanban_home_link import CHATS, ROUTES, held_unread, held_wakes, wake_mode
 from gateway.wake import StoredRouteUnread
 from hermes_cli.kanban_identity import actor_evaluation
-from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER, claim_pin
+from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER, KanbanPinDivergenceError, claim_pin
 from hermes_cli.kanban_wakes import legacy_key
 
 logger = logging.getLogger(__name__)
 
 STATE_FILENAME = "kanban_pending_wakes.json"
 DEFAULT_CEILING_S = 1200
+PIN_NOTICE_S = 24 * 3600        # from first_seen
+PIN_NOTICE_RETRY_S = 600        # after a notice that could not be sent
 # ``triage`` = block_loop_detected (the notifier's "routed to TRIAGE" line);
 # ``needs_input`` arrives as a ``blocked`` event with payload kind needs_input.
 DEFER_KINDS = frozenset({"review_requested", "blocked", "block_loop_detected"})
@@ -121,10 +126,11 @@ def deferrable(kinds: Iterable[str]) -> bool:
     return any(k in DEFER_KINDS for k in kinds)
 
 
-def row_key(board: Optional[str], sub: dict) -> str:
+def row_key(board: Optional[str], sub: dict, db_pin: Optional[str] = None) -> str:
+    """``db_pin``: the same board name under two pins is two files, so two wakes."""
     return "|".join((
         str(board or ""), str(sub.get("task_id") or ""), str(sub.get("platform") or ""),
-        str(sub.get("chat_id") or ""), str(sub.get("thread_id") or ""),
+        str(sub.get("chat_id") or ""), str(sub.get("thread_id") or ""), *([db_pin] if db_pin else ()),
     ))
 
 
@@ -152,6 +158,7 @@ class PendingWakes:
         # Rows without a receipt yet, because their board or the conversation store could not be read: they wait.
         self.unimported: set[str] = set()
         self.unlisted: set[str] = set()     # those of them that wait for the conversation store
+        self.pin_notice_after: dict[str, float] = {}    # when a notice that could not be sent is tried again
         self.ended = 0      # wakes whose board was archived or deleted
         self.unsaved = False
         # gateway/kanban_wake_window.py: the wakes that wait there (in this file too), when each chat last got one,
@@ -177,6 +184,10 @@ class PendingWakes:
         rows, window = raw.get("pending"), raw.get("window")
         if isinstance(rows, dict):
             self.rows = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
+            for key, row in list(self.rows.items()):    # a file from before the pin was part of the key
+                pinned = row_key(row.get("board"), row.get("sub") or {}, row.get("db_pin"))
+                if row.get("db_pin") and pinned not in self.rows:
+                    self.rows[pinned] = self.rows.pop(key)
         self.window = [r for r in window if isinstance(r, dict)] if isinstance(window, list) else []
         self.unread = ""
 
@@ -235,8 +246,12 @@ class PendingWakes:
             kinds: Iterable[str], text: str, reason: str, owner: str, home_sid: Optional[str],
             session_key: str, event_ts: Any, now: Optional[float] = None, wake_refs=None, events: Iterable = (),
             owner_may_claim: bool = False, red_keys: Iterable[str] = ()) -> dict:
+        from hermes_cli.kanban_coordinator import away
+
         now = time.time() if now is None else now
-        key = row_key(board, sub)
+        # A board on another computer: this one's path means nothing to the home that reads the row.
+        pin = claim_pin() if away() is None else ""
+        key = row_key(board, sub, pin)
         existing = self.rows.get(key)
         row = {
             "board": board or "",
@@ -267,8 +282,10 @@ class PendingWakes:
             ("events", [list(e) for e in events]),      # [id, kind]: a release row each
             ("owner_may_claim", owner_may_claim),       # kanban_wakes._save_pending
             ("red_keys", list(red_keys))) if v})
-        if pin := claim_pin():
+        if pin:
             row["db_pin"] = pin
+        if existing and existing.get("pin_told"):
+            row["pin_told"] = True
         if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
             # A mixed batch owes a turn independently of the recorded generations.
             row["has_legacy_wake"] = True
@@ -479,7 +496,7 @@ def _read_drop_reason(kb: Any, row: dict) -> Optional[str]:
     from hermes_cli.kanban_coordinator import away
     if away() is not None:      # the copy here is old and lacks cards made since: the gate or the ceiling ends the wait
         return None
-    conn = kb.connect_readonly(board=row.get("board") or None)
+    conn = _fresh.on_board(row, kb.connect_readonly, board=row.get("board") or None)
     try:
         conn.row_factory = sqlite3.Row
         return evaluate(conn, row)
@@ -500,7 +517,8 @@ def _recorded_drop_reason(row: dict) -> Optional[str]:
 
     pointer = kanban_coordinator.away()
     if pointer is not None:
-        return kanban_coordinator.at_home("notify-wake-drop-reason", pointer, board=row["board"], row=row)
+        sent = {k: v for k, v in row.items() if k != "db_pin"}     # deferred before the board moved: see ``add``
+        return kanban_coordinator.at_home("notify-wake-drop-reason", pointer, board=row["board"], row=sent)
     return home_drop_reason(row["board"], row)
 
 
@@ -521,7 +539,8 @@ def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
     if not home_sid:
         return None
     try:
-        conn = kb.connect_readonly(board=board or None)
+        with kb.pin_first_board_resolution():
+            conn = kb.connect_readonly(board=board or None)
     except Exception:
         return None
     try:
@@ -573,7 +592,8 @@ def _import(state, profile):
             state.unimported.add(key)
             state.unlisted.add(key)
         except Exception as exc:  # health: allow BLE001 -- one bad row or board must not stop the others
-            if not _ended_with_board(state, key, row):
+            # Deferred on another file than the one open now: what the name says of the board is not about that file.
+            if isinstance(exc, KanbanPinDivergenceError) or not _ended_with_board(state, key, row):
                 state.unimported.add(key)
                 logger.warning("kanban wake deferred: %s not imported (%s); retrying", key, exc, exc_info=True)
     try:
@@ -582,7 +602,9 @@ def _import(state, profile):
         logger.warning("kanban wake deferred: the board was not asked for its deferred wakes (%s); retrying", exc)
         stored: dict[str, list[Any]] = {"rows": [], "unread": ["*"]}
     for row in stored["rows"]:
-        key = row_key(row["board"], row["sub"])
+        key = row_key(row["board"], row["sub"], row.get("db_pin"))
+        if kanban_wakes.other_file(row) is not None:    # the file open now is a copy of the one the wake waits for
+            continue
         try:
             # The board tells gateways apart by profile only, and two computers can both serve one.
             if conversations.get(row["sub"].get("conversation_id")) is None:
@@ -592,8 +614,10 @@ def _import(state, profile):
             state.unimported.add(key)
             state.unlisted.add(key)
             continue
-        if key not in state.rows or row["cursor"] >= state.rows[key]["cursor"]:
-            state.rows[key] = row
+        held = state.rows.get(key)
+        if held is None or row["cursor"] >= held["cursor"]:
+            # The board's copy of the row was saved before the notice.
+            state.rows[key] = {**row, "pin_told": True} if held and held.get("pin_told") else row
             state.unimported.discard(key)
             state.unlisted.discard(key)
     if state.rows or state.unsaved:
@@ -634,13 +658,13 @@ async def record(runner: Any, **fields: Any) -> dict:
     state = await asyncio.to_thread(_state, runner)    # it may read the file, and move a damaged one
     if state.unread:
         raise OSError(f"{state.path} is not read yet: {state.unread}")
-    key = row_key(fields.get("board"), fields["sub"])
-    previous = state.rows.get(key)
+    before = dict(state.rows)
     refs = fields.get("wake_refs")
     if refs:
         fields["wake_refs"] = [[w, gen + 1, n] for w, gen, n in refs]
     row = state.add(**fields)
-    gone = [e for e in (previous or {}).get("events") or () if e not in row.get("events", ())]
+    key = row_key(row["board"], row["sub"], row.get("db_pin"))
+    gone = [e for e in before.get(key, {}).get("events") or () if e not in row.get("events", ())]
     try:
         from hermes_cli import kanban_wakes
         from gateway.kanban_owner_wake import _active_profile
@@ -656,10 +680,10 @@ async def record(runner: Any, **fields: Any) -> dict:
             # Already durable on the board. Keep it in the tick and retry the mirror.
             state.unsaved = True
     except Exception:
-        if previous is None:
-            state.rows.pop(key, None)
+        if key in before:
+            state.rows[key] = before[key]
         else:
-            state.rows[key] = previous
+            state.rows.pop(key, None)
         raise
     if gone:    # one text per card: this later wake takes the earlier one's place
         await asyncio.to_thread(_fresh.log_deferred, row, "replaced", _fresh.REPLACED, reason="a later event of the card",
@@ -711,23 +735,25 @@ async def retire(runner: Any, d: dict) -> None:
     Never raises: that turn is out, and what cannot be ended now is sent once more at most."""
     import asyncio
     from gateway.kanban_watchers_notifier import finish_pending
+    from hermes_cli import kanban_wakes
 
     try:
         state = await asyncio.to_thread(_state, runner)
-        key = row_key(d.get("board"), d["sub"])
-        row = state.rows.get(key)
-        if row is None:
-            return
         # After a restart it can wait for an event of *d* itself, whose receipt this delivery settles.
         now, mine = {ev.id for ev in d["events"]}, {ref[0] for ref in (d.get("held") or {}).values()}
-        row = {**row, "events": [e for e in row.get("events") or () if e[0] not in now],
-               "wake_refs": [ref for ref in row.get("wake_refs") or () if ref[0] not in mine]}
-        await finish_pending(row, "dropped")
-        state.rows.pop(key, None)
-        state.unimported.discard(key)
-        state.unlisted.discard(key)
-        await asyncio.to_thread(_fresh.log_deferred, row, "replaced", _fresh.REPLACED, reason="a later event of the card")
-        await asyncio.to_thread(state.write)    # a failed write is tried again by the tick
+        for key, row in list(state.rows.items()):
+            if row_key(row.get("board"), row.get("sub") or {}) != row_key(d.get("board"), d["sub"]) or (
+                    await asyncio.to_thread(kanban_wakes.other_file, row)):     # *d* is of the file open now
+                continue
+            row = {**row, "events": [e for e in row.get("events") or () if e[0] not in now],
+                   "wake_refs": [ref for ref in row.get("wake_refs") or () if ref[0] not in mine]}
+            await finish_pending(row, "dropped")
+            state.rows.pop(key, None)
+            state.unimported.discard(key)
+            state.unlisted.discard(key)
+            await asyncio.to_thread(_fresh.log_deferred, row, "replaced", _fresh.REPLACED,
+                                    reason="a later event of the card")
+            await asyncio.to_thread(state.write)    # a failed write is tried again by the tick
     except Exception as exc:  # health: allow BLE001 -- see above
         logger.warning("kanban wake deferred: the earlier wake of %s is not ended: %s", d["sub"]["task_id"], exc)
 
@@ -767,8 +793,10 @@ async def _evaluate_row(state, key, row, on):
     if recorded:
         try:
             drop = await asyncio.to_thread(_recorded_drop_reason, row)
-        except (OSError, ValueError, RuntimeError, sqlite3.Error):
-            if not on or not await asyncio.to_thread(_ended_with_board, state, key, row):
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            # As in ``_import``: a wake held for its pin does not end with the name.
+            if not on or isinstance(exc, KanbanPinDivergenceError) or (
+                    not await asyncio.to_thread(_ended_with_board, state, key, row)):
                 raise
             drop = "its board was removed"
     else:
@@ -826,7 +854,7 @@ async def _send_wake(runner, adapter, plat, row, sub, profile, text, on):
         return
     sub, key, source = await _wake_route(runner, plat, adapter, row, sub, profile, on)
     card = _fresh.card_entry(row.get("board") or None, row["task_id"], row.get("kinds") or (), row.get("event_ts"), text,
-                             events=[i for i, _ in row.get("events") or ()])
+                             events=[i for i, _ in row.get("events") or ()], db_pin=row.get("db_pin"))
     await deliver_wake(
         adapter, text=text, session_id=key, source=source, wake_kind=KANBAN,
         metadata={**wake_meta(sub=kanban_wake_sub(row.get("kinds") or ()), card_id=row["task_id"]),
@@ -907,6 +935,79 @@ def _chats_unread() -> tuple[Path, bool]:
     except conversations.ConversationStoreUnavailable:
         return conversations.conversations_db_path(), True
     return conversations.conversations_db_path(), False
+
+
+def _pin_receipt(row, age, opened) -> str:
+    """The notice in the one line a local chat shows, with both files. Two paths too long for it lose the folders they
+    share, so what tells them apart stays."""
+    from gateway.wake import _RECEIPT_CHARS
+
+    line = (f"⏳ Kanban {row['task_id']}: wake not sent for {int(age // 3600)} h. It waits for the board file {{}}, "
+            "open now is {}").format
+    files = [str(row["db_pin"]), str(opened)]
+    room = (_RECEIPT_CHARS - len(line("", ""))) // 2
+    if sum(map(len, files)) > 2 * room:
+        shared = os.path.commonprefix(files)
+        cut = max(shared.rfind("/"), shared.rfind("\\"), 0)
+        files = ["…" + name[cut:] for name in files]
+        files = [name if len(name) <= room else name[:room - 1] + "…" for name in files]
+    return line(*files)
+
+
+async def _tell_pin_left(runner, state, now, on) -> None:
+    """One plain line to the chat of each wake that has waited :data:`PIN_NOTICE_S` for the file it was deferred on. The
+    wake stays, with a receipt on that file or without one. ``pin_told`` is written at once after the send, so a restart
+    does not repeat the line. Only in *on*: off and shadow import nothing."""
+    import asyncio
+    from gateway.config import Platform
+    from gateway.kanban_wake_queue import bounded
+    from gateway.kanban_watchers_notifier import _adapter_for_subscription, _served_profile_scope
+    from gateway.wake import adapter_supports_push, deliver_wake
+    from gateway.wake_kind import KANBAN
+    from hermes_cli import kanban_wakes
+
+    for key, row in list(state.rows.items()) if on else ():
+        age = now - float(row.get("first_seen") or now)
+        if not row.get("db_pin") or row.get("pin_told") or age < PIN_NOTICE_S or now < state.pin_notice_after.get(key, 0):
+            continue
+        try:
+            opened = await asyncio.to_thread(kanban_wakes.other_file, row)
+            if opened is None:      # it waits for something else
+                continue
+            sub, profile = row["sub"], row.get("sub_profile") or None
+            plat = Platform(row["platform"])
+            adapter = _adapter_for_subscription(runner, plat, sub, profile)
+            if adapter is None:
+                continue
+            text = (f"⏳ Kanban {row['task_id']}: a wake for this chat has waited {int(age // 3600)} h and was not sent. "
+                    f"It was deferred on the board file `{row['db_pin']}`, and this gateway now opens `{opened}`. "
+                    "The wake is kept, and it is sent when HERMES_KANBAN_DB names the first file again.")
+            if not adapter_supports_push(adapter):  # it has no lines: a turn is the only way to its chat
+                async with _served_profile_scope(runner, plat, sub, profile) as served:     # its session is in there
+                    await deliver_wake(adapter, text=text, session_id=row.get("session_key") or row["chat_id"],
+                                       profile=served, wake_kind=KANBAN)
+            elif not getattr(adapter, "send_shows_text", True):     # its send answers success and shows nobody the text
+                sub, session_key, source = await _wake_route(runner, plat, adapter, row, sub, profile, on)
+                await deliver_wake(adapter, text=text, session_id=session_key, source=source, wake_kind=KANBAN,
+                                   display_text=_pin_receipt(row, age, opened))
+            else:
+                meta = {**(sub.get("delivery_metadata") or {}), "_interim_send": True}     # ends no live stream
+                if sub.get("thread_id"):
+                    meta.setdefault("thread_id", sub["thread_id"])
+                if getattr(adapter, "platform", None) is Platform.RELAY:     # it forgets the chat's at a restart
+                    meta["_relay_logical_platform"] = plat.value
+                res = await bounded(adapter.send(row["chat_id"], text, metadata=meta))
+                if getattr(res, "success", True) is False:
+                    raise RuntimeError(getattr(res, "error", None) or "send refused")
+        except Exception as exc:  # health: allow BLE001 -- one chat's notice must not cost the others theirs
+            state.pin_notice_after[key] = now + PIN_NOTICE_RETRY_S
+            logger.warning("kanban wake deferred: notice for %s not sent (%s); retrying in %ds", key, exc,
+                           PIN_NOTICE_RETRY_S)
+            continue
+        row["pin_told"] = True
+        logger.warning("kanban wake deferred: %s waits for %s, its chat was told", key, row["db_pin"])
+        with contextlib.suppress(OSError):      # ``write`` logs it, and the next tick writes again
+            await asyncio.to_thread(state.write)
 
 
 async def tick(runner: Any, *, now: Optional[float] = None,
@@ -1040,6 +1141,7 @@ async def _fire_due(runner: Any, now: Optional[float], downgrade: Optional[Calla
                     task_id, platform_str, chat_id, int(age // 60), why)
         state.rows.pop(key, None)
         dirty = True
+    await _tell_pin_left(runner, state, now, on)
     if dirty or state.unsaved:
         try:
             await asyncio.to_thread(state.write)

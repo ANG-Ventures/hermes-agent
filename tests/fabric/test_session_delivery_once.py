@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from fabric.session import host as session_host
+from fabric.session import stub
 from gateway import fabric_turn, host_pin
 from gateway.inbound_record import Sent
 from run_agent import AIAgent
@@ -138,15 +139,48 @@ def test_a_resumed_message_is_sent_again_only_when_it_was_not_the_user_who_stopp
     chat(tmp_path, monkeypatch, steps)
 
 
-def test_a_message_that_was_sent_to_another_computer_is_not_sent_to_this_one(tmp_path, monkeypatch):
-    """Only the computer it was sent to knows whether it ran."""
+def owed(home, session_id):
+    return [(entry.id, entry.what) for entry in stub.all_owed(home, session_id) if entry.what.startswith(stub.DROPPED)]
+
+
+def test_a_message_that_was_sent_to_another_computer_is_not_sent_to_this_one_and_the_chat_is_told(
+        tmp_path, monkeypatch, caplog):
+    """Only the computer it was sent to knows whether it ran. Nobody was told that it was let go. It is let go once the
+    turn is out: one that is refused leaves it waiting, and a kill before it was released owes no second line."""
     async def steps(rig, store, key, session_id, turn):
         await killed_before_it_began(rig, store, session_id, turn)
         [waited] = fabric_turn.waiting(tmp_path, session_id)
-        assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-b") == [waited]
-        assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-c") == []
-        assert fabric_turn.waiting(tmp_path, session_id) == []
+        host_pin.set_session_pin(store, key, "host-c")
+        rig.now[0] += 1000      # host-b's grant ran out
+        refused = await turn("and a coffee", store.load_transcript(session_id), message_id="m2")
+        assert "did not start" in refused["final_response"]
+        assert fabric_turn.waiting(tmp_path, session_id) == [waited] and owed(tmp_path, session_id) == []
+
+        rig.computer("host-c")
+        release = fabric_turn.release
+        monkeypatch.setattr(fabric_turn, "release", lambda *_a: None)       # the kill comes before it
+        for count in (1, 2):
+            following = turn("and a tea", store.load_transcript(session_id), message_id="m3")
+            sent = await sent_to(rig, following, count=count, host="host-c")
+            assert [delivery["message"] for delivery in sent["deliveries"]] == ["and a tea"]
+            await async_wait_until(lambda: "and a tea" in users(store.load_transcript(session_id, repair_alternation=False)))
+            assert owed(tmp_path, session_id) == [(waited["owner"], stub.DROPPED + "host-b")]
+            following.cancel()
+            await asyncio.gather(following, return_exceptions=True)
+            monkeypatch.setattr(fabric_turn, "release", release)
+        assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["and a tea"]
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["buy one ticket", "and a tea"]
+        assert "1 message(s) that were sent to host-b before are not sent to host-c" in caplog.text
     chat(tmp_path, monkeypatch, steps)
+
+
+def test_messages_that_were_dropped_are_told_by_the_computer_they_were_sent_to():
+    whats = ["host-b", "host-b", "host-d"]
+    assert stub.owed_line([stub.Owed(str(at), stub.DROPPED + name) for at, name in enumerate(whats)]) == (
+        "(2 messages of this chat had been sent to host-b before the chat moved. It is not known whether they ran "
+        "there, and they were not sent again. 1 message of this chat had been sent to host-d before the chat moved. "
+        "It is not known whether it ran there, and it was not sent again.)")
+    assert stub.silent_hosts([stub.Owed("1", stub.DROPPED + "host-b")]) == ""
 
 
 def test_a_message_queued_for_one_computer_and_sent_to_another_is_sent_there_again(tmp_path, monkeypatch):

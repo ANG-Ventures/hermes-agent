@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import threading
@@ -680,7 +681,7 @@ def test_hermes_chat_prints_the_whole_startup_failure_report(tmp_path, monkeypat
     assert "the gateway exited with status 3 before it could serve" in lines[0]
     assert "Your message was not sent." in lines[0]
     assert "  RuntimeError: no module named boom" in lines
-    assert lines[-1] == f"Full log: tail -n 200 {log}"  # alone on its line, so it can be copied
+    assert lines[-1] == f"Full log: tail -n 200 {shlex.quote(str(log))}"  # alone on its line, so it can be copied
 
 
 @pytest.mark.platforms("linux", "macos")

@@ -30,3 +30,19 @@ def test_create_and_body_edit_refuse_the_pin_and_write_nothing():
         assert edited.status_code == 400 and "`reach: studio`" in edited.json()["detail"]
         after = kb.get_task(conn, tid)
     assert (after.body, after.priority) == (before.body, before.priority)
+
+
+@pytest.mark.usefixtures("kanban_home")
+def test_a_pinned_human_card_is_not_given_to_a_worker():
+    app = FastAPI()
+    app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    client = naming_board(TestClient(app))
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", body=PINNED, assignee="human:apollo")
+        patched = client.patch(f"/api/plugins/kanban/tasks/{tid}", json={"assignee": "alice"})
+        moved = client.post(f"/api/plugins/kanban/tasks/{tid}/reassign", json={"profile": "alice"})
+        bulk = client.post("/api/plugins/kanban/tasks/bulk", json={"ids": [tid], "assignee": "alice"}).json()
+        for answer in (patched, moved):
+            assert answer.status_code == 409 and "`reach: studio`" in answer.json()["detail"]
+        assert "`reach: studio`" in bulk["results"][0]["error"]
+        assert kb.get_task(conn, tid).assignee == "human:apollo"

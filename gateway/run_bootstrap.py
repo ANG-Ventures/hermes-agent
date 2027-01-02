@@ -571,7 +571,7 @@ async def _start_gateway_start_control_socket(runner):
                     "error": f"wake not dispatched within {WAKE_SERVER_TIMEOUT:.0f}s",
                 }
 
-        from gateway import session_ask, session_note
+        from gateway import owner_reach_answers, session_ask, session_note
         from gateway.model_batch import surfaces as model_batch
         _control_server = GatewayControlServer(
             verb_handlers={"pause-for-update": _pause_for_update_handler,
@@ -600,6 +600,7 @@ async def _start_gateway_start_control_socket(runner):
                            RUN_NOW_VERB: cron_run_now_verb(runner, _main_loop)},
             request_handlers={"wake": _wake_handler, "ask": session_ask.verb(runner, _main_loop),
                               "note": session_note.verb(runner, _main_loop),
+                              "owner-answer": owner_reach_answers.verb(runner, _main_loop),
                               model_batch.VERB: model_batch.control_verb(runner, _main_loop)})
         _control_server.ticket_store = runner.session_ticket_store
         _control_server.private_handlers["replace-listener"] = replace_listener_verb(runner, _main_loop)

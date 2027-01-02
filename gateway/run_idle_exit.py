@@ -128,16 +128,17 @@ def _cron_busy(homes) -> str | None:
 
 def _kanban_busy() -> str | None:
     from hermes_cli import kanban_db
+    from hermes_cli.kanban_board_ref import swept
     from hermes_cli.sqlite_safe_read import connect_tracked
     marks = ",".join("?" * len(_KANBAN_DUE_STATUSES))
-    for meta in kanban_db.list_boards(include_archived=False):
-        path = kanban_db.kanban_db_path(board=meta.get("slug"))
+    for ref in swept(kanban_db.list_boards(include_archived=False)):
+        path = ref.db_path
         if not path.exists():
             continue
         with contextlib.closing(connect_tracked(read_only_db_uri(path), tracking_path=path, uri=True, timeout=2)) as conn:
             if conn.execute(f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1",
                             _KANBAN_DUE_STATUSES).fetchone():
-                return f"kanban work on board {meta.get('slug')}"
+                return f"kanban work on board {ref.slug}"
     return None
 
 

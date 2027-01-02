@@ -127,6 +127,24 @@ Zsh users: put login-only setup in `.zprofile` and interactive-only setup in `.z
 
 If agent terminal commands hang or time out immediately after working in your own terminal, your shell init is the first suspect.
 
+### A program in front of every local command
+
+`terminal.command_wrapper` names a program of yours that Hermes starts in front of every command on the local backend:
+foreground and background terminal commands, and the `execute_code` interpreter. Use it to put commands in your own
+operating-system sandbox, or to record them.
+
+```yaml
+terminal:
+  command_wrapper: ["~/bin/box.sh"]
+```
+
+It is called as `box.sh <kind> <command text> <argv...>`, where the kind is `login`, `command`, `background` or `kernel`, and
+the text is at most 4,096 characters. It must end with `exec` of the remaining words, so the process id, environment and open
+files stay the command's. A wrapper that is missing or not executable is skipped with a warning in the log.
+
+A `${VAR}` in your own config reads the value of the profile that runs the command. In a managed config it reads the
+environment of the Hermes process, so a profile cannot change which program an administrator's reference names.
+
 ### Docker Backend
 
 ```yaml

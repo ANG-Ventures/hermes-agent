@@ -41,7 +41,7 @@ class LockedOnce:
 
     def __call__(self, *args, **kwargs):
         frame = sys._getframe(1)
-        while frame.f_code.co_name in ("_readonly", "<lambda>"):
+        while frame.f_code.co_name in ("_readonly", "on_board", "<lambda>"):
             frame = frame.f_back
         self.seen.append(frame.f_code.co_name)
         if frame.f_code.co_name == self.reader and (self.always or not self.raised):
@@ -233,7 +233,7 @@ def test_a_why_waits_finding_reaches_the_owner_when_the_board_cannot_take_it(env
     connect, write = kb.connect, ah._write_action
 
     def no_open(*args, **kwargs):
-        if sys._getframe(1).f_code.co_name == "_execute_verdict":
+        if "_execute_verdict" in (sys._getframe(1).f_code.co_name, sys._getframe(2).f_code.co_name):   # over ``on_board``
             raise sqlite3.OperationalError("unable to open database file")
         return connect(*args, **kwargs)
 

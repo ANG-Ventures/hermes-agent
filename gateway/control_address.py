@@ -16,7 +16,8 @@ class ControlAddress(NamedTuple):
 
 
 def control_address(runner: Any, params: dict) -> ControlAddress:
-    """``params``: platform, chat_id, chat_type, text (required); thread_id, user_id, user_id_alt, scope_id, profile."""
+    """``params``: platform, chat_id, chat_type, text (required); thread_id, user_id, user_id_alt, scope_id, profile;
+    transport_profile, when the bot in that chat belongs to another profile than the one that runs its turns."""
     from gateway.config import Platform
     from gateway.wake import adapter_supports_push
 
@@ -34,9 +35,10 @@ def control_address(runner: Any, params: dict) -> ControlAddress:
         platform = Platform(platform_str)
     except ValueError:
         raise AddressRefused(f"unknown platform {platform_str!r}") from None
-    adapter = runner._kanban_route_adapter(platform_str, None if profile in ("", "default") else profile)
+    bot = str(params.get("transport_profile") or "").strip() or profile
+    adapter = runner._kanban_route_adapter(platform_str, None if bot in ("", "default") else bot)
     if adapter is None:
-        raise AddressRefused(f"no connected {platform_str} adapter for profile {profile or 'default'}")
+        raise AddressRefused(f"no connected {platform_str} adapter for profile {bot or 'default'}")
     if not adapter_supports_push(adapter):
         raise AddressRefused(f"{platform_str} adapter cannot push a wake turn")
     sub = {"chat_id": chat_id, "chat_type": chat_type,

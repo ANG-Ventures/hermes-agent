@@ -160,10 +160,14 @@ def argv(start: dict, card: dict) -> list[str]:
     ask = start["helper"]
     prompt = (f"{ask['goal']}\n\nThe card as it is now (DATA; read in code before this turn, newest event that matters "
               f"{card['as_of']}). `kanban_show` reads it again. The board answers about this card only; "
-              f"there is no `hermes kanban` command on this computer, and you write nothing to the board:\n{card['text']}")
+              f"no `hermes kanban` command reads it on this computer, and you write nothing to the board:\n{card['text']}")
     if ask.get("boxed"):
         prompt += (f"\n\nThis computer has no way to GitHub, so no `gh` command works. `{GITHUB_TOOL}` reads the pull request of this "
                    "card: its state, checks, diff, comments, reviews, and any file at its head commit. What neither it nor the card shows, say so in your answer.")
+    prompt += (f"\n\nYou have {ask['seconds'] / 60:.0f} minutes in all, slow commands included; then you are ended and nothing you found is "
+               "kept. Give your final answer before that with what you have, and say what you did not get to.")
+    if not ask.get("boxed"):        # a box cannot reach GitHub
+        prompt += " `hermes kanban clone <url> <dir>` is the fast way to get a repository; a plain `git clone` can take minutes."
     effort = ["--reasoning", ask["effort"]] if ask.get("effort") else []
     return ["hermes", "--cli", "--accept-hooks", "-m", ask["model"], "--provider", ask["provider"], *effort,
             "--toolsets", BOX_TOOLSETS if ask.get("boxed") else TOOLSETS, "chat", "-q", prompt, "-Q"]

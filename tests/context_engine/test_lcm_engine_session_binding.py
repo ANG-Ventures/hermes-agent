@@ -13,6 +13,7 @@ import logging
 import os
 import sqlite3
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -110,30 +111,35 @@ def test_a_session_without_an_engine_is_stored_under_its_own_id(build, caplog):
     assert stored() == {A: texts(chat("a", 5)), B: texts(chat("b", 5))}
 
 
-def test_a_turn_end_does_not_take_the_one_call_engine_of_another_turn_end(build, monkeypatch):
-    """Two turn ends of one session without an engine: the second has its engine when the first closes its own."""
+def test_two_turn_ends_of_a_session_without_an_engine_store_each_message_once(build, monkeypatch):
+    """The host leaves a turn-end hook that is too slow running and ends the session's next turn beside it. The second
+    one starts here when the first knows what to store and has not stored it yet."""
+    from plugins.context_engine import lcm
     from plugins.context_engine.lcm.engine import LCMEngine
     build(B)
-    ingest, engines = LCMEngine.ingest, []
-    second_has_its_engine, first_is_over = threading.Event(), threading.Event()
+    store, rows_to_store, second_has_no_engine = lcm._store_without_engine, LCMEngine._rows_to_store, threading.Event()
     second = threading.Thread(target=contextvars.copy_context().run, args=(fire_turn_end, A, chat("a", 4)))
 
-    def paused(engine, messages):
-        engines.append(engine)
-        if len(engines) == 1:
-            second.start()
-            assert second_has_its_engine.wait(30)
-        else:
-            second_has_its_engine.set()
-            assert first_is_over.wait(30)
-        ingest(engine, messages)
+    def noted(*args, **kwargs):
+        if threading.current_thread() is second:  # it did not take the engine the first turn end is about to close
+            second_has_no_engine.set()
+        store(*args, **kwargs)
 
-    monkeypatch.setattr(LCMEngine, "ingest", paused)
+    def paused(engine, *args, **kwargs):
+        rows = rows_to_store(engine, *args, **kwargs)
+        if second.ident is None:
+            second.start()
+            assert second_has_no_engine.wait(30)
+            second.join(1)
+        return rows
+
+    monkeypatch.setattr(lcm, "_store_without_engine", noted)
+    monkeypatch.setattr(LCMEngine, "_rows_to_store", paused)
     fire_turn_end(A, chat("a", 2))
-    first_is_over.set()
     second.join(30)
-    assert len(engines) == 2 and engines[0] is not engines[1]
+    assert second_has_no_engine.is_set() and not second.is_alive()
     assert stored() == {A: texts(chat("a", 4))}
+    assert not lcm._TURN_END_LOCKS
 
 
 def test_a_gateway_turn_without_an_engine_is_found_by_its_lane(build):
@@ -160,6 +166,108 @@ def test_the_built_in_compressor_does_not_make_a_session_without_an_engine_store
     for n in (8, 10, 12):
         fire_turn_end(A, [summary, *chat("a", n)[4:]])
     assert sorted(stored()[A]) == sorted([*texts(chat("a", 12)), "a summary"])
+
+
+@pytest.mark.parametrize("with_id", [(), ("user",)])
+def test_messages_without_an_id_are_not_stored_again_every_turn(build, caplog, with_id):
+    """After the built-in compressor has shortened such a history, nothing says which of it is stored."""
+    def sent(messages):
+        return [m if m["role"] in with_id else {k: v for k, v in m.items() if k != MESSAGE_UID} for m in messages]
+
+    build(B)
+    fire_turn_end(A, sent(chat("a", 6)))
+    for n in (8, 10, 12):
+        fire_turn_end(A, sent([{"role": "assistant", "content": "a summary"}, *chat("a", n)[4:]]))
+    assert stored().get(A, []) == [m["content"] for m in chat("a", 12) if m["role"] in with_id]
+    assert caplog.text.count("messages have no host id") == 1
+
+
+def without_ids(messages):
+    return [{k: v for k, v in m.items() if k != MESSAGE_UID} for m in messages]
+
+
+def seed(messages):
+    """Rows of A that an earlier engine stored, in a build from before the ids where a message has none."""
+    from plugins.context_engine.lcm.config import LCMConfig
+    from plugins.context_engine.lcm.engine import LCMEngine
+    engine = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(get_hermes_home()), registers=False)
+    engine.on_session_start(A, platform="")
+    engine.ingest(messages)
+    engine.shutdown()
+
+
+def test_a_message_without_an_id_does_not_hide_a_later_turn_of_the_same_text(build):
+    """t_0346ac7c: with the old rows left out of the comparison, the new turn passed for them."""
+    def turn(name):
+        return [{**m, "content": text} for m, text in zip(chat(name, 2), ("ping", "pong"))]
+
+    build(B)
+    old = without_ids(turn("o"))
+    seed(old)
+    for history in ([*old, *turn("a")], [*old, *turn("a"), *turn("c")]):
+        fire_turn_end(A, history)
+        assert stored() == {A: texts(history)}
+    with sqlite3.connect(get_hermes_home() / "lcm.db") as conn:
+        uids = [uid for uid, in conn.execute("SELECT host_uid FROM messages ORDER BY store_id")]
+    assert uids == [None, None, *(m[MESSAGE_UID] for m in (*turn("a"), *turn("c")))]
+
+
+@pytest.mark.parametrize("old", [[], without_ids(chat("o", 2))])
+def test_a_call_without_an_id_still_tells_a_summary_from_the_result(build, old):
+    """t_0346ac7c: the host's one line for a cleared result replaced the note that the result is missing, for good."""
+    from session_rules.recovery import DANGLING_NOTICES
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{}"}}]}
+    full = json.dumps({"success": True, "path": "report.txt"})
+
+    def result(text):
+        return {"role": "tool", "tool_call_id": "c1", "content": text, MESSAGE_UID: "t" * 32}
+
+    build(B)
+    seed([*old, result(DANGLING_NOTICES[0])])
+    for sent, kept in (("[write_file] wrote to report.txt (1 lines)", DANGLING_NOTICES[0]), (full, full)):
+        fire_turn_end(A, [*old, call, result(sent)])
+        assert stored() == {A: [*texts(old), kept]}
+
+
+def test_a_message_with_an_id_is_stored_once_beside_old_rows_and_messages_without_one(build):
+    """The text comparison finds no start here: the history has messages that the store was never given."""
+    build(B)
+    old, turns = without_ids(chat("o", 2)), chat("a", 8)
+    seed(old)
+    for n in (2, 4, 6, 8):
+        fire_turn_end(A, [*old, *(m if m["role"] == "assistant" else without_ids([m])[0] for m in turns[:n])])
+    assert stored() == {A: [*texts(old), *texts(turns[1::2])]}
+
+
+def test_a_reply_with_another_id_than_the_stored_one_of_its_text_is_stored(build):
+    """t_0346ac7c: the whole history matched the stored rows by text, and the reply passed for the older one."""
+    build(B)
+    ping, pong = {"role": "user", "content": "ping"}, {"role": "assistant", "content": "pong"}
+    seed([ping, {**pong, MESSAGE_UID: "o" * 32}])
+    for _ in range(2):
+        fire_turn_end(A, [ping, {**pong, MESSAGE_UID: "n" * 32}])
+        assert stored() == {A: ["ping", "pong", "pong"]}
+
+
+def test_an_ignored_message_does_not_take_the_id_of_one_to_store(build, monkeypatch):
+    # As the optional ``regex`` package compiles an ``ignore_message_patterns`` entry; it is not installed for tests.
+    pattern = SimpleNamespace(pattern="^heartbeat$", search=lambda text, timeout=None: text == "heartbeat")
+    monkeypatch.setattr("plugins.context_engine.lcm.engine.compile_message_patterns", lambda patterns: [pattern])
+    build(B)
+    seed(without_ids(chat("o", 1)))
+    fire_turn_end(A, [*chat("a", 2), *({"role": "user", "content": text, MESSAGE_UID: "x" * 32}
+                                       for text in ("heartbeat", "keep this"))])
+    assert stored() == {A: [*texts(chat("o", 1)), *texts(chat("a", 2)), "keep this"]}
+
+
+def test_a_message_that_is_only_compared_leaves_no_payload_file(build):
+    build(B)
+    before = {path for path in get_hermes_home().rglob("*") if path.is_file()}
+    fire_turn_end(A, [*chat("a", 1), {"role": "assistant", "content": "word " * 20_000}])
+    assert stored() == {A: texts(chat("a", 1))}
+    new = {path for path in get_hermes_home().rglob("*") if path.is_file()} - before
+    assert not [path for path in new if "word word" in path.read_text(encoding="utf-8", errors="ignore")]
 
 
 def test_what_has_no_engine_on_purpose_is_not_stored(build):

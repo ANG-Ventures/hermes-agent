@@ -686,6 +686,12 @@ def allocator(monkeypatch):
 HOST = SimpleNamespace(name="pool-1")
 
 
+def _on_pool_1(monkeypatch):
+    """The request's one lane opens on ``pool-1``, which can log in to it."""
+    monkeypatch.setattr(hs, "_opened", lambda *_a: hs._Opened({0: None}, {"pool-1": (0,)}, [HOST], {"pool-1": COMMIT}))
+    monkeypatch.setattr(hs, "_checked", lambda req, *_a: [{**req["routes"][0], "hosts": ["pool-1"]}])
+
+
 def test_the_lease_is_its_own_small_class_and_ends_by_itself(req, allocator):
     allocator.answers = [None, "pool-1"]
     assert hs.lease(req, [HOST], "") == (HOST, "rid")
@@ -708,7 +714,7 @@ def test_no_host_is_an_answer_within_a_minute(req, allocator, answers, why):
 @pytest.mark.parametrize("ends", [hs.NoHelper("refused"), hs._Over("over"), RuntimeError("bug")])
 def test_the_lease_is_released_however_the_run_ends(req, allocator, monkeypatch, tmp_path, ends):
     allocator.answers = ["pool-1"]
-    monkeypatch.setattr(hs, "lanes", lambda *_a: ([{"provider": "p", "model": "m", "hosts": ["pool-1"]}], [HOST], {"pool-1": COMMIT}))
+    _on_pool_1(monkeypatch)
     monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
     monkeypatch.setattr(hs, "_start", lambda *_a: {})
 
@@ -722,6 +728,66 @@ def test_the_lease_is_released_however_the_run_ends(req, allocator, monkeypatch,
     else:
         assert hs._run(req, COMMIT, tmp_path / "x.at")["why"] == str(ends)
     assert allocator.released == ["rid"] and not (tmp_path / "x.at").exists()
+
+
+@pytest.fixture
+def three_groups(req, two_builds, allocator, monkeypatch, tmp_path):
+    """Three hosts, each with other lanes open, ``full`` on the new build and two on the one before it. ``checks``: the
+    lanes of each look at a sent home. ``unfit``: groups whose first lane does not pass it. ``run``: one process's start."""
+    lane = {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}
+    _profile(Path(req["home"]), env="RIG_KEY=fake-rig-key-01\n", config={
+        "model": {"default": "m", "provider": "rig"},
+        "providers": {"rig": lane, "b": {**lane, "base_url": "http://b.test/v1"}, "c": {**lane, "base_url": "http://c.test/v1"}}})
+    monkeypatch.setitem(req, "routes", [{"provider": p, "model": "m"} for p in ("rig", "b", "c")])
+    opens = {"rig.test": None, "b.test": frozenset({"full", "behind-1"}), "c.test": frozenset({"full", "behind-2"})}
+    monkeypatch.setattr(two_builds, "_door_hosts", lambda url, **_kw: opens[url.split("/")[2]])
+    monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
+    seen = SimpleNamespace(checks=[], unfit=set(), sent=[])
+    real = hs._rebuilt
+
+    def rebuilt(asked, logins):
+        seen.checks.append(tuple(logins))
+        return {n: login for n, login in real(asked, logins).items() if n or tuple(logins) not in seen.unfit}
+    monkeypatch.setattr(hs, "_rebuilt", rebuilt)
+    monkeypatch.setattr(hs, "_start", lambda _req, stub, routes, _home: seen.sent.append((stub.commit, routes)) or {})
+    monkeypatch.setattr(hs.loop, "serve", lambda *_a: None)
+    seen.run = lambda commit: hs._run(req, commit, tmp_path / "x.at")
+    return seen
+
+
+def test_only_the_host_it_got_is_checked_and_only_by_the_process_that_sends(three_groups, allocator):
+    """Every group of hosts was, by both processes: six homes unpacked and imported for one start (t_05f2222e)."""
+    allocator.answers = ["behind-1"]
+    with pytest.raises(hs._OtherCommit):
+        three_groups.run(NEW)
+    assert not three_groups.checks
+    assert three_groups.run(OLD)["host"] == "behind-1"
+    assert three_groups.checks == [(0, 1)]
+    ((commit, routes),) = three_groups.sent
+    assert commit == OLD and [(r["provider"], r["hosts"]) for r in routes] == [("rig", ["behind-1"]), ("b", ["behind-1"])]
+
+
+def test_a_host_that_cannot_make_the_first_lane_is_given_back_for_one_that_can(three_groups, allocator):
+    three_groups.unfit = {(0, 1, 2)}        # the lanes of "full"
+    allocator.answers = ["full", "behind-2"]
+    with pytest.raises(hs._OtherCommit):
+        three_groups.run(NEW)
+    assert allocator.released == ["rid"] and [set(a["candidates"]) for a in allocator.asks] == [
+        {"full", "behind-1", "behind-2"}, {"behind-1", "behind-2"}]
+    assert three_groups.run(OLD)["host"] == "behind-2" and allocator.released == ["rid"] * 2
+
+
+def test_one_started_again_that_does_not_fit_asks_hosts_of_its_build_only(three_groups, allocator, tmp_path):
+    (tmp_path / "x.at").write_text("{}", encoding="utf-8")
+    three_groups.unfit = {(0, 1)}           # the lanes of "behind-1"
+    allocator.answers = ["behind-1", "behind-2"]
+    assert three_groups.run(OLD)["host"] == "behind-2"
+    assert allocator.asks[1]["candidates"] == ["behind-2"] and allocator.released == ["rid"] * 2
+    (tmp_path / "x.at").write_text("{}", encoding="utf-8")
+    three_groups.unfit = {(0, 1), (0, 2)}
+    with pytest.raises(hs.NoHelper, match="of its build"):
+        three_groups.run(OLD)
+    assert allocator.released == ["rid"] * 3 and not (tmp_path / "x.at").exists()
 
 
 def test_a_killed_one_is_ended_on_its_host_before_its_lease_goes(monkeypatch, allocator):
@@ -991,7 +1057,7 @@ def test_a_box_has_a_door_only_to_a_lane_of_its_own_host():
     assert hs._door("http://127.0.0.1:18812/v1") == 18812
     for url in (None, "", "https://127.0.0.1:18812", "http://cpa.test:8317/v1", "http://127.0.0.1/v1"):
         assert hs._door(url) == 0
-    ask = {"goal": "g", "model": "m", "provider": "p"}
+    ask = {"goal": "g", "model": "m", "provider": "p", "seconds": 600}
     card = {"as_of": 1, "text": "t"}
     assert "web" in remote.argv({"helper": ask}, card)[-5] and "web" not in remote.argv({"helper": {**ask, "boxed": True}}, card)[-5]
 
@@ -1237,6 +1303,15 @@ def test_a_lane_that_reads_a_variable_of_the_host_itself_takes_no_helper(req, mo
         hs.lanes(asked, COMMIT)
 
 
+@pytest.mark.parametrize("boxed", [True, False])
+def test_it_is_told_how_long_it_has(boxed):
+    """Two ran out of their ten minutes inside one slow command, with the answer in hand (t_4584e67c)."""
+    ask = {"goal": "g", "model": "m", "provider": "p", "seconds": hs.LIMIT_SECONDS, "boxed": boxed}
+    prompt = remote.argv({"helper": ask}, {"as_of": 1, "text": "t"})[-2]
+    assert "You have 10 minutes in all" in prompt and "with what you have" in prompt
+    assert ("`hermes kanban clone" in prompt) is not boxed       # a box cannot reach GitHub
+
+
 def test_the_time_limit_ends_the_run_on_the_host(req, tmp_path):
     stub = hs.HelperStub(COMMIT, req)
     timer = threading.Timer(0, lambda: None)
@@ -1289,7 +1364,7 @@ def test_a_run_ended_at_its_limit_says_what_it_had_done(req, allocator, monkeypa
     import time
     monkeypatch.setattr(hs, "time", time)
     allocator.answers = ["pool-1"]
-    monkeypatch.setattr(hs, "lanes", lambda *_a: ([{"provider": "p", "model": "m", "hosts": ["pool-1"]}], [HOST], {"pool-1": COMMIT}))
+    _on_pool_1(monkeypatch)
     monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
     monkeypatch.setattr(hs, "_start", lambda *_a: {"env": {}})
     monkeypatch.setenv("HERMES_HOME", req["home"])
@@ -1390,7 +1465,7 @@ def test_the_last_line_of_a_run_is_its_newest_state_when_tool_calls_overlap(tmp_
 def test_a_count_in_an_answer_that_is_no_count_is_left_out(req, allocator, monkeypatch, tmp_path, bad):
     """``json`` reads NaN, Infinity and a number no float holds; the end line divides by it, after the card has it (75785f9d1e36)."""
     allocator.answers = ["pool-1"]
-    monkeypatch.setattr(hs, "lanes", lambda *_a: ([{"provider": "p", "model": "m", "hosts": ["pool-1"]}], [HOST], {"pool-1": COMMIT}))
+    _on_pool_1(monkeypatch)
     monkeypatch.setattr("hermes_cli.kanban_worker_hosts.apply_placement", lambda *_a: None)
     monkeypatch.setattr(hs, "_start", lambda *_a: {})
     monkeypatch.setenv("HERMES_HOME", req["home"])
@@ -1416,7 +1491,7 @@ def test_the_end_line_says_what_the_time_went_to(req, tmp_path):
 
 
 def test_the_helper_is_told_the_card_and_its_model():
-    start = {"helper": {"goal": "GOAL", "model": "opus", "provider": "lane", "effort": "low"}}
+    start = {"helper": {"goal": "GOAL", "model": "opus", "provider": "lane", "effort": "low", "seconds": 600}}
     argv = remote.argv(start, {"text": "THE CARD", "as_of": 9})
     assert argv[argv.index("-m") + 1] == "opus" and argv[argv.index("--provider") + 1] == "lane"
     assert argv[argv.index("--reasoning") + 1] == "low" and "-Q" in argv

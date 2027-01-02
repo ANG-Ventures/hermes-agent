@@ -34,6 +34,7 @@ def disk_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     real_isdir = os.path.isdir
     monkeypatch.setattr(launch.os.path, "isdir", lambda p: str(p) != "/var/tmp" and real_isdir(p))  # no-tmp: ok — the probed root
     monkeypatch.setattr(launch.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(launch, "_GATE_RAM_DIR", "/nonexistent/t")  # this run may itself be one of test-gate's
     return tmp_path / f"hermes-pytest-{os.getuid()}"
 
 
@@ -68,6 +69,30 @@ def test_a_test_files_temp_files_land_in_the_workers_ram_area(
     assert all(p.is_relative_to(worker_dir / "hermes-pytest") for p in paths), paths
     assert list((worker_dir / "hermes-pytest").iterdir()) == []  # the attempt's root is gone
     assert not disk_root.exists()
+
+
+@pytest.fixture
+def gate_dir(worker_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """test-gate's folder: TMPDIR is that one folder, directly under a tmpfs; the worker mount is elsewhere."""
+    monkeypatch.setattr(launch, "_WORKER_RAM_MOUNT", "/wtmp")
+    monkeypatch.setattr(launch, "_GATE_RAM_DIR", str(worker_dir))
+    return worker_dir
+
+
+@pytest.mark.parametrize("inside", ["", "hermes-pytest/r-outer"])
+def test_a_run_shipped_by_test_gate_uses_its_ram_folder(gate_dir: Path, monkeypatch, inside) -> None:
+    monkeypatch.setenv("TMPDIR", str(gate_dir / inside))
+    assert launch.runner_scratch_root() == str(gate_dir / "hermes-pytest")
+
+
+def test_another_folder_beside_test_gates_uses_disk(gate_dir: Path, disk_root: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TMPDIR", f"{gate_dir}-other")
+    assert launch.runner_scratch_root() == str(disk_root)
+
+
+def test_a_gate_folder_on_the_drive_uses_the_disk_root(gate_dir: Path, disk_root: Path, monkeypatch) -> None:
+    monkeypatch.setattr(launch, "_is_tmpfs_mount", lambda mount: False)
+    assert launch.runner_scratch_root() == str(disk_root)
 
 
 def test_a_nested_runner_shares_the_root_instead_of_stacking(worker_dir: Path, monkeypatch) -> None:

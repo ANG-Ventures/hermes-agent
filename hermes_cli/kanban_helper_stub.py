@@ -38,7 +38,7 @@ import time
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from hermes_cli import kanban_helper_box, kanban_helper_github, kanban_helper_sent, kanban_loop_stub as loop
@@ -77,6 +77,10 @@ class _OtherCommit(Exception):
     def __init__(self, commit: str):
         super().__init__(commit)
         self.commit = commit
+
+
+class _Unfit(Exception):
+    """The host this helper got cannot log in to its first lane with what it is sent. Its lease is given back."""
 
 
 def line(home: Path, what: str, **fields: Any) -> None:
@@ -348,9 +352,16 @@ def _rebuilt(req: dict, logins: dict[int, loop.Login]) -> dict[int, loop.Login]:
     return logins
 
 
-def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any], dict[str, str]]:
-    """The routes of the request a pool host can log in to, the active hosts of :func:`builds` that serve the first of
-    them, and the commit each host was chosen with. All from what the worker loops' own placement reads."""
+class _Opened(NamedTuple):
+    """Which lanes open where, before any of them was made from what a helper is sent (:func:`_rebuilt`)."""
+    logins: dict[int, loop.Login]           # by their place in the request
+    on: dict[str, tuple[int, ...]]          # active host of :func:`builds` -> the lanes that open there
+    hosts: list[Any]
+    commits: dict[str, str]                 # the one each host was chosen with
+
+
+def _opened(req: dict, commit: str) -> _Opened:
+    """All from what the worker loops' own placement reads."""
     from hermes_cli import kanban_db as kb, kanban_loop_host as klh
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
     from hermes_cli.kanban_worker_pool import load_pool
@@ -362,8 +373,13 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any], dict[str, str]
     logins = {n: login for n, route in enumerate(req["routes"]) if (login := loop.lane_login(_task(req, route)))
               and (not _boxed(req) or _door(login.url))}
     doors = {n: klh._door_hosts(login.url, unnamed=frozenset()) for n, login in logins.items()}
-    made: dict[tuple[int, ...], dict[int, loop.Login]] = {}       # the lanes that open on a host -> those it can make
     on = {h.name: tuple(n for n, serves in doors.items() if serves is None or h.name in serves) for h in hosts}
+    return _Opened(logins, on, hosts, green)
+
+
+def _checked(req: dict, logins: dict[int, loop.Login], on: dict[str, tuple[int, ...]]) -> list[dict]:
+    """The routes of the request that a helper on a host of ``on`` can log in to, each with those ``hosts``."""
+    made: dict[tuple[int, ...], dict[int, loop.Login]] = {}       # the lanes that open on a host -> those it can make
     for opens in on.values():
         if opens not in made:
             made[opens] = _rebuilt(req, {n: logins[n] for n in opens})
@@ -377,9 +393,21 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any], dict[str, str]
                  reason=json.dumps("a pool host cannot make its address or headers from what a helper is sent"))
         if here:
             routes.append({**route, "hosts": here})
-    if not routes:
-        raise NoHelper("no pool host can log in to any of the helper's model lanes" + (" from a box" if _boxed(req) else ""))
-    return routes, [h for h in hosts if h.name in routes[0]["hosts"]], green
+    return routes
+
+
+def _no_lane(req: dict) -> NoHelper:
+    return NoHelper("no pool host can log in to any of the helper's model lanes" + (" from a box" if _boxed(req) else ""))
+
+
+def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any], dict[str, str]]:
+    """The routes of the request a pool host can log in to, the active hosts of :func:`builds` that serve the first of
+    them, and the commit each host was chosen with. Every host is checked, which unpacks and imports a home for each
+    group of them: :func:`_run` asks this only when the one host it got did not fit."""
+    opened = _opened(req, commit)
+    if not (routes := _checked(req, opened.logins, opened.on)):
+        raise _no_lane(req)
+    return routes, [h for h in opened.hosts if h.name in routes[0]["hosts"]], opened.commits
 
 
 def _job(req: dict) -> str:
@@ -487,13 +515,40 @@ def connection(commit: str, task_id: str, reservation: str) -> subprocess.Popen:
 
 
 def _run(req: dict, commit: str, at: Path) -> dict:
-    """The helper from the allocator to its answer. Every way out gives the lease back, but for :class:`_OtherCommit`,
-    which leaves it in ``at`` for the process that takes this one's place, and a way out before the allocator answered:
-    :func:`main` then gives back what is there."""
+    """The helper from the allocator to its answer. What its lanes make of the home it is sent is asked for the host it
+    got and no other, by the process that sends it: a check takes seconds, and three groups of hosts asked by two
+    processes, one per build, took most of a start (t_05f2222e). A host that does not fit is given back, and then every
+    host is checked before one is asked for."""
+    again = at.exists()         # this process was started again already
+    opened = _opened(req, commit)
+    first = min((n for opens in opened.on.values() for n in opens), default=None)
+    if first is None:
+        raise _no_lane(req)
+
+    def fit(host: Any) -> list[dict]:
+        opens = opened.on[host.name]
+        routes = _checked(req, opened.logins, {host.name: opens[:1] if _boxed(req) else opens})     # a box is sent one lane
+        if not routes or routes[0] != {**req["routes"][first], "hosts": [host.name]}:
+            raise _Unfit
+        return routes
+    try:
+        return _run_on([h for h in opened.hosts if first in opened.on[h.name]], opened.commits, fit, req, commit, at, again)
+    except _Unfit:
+        routes, hosts, on = lanes(req, commit)
+    if again:           # it does not start again a second time
+        hosts = [h for h in hosts if on[h.name] == commit]
+        if not hosts:
+            raise NoHelper("no pool host of its build can log in to the helper's model lanes")
+    return _run_on(hosts, on, lambda _host: routes, req, commit, at, again)
+
+
+def _run_on(hosts: list[Any], on: dict[str, str], fit: Callable[[Any], list[dict]], req: dict, commit: str, at: Path,
+            again: bool) -> dict:
+    """:func:`_run` on one of ``hosts``, with the routes ``fit`` finds for it. Every way out gives the lease back, but for
+    :class:`_OtherCommit`, which leaves it in ``at`` for the process that takes this one's place, and a way out before the
+    allocator answered: :func:`main` then gives back what is there."""
     from hermes_cli.kanban_worker_hosts import apply_placement
     home = Path(os.environ["HERMES_HOME"])
-    again = at.exists()         # this process was started again already
-    routes, hosts, on = lanes(req, commit)
     host, rid = lease(req, hosts, _counts(on[h.name] for h in hosts))
     began, timer, held = time.monotonic(), None, False
 
@@ -511,6 +566,7 @@ def _run(req: dict, commit: str, at: Path) -> dict:
         if on[host.name] != commit:
             held = True
             raise _OtherCommit(on[host.name])
+        routes = fit(host)
         apply_placement(os.environ, host, str(home))       # type: ignore[arg-type]
         stub = HelperStub(commit, req)
         stub.side = side
@@ -519,7 +575,7 @@ def _run(req: dict, commit: str, at: Path) -> dict:
         def over() -> None:
             stub.limit = True
             os.kill(os.getpid(), signal.SIGTERM)  # windows-footgun: ok — a board host with pool hosts is POSIX
-        timer = threading.Timer(LIMIT_SECONDS, over)
+        timer = threading.Timer(LIMIT_SECONDS - (time.monotonic() - began), over)
         timer.daemon = True
         timer.start()
         try:

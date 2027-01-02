@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from tools.async_delegation_store import _carries_credential, persistable_fallback_chain, redact_url
+from tools.delegate_tool_fork import DISPATCH_REFUSAL, recovered_fork_parent
 from utils.urls import is_unrouted_base_url
 
 _ROUTING_FILTERS = frozenset({"providers_allowed", "providers_ignored", "providers_order", "provider_sort",
@@ -182,3 +184,33 @@ def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=N
         setattr(view, name, copy.deepcopy(value))
     view._recorded_fallback_reason = str(route.get("fallback_reason") or "")
     return view
+
+
+def recovered_task_parent(parent, task, record, *, inherits, delegation_cfg, transcript=None):
+    """``(route_parent, inherits_route)`` of one task of a recorded unit: the parent its child is built from."""
+    execution, route = record.get("execution") or {}, task.get("parent_route")
+    if inherits and "parent_route" not in task and not isinstance(execution.get("fallback_chain"), list):
+        raise ValueError("boomerang routing-unavailable: legacy record has unresolved parent fallback policy")
+
+    def rebuild():
+        if route is None:
+            return parent
+        ref = task.get("credential_ref")
+        if ref is None and task.get("route_source") != "live-parent":
+            ref = execution.get("credential_ref")
+        return recover_route_parent(parent, route, credential_ref=ref, delegation_cfg=delegation_cfg)
+
+    chosen = recovered_fork_parent(parent, task, record, transcript, rebuild)
+    return chosen, inherits or route is not None or chosen is not parent
+
+
+def record_refusals(tasks, refused):
+    """Keep each dispatch refusal on its recorded task: no child was built for it, and its caller was told so."""
+    for entry in refused:
+        tasks[entry["task_index"]][DISPATCH_REFUSAL] = entry["error"]
+
+
+def keep_refusals(tasks, routes):
+    """*routes* of a recorded unit, where a task refused at its dispatch stays refused with the same line."""
+    return [replace(route, error=task[DISPATCH_REFUSAL]) if task.get(DISPATCH_REFUSAL) else route
+            for task, route in zip(tasks, routes)]

@@ -375,8 +375,12 @@ def _owns_pr(ref, pr: dict, task_id: str) -> bool:
 
 def _intent_due(ref, pr: Optional[dict], task_id: str, entry: dict, due: Optional[DueFn]) -> bool:
     """Whether this handback writes its Intent block into ``ref``: an OWN PR for which ``due(key, head)`` (None:
-    always) holds."""
-    if not isinstance(pr, dict) or not _owns_draft(ref, pr, task_id):
+    always) holds, in any repository of our owners (t_941c3aae), or with that switched off in the draft list's."""
+    from hermes_cli.kanban_open_pr import is_fleet_ref
+    from hermes_cli.kanban_pr_intent import card_link_everywhere
+    if not isinstance(pr, dict) or not _owns_pr(ref, pr, task_id):
+        return False
+    if not (is_fleet_ref(ref) if card_link_everywhere() else _unread_refuses(ref)):
         return False
     if due is not None and not due(f"{ref.repo}#{ref.number}", str((pr.get("head") or {}).get("sha") or "")):
         entry["intent"] = "kept: this handback's results are not about this PR"
@@ -485,7 +489,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     :func:`spawn_evaluate`, E6); off, nothing is spawned (the retired fleet-merge arm is gone).
 
     ``intent`` (t_deee5435): ``(repo, number) -> status`` from :func:`kanban_pr_intent.applier`. It writes the
-    card's Intent block into each OWN PR body (:func:`_owns_draft`, draft or not) after every refusal check and
+    card's Intent block into each OWN PR body (:func:`_intent_due`, draft or not) after every refusal check and
     BEFORE the ready flip, so Prism starts on a body that carries the card's ask. Its status lands in
     ``entry["intent"]``; it never raises or refuses. A PR for which ``intent_due``
     (:func:`kanban_pr_intent.due_prs`) is False keeps the block it has.
