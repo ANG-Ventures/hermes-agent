@@ -156,15 +156,15 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `replay_identity` (lcm.replay_identity / LCM_REPLAY_IDENTITY). Upstream has none of it. A refresh drops it
     with no error; canary tests/context_engine/test_lcm_host_uid_store.py fails.
     Lookup (t_9b324ade, 2026-12-27): host_uid.py (fork-only module; also metadata keys `host_uid_chain:<session>`).
-    reconcile.py: `_known_host_uids` to `_record_compaction_child`, and `_skip_stored_replay_tail`, the overlap guard
-    moved out of engine.py `_ingest_messages_unlogged`, which now stores the rows `_rows_to_store` names.
+    reconcile.py: `_known_host_uids` to `_record_compaction_child`; engine.py `_ingest_messages_unlogged` stores the rows
+    `_rows_to_store` names.
     engine.py `_reuse_active_replay` keeps no cached row with other ids in mode uid;
     `_continue_compression_boundary` calls `_record_compaction_child`. A refresh that drops it stores a
     replayed transcript again; canary tests/context_engine/test_lcm_host_uid_replay.py fails.
     Binding (t_113031bd, 2026-12-27): host_uid.py `bind`, `proven_pairs`, `record_emitted`, `stored_ids` (metadata keys
     `host_uid_bound:<session>` list the rows bound, `host_uid_unproven:<session>` the ids tried in vain) and `HostUidMixin`: `_known_after_binding` (runs
     `_bind_stored_rows`) and `_resume_cursor`, called from engine.py `_ingest_messages_unlogged`, whose list for the text matcher moved to reconcile.py
-    `_rows_the_text_matcher_reads`; `_store_id_map_by_host_uid` in front of the text map; `_emit_row`, called where
+    `_rows_the_text_matcher_reads`; `_store_id_map_by_host_uid`, the row map; `_emit_row`, called where
     engine.py `_assemble_context` and `_sanitize_tool_pairs` write a row of their own. A refresh that drops it leaves
     old sessions on text for ever; canary tests/context_engine/test_lcm_host_uid_bind.py fails.
     Its cost (t_378b8346, 2026-12-29): user rows are looked up by reconcile.py `_user_row_lookup_key` (the whole text, not
@@ -172,7 +172,7 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     Notes (t_f623e02d, 2026-12-31): host_uid.py `_put_results_over_notes`, called from reconcile.py `_count_changed_texts`.
     Made-up results (t_fd42e3ac, 2027-01-01): a tool row the host marks `_projected_orphan` is never stored. reconcile.py
     `_is_left_out_of_the_store` and `_rows_to_store` ask `is_projected_orphan`; host_uid.py `_rows_to_compare` keeps such a
-    row from the text matcher and the overlap guards, unless the store has a copy from before. A refresh that drops it
+    row from the text matcher, unless the store has a copy from before. A refresh that drops it
     stores the notice again and sends its session to text; canary tests/context_engine/test_lcm_projected_orphan.py fails.
     Origin (t_5204e295, 2026-12-28): compaction.py `CompactionMixin._emit_row` runs before reconcile.py's and puts the
     host's `origin` on a user row the engine writes: `summary`, or `context_note` for a kept objective or a note. A
@@ -180,6 +180,12 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     Offline binding (t_7597abfa, 2026-12-28): bind_stored.py and cli.py (`hermes lcm bind-stored`, both fork-only) bind the
     sessions a resume leaves out. engine.py `_ingest_messages_unlogged` asks `_payloads_from` where to save payload
     files from, so a dry run saves none. Canary: tests/context_engine/test_lcm_bind_stored.py.
+    Text guards deleted (t_bf64e515, 2027-01-02, slice U4): engine.py and reconcile.py no longer have the stored-tail and
+    re-bind overlap guards, the wording checks for summaries, the text map from a live row to its stored row with its
+    cache, and the stale-snapshot guess. `_get_store_id_map_for_messages` goes by id alone. host_uid.py `known_rows` finds
+    a merged row of any age by its own id, and reconcile.py `_known_beside_text` keeps a row with a stored id from being
+    stored again when text decides. A refresh can bring the guards back: with ids they have nothing to do. Canary:
+    tests/context_engine/test_lcm_no_text_overlap_guards.py.
   - Whose engine stores a turn (t_5bf22b96, t_843e8f7c, 2027-01-01): engine_registry.py keeps one weak set of bound engines
     and reads what each is bound to from the engine; upstream has a map with one engine per session, so a second agent's
     close took the first one's entry. Lookups name the home, because two profiles can have a session of the same id.
@@ -200,7 +206,8 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
 FORK CODE DROPPED AS SUPERSEDED BY UPSTREAM (verified, not guessed):
   - _compacted_replay_stored_tail_overlap: ReconcileMixin's _find_reconciled_cursor_for_store_tail
     implements the same scaffold-evidence + stored-tail logic AND absorbed the fork's Greptile #107
-    refinements. Running BOTH double-counted and DROPPED genuinely-new messages.
+    refinements. Running BOTH double-counted and DROPPED genuinely-new messages. (The fork's copy was still there until
+    t_bf64e515.)
   - _coerce_ts: upstream's observed_at / observed_at_source / ingested_at columns separate host
     arrival time from ingest time properly; the fork had overloaded `timestamp` itself.
   - preserved-objective re-anchoring: upstream returns None on reaching a preserved-objective

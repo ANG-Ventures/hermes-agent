@@ -74,7 +74,6 @@ def test_map_equals_the_map_from_full_rows(engine, monkeypatch, frontier):
     assert list(ids.items()) == list(_old_stored_ids(engine._store, "S", frontier).items())
 
     new = engine._get_store_id_map_for_messages(live)
-    engine._stored_row_identity_cache = {}
     monkeypatch.setattr(reconcile.ReconcileMixin, "_stored_rows_after_frontier", _old_rows)
     monkeypatch.setattr(host_uid, "stored_ids", _old_stored_ids)
     assert new == engine._get_store_id_map_for_messages(live)
@@ -85,5 +84,5 @@ def test_map_waits_for_a_few_results_not_one_per_stored_row(engine):
     results = []
     engine._store._conn.row_factory = lambda _cursor, row: results.append(1) or row
     live = [dict(row) for row in _rows()]
-    assert len(engine._get_store_id_map_for_messages(live)) == len(live)
+    assert len(engine._get_store_id_map_for_messages(live)) == sum("message_uid" in row for row in live)
     assert len(results) < len(live) / 10

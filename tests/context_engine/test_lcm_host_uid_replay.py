@@ -163,7 +163,8 @@ def test_rows_stored_before_the_ids_are_matched_by_text(rig):
 
 
 def test_uid_is_refused_for_a_session_with_rows_without_ids(rig, caplog):
-    """A history where only some rows have ids stores rows again in ``uid``, so such a session keeps comparing text."""
+    """A history where only some rows have ids stores rows again when the ids decide, so such a session keeps comparing
+    text. What text misses is stored again, but never a row whose id is stored."""
     stored = [row(None if i % 3 == 0 else f"u{i}", f"text {i}", "assistant" if i % 2 else "user") for i in range(12)]
     kept, returned = {}, {}
     for mode in ("content", "uid"):
@@ -172,7 +173,11 @@ def test_uid_is_refused_for_a_session_with_rows_without_ids(rig, caplog):
             r.start()
             returned[mode] = r.engine._ingest_messages([dict(m) for m in [*without(stored, 5), row("new", "later")]])
         kept[mode] = r.rows()
-    assert kept["uid"] == kept["content"] and returned["uid"] == returned["content"]
+    assert returned["uid"] == returned["content"]
+    with_id = [uid for uid, _ in kept["uid"] if uid]
+    assert with_id == [*(m[MESSAGE_UID] for m in stored if MESSAGE_UID in m), "new"]
+    assert [r for r in kept["uid"] if not r[0]] == [r for r in kept["content"] if not r[0]]
+    assert len(kept["uid"]) < len(kept["content"])
     assert len([m for m in caplog.messages if "replay_identity=uid is refused for session=s" in m]) == 1
     # The parent's rows count too.
     r.engine.on_session_start("child", boundary_reason="compression", old_session_id=SID, platform="cli")
