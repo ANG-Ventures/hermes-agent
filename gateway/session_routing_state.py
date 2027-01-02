@@ -279,13 +279,13 @@ class RoutingIndexState:
                 continue
             self.mark_db_sync(failed=True)
 
-    def readme(self, text: str) -> str | list[Any]:
+    def readme(self, text: str) -> dict[str, Any]:
         """The ``README`` of a sessions.json: *text*, and behind it what one saved while state.db's index is unread says
         of itself (``note_file_offs`` reads it): whose /yolo off the start only assumed, which is no choice after a
         restart either, whose is an old release's ``yolo: false`` (``_off_in_file``), and when, so that it is no version
         state.db ever finished. A route that moved has its off under its old key."""
         if not self.awaits_db_reconcile:
-            return text
+            return {README: text}
         assumed, legacy = [], []
         for key, entry in list(self.entries.items()):
             if entry.yolo is False and entry.yolo_unconfirmed:
@@ -294,7 +294,8 @@ class RoutingIndexState:
                     assumed.append(key)
                 elif "yolo_toggle" not in off:
                     legacy.append(key)
-        return [text, {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy}]
+        note = {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy}
+        return {README: [text, note]}
 
     def note_file_offs(self, in_file: dict[str, Any]) -> None:
         """Keep the rows of sessions.json that have a /yolo off, by what its ``readme`` says of them."""

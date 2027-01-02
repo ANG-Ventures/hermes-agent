@@ -17,8 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
 from utils import file_signature
 
-from gateway.session_routing_state import (
-    README, RESUME_RESET, SessionStoreHost, file_version, reconciled_route, write_routing_file)
+from gateway.session_routing_state import RESUME_RESET, SessionStoreHost, file_version, reconciled_route, write_routing_file
 from hermes_cli import conversations, record_switch
 from hermes_cli.conversations import Installed, Moved, Renamed, Route, Transition
 from hermes_constants import profile_name_for_home
@@ -1792,7 +1791,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 path = self.sessions_dir / "sessions.json"
                 existing = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
                 assert_unique_routing_entries(data, existing, retired_keys=owed)
-                version = write_routing_file(path, {README: self._state.readme(_SESSIONS_JSON_README), **data})
+                version = write_routing_file(path, {**self._state.readme(_SESSIONS_JSON_README), **data})
                 owed.clear()
                 return version
             finally:
