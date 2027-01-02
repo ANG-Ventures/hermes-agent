@@ -485,12 +485,11 @@ def fit(root: Path, token: str = "") -> dict:
     """What the board's home needs, as this computer has it (``token``: with the files that move staged here, as
     they will be once it takes the board). Both ends answer before a move stops the old home:
     a SQLite without the WAL-reset bug that opens a new board in WAL (the board's copy to the NAS reads the WAL),
-    the runtime commit, for a home with pool hosts other than itself each one's worker key and one that answers it, and why its
-    dispatcher would place nothing on the pool (``pool_off``: the operator's switch, or a refused pool; ``guest_off``:
-    what stops it only on a home the board moved to, which this computer is not yet when it is asked)."""
-    from hermes_cli import kanban_home_files
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_worker_pool as kwp
+    the runtime commit, for a home with pool hosts other than itself each one's worker key and an active one that
+    answers it, and why its dispatcher would place nothing on the pool (``pool_off``: the operator's switch, or a
+    refused pool; ``guest_off``: what stops it only on a home the board moved to, which this computer is not yet
+    when it is asked)."""
+    from hermes_cli import kanban_db_connect as kbc, kanban_home_files, kanban_worker_pool as kwp
     from hermes_cli.fleet_placement.placement import admission_mode
     from hermes_cli.kanban_load_gate import unified_admit
     from hermes_cli.kanban_loop_stub import runtime_commit
@@ -521,13 +520,14 @@ def fit(root: Path, token: str = "") -> dict:
     keyed = [h for h in others if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
     problems += [f"pool host {h.name}: its worker key {h.ssh_identity} is not readable here"
                  for h in others if h not in keyed]
+    keyed = [h for h in keyed if h.state == "active"]       # a drained one answers too, and takes no card
     answered = next((h.name for h in keyed if not _run(kwp._ssh_argv(h, "true"), timeout=60).returncode), "")
     if keyed and not answered:
         problems.append(f"no pool host answers the worker key from here (asked {', '.join(h.name for h in keyed)})")
     return {"host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
             "commit": runtime_commit(), "pool_hosts": len(others), "pool_host_that_answered": answered,
             "pool_off": pool_off, "problems": problems, "unified": unified_admit() and admission_mode() == "utilization",
-            "guest_off": kanban_home_files._books_in_allocd() or kanban_home_files._inventory_elsewhere(root)}
+            "guest_off": kanban_home_files.guest_off(root, others)}
 
 
 def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:

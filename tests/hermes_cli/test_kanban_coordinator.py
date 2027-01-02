@@ -1876,6 +1876,30 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
     kco._refuse_unfit(old, {**old, "problems": []})
 
 
+def test_a_drained_worker_host_is_no_capacity_for_a_moved_board(hosts, tmp_path, monkeypatch):
+    """Prism 9a68b1914c71: it answers its key, and the dispatcher gives it no card."""
+    a, key = hosts("a"), tmp_path / "worker-key"
+    _pool_of_one(a, key)
+    key.write_text("key")
+    (Path(os.environ["FAKE_SSH_HOSTS"]) / "ace@h1").write_text(str(a))
+    monkeypatch.setenv("FLEET_WORKER_SESSION", "1")         # h1 answers, drained or not
+    state = a / "state" / "fleet-roles-runtime.json"
+    state.parent.mkdir(exist_ok=True)
+
+    def fit(word):
+        state.write_text(json.dumps({"schema": 1, "mirror": False, "hosts": {"h1": {"state": word}}}))
+        return kco.fit(a)
+
+    asked = fit("draining")
+    old = {**asked, "host": "a-host", "guest_off": ""}
+    with pytest.raises(kco.MoveRefused, match="no worker host there takes cards: h1 is draining"):
+        kco._refuse_unfit(old, {**asked, "host": "b-host"})
+    kco._refuse_unfit(old, {**asked, "host": "b-host"}, "b-host")       # back to the first home: it starts its own cards
+    assert asked["pool_host_that_answered"] == "" and asked["problems"] == []
+    asked = fit("active")
+    assert asked["pool_host_that_answered"] == "h1" and "takes cards" not in asked["guest_off"]
+
+
 @needs_rsync
 def test_the_board_comes_back_only_with_a_route_for_the_home_it_leaves(hosts):
     a = hosts("a")

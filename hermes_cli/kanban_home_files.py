@@ -435,6 +435,13 @@ def read_stamp(root: Path) -> dict:
     return doc if isinstance(doc, dict) else {}
 
 
+def guest_off(root: Path, workers: list) -> str:
+    """Why a dispatcher here would place no card on ``workers`` (pool hosts) for a board that moved here, or ""."""
+    if workers and all(h.state != "active" for h in workers):
+        return "no worker host there takes cards: " + ", ".join(f"{h.name} is {h.state}" for h in workers)
+    return _books_in_allocd() or _inventory_elsewhere(root)
+
+
 def _books_in_allocd() -> str:
     """Why this home's placements would not be the allocator's rows, or ""."""
     from hermes_cli import kanban_db as kb
