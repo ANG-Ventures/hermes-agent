@@ -10,6 +10,12 @@ from hermes_cli.toolset_scope import toolset_allowed_for_platform
 #: The ``platform_toolsets`` key whose list serves every platform that has no usable row of its own. Not a platform.
 DEFAULT_PLATFORM_ROW = "*"
 
+
+def row_shuts_off_mcp(row: Optional[list]) -> bool:
+    """A saved list that gives no MCP server at all: an empty one, or one with the ``no_mcp`` sentinel."""
+    return row is not None and (not row or "no_mcp" in row)
+
+
 _NO_TOOLS = "the agent will have no tools on this platform. Run `hermes tools` to reconfigure."
 
 

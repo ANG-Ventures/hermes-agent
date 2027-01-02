@@ -6,6 +6,7 @@ import pytest
 
 from tools.toolsets import _get_platform_tools
 from hermes_cli.tools_config import _platform_toolsets_explicitly_saved, _save_platform_tools
+from hermes_cli.tools_config_mcp import _apply_toolset_change
 from hermes_cli.toolset_validation import saved_toolset_resolver, validate_platform_toolsets
 
 _LOCKED = ["web", "vision"]
@@ -77,6 +78,33 @@ def test_saving_a_platform_keeps_the_default_rows_mcp_lock(star):
     # A platform whose own row already has the servers keeps them.
     _save_platform_tools(config, "slack", {"web"})
     assert _get_platform_tools(config, "slack") == {"web", "github"}
+
+
+@pytest.mark.parametrize("preset", ["debugging", "hermes"])
+def test_disabling_a_toolset_holds_when_the_default_row_names_a_preset(preset):
+    """The preset expands to several toolsets; copied into the new row it would turn the disabled one back on."""
+    config = {"platform_toolsets": {"*": [preset, "no_mcp"]}, "agent": {"disabled_toolsets": ["file"]}}
+    before = _get_platform_tools(config, "telegram")
+    _apply_toolset_change(config, "telegram", ["terminal"], "disable")
+    after = _get_platform_tools(config, "telegram")
+    assert "terminal" in before and "web" in after
+    assert after == before - {"terminal", preset}
+    assert config["platform_toolsets"]["*"] == [preset, "no_mcp"]
+    assert config["agent"]["disabled_toolsets"] == ["file"]
+
+
+def test_enabling_a_plugin_keeps_the_default_rows_mcp_lock(monkeypatch):
+    from hermes_cli import plugins_cmd
+    from hermes_cli.config import read_raw_config, save_config
+
+    monkeypatch.setattr(plugins_cmd, "_get_plugin_toolset_key", lambda name: "my-plugin")
+    save_config({"platform_toolsets": {"slack": [], "cli": ["web"], "*": []},
+                 "mcp_servers": {"github": {"command": "npx"}}})
+    plugins_cmd._toggle_plugin_toolset("my-plugin", enable=True)
+
+    saved = read_raw_config()
+    assert _get_platform_tools(saved, "telegram") == _get_platform_tools(saved, "slack") == {"my-plugin"}
+    assert _get_platform_tools(saved, "cli") == {"web", "my-plugin", "github"}
 
 
 def test_validator_checks_default_row_names_like_a_row():
