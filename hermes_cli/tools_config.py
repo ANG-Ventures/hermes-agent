@@ -424,19 +424,19 @@ def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[
         drop |= presets
     preserved_entries = {str(e) for e in existing_toolsets or [] if str(e) not in drop}
     new_row = enabled_toolset_keys | preserved_entries
-    # Under a "*" row, a save must not let in an MCP server that neither this platform nor the "*" row had: a list
-    # that names no server gets every enabled one, and ``no_mcp`` was dropped above.
-    default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)[1]
-    had = set() if default_row is None else (
-        _mcp_servers_let_in(config, DEFAULT_PLATFORM_ROW) | _mcp_servers_let_in(config, platform))
+    # Under a "*" row, a save must not let in an MCP server this platform did not have: a list that names no server
+    # gets every enabled one, and ``no_mcp`` was dropped above.
+    has_default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)[1] is not None
+    had = _mcp_servers_let_in(config, platform) if has_default_row else set()
     config["platform_toolsets"][platform] = sorted(new_row)
-    if default_row is not None and _mcp_servers_let_in(config, platform) - had - _configurable_keys() - plugin_keys:
+    if has_default_row and _mcp_servers_let_in(config, platform) - had - _configurable_keys() - plugin_keys:
         config["platform_toolsets"][platform] = sorted(new_row | {"no_mcp"})
     # Record which plugin toolsets this platform "knows" (distinguishes "new plugin, default enabled" from
     # "user disabled it"). _cfg_section normalizes a present-but-null key that setdefault alone would not replace.
-    # The "*" row's record stops applying once the platform has its own row, so it is copied along.
-    known = plugin_keys | set(((config.get("known_plugin_toolsets") or {}).get(DEFAULT_PLATFORM_ROW) or [])
-                              if default_row is not None else [])
+    # With a "*" row, what was known so far stays: the record of the row that served the platform (it stops applying
+    # once the platform has its own row) and the platform's own, either of which may name a plugin not loaded now.
+    records = config.get("known_plugin_toolsets") or {}
+    known = plugin_keys.union(*(records.get(key) or [] for key in (row_key, platform) if has_default_row))
     if known:
         _cfg_section(config, "known_plugin_toolsets")[platform] = sorted(known)
     # Same record for builtin toolsets the checklist offered; without it an unchecked toolset is

@@ -134,6 +134,28 @@ def test_saving_keeps_the_default_rows_record_of_plugins_that_are_off():
         assert _enabled_plugin_toolsets(config, "telegram", row, {"homeassistant"}, {}) == set()
 
 
+def test_saving_keeps_the_platforms_own_record_of_plugins_that_are_off():
+    """Each record may name a plugin that is not loaded right now. The first save merges both; once the platform has
+    its own row, the ``"*"`` record does not apply to it any more."""
+    from tools.toolsets import _enabled_plugin_toolsets
+
+    config = {"platform_toolsets": {"slack": ["web"], "*": ["web"]},
+              "known_plugin_toolsets": {"*": ["homeassistant"], "telegram": ["notes"], "slack": ["notes"]}}
+    for platform, on in (("telegram", set()), ("slack", {"homeassistant"})):
+        for enabled in ({"web", "vision"}, {"web"}):
+            _save_platform_tools(config, platform, enabled)
+            row = config["platform_toolsets"][platform]
+            assert _enabled_plugin_toolsets(config, platform, row, {"homeassistant", "notes"}, {}) == on
+
+
+@pytest.mark.parametrize("star", [["web"], ["web", "github"]])
+def test_saving_keeps_a_platforms_own_mcp_lock_when_the_default_row_has_the_server(star):
+    config = {"platform_toolsets": {"*": star, "telegram": ["web", "github", "no_mcp"]},
+              "mcp_servers": {"github": {"command": "b"}}}
+    _apply_toolset_change(config, "telegram", ["vision"], "enable")
+    assert _get_platform_tools(config, "telegram") == {"web", "vision"}
+
+
 @pytest.mark.parametrize("own, saved", [
     (None, ["vision"]), (["web", "no_mcp"], ["vision"]), (["debugging", "github"], ["debugging", "github", "vision"]),
     (["all"], ["all", "vision"]), ([], ["vision"])])
