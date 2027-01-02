@@ -121,10 +121,11 @@ def leading_sys_path_entries(cwd: str) -> list[tuple[str, str]]:
     """``(label, entry)`` for the entry Hermes was imported from and for every entry now ahead of it.
 
     A plugin may put a folder ahead of the root, and that folder then wins every later import. One
-    behind the root shadows nothing, so it is left out.
+    behind the root shadows nothing, so it is left out. Import skips an entry that is not a ``str``.
     """
-    roots = (START_SYS_PATH0, project_root_str())
-    ahead = itertools.takewhile(lambda entry: entry not in roots, sys.path)
+    roots = (_realpath_or_self(START_SYS_PATH0), project_root_str())
+    entries = (entry for entry in sys.path if isinstance(entry, str))
+    ahead = itertools.takewhile(lambda entry: _realpath_or_self(entry) not in roots, entries)
     return [("sys.path[0]", START_SYS_PATH0 or cwd), *(("sys.path entry", entry) for entry in ahead)]
 
 
