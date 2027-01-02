@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import types
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -887,3 +888,99 @@ async def test_a_kept_command_runs_after_the_messages_a_turn_without_an_adapter_
     await _quiet(rig, 0.5)
     assert rig.timeline == [*texts, "q1"] and ran.read_text() == "x\n"
     assert rig.max_live == 1 and _pending(rig) == [] and _queues_empty(rig)
+
+
+# ------------------------------------------------------------ aliases by their words, the queue's order (t_72469414)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target, typed, waits", [
+    ("/goal finish the report", "/track", True), ("/goal", "/track finish the report", True),
+    ("/loop 5m check the build", "/track", True), ("/goal", "/track status", False), ("/goal pause", "/track", False),
+    ("/loop", "/track stop", False)])
+async def test_an_alias_of_goal_or_loop_waits_unless_its_words_act_mid_turn(monkeypatch, tmp_path, target, typed, waits):
+    """New goal text is refused while a turn runs: the alias became /goal by its name alone and was refused."""
+    rig = _Rig(monkeypatch, tmp_path)
+    _quick(rig, tmp_path, track={"type": "alias", "target": target})
+    acted = []
+
+    async def act(event):
+        acted.append(event.text)
+        return "acted"
+
+    rig.runner._handle_goal_command = rig.runner._handle_loop_command = act
+    await rig.start_first_turn()
+    await rig.adapter.handle_message(_msg(typed))
+    kept = [e.text for e in _pending(rig)]
+    _pending(rig).clear()
+    rig.gate.set()
+    await rig.settle(expect=1)
+    assert (kept, len(acted)) == (([typed], 0) if waits else ([], 1)), rig.adapter.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [5, ["/stop"], {"a": 1}])
+async def test_an_alias_whose_target_is_not_text_is_no_alias(monkeypatch, tmp_path, target):
+    """It raised in the adapter's guard; at the idle moment the person is told that it has no target."""
+    rig = _Rig(monkeypatch, tmp_path)
+    _quick(rig, tmp_path, bad={"type": "alias", "target": target})
+    await rig.start_first_turn()
+    await rig.adapter.handle_message(_msg("/bad"))
+    assert [e.text for e in _pending(rig)] == ["/bad"]
+    rig.gate.set()
+    await async_wait_until(lambda: _t("gateway.quick_command.no_target", command="bad") in rig.adapter.sent,
+                           timeout=HANG, what="the reply")
+    await rig.settle(expect=1)
+
+
+def _internal(text, **kw):
+    return MessageEvent(text=text, message_type=MessageType.TEXT, source=_source(), internal=True, **kw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slot, overflow, order", [
+    (None, ["B", "C"], ["B", "C"]), (None, ["B", "C", "D"], ["B", "C", "D"]), ("wake", ["B"], ["B", "wake"]),
+    ("wake", ["wake 2", "B", "C"], ["B", "C", "wake", "wake 2"])])
+async def test_after_a_turn_without_an_adapter_task_the_queue_runs_as_at_any_turn_end(
+        monkeypatch, tmp_path, slot, overflow, order):
+    """A person before the gateway's own wakes, and people in the order they wrote, also with an empty slot: the
+    orphan rescue ran C ahead of B. The kept command is last."""
+    rig = _Rig(monkeypatch, tmp_path)
+    ran = _quick(rig, tmp_path)
+    runner = rig.runner
+    state = runner._session_state(KEY)
+    state.turn.agent = object()
+    await runner._handle_message(_msg("/q1"))
+    real = runner._hm_run_exec_quick_command
+
+    async def noted(*args, **kw):
+        rig.timeline.append("q1")
+        return await real(*args, **kw)
+
+    runner._hm_run_exec_quick_command = noted
+    events = [_internal(text) if text.startswith("wake") else _msg(text) for text in overflow]
+    state.conversation.queued_events.extend(events)
+    if slot:
+        rig.adapter._pending_messages[KEY] = _internal(slot)
+    runner._release_running_agent_state(KEY)
+    await rig.settle(expect=len(order) + 1)
+    await _quiet(rig, 0.5)
+    assert rig.timeline == [*order, "q1"] and ran.read_text() == "x\n"
+    assert rig.max_live == 1 and _pending(rig) == [] and _queues_empty(rig)
+
+
+@pytest.mark.asyncio
+async def test_after_a_turn_without_an_adapter_task_old_wakes_run_as_one_digest(monkeypatch, tmp_path):
+    from gateway.wake_kind import KANBAN
+    rig = _Rig(monkeypatch, tmp_path)
+    ran = _quick(rig, tmp_path)
+    monkeypatch.setattr("gateway.wake_queue_fold.read_fold_after", lambda: 60)
+    state = rig.runner._session_state(KEY)
+    state.turn.agent = object()
+    await rig.runner._handle_message(_msg("/q1"))
+    old = datetime.now() - timedelta(minutes=5)
+    state.conversation.queued_events.extend(_internal(f"wake {n}", wake_kind=KANBAN, timestamp=old) for n in range(3))
+    rig.runner._release_running_agent_state(KEY)
+    await async_wait_until(ran.exists, timeout=HANG, what="the kept command")
+    await rig.settle(expect=1)
+    assert len(rig.timeline) == 1 and "[wake digest]" in rig.timeline[0], rig.timeline
