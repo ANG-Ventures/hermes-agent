@@ -391,15 +391,15 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         finished_iso = finished_at.isoformat()
         latest = latest_attempt(job_id)
         # A hand run never grades the job, so a newer attempt or outcome is no reason to drop its output.
-        # Nor does a run that left a one-shot's pending slot unused, or a run-now queued since: the job is still to
-        # run there, or has run since. Nor does one that a recurring job still owes a fire after (``refused_fire_owed``),
-        # also once that fire has started.
+        # Nor does a run that left a one-shot's pending slot unused: the job is still to run there, or has run since.
+        # Nor does one that a recurring job still owes a fire after (``refused_fire_owed``), also once that fire has
+        # started.
         attempt = get_execution(execution_id) or (meta if meta.get("claimed_at") else None)
         job = get_job(job_id)
         newer = _newer_attempt(latest, execution_id, meta)
         once = bool(job) and (job.get("schedule") or {}).get("kind") == "once"
         by_hand = bool(meta.get("hand_run")) or is_hand_run(attempt)  # no claim or slot of the job is its own
-        unused = once and not by_hand and bool(attempt) and (slot_unused(job, attempt) or request_waits(job, attempt))
+        unused = once and not by_hand and bool(attempt) and slot_unused(job, attempt)
         already_counted = bool(job) and _newer_run_recorded(job, meta)
         owed = bool(job) and not newer and not already_counted and refused_fire_owed(job, execution_id)
         hand = by_hand or unused or owed or (newer and (once or refused_since(job_id, execution_id)))
@@ -470,6 +470,8 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
                 # (repeat, next_run_at and streaks were advanced by that first write).
                 applied = correct_counted_run_outcome(job_id, success, error,
                                                       last_run_at=finished_iso)
+            elif once and attempt and request_waits(job, attempt):  # a run-now asked for since is a run of its own
+                applied = not slot_used_or_release(job_id, attempt, success, error)
             else:
                 applied = mark_job_run(job_id, success, error)
         if not applied:
