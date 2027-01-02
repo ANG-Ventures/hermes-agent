@@ -214,7 +214,7 @@ def test_a_heartbeat_refused_by_the_file_lock_logs_nothing_and_is_written_with_t
 
 
 @pytest.mark.parametrize("unit", ["", "deleg_0a1b2c3d"])
-def test_both_writer_warnings_name_the_process_and_its_delegation_unit(db, file_lock_held, caplog, monkeypatch, unit):
+def test_both_writer_warnings_name_the_write_the_process_and_its_delegation_unit(db, file_lock_held, caplog, monkeypatch, unit):
     """The gateway and its delegation units write one agent.log."""
     monkeypatch.setattr(write_module, "_owner_logged_at", {})
     monkeypatch.setattr(process_identity, "_DELEGATION_ID", "")
@@ -234,3 +234,4 @@ def test_both_writer_warnings_name_the_process_and_its_delegation_unit(db, file_
     assert len(lines) == 2, lines
     who = f"pid {os.getpid()}, {unit})" if unit else f"pid {os.getpid()})"
     assert all(who in line for line in lines), lines
+    assert all(" for test_writer_mutex_patience:_refresh_shaped_write" in line for line in lines), lines
