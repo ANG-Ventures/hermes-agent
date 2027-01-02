@@ -14,6 +14,7 @@ import pytest
 
 from agent.turn_failure_copy import LATE_REPLY_NOTICE, LOST_REPLY_NOTICE, UNKNOWN_REPLY_NOTICE
 from evals.gateway_queue_switch import replay
+from gateway import session_settlement_recovery as recovery
 from gateway.config import Platform
 from gateway.platforms._shared import note_send, request_starts
 from gateway.platforms.base import SendResult
@@ -119,6 +120,22 @@ async def _before_held(seen):
     return seen[:seen.index(HELD[0])]
 
 
+def _count_reads(monkeypatch):
+    """``await`` the returned call: the chat's wait then reads the ledger four more times, and could act on each."""
+    replies_before, reads = recovery.replies_before, []
+
+    async def counted(*args):
+        waits = await replies_before(*args)
+        reads.append(waits)
+        return waits
+    monkeypatch.setattr(recovery, 'replies_before', counted)
+
+    async def read_again():
+        seen = len(reads)
+        await async_wait_until(lambda: len(reads) >= seen + 4, timeout=20, what='four more reads of the ledger')
+    return read_again
+
+
 def _owed_reply_is_out(before):
     return sum(text.endswith('reply to hello') for text in before) == 1
 
@@ -180,6 +197,7 @@ async def test_a_later_reply_told_lost_does_not_end_the_wait_for_an_older_one(mo
     monkeypatch.setattr('gateway.session_settlement_recovery._OWED_REREAD_S', 0.3)
     _owe_a_reply(DISCORD)
     _refused_for(300)
+    read_again = _count_reads(monkeypatch)
     third = await _boot(monkeypatch, DISCORD, late=False)
     adapter, seen = third.adapters[DISCORD], third.seen[DISCORD]
     send = adapter.send
@@ -195,8 +213,9 @@ async def test_a_later_reply_told_lost_does_not_end_the_wait_for_an_older_one(mo
     await third.chat.say('last', chat='42')
     third.chat.turns['later'].set()
     await async_wait_until(lambda: 'reply to last' in seen, timeout=20, what='the message behind the lost reply')
-    await asyncio.sleep(2)
     lost = f'⚠️ {LOST_REPLY_NOTICE}'
+    await async_wait_until(lambda: lost in seen, timeout=20, what='the notice')
+    await read_again()
     assert seen.count(lost) == 1 and not set(HELD) & set(seen), seen
     if fate == 'sent':
         _ledger("update delivery_obligations set last_error = 'flood_control:0.1' where last_error = 'flood_control:300'")
@@ -216,6 +235,7 @@ async def test_a_ledger_that_cannot_say_what_is_owed_holds_the_messages_and_the_
     monkeypatch.setattr('gateway.session_settlement_recovery._OWED_REREAD_S', 0.3)
     _owe_a_reply()
     _refused_for(2)
+    read_again = _count_reads(monkeypatch)
     with monkeypatch.context() as broken:
         if fault == 'unreadable':
             def unreadable(_key):
@@ -233,7 +253,7 @@ async def test_a_ledger_that_cannot_say_what_is_owed_holds_the_messages_and_the_
         third = await _boot(monkeypatch, TELEGRAM, late=False)
         seen, notice = third.seen[TELEGRAM], f'⚠️ {UNKNOWN_REPLY_NOTICE}'
         await async_wait_until(lambda: notice in seen, timeout=20, what='the notice')
-        await asyncio.sleep(2)
+        await read_again()
         assert seen.count(notice) == 1 and not set(HELD) & set(seen), seen
     if fault != 'unreadable':  # that record does not come back: the person decides
         await third.chat.say('/queue run', chat='42')

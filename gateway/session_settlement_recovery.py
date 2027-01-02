@@ -571,6 +571,8 @@ async def _see_replies_out(authority, ref, live, resends):
     finally:
         if resends.waiting_rows.get(ref.session_id, (None,))[0] is live:
             del resends.waiting_rows[ref.session_id]
+        if runner._draining and authority.sessions.get(ref.session_id) is live:
+            authority.paused_by_drain[ref.session_id] = ref  # a restart that is called off resumes it
 
 
 async def release_hold_of(authority, live, ref, turn):

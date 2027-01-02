@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.i18n import t
+from gateway import session_settlement_recovery as recovery
 from gateway.config import GatewayConfig, Platform
 from gateway.obligation_resend import chat_resends
 from gateway.platforms.base import SendResult
@@ -132,6 +133,26 @@ def _stored(table, column):
     return values
 
 
+async def _queued(chat, text):
+    """Say *text* and return once it is stored: a reply saved before that is not one it waits for."""
+    await chat.say(text)
+    await async_wait_until(lambda: _statuses(chat.authority).get(text) == 'queued', what=f'{text} to be stored')
+
+
+async def _waits(chat, text):
+    """The queued message *text* waits for a reply that the chat is owed."""
+    rows = chat_resends(chat.runner).waiting_rows
+    await async_wait_until(lambda: any(text in str(row['payload']) for _live, row, _stops in rows.values()),
+                           what=f'{text} to wait for the owed reply')
+    assert text not in chat.ran
+
+
+def _dated_messages():
+    """Store when each message was sent: a plainly queued one waits for an owed reply only then."""
+    from hermes_constants import get_hermes_home
+    (get_hermes_home() / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
+
+
 def _ledger_states():
     return _stored('delivery_obligations', 'state')
 
@@ -241,6 +262,16 @@ async def test_a_chat_is_told_once_that_its_messages_wait_behind_a_send_that_doe
         monkeypatch, durable_chat_queue):
     from agent.turn_failure_copy import LATE_REPLY_NOTICE
     monkeypatch.setattr('gateway.session_settlement_recovery._LATE_AFTER_S', 0.5)
+    tell, looks = recovery._tell_reply_late, []
+
+    async def counted(*args):
+        await tell(*args)
+        looks.append(args)
+
+    async def looked_again():
+        seen = len(looks)
+        await async_wait_until(lambda: len(looks) >= seen + 3, timeout=20, what="three more of the send's timers")
+    monkeypatch.setattr(recovery, '_tell_reply_late', counted)
     chat = await _chat(monkeypatch)
     chat.turns['one'] = asyncio.Event()
     chat.adapter.hold('reply to one')
@@ -248,12 +279,12 @@ async def test_a_chat_is_told_once_that_its_messages_wait_behind_a_send_that_doe
     await async_wait_until(lambda: chat.ran == ['one'], what='the turn')
     chat.turns['one'].set()
     await asyncio.wait_for(chat.adapter.entered['reply to one'].wait(), 15)
-    await asyncio.sleep(2.5)
+    await looked_again()
     assert not chat.adapter.sent, 'nothing waits yet'
     await chat.say('two')  # sent after the reply was saved
     notice = f'⚠️ {LATE_REPLY_NOTICE}'
     await async_wait_until(lambda: notice in chat.adapter.sent, timeout=20, what='the notice')
-    await asyncio.sleep(2.5)
+    await looked_again()
     assert chat.adapter.sent.count(notice) == 1 and chat.ran == ['one']
     chat.adapter.release('reply to one')
     await _answered(chat, 'one', 'two')
@@ -261,15 +292,14 @@ async def test_a_chat_is_told_once_that_its_messages_wait_behind_a_send_that_doe
 
 @pytest.mark.asyncio
 async def test_a_new_conversation_during_a_wait_leaves_the_chats_later_waits_working(monkeypatch, durable_chat_queue):
-    from hermes_constants import get_hermes_home
-    (get_hermes_home() / 'config.yaml').write_text('records: {turn_facts: "on"}\n')  # when a message was sent is stored
+    _dated_messages()
     chat = await _chat(monkeypatch)
     monkeypatch.setattr('gateway.platforms.base._SEND_RETRY_INLINE_WAIT_CAP_SECS', 0)  # the ledger sends it again
     chat.runner._running = True
     send, refused = chat.adapter.send, []
 
     async def refuse(chat_id, content, *args, **kwargs):
-        for reply, seconds in (('reply to one', 6), ('reply to three', 2)):
+        for reply, seconds in (('reply to one', 6), ('reply to three', 6)):
             if content.endswith(reply) and reply not in refused:
                 refused.append(reply)
                 return SendResult(success=False, error=f'flood_control:{seconds}', retry_after=seconds)
@@ -280,11 +310,10 @@ async def test_a_new_conversation_during_a_wait_leaves_the_chats_later_waits_wor
         chat.turns[first] = asyncio.Event()
         await chat.say(first)
         await async_wait_until(lambda: first in chat.ran, what='the turn')
-        await chat.say(second)
+        await _queued(chat, second)
         chat.turns[first].set()
         await async_wait_until(lambda: 'reply to ' + first in refused, what='the refused reply')
-        await asyncio.sleep(1)
-        assert second not in chat.ran
+        await _waits(chat, second)
     await queued_behind('one', 'two')
     [first] = chat.authority.sessions.values()
     route = first.route
@@ -294,6 +323,72 @@ async def test_a_new_conversation_during_a_wait_leaves_the_chats_later_waits_wor
     await queued_behind('three', 'four')
     await async_wait_until(lambda: 'four' in chat.ran, timeout=40, what='the message that waited after /new')
     assert any(text.endswith('reply to three') for text in chat.adapter.sent)
+
+
+@pytest.mark.asyncio
+async def test_a_restart_called_off_during_a_wait_leaves_the_message_waiting_for_the_owed_reply(
+        monkeypatch, durable_chat_queue):
+    from gateway.restart_when_idle import _reopen_after_restart
+    _dated_messages()
+    monkeypatch.setattr(recovery, '_OWED_REREAD_S', 0.2)
+    monkeypatch.setattr('gateway.platforms.base._SEND_RETRY_INLINE_WAIT_CAP_SECS', 0)  # the ledger sends it again
+    chat = await _chat(monkeypatch)
+    chat.runner._running = True
+    chat.adapter.failures['reply to one'] = [
+        lambda: SendResult(success=False, error='flood_control:5', retry_after=5)]
+    chat.turns['one'] = asyncio.Event()
+    await chat.say('one')
+    await async_wait_until(lambda: chat.ran == ['one'], what='the first turn')
+    await _queued(chat, 'two')
+    chat.turns['one'].set()
+    await _waits(chat, 'two')
+    chat.runner._draining = True
+    await async_wait_until(lambda: not chat_resends(chat.runner).waiting_rows, what='the wait to end for the restart')
+    _reopen_after_restart(chat.runner, 'test')
+    await _waits(chat, 'two')
+    await async_wait_until(lambda: 'reply to two' in chat.adapter.sent, timeout=30, what='the message that waited')
+    assert [text.endswith('reply to one') for text in chat.adapter.sent] == [True, False], chat.adapter.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stamp', ['attempting', 'delivered'])
+@pytest.mark.parametrize('photos', [False, True], ids=['text', 'photos'])
+async def test_a_reply_that_arrived_frees_the_next_message_though_the_ledger_missed_it(
+        monkeypatch, tmp_path, queue, stamp, photos):
+    """One failed write of the text's row, or of the first of two photos sent as one batch."""
+    from persistence.sqlite.gateway._delivery_ledger import DeliveryObligationVerbs
+    _dated_messages()
+    monkeypatch.setattr(recovery, '_OWED_REREAD_S', 0.2)
+    monkeypatch.setattr(recovery, '_LATE_AFTER_S', 0.5)
+    monkeypatch.setenv('HERMES_MEDIA_ALLOW_DIRS', str(tmp_path))
+    first, batches = 'one', []
+    if photos:
+        for name in ('a.png', 'b.png'):
+            (tmp_path / name).write_bytes(b'content')
+            first += f' MEDIA:{tmp_path / name}'
+
+    class Album(HeldAdapter):
+        async def send_multiple_images(self, chat_id, images, *_args, **_kwargs):
+            batches.append(images)
+    write, writes = DeliveryObligationVerbs._update_state, []
+
+    def fails_once(self, obligation_id, state, *args, **kwargs):
+        if state == stamp:
+            writes.append(obligation_id)
+            if len(writes) == 1 + photos:  # the text's row comes first
+                raise sqlite3.OperationalError('disk I/O error')
+        return write(self, obligation_id, state, *args, **kwargs)
+    monkeypatch.setattr(DeliveryObligationVerbs, '_update_state', fails_once)
+    chat = await _chat(monkeypatch, adapter=Album())
+    chat.turns[first] = asyncio.Event()
+    await chat.say(first)
+    await async_wait_until(lambda: chat.ran == [first], what='the first turn')
+    await (_queued(chat, 'two') if queue == 'durable' else chat.say('two'))
+    chat.turns[first].set()
+    await async_wait_until(lambda: 'reply to two' in chat.adapter.sent, timeout=20, what='the next message')
+    assert len(writes) > photos and len(batches) == photos
+    assert [text.strip() for text in chat.adapter.replies] == ['one', 'two']
+    assert not any(text.startswith('⚠️') for text in chat.adapter.sent), 'the chat was told of a loss'
 
 
 @pytest.mark.asyncio

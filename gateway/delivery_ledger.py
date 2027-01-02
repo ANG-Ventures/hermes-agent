@@ -38,6 +38,8 @@ _unspent_claims: set[str] = set()
 # Rows this process is sending or has queued to send. Any other ``pending`` or ``attempting`` row of its own has lost
 # its sender (a cut task, a result that could not be written): only the next boot sends that one.
 _sending: set[str] = set()
+# Rows that are settled although the ledger could not write it (``mark_delivered``): this process owes them no more.
+_settled_unwritten: set[str] = set()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
@@ -268,6 +270,7 @@ def record_obligation(*, obligation_id: str, session_key: str, platform: str, ch
     pid, started = _owner_stamp()
     with _DB_LOCK, _store() as store:
         _sending.add(obligation_id)
+        _settled_unwritten.discard(obligation_id)
         store.coordination.record_delivery_obligation(
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
             thread_id=thread_id, content=content, adapter_profile=adapter_profile,
@@ -331,10 +334,12 @@ def _settling(obligation_id: str):
 
 
 def mark_delivered(obligation_id: str) -> None:
+    _settled_unwritten.add(obligation_id)  # before the write: a reader that comes when it has failed must know
     with _settling(obligation_id) as store:
         store.coordination.mark_obligation_delivered(obligation_id=obligation_id)
         _deferred_boot_claims.discard(obligation_id)
         _unspent_claims.discard(obligation_id)
+    _settled_unwritten.discard(obligation_id)
 
 
 def mark_failed(obligation_id: str, error: str = "", *, error_kind: Optional[str] = None,
@@ -583,10 +588,10 @@ def replies_of(session_key: str) -> dict[str, tuple[str, float]]:
     me, now = RecordedOwner(pid=pid, started_at=started), time.time()
     with _DB_LOCK, _store() as store:
         rows = store.coordination.list_session_obligations(session_key=session_key)
-        sending = frozenset(_sending)
+        sending, settled = frozenset(_sending), frozenset(_settled_unwritten)
 
     def fate(row) -> str:
-        if row.state == "delivered":
+        if row.state == "delivered" or row.obligation_id in settled:
             return "delivered"
         if row.state == "abandoned" or now - row.created_at > STALE_AFTER_SECONDS:
             return "lost"

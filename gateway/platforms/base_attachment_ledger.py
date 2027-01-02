@@ -150,12 +150,14 @@ class _OwedAttachments:
 
     @staticmethod
     async def _mark(mark: Callable[[str], None], ids: list[str]) -> None:
-        if not ids:
-            return
-        try:
-            await asyncio.to_thread(lambda: [mark(oid) for oid in ids])
-        except Exception:
-            logger.debug("delivery ledger update failed", exc_info=True)
+        def each() -> None:
+            for oid in ids:
+                try:
+                    mark(oid)
+                except Exception:  # one row's failed write leaves the others theirs
+                    logger.debug("delivery ledger update failed", exc_info=True)
+        if ids:
+            await asyncio.to_thread(each)
 
 
 @contextlib.asynccontextmanager

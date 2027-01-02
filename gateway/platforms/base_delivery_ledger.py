@@ -192,7 +192,10 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
             adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
             routing_metadata=routing_metadata)
         if not attachment:  # one waits its turn (``base_attachment_ledger``)
-            await asyncio.to_thread(mark_attempting, obligation_id)
+            try:
+                await asyncio.to_thread(mark_attempting, obligation_id)
+            except Exception:  # the row is there: the result of its send must still reach it
+                logger.debug("delivery ledger stamp failed", exc_info=True)
         return obligation_id
     except Exception:
         logger.debug("delivery ledger record failed", exc_info=True)
