@@ -132,6 +132,7 @@ EXCLUDED_FILES = {
     "hermes_cli/fleet_placement/admission_demand.py",
     "hermes_cli/fleet_placement/alloc_client.py",
     "hermes_cli/fleet_placement/placement.py",
+    "hermes_cli/fleet_placement/roles_runtime.py",
     "hermes_cli/fleet_placement/work_estimate.py",
 }
 

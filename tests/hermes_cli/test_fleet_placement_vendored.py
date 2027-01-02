@@ -1,7 +1,7 @@
 """The vendored fleet placement/admission copies are pinned and do not rot (t_29403e19).
 
 hermes_cli/fleet_placement/ holds byte copies of hermes-home scripts/lib/{placement,admission,work_estimate,
-admission_demand}.py. The fork's copies had drifted 215/331 diff lines behind home main because workers hand-ported
+admission_demand,alloc_client,roles_runtime}.py. The fork's copies had drifted 215/331 diff lines behind home main because workers hand-ported
 hunks into them; the pin makes any edit to a copy red, and the age bound makes a stale pin red (prism-router's
 test_vendored_pin_is_not_rotting shape, t_b22747df).
 """
