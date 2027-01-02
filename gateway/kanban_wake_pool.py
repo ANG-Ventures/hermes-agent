@@ -34,7 +34,8 @@ POOL = "pool"
 TYPES = frozenset({"main_train"})       # main-branch train results
 #: Types whose text only the fleet's own CI writes. Their helper runs with the host's worker login, ssh keys included, as
 #: a worker does. Every other type's helper runs in a box without them and without a network: no ``gh``, no web tool, one
-#: socket to its model lane (``hermes_cli.kanban_helper_box``). A type whose helper has to ask GitHub stays ``studio``.
+#: socket to its model lane (``hermes_cli.kanban_helper_box``). Of GitHub it has the reads of its own card's pull request, made
+#: on the board's home (``hermes_cli.kanban_helper_github``). A type whose helper needs more than that stays ``studio``.
 OWN_TEXT = frozenset({"main_train"})
 #: Handback action of a reading whose card moved on. Not ``surface``: no stale rule may drop it.
 MOVED = "card_moved_since"
