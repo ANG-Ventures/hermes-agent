@@ -47,3 +47,24 @@ it('renders display_messages and keeps the stored rows for rewind targeting', ()
   // Controls still see the stored rows: /retry targets the steer row by its durable id.
   expect(retryTurnRewind(snapshot)).toEqual({ target_message_id: 5 })
 })
+
+it("takes the owner's reading of the request over its own, a compacted wake included", () => {
+  const head = '[CONTEXT COMPACTION — REFERENCE ONLY] summary END OF CONTEXT SUMMARY'
+
+  const stored = [
+    { role: 'user', content: 'old ask', row_id: 1 },
+    { role: 'assistant', content: 'old answer', row_id: 2 },
+    { role: 'user', content: `${head}\n\ncard t_1 is done`, row_id: 3 },
+    { role: 'assistant', content: 'read it', row_id: 4 }
+  ]
+
+  const snapshot = (owned: object) =>
+    canonicalResult('session.resume', { session_id: 's', stored_session_id: 's', authority_epoch: 1,
+      execution_generation: 0, messages: stored, display_messages: [], info: {}, ...owned })
+
+  expect(retryTurnRewind(snapshot({ retry_target: { row_id: 3, content: 'card t_1 is done' } }))).toEqual({ target_message_id: 3 })
+  expect(retryTurnRewind(snapshot({ retry_target: null }))).toBeNull()
+  expect(() => retryTurnRewind(snapshot({ retry_target: { row_id: 3, content: [{ type: 'image_url' }] } }))).toThrow()
+  // An owner that names none (its switch is off, or it predates the field): this client still picks the row.
+  expect(retryTurnRewind(snapshot({}))).toEqual({ target_message_id: 1 })
+})
