@@ -87,6 +87,56 @@ def test_a_nudge_in_the_turn_is_not_its_request(nudge, by):
     assert outcome in ("inserted", "merged") and "the request" in "\n".join(users) and OLD not in "\n".join(users)
 
 
+def _resume_notes():
+    from gateway.run import _build_resume_pending_message, build_resume_recovery_note
+
+    def build(**how):
+        return _build_resume_pending_message(agent_history=[], message="", reason_phrase="a gateway restart", **how)[0]
+
+    return {"auto": build(resume_mode="auto"), "ask": build(inflight_note="Calls: [terminal]."), "goal": build(standing_work=True),
+            "sibling": build(resume_mode="auto", resume_kind="sibling"), "recovery": build_resume_recovery_note("restart_timeout"),
+            "unattended": build_resume_recovery_note("restart_timeout", interactive=False),
+            "self": build(resume_kind="self", resume_handoff="verify the deploy")}
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+@pytest.mark.parametrize("by", ["human", "wake"])
+@pytest.mark.parametrize("note", ["auto", "ask", "goal", "sibling", "recovery", "unattended"])
+def test_a_resume_note_leaves_the_request_the_restart_cut(switch, mode, by, note):
+    """The note only points at that request, so the request is what a compaction keeps."""
+    switch(mode)
+    cut = _row("ship X", by)
+    chat = [*_chat(cut), _row(_resume_notes()[note], "continuation", display_kind="internal_notification"), *_tool_group(2)]
+    assert ContextCompressor._find_inflight_user_task(chat) is cut
+    if mode == "on":  # switched off, this second step keeps the note, as it always did
+        outcome, users = _kept(chat, 2)
+        assert outcome in ("inserted", "merged") and "ship X" in "\n".join(users)
+
+
+def test_a_handoff_a_session_wrote_for_itself_is_the_request():
+    handoff = _row(_resume_notes()["self"], "continuation", display_kind="internal_notification")
+    assert ContextCompressor._find_inflight_user_task(_chat(handoff)) is handoff
+
+
+def test_a_retried_wake_goes_without_the_saved_task_list():
+    from agent.session_persistence import replace_context_note
+    from gateway.written import of_row
+
+    row = _row(WAKE, "wake")
+    replace_context_note(row, WAKE, f"{WAKE}\n\nthe task list", "the task list")
+    text = turns.user_originated_turn_view(row, requests=True)["content"]
+    assert text == WAKE and [part.origin for part in of_row(row, text)] == ["wake"]
+
+
+def test_a_restated_wake_stays_the_wakes():
+    carrier = {"role": "user", "content": f"{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}",
+               turns.COMPRESSED_SUMMARY_METADATA_KEY: True}
+    *_, replay = _make_compressor()._reappend_inflight_user_task(
+        [carrier, {"role": "assistant", "content": "working"}], _row(WAKE, "wake"))
+    assert replay["content"].endswith(WAKE) and replay["origin"] == "wake"
+    assert turns.user_originated_turn_view(replay) is None and turns.opened_turn(replay)
+
+
 def test_an_answered_request_is_not_put_back():
     assert ContextCompressor._find_inflight_user_task(_chat(_row(WAKE, "wake"), answered=True)) is None
 

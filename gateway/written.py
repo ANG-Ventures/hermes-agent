@@ -13,7 +13,8 @@ from typing import Any, Iterable, Optional
 
 from gateway import wake_kind as wakes
 from session_rules.automation import automation_descriptor
-from session_rules.origin import ORIGIN_SPANS, Part, fit_parts, join_parts, known_origin, parts_of, request_parts, span_list
+from session_rules.origin import (
+    HOSTS, OPENERS, ORIGIN_SPANS, Part, fit_parts, join_parts, known_origin, parts_of, request_parts, span_list)
 
 _AUTHOR_ORIGINS = {"wake": "wake", "plugin": "wake", "goal": "continuation", "resume": "continuation", "cron": "cron",
                    "api": "client"}
@@ -79,8 +80,8 @@ def of_command(event: Any, text: str) -> tuple:
 def of_row(row: Any, text: str) -> tuple:
     """``_written`` of a turn that sends the stored *row*'s *text* again."""
     if held := parts_of(row):
-        # All of it, or what /retry leaves of a row the host joined: the request, or all but the summary.
-        for sent in (held, request_parts(held), [part for part in held if part.origin != "summary"]):
+        # All of it, or what /retry leaves of a row the host joined: the request, or all but what the host put around it.
+        for sent in (held, request_parts(held), [part for part in held if part.origin not in HOSTS]):
             fit = fit_parts(text, sent)
             if fit and len(fit) == sum(bool(part.text.strip()) for part in sent):
                 return tuple(part._replace(uid=None) for part in fit)
@@ -148,6 +149,16 @@ def note_directive(prompts: dict, result: Any, arg: Any, origin: Optional[str] =
     """``note_host_prompt`` for a command's *result*, unless it hands back the *arg* the person typed."""
     if isinstance(result, dict) and result.get("type") in ("send", "skill") and result.get("message") != arg:
         note_host_prompt(prompts, result.get("message"), "continuation" if result.get("goal_resume") else origin)
+
+
+def note_rewound(prompts: dict, result: Any) -> None:
+    """A rewind hands its client the row it took back, and the client's /retry sends that text again: what a wake or a
+    continuation wrote stays theirs. A person's text needs no note."""
+    row = (result.get("target_message") if isinstance(result, dict) else None) or {}
+    spans = (row.get("display_metadata") or {}).get(ORIGIN_SPANS) or [[row.get("origin")]]
+    writers = {known_origin(span[0]) for span in spans} - HOSTS
+    if len(writers) == 1 and (writer := writers.pop()) in OPENERS:
+        note_host_prompt(prompts, row.get("content"), writer)
 
 
 def host_prompt(prompts: Any, text: Any) -> Optional[dict]:

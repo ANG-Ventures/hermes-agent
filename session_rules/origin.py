@@ -50,6 +50,7 @@ HUMAN = frozenset({"human", "steer"})
 REQUESTS = frozenset({"client", "branch_task", "cron"})
 # A row nobody typed can open a turn: the turn works on it, but no reader that names an author takes it for a person's.
 OPENERS = frozenset({"wake", "continuation"})
+HOSTS = frozenset({"summary", "context_note"})  # what the host put around a request: never sent again with it
 _A_PERSONS = HUMAN | {"client"}
 _MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/fork_ext/bridge_envelope.py``)
 
@@ -58,6 +59,11 @@ _MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/f
 # the one before it by another number of line feeds (0 or 1) has that number as its fourth entry.
 ORIGIN_SPANS = "origin_spans"
 JOIN = 2
+
+# The note a gateway resumes a cut turn with (``gateway.run``, a layer above: a test builds the real ones). It points at the
+# request before it, except the handoff a session wrote for itself, which names the work.
+_RESUME_NOTE_OPENING = "[System note: The previous turn was interrupted by "
+_SELF_RESUME = "Resume kind=self"
 
 # Exact texts and openings of harness rows stored without an origin. The first match wins, so a narrower opening
 # precedes a wider one. These are the entries of the wording lists in ``session_rules.turns``,
@@ -450,20 +456,27 @@ def _read(msg: dict, mode: str | None) -> Authorship | None:
     return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
 
 
+def _points_back(text: Any) -> bool:
+    """Whether *text* is only a gateway's resume note: the request its turn works on is the one the restart cut."""
+    text = text.strip() if isinstance(text, str) else ""
+    return text.startswith(_RESUME_NOTE_OPENING) and text.endswith("]") and _SELF_RESUME not in text
+
+
 def as_request(msg: dict[str, Any], facts: Authorship) -> Authorship:
     """*facts* for a reader that asks what a turn works on, not who wrote it: the row a wake or a continuation opened a
-    turn with reads as a person's would, all of it but a summary. Any other row keeps *facts*.
+    turn with reads as a person's would, without a summary or the host's own notes. Any other row keeps *facts*.
 
     Both stamps are also on rows that join a running turn, and those are no request: a gateway notice has its display
-    kind, a nudge one of the wordings or flags ``turns.is_mid_turn_nudge`` knows."""
+    kind, a nudge one of the wordings or flags ``turns.is_mid_turn_nudge`` knows. Nor is a note that only says to go on
+    with the request before it (``_points_back``)."""
     if facts.human or facts.kinds.isdisjoint(OPENERS) or msg.get("display_kind") == turns.GATEWAY_NOTICE_DISPLAY_KIND:
         return facts
     parts = parts_of(msg) or ()
     if "wake" not in facts.kinds:
         texts = [part.text for part in parts if part.origin == "continuation"] or [facts.content]
-        if all(turns.is_mid_turn_nudge({**msg, "content": text}) for text in texts):
+        if all(_points_back(text) or turns.is_mid_turn_nudge({**msg, "content": text}) for text in texts):
             return facts
-    asked = _picked(list(parts), lambda part: part.origin != "summary")
+    asked = _picked(list(parts), lambda part: part.origin not in HOSTS)
     content = join_parts(asked) if parts else facts.content
     if turns._is_blank_user_turn({"role": "user", "content": content}):
         return facts
