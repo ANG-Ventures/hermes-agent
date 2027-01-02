@@ -10,11 +10,12 @@ import asyncio
 import json
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agent.delegation_context import KANBAN_HELPER_DOOR_ENV, delegated_child_context, delegated_child_subprocess_env
+from agent.delegation_context import KANBAN_HELPER_DOOR_ENV, delegated_child_context
 from gateway import kanban_boomerang_wake as ah
 from gateway import kanban_home_route as hr
 from gateway import kanban_owner_wake as ow
@@ -28,6 +29,7 @@ from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
+from terminal_backends.local import build_subprocess_env
 from tests.gateway.test_kanban_wake_defer import RecordingAdapter, _tick
 from tests.hermes_cli import kanban_records_board as rec
 from tests.hermes_cli import test_kanban_coordinator as _two
@@ -69,7 +71,8 @@ def rig(hosts, tmp_path, monkeypatch):
         def hermes(*argv, stdin=None):
             return subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", *argv], capture_output=True, text=True,
                                   input=stdin, stdin=None if stdin else subprocess.DEVNULL,
-                                  env=delegated_child_subprocess_env(), check=False)
+                                  check=False,        # the far side of the stand-in for ssh has this environment too: it needs the path
+                                  env={**build_subprocess_env(), "PYTHONPATH": str(Path(ah.__file__).parents[1])})
         ah.BoomerangWakeState().update_claim(ah._WAKE_ENTRY.get()["key"], child_session="child-1")   # as its watcher notes it
         with delegated_child_context("child-1"):
             r.work(hermes)
@@ -133,7 +136,7 @@ def _reads_and_writes(rig, out):
         out["other read"] = hermes("show", rig.other)
         out["verb"] = hermes("complete", rig.card, "--summary", "done by a helper")
         out["operator"] = hermes("comment", rig.card, "granted", "--grant", "g-1")
-        out["env"] = delegated_child_subprocess_env({})
+        out["env"] = build_subprocess_env()
     rig.work = work
 
 
@@ -156,6 +159,10 @@ def test_a_main_train_event_is_read_by_a_helper_and_its_comment_is_on_the_card(r
     assert [body for author, body in said if author.endswith("(subagent)")] == ["the helper was here", "and from a pipe"]
     assert [author for author, body in said if body.startswith("[boomerang-wake] acknowledge: read: a flake")] == [ah.AUTHOR]
     assert out["verb"].returncode != 0
+    with kbc.connect_closing(rig.board / "kanban.db", readonly=True) as conn:       # else its own comment is "card moved"
+        by = [e[0] for e in conn.execute("SELECT actor_session_id FROM task_events WHERE task_id = ? AND kind = 'commented' "
+                                         "ORDER BY id LIMIT 2", (rig.card,))]
+    assert by == ["child-1", "child-1"]
     if home == "a":
         assert asked == [] and KANBAN_HELPER_DOOR_ENV not in out["env"]
         return
@@ -249,7 +256,6 @@ def test_the_grant_reaches_every_shell_of_the_helper_and_no_other(rig):
     """A child's turn runs on other threads, each with a copy of the context it was started in."""
     import contextvars
     from concurrent.futures import ThreadPoolExecutor
-    from terminal_backends.local import build_subprocess_env
     from tools.code_execution_env import _scrub_child_env
     from hermes_cli import kanban_helper_door as door
 
