@@ -237,6 +237,30 @@ def test_a_plugin_that_changes_sys_path_does_not_hide_a_shadow_checkout(tmp_path
     assert f"sys.path[0] {REPO_ROOT} is under" in out
 
 
+@pytest.mark.parametrize("inserted_later", [False, True], ids=["first", "behind another plugin's folder"])
+def test_guard_refuses_a_workspace_a_plugin_put_ahead_of_the_install(tmp_path, monkeypatch, capsys, inserted_later):
+    """#3201 checked only the start-up entry, so a plugin could put a workspace ahead of the install and
+    the gateway would import its later modules from there."""
+    monkeypatch.delenv("HERMES_ALLOW_SHADOW_CWD", raising=False)
+    install, workspace, lib = tmp_path / "install", tmp_path / "workspaces" / "t_abc", tmp_path / "plugin-lib"
+    for folder in (install / "hermes_cli", workspace, lib):
+        folder.mkdir(parents=True)
+    monkeypatch.chdir(lib)
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", install)
+    monkeypatch.setattr(gateway_cli, "_shadow_cwd_forbidden_roots", lambda: [tmp_path / "workspaces"])
+    monkeypatch.setattr(gateway_cli._startup_fast, "START_SYS_PATH0", str(install))
+    # Behind the install a workspace shadows nothing: no refusal.
+    monkeypatch.setattr(gateway_cli.sys, "path", [str(lib), str(install), str(workspace)])
+    gateway_cli._guard_shadow_cwd()
+
+    ahead = [str(lib), str(workspace)] if inserted_later else [str(workspace)]
+    monkeypatch.setattr(gateway_cli.sys, "path", [*ahead, str(install)])
+    with pytest.raises(SystemExit) as exc:
+        gateway_cli._guard_shadow_cwd()
+    assert exc.value.code == gateway_cli.GATEWAY_SHADOW_CWD_EXIT_CODE
+    assert f"sys.path entry {workspace.resolve()} is under" in capsys.readouterr().out
+
+
 def _write_shadow_package(root: Path, marker: Path) -> None:
     pkg = root / "hermes_cli"
     pkg.mkdir(parents=True)

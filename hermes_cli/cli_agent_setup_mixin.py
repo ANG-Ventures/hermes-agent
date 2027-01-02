@@ -868,7 +868,7 @@ class CLIAgentSetupMixin:
             exit_on_stopped_wait(self, e)  # -q: Ctrl+C during a gateway restart exits 130, not init-failure 1
             from hermes_cli.gateway_chat import exit_on_resume_refusal
             exit_on_resume_refusal(e)  # -q: a changed flag on --resume is interactive startup's `Error:` + exit 2
-            ChatConsole().print(f"[bold red]{_escape(agent_init_failure_message(e))}[/]")
+            ChatConsole().print(f"[bold red]{_escape(agent_init_failure_message(e))}[/]", soft_wrap=True)
             return False
         if (
             self._resumed and self._session_db and not self.conversation_history
@@ -1009,7 +1009,7 @@ class CLIAgentSetupMixin:
         except Exception as e:
             console = ChatConsole()
             from hermes_cli.cli_chat_error_copy import agent_init_failure_message
-            console.print(f"[bold red]{_escape(agent_init_failure_message(e))}[/]")
+            console.print(f"[bold red]{_escape(agent_init_failure_message(e))}[/]", soft_wrap=True)
             from hermes_constants import partial_update_hint
             for line in partial_update_hint(e):
                 console.print(line)
