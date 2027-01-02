@@ -31,6 +31,8 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_linear_holds as klh
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli import kanban_started_by as _ksb
+from hermes_cli.kanban_live_comments import poster_receipt
+from hermes_cli.kanban_records_pr_state import land_held_note
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
@@ -3554,9 +3556,8 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             # card attests to that review run (the claim is the provenance).
             run_id = _operator_review_run_id(conn, args.task_id)
         try:
-            kb.SqliteRecordStore(conn).add_comment(
-                args.task_id, author, body,
-                run_id=run_id, session_ref=session_ref, claimed_author=claimed,
+            cid = kb.SqliteRecordStore(conn).add_comment(
+                args.task_id, author, body, run_id=run_id, session_ref=session_ref, claimed_author=claimed,
                 if_latest_release=getattr(args, "if_latest_release", None),
             )
         except ReleaseSuperseded as exc:
@@ -3568,10 +3569,9 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             # A `flagship override:` body is the authorization record itself;
             # only flagship authority writes one (Prism 7a9e431141ad).
             return _err(f"kanban: comment not posted: {exc}", 2)
-        from hermes_cli.kanban_live_comments import poster_receipt
-
         receipt = poster_receipt(conn, args.task_id, author)
-    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "") + chat_comment_note())
+    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "")
+          + land_held_note(args.task_id, cid, author, body) + chat_comment_note())
     return 0
 
 
@@ -3586,13 +3586,13 @@ def _granted_comment(args: argparse.Namespace, body: str, grant_id: str) -> int:
     _run_id, session_ref = safe_comment_provenance(args.task_id)
     with kb.connect_closing() as conn:
         try:
-            kb.SqliteRecordStore(conn).add_comment(args.task_id, author, body, session_ref=session_ref, grant_id=grant_id,
-                                                   if_latest_release=getattr(args, "if_latest_release", None))
+            cid = kb.SqliteRecordStore(conn).add_comment(args.task_id, author, body, session_ref=session_ref, grant_id=grant_id,
+                                                         if_latest_release=getattr(args, "if_latest_release", None))
         except GrantRefused as exc:
             return _err(f"kanban: granted comment refused, nothing posted: {exc}", 3)
         except ReleaseSuperseded as exc:
             return _err(f"kanban: comment not posted (--if-latest-release): {exc}", 3)
-    print(f"Comment added to {args.task_id} (as {author} via grant {grant_id})")
+    print(f"Comment added to {args.task_id} (as {author} via grant {grant_id})" + land_held_note(args.task_id, cid, author, body))
     return 0
 
 

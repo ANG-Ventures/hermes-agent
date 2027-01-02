@@ -308,6 +308,28 @@ def check_merge_hold(task_id, author, body):
                                             r.stderr.strip()[-300:])
 
 
+def land_held_note(task_id, comment_id, author, body):
+    """What to tell the operator whose comment says a PR lands (`<repo> <n> at <head>: LAND`) while a hold still stops that
+    PR: such a comment releases nothing. '' when none does. hermes-home ``scripts/lib/land_held.py`` answers, as a process
+    of its own like the checker above. One that fails is said too: silence would read as released."""
+    from hermes_cli.kanban_close_on_guard import _fleet_root, comment_can_hold
+
+    reader = _fleet_root() / 'scripts' / 'lib' / 'land_held.py'
+    if not re.search(r':\s*(?:Verdict:\s*)?\**LAND\b', body or '') or not comment_can_hold(author, body) \
+            or not reader.is_file():
+        return ''
+    try:
+        r = subprocess.run([sys.executable, str(reader), 'note', '--card', task_id, '--comment', str(comment_id)],
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+        said, why = r.stdout.strip(), f'rc {r.returncode} {r.stderr.strip()[-200:]}'
+        failed = r.returncode != 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        said, why, failed = '', str(exc)[:200], True
+    if failed:
+        said = f'HOLD NOT CHECKED ({why}): see `python3 scripts/lib/pr_hold.py status <owner/repo> <n>`'
+    return '\n' + said if said else ''
+
+
 def _pr_key(text):
     from hermes_cli.kanban_pr_gate import _QUALIFIED_RE, _URL_RE
 
