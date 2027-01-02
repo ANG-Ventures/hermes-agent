@@ -240,7 +240,7 @@ def create_command(capability: str, board: Optional[str] = None, *, dated: Optio
             f"--body {shlex.quote(body)}")
 
 
-STUDIO_HOST_HINT = ("  If the work is ON the Studio machine itself (its disk, containers, services, GUI), use "
+STUDIO_HOST_HINT = ("  If the work is ON the Studio machine itself and `ssh studio` from a pool host cannot do it, use "
                     "requires: studio-host (inherent, no fix card).\n")
 
 

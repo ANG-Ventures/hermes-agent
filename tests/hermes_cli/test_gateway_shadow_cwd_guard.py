@@ -205,6 +205,62 @@ def test_gateway_run_subprocess_refuses_shadow_cwd(tmp_path):
     assert f"cwd {shadow.resolve()} " in out
 
 
+# The child is refused by the shadow-cwd guard, or by the model-test-rig guard right after it; never a real gateway.
+@pytest.mark.spawns_gateway_lookalike
+@pytest.mark.platforms("linux", "macos")
+def test_a_plugin_that_changes_sys_path_does_not_hide_a_shadow_checkout(tmp_path):
+    """Plugins load before the guard (#2807), and one that puts its own folder at sys.path[0] hid the
+    checkout the gateway was imported from: started with a harmless cwd, it booted."""
+    home, elsewhere, neutral = tmp_path / "home", tmp_path / "plugin-lib", tmp_path / "neutral"
+    plugin = home / "plugins" / "pathy"
+    for folder in (plugin, home / "kanban", elsewhere, neutral):
+        folder.mkdir(parents=True)
+    # This checkout, seen as a kanban workspace: a root no gateway may be imported from.
+    (home / "kanban" / "workspaces").symlink_to(REPO_ROOT, target_is_directory=True)
+    (home / "config.yaml").write_text("plugins:\n  enabled: [pathy]\n")
+    (plugin / "plugin.yaml").write_text("name: pathy\nversion: '1.0'\ndescription: changes sys.path\n")
+    loaded = tmp_path / "plugin-loaded"
+    (plugin / "__init__.py").write_text(
+        f"import sys\nsys.path.insert(0, {str(elsewhere)!r})\nopen({str(loaded)!r}, 'w').close()\n\n"
+        "def register(ctx):\n    pass\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k not in {"HERMES_ALLOW_SHADOW_CWD", "HERMES_MODEL_TEST_RIG"}}
+    env.update(PYTHONPATH=str(REPO_ROOT), HOME=str(tmp_path), HERMES_HOME=str(home),
+               HERMES_ONLY_MODEL_ENDPOINT="127.0.0.1:9")  # without MODEL_TEST_RIG: refused after the guard
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "hermes_cli" / "main.py"), "gateway", "run"],
+        cwd=neutral, env=env, capture_output=True, text=True, timeout=120,
+    )
+    out = proc.stdout + proc.stderr
+    assert loaded.exists(), out
+    assert proc.returncode == gateway_cli.GATEWAY_SHADOW_CWD_EXIT_CODE, out
+    assert f"sys.path[0] {REPO_ROOT} is under" in out
+
+
+@pytest.mark.parametrize("inserted_later", [False, True], ids=["first", "behind another plugin's folder"])
+def test_guard_refuses_a_workspace_a_plugin_put_ahead_of_the_install(tmp_path, monkeypatch, capsys, inserted_later):
+    """#3201 checked only the start-up entry, so a plugin could put a workspace ahead of the install and
+    the gateway would import its later modules from there."""
+    monkeypatch.delenv("HERMES_ALLOW_SHADOW_CWD", raising=False)
+    install, workspace, lib = tmp_path / "install", tmp_path / "workspaces" / "t_abc", tmp_path / "plugin-lib"
+    for folder in (install / "hermes_cli", workspace, lib):
+        folder.mkdir(parents=True)
+    monkeypatch.chdir(lib)
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", install)
+    monkeypatch.setattr(gateway_cli, "_shadow_cwd_forbidden_roots", lambda: [tmp_path / "workspaces"])
+    monkeypatch.setattr(gateway_cli._startup_fast, "START_SYS_PATH0", str(install))
+    # Behind the install a workspace shadows nothing: no refusal.
+    monkeypatch.setattr(gateway_cli.sys, "path", [str(lib), str(install), str(workspace)])
+    gateway_cli._guard_shadow_cwd()
+
+    ahead = [str(lib), str(workspace)] if inserted_later else [str(workspace)]
+    monkeypatch.setattr(gateway_cli.sys, "path", [*ahead, str(install)])
+    with pytest.raises(SystemExit) as exc:
+        gateway_cli._guard_shadow_cwd()
+    assert exc.value.code == gateway_cli.GATEWAY_SHADOW_CWD_EXIT_CODE
+    assert f"sys.path entry {workspace.resolve()} is under" in capsys.readouterr().out
+
+
 def _write_shadow_package(root: Path, marker: Path) -> None:
     pkg = root / "hermes_cli"
     pkg.mkdir(parents=True)

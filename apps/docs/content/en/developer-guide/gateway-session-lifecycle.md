@@ -180,7 +180,7 @@ SessionStore(sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=
 | `lookup_by_session_id(session_id)` | Find the active `SessionEntry` for a persisted session ID. |
 | `has_any_sessions()` | Check if any sessions have ever been created (uses SQLite for history, not just in-memory dict). |
 | `append_to_transcript(session_id, message, skip_db=False)` | Append a message to SQLite transcript. `skip_db=True` prevents duplicate writes when the agent already persisted. |
-| `append_input(session_id, message, unless=None)` | The one way the row of an accepted input (`display_metadata.gateway_input_owner`) gets in; `append_to_transcript` hands such rows to it. `unless` names a mark: nothing is written when the record has a row of it. Returns whether the row was given to the store, which can still be its retry queue. |
+| `append_input(session_id, message, unless=None, taken_back=True, sent_to=None)` | The one way the row of an accepted input (`display_metadata.gateway_input_owner`) gets in; `append_to_transcript` hands such rows to it. `unless` names a mark: nothing is written when the record has a row of it, looked for in the insert's own transaction (`messages.append_unless_input_owner`), also when the row waited in the retry queue first. `taken_back=False`: a row that was undone does not count. `sent_to`: the session to look in first, when the chat may have been reset since. Returns whether the row was given to the store, which can still be its retry queue. |
 | `rewrite_transcript(session_id, messages)` | Full replacement of session transcript (used by `/retry`, `/undo`, `/compress`). |
 | `load_transcript(session_id)` | Load all messages from a session's SQLite transcript. |
 | `rewind_session(session_id, n=1)` | Back up `n` user turns via soft-delete (keeps audit trail); thin wrapper over the store's `messages.rewind_user_turn` (`persistence/sqlite/conversation/_store/rewind.py`), the one rewind shared with CLI `/undo`/`/retry` and the TUI. Returns `{rewound_count, turns_undone, target_text}`. |
@@ -473,19 +473,15 @@ another one is closed.
 - **3. A redelivery after a move runs the message twice.** The platform delivers the message again
    after the restart, and the chat now runs on another computer or in the gateway. Only the old
    computer knows that it ran the message.
-- **5. One failed look writes the message twice.** A look for the row that fails counts as "no row". The
-   error reply of a turn likewise does not see a row that still waits in the retry queue, and a
-   redelivery that runs in the gateway does not look for the placed row. The message runs once, but
-   the model reads it twice once the chat runs in the gateway. A queued follow-up that ends in an
-   error after its row was written is written twice as well when the look for it fails.
+- **5. A redelivery that runs in the gateway writes the message twice.** The message was sent to a pool
+   computer and had not begun there when the gateway was killed. The chat now runs in the gateway, the
+   platform delivers the message again, and the turn does not look for the row it has. The message
+   runs once, but the model reads it twice.
 - **6. A refused text can stay in the record.** When the provider refuses a message, or the message or
    conversation is too long, its row is taken out again. If the row is not in the database yet, or
    cannot be looked up, it stays. It also stays when the gateway raises the refusal as an error after
    the turn was sent. The text is then sent to the model again once the chat runs in the gateway, and
    can be refused again; `/undo` takes it out.
-- **7. An error reply that cannot look writes nothing.** A turn that runs in the gateway ends in an
-   error before its row is written, and the look for the row fails: the message is not in the record.
-   A queued follow-up that ends so is recorded: for it, a look that fails counts as "no row".
 
 A message that was sent to a computer the chat has left, and is not known to have begun there, is not
 sent to the next one: only the old computer knows whether it ran. Its waiting line says where it was

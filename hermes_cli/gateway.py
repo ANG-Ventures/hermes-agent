@@ -4620,7 +4620,7 @@ def _guard_shadow_cwd() -> None:
         cwd = os.getcwd()
     except OSError:
         cwd = ""
-    candidates = [("sys.path[0]", (sys.path[0] if sys.path else "") or cwd), ("cwd", cwd)]
+    candidates = [*_startup_fast.leading_sys_path_entries(cwd), ("cwd", cwd)]
     refused = False
     for label, candidate in candidates:
         if not candidate:

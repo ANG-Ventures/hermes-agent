@@ -1169,17 +1169,14 @@ class GatewayTurnPersistenceMixin:
             if prepared.message_text is not None and session_entry is not None:
                 # A turn on a pool computer wrote this input when it was sent, under the mark its event names.
                 _placed = getattr(event, "placed_input_owner", None)
-                _owned = await self.async_session_store.has_input_owner(
-                    *((session_entry.session_id, _placed) if _placed
-                      else (prepared.persistence_session_id, prepared.persistence_owner)))
-                if not _owned:
-                    await self.async_session_store.append_to_transcript(
-                        session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),
-                    )
+                await self.async_session_store.append_input(
+                    session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),
+                    unless=_placed or prepared.persistence_owner, taken_back=False,
+                    sent_to=None if _placed else prepared.persistence_session_id)
                 # Tool effects are unknown after an exception.
                 await self._hmwa_close_failed_turn(session_entry.session_id, PARTIAL_FAILED_TURN_NOTICE)
         except Exception:
-            logger.debug("Failed to persist inbound user message after agent exception", exc_info=True)
+            logger.warning("Failed to persist inbound user message after agent exception", exc_info=True)
         if followup is not None and session_entry is not None:
             _recording = asyncio.create_task(self._hmwa_record_failed_followup(session_entry.session_id, *followup))
             self._retain_background_task(_recording)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
@@ -1227,8 +1224,8 @@ class GatewayTurnPersistenceMixin:
 
     async def _hmwa_record_failed_followup(self, session_id, event, prepared):
         """Write the row of the queued follow-up that ended in an error (``named_if_it_fails``) if it has none, and
-        close its turn. A look that fails counts as no row (``append_input``): what fails a follow-up before its
-        agent is made is often the same database. One sent to a pool computer is left to ``fabric_turn``, which
+        close its turn. A look that fails is made again by the write (``append_input``): what fails a follow-up
+        before its agent is made is often the same database. One sent to a pool computer is left to ``fabric_turn``, which
         keeps its message."""
         if prepared.message_text is None or getattr(event, "placed_input_owner", None):
             return

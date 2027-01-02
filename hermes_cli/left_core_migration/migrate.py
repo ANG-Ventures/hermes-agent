@@ -227,7 +227,7 @@ def _record_migration(home: Path, feature: LeftCoreFeature) -> None:
     (``hermes tools``). Raises when config.yaml cannot be read or written."""
     from hermes_cli.config import atomic_config_write, read_user_config_raw
     from hermes_cli.config_backend import config_exists
-    from hermes_cli.toolset_validation import parse_platform_toolsets_value
+    from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value
     path = home / "config.yaml"
     created = not config_exists(path)
     config = read_user_config_raw(path)
@@ -241,7 +241,7 @@ def _record_migration(home: Path, feature: LeftCoreFeature) -> None:
         saved = saved if isinstance(saved, dict) else {}
         selections = {str(p): parse_platform_toolsets_value(v) for p, v in saved.items()}
         for platform in feature.off_platforms:
-            selections.setdefault(platform, None)
+            selections.setdefault(platform, selections.get(DEFAULT_PLATFORM_ROW))
         known = config.get("known_plugin_toolsets")
         known = known if isinstance(known, dict) else {}
         for platform, selection in selections.items():

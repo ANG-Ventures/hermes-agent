@@ -152,6 +152,19 @@ def test_migration_keeps_a_toolset_off_where_core_had_it_off(tmp_path):
                        "webhook": False, "acp": False}
 
 
+@pytest.mark.parametrize("default_row, on", [("[web]", False), ("[web, homeassistant]", True)])
+def test_migration_scopes_platforms_served_by_the_default_row(tmp_path, default_row, on):
+    """A platform without a row follows the ``"*"`` row, so the moved toolset is on there only when that row has it."""
+    from tools.toolsets import _enabled_plugin_toolsets, _saved_platform_row
+    home = _home(tmp_path, env="HASS_TOKEN=abc\n", config=(
+        f"platform_toolsets:\n  telegram: [web]\n  slack: [homeassistant]\n  '*': {default_row}\n"))
+    lcm.migrate_home(home, install=lambda n: {"ok": True}, say=lambda m: None)
+    config = lcm_homes._read_config(home)
+    enabled = {p: bool(_enabled_plugin_toolsets(config, p, _saved_platform_row(config, p)[1], {"homeassistant"}))
+               for p in ("telegram", "slack", "cli", "webhook")}
+    assert enabled == {"telegram": False, "slack": True, "cli": on, "webhook": on}
+
+
 def test_migrate_home_reports_a_failed_install_with_the_command(tmp_path):
     home = _home(tmp_path, env="HASS_TOKEN=abc\n")
     said = []

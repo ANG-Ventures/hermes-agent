@@ -959,7 +959,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
-     "count": 5,
+     "count": 4,
      "kind": "handle",
      "mode": "positional"
     },
@@ -1053,7 +1053,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.get_task",
-     "count": 3,
+     "count": 2,
      "kind": "store"
     },
     {

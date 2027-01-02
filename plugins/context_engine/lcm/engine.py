@@ -33,11 +33,10 @@ from .config import LCMConfig
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
-    _ACTIVE_ENGINE_REGISTRY_LOCK,
-    _ACTIVE_ENGINES_BY_CONVERSATION_ID,
-    _ACTIVE_ENGINES_BY_SESSION_ID,
-    _remove_registry_entries_for_engine,
+    register_active_engine,
     resolve_active_lcm_engine as _registered_engine,
+    serves_home,
+    unregister_active_engine,
 )
 from .escalation import (
     SummaryCircuitBreaker,
@@ -530,18 +529,16 @@ def _lifecycle_gc_due(db_path: str, interval_hours: float) -> bool:
 _STORAGE_HELPER_ATTRS = ("_adaptive_retrieval", "_store", "_dag", "_lifecycle", "_assertions", "_query_views")
 
 
-def resolve_active_lcm_engine(session_id: str = "", conversation_id: str = "") -> Any:
-    """The engine that serves a session: the registered one, else the one whose own agent runs that session now.
-
-    The registry holds one engine per session. A second agent on the same session (gateway hygiene) takes the entry and
-    drops it when it closes, while the chat's own engine is still in use (t_5bf22b96).
+def resolve_active_lcm_engine(session_id: str = "", conversation_id: str = "", hermes_home: str = "") -> Any:
+    """The engine that serves a session of this home: the registered one, else the one whose own agent runs that session
+    now. That one can be missing from the registry, because its bind was declined or failed (t_5bf22b96).
     """
-    if (engine := _registered_engine(session_id, conversation_id)) is not None or not session_id:
+    if (engine := _registered_engine(session_id, conversation_id, hermes_home)) is not None or not session_id:
         return engine
     with aux_session._HOSTED_ENGINES_LOCK:
         hosted = list(aux_session._HOSTED_ENGINES)
     own = [e for e in hosted if isinstance(e, LCMEngine) and not getattr(e, "_closed", False)
-           and e._owner_session_id() == session_id]
+           and serves_home(e, hermes_home) and e._owner_session_id() == session_id]
     # A review fork runs under its parent's session id with an engine bound to nothing: the bound one goes first.
     return max(own, key=lambda e: (e._session_id == session_id, e._bound_at), default=None)
 
@@ -701,9 +698,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     """
 
     def __init__(self, config: LCMConfig | None = None,
-                 hermes_home: str = "", stores_messages: bool = True):
+                 hermes_home: str = "", stores_messages: bool = True, registers: bool = True):
         self._config = config or LCMConfig.from_env()
-        self._hermes_home, self._stores_messages = hermes_home, stores_messages
+        self._hermes_home, self._stores_messages, self._registers = hermes_home, stores_messages, registers
         self._assertion_extraction_metrics_lock = threading.RLock()
         self._assertion_extraction_idle = threading.Event()
         self._assertion_extraction_idle.set()
@@ -3213,20 +3210,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
     def _register_active_engine_binding(self) -> None:
-        session_id = str(self._session_id or "")
-        conversation_id = str(self._conversation_id or "")
-        if not session_id:
+        if not self._session_id or not self._registers:
             return
         self._bound_at = time.monotonic()
-        with _ACTIVE_ENGINE_REGISTRY_LOCK:
-            _remove_registry_entries_for_engine(
-                self,
-                keep_session_id=session_id,
-                keep_conversation_id=conversation_id,
-            )
-            _ACTIVE_ENGINES_BY_SESSION_ID[session_id] = self
-            if conversation_id:
-                _ACTIVE_ENGINES_BY_CONVERSATION_ID[conversation_id] = self
+        register_active_engine(self)
 
     def _owner_session_id(self) -> str:
         """The session the agent this engine serves runs now, "" without a live agent."""
@@ -3248,8 +3235,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         raise RuntimeError(f"this LCM engine serves session {owner}, not {session_id}")
 
     def _unregister_active_engine_binding(self) -> None:
-        with _ACTIVE_ENGINE_REGISTRY_LOCK:
-            _remove_registry_entries_for_engine(self)
+        unregister_active_engine(self)
 
     def _persist_frontier_marker(self) -> None:
         if not self._session_id or not self._conversation_id:
@@ -5118,7 +5104,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 bound_session_id,
             )
 
-        self.on_session_start(new_session_id, conversation_id=conversation_id, **kwargs)
+        # Naming the session it leaves is what lets a hosted engine move while its agent still has the old id.
+        self.on_session_start(new_session_id, old_session_id=old_session_id if can_carry_over else "",
+                              conversation_id=conversation_id, **kwargs)
 
         if not carry_over_context:
             return 0

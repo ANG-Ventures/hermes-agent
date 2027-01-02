@@ -1587,7 +1587,7 @@ gateway:
 # Platform Toolsets (per-platform tool configuration)
 # =============================================================================
 # Override which toolsets are available on each platform.
-# If a platform isn't listed here, its built-in default is used.
+# If a platform isn't listed here, the "*" row is used; without a "*" row, its built-in default.
 #
 # You can use EITHER:
 #   - A preset like "hermes-cli" or "hermes-telegram" (curated tool set)
@@ -1613,6 +1613,10 @@ gateway:
 #   # Restrictive: Discord gets read-only tools only:
 #   platform_toolsets:
 #     discord: [web, vision, skills, todo]
+#
+#   # Every platform without a row of its own (quote the key):
+#   platform_toolsets:
+#     "*": [web, vision]
 #
 # If not set, defaults are:
 #   cli:           hermes-cli            (everything + cronjob management)

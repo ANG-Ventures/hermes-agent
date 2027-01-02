@@ -1202,15 +1202,20 @@ def _toggle_plugin_toolset(name: str, *, enable: bool, toolset_key: Optional[str
     if not toolset_key:
         return
     from hermes_cli.config import load_config, save_config
-    from hermes_cli.toolset_validation import parse_platform_toolsets_value
+    from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value, row_shuts_off_mcp
     config = load_config()
     platform_toolsets = _child_dict(config, "platform_toolsets")
+    # As in ``_save_platform_tools``: a "*" row without MCP servers is a lock, and a list that stops being empty
+    # needs the sentinel to keep it.
+    mcp_locked = row_shuts_off_mcp(parse_platform_toolsets_value(platform_toolsets.get(DEFAULT_PLATFORM_ROW)))
     changed = False
     for platform, raw in list(platform_toolsets.items()):
         # A list-literal string (older `hermes config set`) is the user's real selection; toggling
         # it re-saves the entry as a proper list so the string never persists.
         ts_list = parse_platform_toolsets_value(raw)
         if ts_list is not None and enable != (toolset_key in ts_list):
+            if enable and mcp_locked and not ts_list:
+                ts_list.append("no_mcp")
             (ts_list.append if enable else ts_list.remove)(toolset_key)
             platform_toolsets[platform] = ts_list
             changed = True
