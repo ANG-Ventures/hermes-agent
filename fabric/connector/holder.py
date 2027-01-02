@@ -4,8 +4,8 @@ It is our Discord adapter behind ``ConnectorServer``. What the adapter admits is
 then to the gateway, and forgotten when the gateway has taken it; what the gateway says goes out through the adapter.
 
 The holder reads the same settings as the gateway: a home with a copy of the profile's ``config.yaml`` and a ``.env``
-with ``DISCORD_BOT_TOKEN``, the ``DISCORD_*`` and ``GATEWAY_ALLOW*`` lines (who may talk to the bot is decided here,
-the gateway does not ask again) and ``GATEWAY_RELAY_SECRET``. It listens where
+with ``DISCORD_BOT_TOKEN``, the ``DISCORD_*`` and ``GATEWAY_ALLOW*`` lines and ``GATEWAY_RELAY_SECRET``. Who may talk
+to the bot is the gateway's to say (``discord.access``): these lines count only until it first has. It listens where
 ``platforms.discord.holder.url`` points, on this computer's loopback; the gateway's computer reaches it by an ssh
 forward of the same port. In that home it keeps ``connector/holder-<bot_id>.db``: messages of the chats, mode 0600.
 
@@ -34,7 +34,6 @@ import logging
 import os
 import secrets
 import sqlite3
-import sys
 import time
 from dataclasses import replace
 from functools import partial
@@ -45,13 +44,14 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from agent.deadline import kill_process_tree
 from fabric.connector.buffer import Buffer, Entry
 from fabric.connector.core.media import MediaShelf
 from fabric.connector.core.server import ConnectorServer
+from fabric.connector.discord.access import GatewayAccess
 from fabric.connector.discord.inbound import DiscordInbound, InboundEvent, discord_descriptor
 from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
 from fabric.connector.ownership import MAX_OFFERS, ChatOwnership
+from gateway.relay import holder_pager
 from gateway.relay.holder_switch import Holder, dialled
 from gateway.relay.media import file_sha256, media_base_url
 
@@ -70,8 +70,6 @@ _DISCORD_EPOCH_MS = 1_420_070_400_000
 #: A gateway that dials this often inside ``TWIN_WINDOW_S`` while its earlier link is still open is two gateways
 #: with one identity, each taking the link from the other (one gateway on a bad line redials far less often).
 TWIN_DIALS, TWIN_WINDOW_S = 8, 60.0
-#: The pager scripts this process has said are missing.
-_NO_PAGER_SAID: set[str] = set()
 
 
 class HolderFailed(RuntimeError):
@@ -150,7 +148,11 @@ class DiscordHolder:
         self._full_page: asyncio.Task[None] | None = None
         self._taken_over: list[float] = []  # when a gateway dialled while its earlier link was open
         self._twin_page: asyncio.Task[None] | None = None
+        self._second_paged = ""
         self.server.on_link_replaced = self._on_link_replaced
+        self.server.on_second_gateway = self._on_second_gateway
+        began = time.monotonic()
+        self.server.about = lambda: {"id": buffer.noted("holder_id"), "up_s": round(time.monotonic() - began, 3)}
         self._to_page.set()  # what the holder before this one wrote and did not page for
         if self._dead is not None:
             with contextlib.suppress(FileNotFoundError):
@@ -161,6 +163,8 @@ class DiscordHolder:
                                        home=holder.gateway_id, buffer=buffer,
                                        dead_letter=partial(self._set_down, self._dead) if self._dead else None)
         self._sink = out.answering(self.ownership.take)
+        self._access = GatewayAccess(adapter, buffer)
+        self.server.handlers["access"] = self._access.told
         DiscordInbound(adapter, self.server.share_file, self._take)
         adapter.set_session_store(Taken(buffer))
         adapter.set_fatal_error_handler(self._on_fatal_error)
@@ -225,6 +229,19 @@ class DiscordHolder:
         self._twin_page = asyncio.ensure_future(_page_until_taken(
             f"twin-{self._holder.bot_id}-{int(time.time() // 3600)}", text))
 
+    def _on_second_gateway(self, first: Any, refused: Any) -> None:
+        """One page an hour while a second gateway goes on dialling."""
+        if self._twin_page is not None and not self._twin_page.done():
+            return
+        key = f"second-gateway-{self._holder.bot_id}-{int(time.time() // 3600)}"
+        if key == self._second_paged:
+            return
+        self._second_paged = key
+        self._twin_page = asyncio.ensure_future(_page_until_taken(key, (
+            f"Discord holder, bot {self._holder.bot_id}: a second gateway with the name {self._holder.gateway_id} "
+            f"dialled ({refused.name}) and was refused. The first one ({first.name}) keeps its link and answers. Stop "
+            f"the second one.")))
+
     def _on_fatal_error(self, adapter: Any) -> None:
         if not self._failed.done():
             self._failed.set_result(adapter.fatal_error_message or "the connection to Discord is lost")
@@ -240,6 +257,8 @@ class DiscordHolder:
 
     async def _take(self, inbound: InboundEvent) -> None:
         self._check_bot()  # Discord sends messages before ``connect`` has returned
+        if by := self._access.admitted_by(inbound.event):
+            inbound.wire["admitted_by"] = by
         # The sweep after a restart reads the channels marked active. The adapter marks a DM only when it sends
         # there, and here the reply goes out only when the gateway has answered: a DM whose first message was
         # still waiting when the holder went down was not read for what came meanwhile.
@@ -341,38 +360,7 @@ async def _page_until_taken(key: str, text: str) -> None:
 
 
 async def _page(key: str, text: str) -> bool:
-    """One page for *key* through the install's episode pager, which sends a key once. False when the pager did
-    not take it. No pager here (a holder's computer may have none): the ERROR line of the caller is all there is.
-    The pager and what it started are gone when this returns or is cancelled: the next try runs alone."""
-    from hermes_constants import get_default_hermes_root
-
-    script = get_default_hermes_root() / "scripts" / "lib" / "episode_pager.py"
-    if not script.is_file():
-        # Not taken: the line stays unpaged, and is paged for once a pager is here. Said once, not at every try.
-        if str(script) not in _NO_PAGER_SAID:
-            _NO_PAGER_SAID.add(str(script))
-            logger.error("holder: not paged, no %s on this computer: the ERROR line above is all anyone is told "
-                         "until there is one", script)
-        return False
-    pager = None
-    try:
-        pager = await asyncio.create_subprocess_exec(
-            sys.executable, str(script), "page", "--producer", "discord-holder", "--key", key, "--via", "fleet-alert",
-            "--subsystem", "discord-holder", "--remind-h", "inf", "--text", text,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True)  # detached-spawn: ok — awaited; a timeout or a cancel ends its group below
-        code = await asyncio.wait_for(pager.wait(), PAGER_TIMEOUT_S)
-    except (OSError, asyncio.TimeoutError) as failed:
-        logger.error("holder: not paged for %s: %r", key, failed)
-        return False
-    finally:
-        if pager is not None and pager.returncode is None:
-            kill_process_tree(pager.pid)
-            with contextlib.suppress(asyncio.TimeoutError):  # killed: what is left is the kernel's to end
-                await asyncio.wait_for(pager.wait(), 10)
-    if code:
-        logger.error("holder: not paged for %s: the pager exited %d", key, code)
-    return not code
+    return await holder_pager.page(key, text, log=logger, timeout_s=PAGER_TIMEOUT_S)
 
 
 def _written(path: Path) -> list[bytes]:

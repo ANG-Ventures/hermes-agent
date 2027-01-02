@@ -748,6 +748,17 @@ step 3. After it each frame, both ways, has one more last field, `"seal": "<n>.<
 "<gateway|holder>:<n>:<the line up to the seal>")` and `n` higher than in every line before it. A line without a good
 seal ends the link.
 
+The proof may carry two more fields: `gateway`, a JSON text `{"instance", "up_s"}` (which gateway process this is, and
+for how many seconds it has run), and `gateway_mac = HMAC(key, "gateway:about:" + <that text>)`. The connector closes
+4409 for a second process with the name of one whose link works: it asks that one with `{"type": "link_check"}`, and
+the gateway answers `{"type": "link_alive"}`. The place of a gateway whose link broke is kept for it for 10 s, from
+another process that already ran by then. The `descriptor` frame may say `"holder": {"id", "up_s"}`; the gateway ends
+the link to a holder that ran beside the one it was last linked to.
+
+`{"type": "access", "users", "roles", "paired", "everyone"}` (gateway → connector, to a Discord holder only) says who
+may talk to the bot, at each link and when it changes. An inbound event may have `admitted_by` (`{"names", "roles",
+"channels"}` or `{"bot": true}`): what only the connector sees of the sender and the channel. The gateway checks the sender of each event itself.
+
 The connector closes 4401 for a proof of another secret, and 4408 for none in time, one of another connection, or a line
 without a good seal, and logs each. The gateway retries after any of them: whoever took the port can send any close
 code.

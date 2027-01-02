@@ -74,6 +74,14 @@ class LinkSeal:
         """Whether *proof* is the other side's."""
         return isinstance(proof, str) and _same(proof, self._mac(self._theirs, "proof"))
 
+    def vouch(self, what: str) -> str:
+        """This side's word for *what* it says during the login, where no line has a seal yet."""
+        return self._mac(self._mine, f"about:{what}")
+
+    def vouches(self, what: object, mac: object) -> bool:
+        """Whether the other side said *what*."""
+        return isinstance(mac, str) and _same(mac, self._mac(self._theirs, f"about:{what}"))
+
     def seal(self, line: str) -> str:
         """*line*, a JSON object with at least one field, with its seal as its last field. Write it at once: the
         other side takes the lines in the order of their numbers."""

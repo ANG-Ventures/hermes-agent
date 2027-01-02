@@ -52,6 +52,17 @@ class DiscordAuthorizationMixin:
         # 2) Fallback: resolve Member in this guild only — NEVER scan other mutual guilds.
         return self._guild_member_has_role(guild, user_id, allowed_roles)
 
+    def listed_roles_of(self, user_id: str, author, guild) -> set[int]:
+        """The allowed roles this actor has, in the guild whose roles ``_role_grants`` goes by: *guild*, or for a DM
+        (None) the one ``discord.dm_role_auth_guild`` names."""
+        roles = getattr(author, "roles", None) if guild is not None else None
+        if roles is None:
+            if guild is None and (dm_guild_id := _read_dm_role_auth_guild()) is not None and self._client is not None:
+                guild = self._client.get_guild(dm_guild_id)
+            member = guild.get_member(int(user_id)) if guild is not None else None
+            roles = getattr(member, "roles", None) or ()
+        return {role.id for role in roles} & set(getattr(self, "_allowed_role_ids", set()))
+
     async def reauthorize_native_roles(self, source):
         from plugins.platforms.discord.adapter import _read_dm_role_auth_guild
         from gateway.config import Platform, PlatformConfig, load_gateway_config

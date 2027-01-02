@@ -181,9 +181,7 @@ class TestWireLevelReplayDedupe:
         Seen as a duplicate, the replay would be acknowledged, and a holder would forget a command nobody ran.
         With any other connector the replay is dropped, as before there was a holder."""
         from gateway.relay import inbound_admission
-        from gateway.relay.holder_switch import Holder
-        monkeypatch.setattr(inbound_admission, "discord_holder",
-                            lambda: Holder("http://127.0.0.1:1", "999", "gw") if behind_a_holder else None)
+        monkeypatch.setattr(inbound_admission, "process_has_holder", lambda: behind_a_holder)
         adapter, _ = _connected_adapter()
         handled = []
         self._tap(adapter, handled)

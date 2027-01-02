@@ -193,7 +193,9 @@ async def server(held):
 
 
 @pytest_asyncio.fixture
-async def host(session_host):
+async def host(session_host, monkeypatch):
+    # Who may talk is tested in test_holder_third_reader.py; here its first read costs each test a second.
+    monkeypatch.setattr("gateway.relay.holder_access.keep_told", AsyncMock())
     made, connected = await session_host()
     assert connected
     made.set_message_handler(AsyncMock(return_value=None))
@@ -775,7 +777,7 @@ async def test_a_streamed_reply_the_link_cut_is_finished_in_the_message_it_began
     the cut beginning is then removed."""
     from gateway.run import GatewayRunner
 
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
     transport, carry_out = host._transport, server.outbound
     monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
     seed(held)
@@ -825,6 +827,84 @@ async def test_a_streamed_reply_the_link_cut_is_finished_in_the_message_it_began
     assert shown[0].startswith(lines[0]) and len(shown[0]) > 479, "no cut beginning is left"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("posted", [True, False], ids=["the-answer-lost", "never-posted"])
+@pytest.mark.parametrize("cut", ["short", "longer than the stream"])
+async def test_the_first_piece_of_a_reply_whose_link_broke_is_shown_once(cut, posted, server, held, host, monkeypatch):
+    """The third reader's 8. The link breaks while the FIRST piece of a streamed reply is posted. It was taken for not
+    posted, and the whole reply was sent under it: its opening showed twice."""
+    from gateway.run import GatewayRunner
+
+    for where in ("gateway.relay.adapter.process_has_holder", "gateway.relay.holder_link.process_has_holder"):
+        monkeypatch.setattr(where, lambda: True)
+    transport, carry_out, broke = host._transport, server.outbound, []
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    seed(held)
+
+    async def link_breaks(link, frame):
+        if broke or frame["action"]["op"] != "send":
+            return await carry_out(link, frame)
+        broke.append(frame)
+        if cut != "short":
+            transport.hold_redial()
+        answer = await carry_out(link, frame) if posted else {"success": False, "error": "never reached Discord"}
+        await link.ws.close()
+        return answer
+    server.outbound = link_breaks
+    lines = [f"{n:02} streamed text for the reply\n" for n in range(1, 20)]
+    text = "".join(lines)
+    consumer = GatewayStreamConsumer(host, CHAT, StreamConsumerConfig(edit_interval=0, buffer_threshold=1, cursor=""),
+                                     initial_reply_to_id=QUESTION)
+    running = asyncio.create_task(consumer.run())
+    consumer.on_delta(text[:200])
+    await async_wait_until(lambda: broke, what="the link broke")
+    consumer.on_delta(text[200:])
+    consumer.finish()
+    await GatewayRunner._await_stream_task(running) if cut != "short" else await asyncio.wait_for(running, 20)
+    if cut != "short":
+        asyncio.get_running_loop().call_later(0.5, transport.release_redial)
+    response = {"final_response": text}
+    turn_ctx = SimpleNamespace(stream_consumer_holder=[consumer], source=SimpleNamespace(chat_id=CHAT), session_key="k")
+    await GatewayRunner._run_agent_mark_streamed_delivery(SimpleNamespace(
+        _run_agent_stream_confirmed_final_delivery=GatewayRunner._run_agent_stream_confirmed_final_delivery),
+        response, turn_ctx)
+    if not response.get("already_sent"):  # the gateway's normal final send
+        await host._send_with_retry(CHAT, text, reply_to=QUESTION)
+    shown = [m["text"] for m in held._client.shown()[1:]]
+    assert [sum(part.count(line.strip()) for part in shown) for line in lines] == [1] * len(lines), shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("whose", ["its own", "the next question's"])
+async def test_a_first_piece_still_unanswered_when_its_stream_ends_is_found_by_its_own_reply(
+        whose, server, held, host, monkeypatch):
+    """The stream is ended while the holder still owes the answer to its first piece. The reply to that question takes
+    the piece's place. Another question's that begins alike does not: it removed all the chat showed of the first."""
+    for where in ("gateway.relay.adapter.process_has_holder", "gateway.relay.holder_link.process_has_holder"):
+        monkeypatch.setattr(where, lambda: True)
+    seed(held)
+    seed(held, id=91)
+    carry_out, posted, answer = server.outbound, asyncio.Event(), asyncio.Event()
+
+    async def late(link, frame):
+        result = await carry_out(link, frame)
+        if not posted.is_set():
+            posted.set()
+            await answer.wait()
+        return result
+    server.outbound = late
+    opening = "Here is the summary you asked for, with the open points first. "
+    piece = asyncio.create_task(host.send(CHAT, opening, reply_to=QUESTION, metadata={"expect_edits": True}))
+    await asyncio.wait_for(posted.wait(), 10)
+    piece.cancel()
+    await asyncio.gather(piece, return_exceptions=True)
+    answer.set()
+    reply_to = QUESTION if whose == "its own" else "91"
+    assert (await host._send_with_retry(CHAT, opening + "There are two.", reply_to=reply_to)).success
+    shown = [m["text"] for m in held._client.shown()[2:]]
+    assert len(shown) == (1 if whose == "its own" else 2), shown
+
+
 async def _finishing_edit(host, message_id, text):
     """The gateway's edit that finishes a streamed reply (``edit_streamed_message``)."""
     token = FINISHING_STREAMED_REPLY.set(True)
@@ -839,7 +919,7 @@ async def test_a_last_edit_whose_answer_was_lost_posts_its_continuations_once(se
     """The holder makes a reply's last edit, with a continuation for what does not fit the message, and the
     link drops before its answer is back. The edit is made again under its key: the continuation was posted a
     second time."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
     monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
     seed(held)
     begun = await host.send(CHAT, "the beginning", reply_to=QUESTION)
@@ -864,7 +944,7 @@ async def test_a_cut_beginning_is_removed_only_by_the_reply_sent_in_its_place(se
     """The last edit of a streamed reply is given up, and so is the whole reply sent in its place (the link
     stayed down). The next reply in that chat is another turn's: the beginning, all the chat shows of the
     earlier reply, stays. It was deleted."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
     transport = host._transport
     monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
     seed(held)
@@ -885,7 +965,7 @@ async def test_a_cut_beginning_is_removed_only_by_the_reply_sent_in_its_place(se
 async def test_another_reply_sent_first_does_not_remove_a_cut_beginning(server, held, host, monkeypatch):
     """The last edit of a streamed reply is given up. Another reply reaches that chat before the whole reply is
     sent in the beginning's place: it removed the beginning. The whole reply, sent after it, does."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
     transport = host._transport
     monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
     seed(held)
@@ -908,7 +988,7 @@ async def test_a_last_edit_that_shows_only_a_part_is_not_a_delivered_reply(serve
     """Discord takes the last edit and refuses the continuation for what does not fit the message. The holder
     answered success and the rest of the reply was never shown. Answered as not delivered, the reply is sent
     whole and the part is removed."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
     seed(held)
     begun = await host.send(CHAT, "the beginning", reply_to=QUESTION)
     lines = [f"{n:03} streamed text for row 4 streamed text for row 4 \n" for n in range(1, 60)]
@@ -1214,7 +1294,7 @@ async def test_a_last_edit_made_again_after_the_holder_restarted_posts_no_contin
 async def test_two_cut_replies_with_one_opening_are_each_removed_by_their_own_reply(server, held, host, monkeypatch):
     """M2. The note was one per chat and tied to the reply by its first 80 characters: another turn's reply with
     the same opening removed the beginning, and of two cut replies one beginning stayed for good."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
     transport, opening = host._transport, "Here is the summary you asked for, with the open points first and the numbers: "
     monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
     first, second = await host.send(CHAT, "beginning of A"), await host.send(CHAT, "beginning of C")
@@ -1237,7 +1317,7 @@ async def test_two_cut_replies_with_one_opening_are_each_removed_by_their_own_re
 @pytest.mark.parametrize("then", ["a link", "no link"])
 async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, monkeypatch, then):
     """M4. Taken for "no buttons here", the question was asked again as text and the card had dead buttons."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
     monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
     carry_out, lost = server.outbound, []
 
@@ -1266,7 +1346,7 @@ async def test_a_card_whose_answer_was_lost_is_asked_once(server, held, host, mo
 @pytest.mark.asyncio
 async def test_a_press_on_a_card_from_before_the_gateways_restart_is_answered(held, host, monkeypatch):
     """M5. The new process took the press for another gateway's and said nothing; behind a holder there is none."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
     press = turn()
     press.prompt_response = {"prompt_id": "elsewhere.1a2b", "option_id": "once", "prompt_message_id": None}
     assert await host._consume_prompt_response(press)
@@ -1278,7 +1358,7 @@ async def test_a_press_on_a_card_from_before_the_gateways_restart_is_answered(he
 async def test_an_attachment_with_no_answer_from_the_holder_is_said_to_be_unconfirmed(held, host, monkeypatch, tmp_path):
     """M6: written into a link that had gone dark, it was lost and reported as sent. The second reader's N5: it was
     then said to be not delivered, also when it is in the chat and only the answer was lost."""
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)  # this host is behind a holder
     monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
     carry_out = host._gated_op
 
@@ -1302,7 +1382,7 @@ async def test_a_batch_goes_on_after_an_attachment_the_holder_did_not_answer_for
     and told the model the send had failed, so that it sent the first one again."""
     from gateway.outbound.send import _send_live_adapter_media
 
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)  # this host is behind a holder
     monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
     carry_out = host._gated_op
 
@@ -1481,8 +1561,8 @@ async def test_a_killed_holders_uploads_are_kept_for_the_next_one_and_not_in_the
 async def test_a_card_whose_answer_never_came_keeps_its_buttons(kind, server, held, host, monkeypatch):
     """07d87f9c73d3: with the link away past ``SEND_AGAIN_S`` the prompt was taken down. The card in the chat had
     dead buttons, and the turn went on with no answer."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)
     monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
     carry_out = server.outbound
 
@@ -1504,8 +1584,8 @@ async def test_a_card_whose_answer_never_came_keeps_its_buttons(kind, server, he
 
 @pytest.mark.asyncio
 async def test_a_card_that_never_left_is_not_counted_as_asked(host, monkeypatch):
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)
     monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
     monkeypatch.setattr(host._transport, "send_outbound", AsyncMock(
         return_value={"success": False, "error": "relay transport not connected"}))
@@ -1516,7 +1596,7 @@ async def test_a_card_that_never_left_is_not_counted_as_asked(host, monkeypatch)
 @pytest.mark.asyncio
 async def test_a_file_that_arrived_is_asked_about_again_and_posted_once(server, held, host, monkeypatch, tmp_path):
     """The file was in the chat, its answer was lost with the link, and the chat was told that it may not be."""
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)  # this host is behind a holder
     monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
     carry_out, lost = server.outbound, []
 
@@ -1583,7 +1663,7 @@ NO_ANSWER = pytest.mark.parametrize(
 async def test_a_file_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, where, error):
     """The holder said "timed out", which the host took for a lost answer of the holder's own: it asked again under the
     same key, and the file was posted a second time."""
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)  # this host is behind a holder
     channel, tries = held._client.channels[13 if where == "channel" else 12], []
     monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, one: where == "forum" and one is channel)
 
@@ -1603,8 +1683,8 @@ async def test_a_file_discord_never_answered_for_is_posted_once(held, host, monk
 @pytest.mark.parametrize("behind_holder", [True, False])
 async def test_a_forum_reply_with_an_unanswered_part_opens_one_post(held, host, monkeypatch, behind_holder, error):
     """The next try of the key opened a second post with the same beginning. A local connection makes no second try."""
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)
     monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
     client, opened, by_nonce = held._client, [], {}
     post = client.channels[77] = fake_channel(client, Thread, 77)
@@ -1716,7 +1796,7 @@ async def test_images_discord_never_answered_for_are_posted_once(held, monkeypat
 @pytest.mark.asyncio
 @NO_ANSWER
 async def test_an_album_image_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, error):
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)
     for name in ("one.png", "two.png"):
         (tmp_path / name).write_bytes(b"image")
     assert (await host.send_image_file(CHAT, str(tmp_path / "one.png"))).success
@@ -1734,7 +1814,7 @@ async def test_an_album_image_discord_never_answered_for_is_posted_once(held, ho
 @pytest.mark.asyncio
 @pytest.mark.parametrize("behind_holder", [True, False])
 async def test_a_forum_post_discord_never_answered_for_is_opened_once(held, host, monkeypatch, behind_holder):
-    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.holder_link.process_has_holder", lambda: True)
     monkeypatch.setattr(type(held), "_is_forum_parent", lambda self, channel: channel.id == 12)
     opened = []
 
@@ -1786,7 +1866,7 @@ async def test_a_retry_key_goes_on_only_in_a_post_of_its_own_forum(held, monkeyp
 async def test_a_file_a_killed_holder_was_posting_is_not_posted_by_the_next_one(call, server, held, host, monkeypatch,
                                                                                 tmp_path):
     """Discord had the file, the holder was killed before it read the answer, and the next holder posted it again."""
-    for where in ("gateway.relay.adapter.discord_holder", "gateway.relay.holder_link.discord_holder"):
+    for where in ("gateway.relay.adapter.process_has_holder", "gateway.relay.holder_link.process_has_holder"):
         monkeypatch.setattr(where, lambda: object())  # this host is behind a holder
     monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
     path = tmp_path / "holder.db"
@@ -1849,7 +1929,7 @@ async def test_a_file_discord_refused_is_posted_by_the_next_try_of_its_key(held,
 async def test_a_voice_message_discord_never_answered_for_is_posted_once(held, host, monkeypatch, tmp_path, unanswered,
                                                                          behind_holder, error):
     """It was posted again as a file, so the chat had it twice."""
-    monkeypatch.setattr("gateway.relay.adapter.discord_holder", lambda: object())
+    monkeypatch.setattr("gateway.relay.adapter.process_has_holder", lambda: True)
     monkeypatch.setattr(held, "_ogg_opus_voice_payload", AsyncMock(
         return_value=(b"OggS", 1.0) if unanswered == "native" else None))
     tries = []
@@ -1893,7 +1973,7 @@ async def test_a_channel_lookup_without_an_answer_is_no_possible_upload(held, mo
 async def test_the_host_does_not_take_a_failed_channel_lookup_for_a_possible_upload(server, held, host, monkeypatch,
                                                                                     tmp_path, error):
     """The host reads "timed out" in an error as a lost answer: the chat was told that the file may be there."""
-    for where in ("gateway.relay.adapter.discord_holder", "gateway.relay.holder_link.discord_holder"):
+    for where in ("gateway.relay.adapter.process_has_holder", "gateway.relay.holder_link.process_has_holder"):
         monkeypatch.setattr(where, lambda: object())  # this host is behind a holder
     monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.1)
     server.out._chats.add(("discord", "1", "12"), {"source": {"chat_id": "12", "thread_id": CHAT}})

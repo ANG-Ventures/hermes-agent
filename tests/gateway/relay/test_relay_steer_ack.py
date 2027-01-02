@@ -7,6 +7,7 @@ import asyncio
 
 import pytest
 
+import gateway.relay.ws_transport  # noqa: F401  # before a test patches what it imports by name
 from gateway.session_results import execution_result
 from tests.gateway.relay.test_relay_native_turn_lifecycle import _gateway, _stub_model
 from tests.waiting import async_wait_until
@@ -69,7 +70,7 @@ async def test_a_steered_message_given_again_is_steered_once_and_acknowledged_on
     when 512 later ones were (``_consumed`` forgot it)."""
     from gateway import session_ingress_live_turn as live
     monkeypatch.setattr('gateway.relay.holder_switch.process_has_holder', lambda: True)
-    monkeypatch.setattr('gateway.relay.ws_transport.discord_holder', lambda: object())
+    monkeypatch.setattr('gateway.relay.ws_transport.process_has_holder', lambda: True)
     agent, started, end = _Agent(), asyncio.Event(), asyncio.Event()
     async with _gateway(tmp_path, 'relay-steer-again', reconnect=True) as (runner, _authority, send, outgoing, _adapter):
         monkeypatch.setattr(runner, '_busy_input_mode', 'steer', raising=False)

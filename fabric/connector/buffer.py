@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -103,6 +104,9 @@ class Buffer:
             if "grant_shown" not in [column[1] for column in self._db.execute("PRAGMA table_info(held)")]:
                 self._db.execute("ALTER TABLE held ADD COLUMN grant_shown TEXT")  # a file from before the column
             self._db.execute("INSERT OR IGNORE INTO born VALUES (1, ?)", (time.time(),))
+            # What the holder keeps for its next start: its id, and who the gateway said may talk.
+            self._db.execute("CREATE TABLE IF NOT EXISTS note (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            self._db.execute("INSERT OR IGNORE INTO note VALUES ('holder_id', ?)", (secrets.token_hex(8),))
         try:
             with self._db:
                 self._forget_old()
@@ -275,6 +279,21 @@ class Buffer:
     def unacked(self, chats: Collection[Chat]) -> list[Entry]:
         """What is still owed to *chats*, oldest first."""
         return [entry for entry in self._entries.values() if entry.chat in chats]
+
+    def note(self, name: str, value: str) -> None:
+        """Keep *value* under *name*. A file that refuses the write has the old one still, for the next start."""
+        self._db.execute(f"PRAGMA busy_timeout = {_NOTE_BUSY_MS}")
+        try:
+            with self._db:
+                self._db.execute("INSERT OR REPLACE INTO note VALUES (?, ?)", (name, value))
+        except sqlite3.OperationalError as refused:
+            logger.warning("connector: %s stays as it was in %s: %s", name, self.path, refused)
+        finally:
+            self._db.execute(f"PRAGMA busy_timeout = {_BUSY_MS}")
+
+    def noted(self, name: str) -> Optional[str]:
+        row = self._db.execute("SELECT value FROM note WHERE name = ?", (name,)).fetchone()
+        return row[0] if row is not None else None
 
     def knows_chat(self, chat_id: str) -> bool:
         """Whether a message was ever taken from the chat or thread *chat_id*."""

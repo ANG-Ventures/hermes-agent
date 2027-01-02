@@ -970,7 +970,9 @@ async def test_a_chat_the_holder_sees_for_the_first_time_is_written_down_before_
         on_disk.append((named(), recovery._writer.writes))
     made._sink = sink
     for chat_id, thread_id in [("11", None), ("12", "120"), ("11", None)]:
-        await made._take(SimpleNamespace(wire={"source": {"chat_id": chat_id, "thread_id": thread_id}}))
+        source = SimpleNamespace(user_id="42", is_bot=False, role_authorized=False, chat_type="dm")
+        event = SimpleNamespace(source=source, raw_message=None)
+        await made._take(SimpleNamespace(event=event, wire={"source": {"chat_id": chat_id, "thread_id": thread_id}}))
     assert [chats for chats, _writes in on_disk] == [["11"], ["11", "120"], ["11", "120"]]
     assert on_disk[2][1] == on_disk[1][1]
 
