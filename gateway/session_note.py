@@ -61,8 +61,8 @@ async def accept(runner: Any, params: dict) -> dict:
         raise AddressRefused(f"text is over {TEXT_MAX} characters")
     address = control_address(runner, params)
     try:
-        source, _identity = await off_loop(runner, runner._build_wake_source, address.platform, address.adapter,
-                                           address.sub, profile=address.profile or None)
+        source, _identity = await off_loop(runner, runner._control_source, address.platform, address.adapter,
+                                           address.sub, address.profile or None)
         key = await off_loop(runner, runner._session_key_for_source, source)
         entry = await off_loop(runner, runner.session_store.lookup_by_session_key, key)
         if entry is None:
