@@ -902,11 +902,13 @@ class GatewayGoalsMixin:
         prompt is kept on the goal for the idle scan to start after the resume, unless the goal no longer wants it."""
         from agent.estop import check_paused
         from gateway.session_automation import goal_wake_round
-        from gateway.wake import GATEWAY_WAKE_META
+        from gateway.goal_chain import is_labelled_result
         runner = cast("GatewayRunner", self)
-        if (getattr(event, "metadata", None) or {}).get(GATEWAY_WAKE_META):
-            return False  # a job result its sender labelled "goal" (``deliver_wake``): no turn of the loop's
-        if not (runner._is_goal_continuation_event(event) or goal_wake_round(getattr(event, "message_id", None))[0]):
+        if is_labelled_result(event):
+            return False
+        # An id names a goal wake only on an automation's own event: a person's may be the sender's (an email's Message-ID).
+        if not (runner._is_goal_continuation_event(event)
+                or getattr(event, "internal", False) and goal_wake_round(getattr(event, "message_id", None))[0]):
             return False
         if not check_paused("goal", logger):
             return False
