@@ -76,16 +76,23 @@ def _jobs_list(parsed: Any) -> Optional[list]:
 
 
 def _backup_cron_jobs_into(dest: Path) -> dict[str, Any]:
-    """Copy the live ``~/.hermes/cron/jobs.json`` into ``dest`` as ``cron-jobs.json``. Never raises: a missing/unreadable
-    file yields ``backed_up=False`` plus a reason, and the snapshot proceeds."""
+    """Copy the live ``~/.hermes/cron/jobs.json`` into ``dest`` as ``cron-jobs.json``; with cron overrides ``only``, the
+    jobs as they run, because the file lacks those made through the tool. Never raises: a missing/unreadable file yields
+    ``backed_up=False`` plus a reason, and the snapshot proceeds."""
     src = get_hermes_home() / "cron" / "jobs.json"
     info: dict[str, Any] = {"backed_up": False, "jobs_count": 0}
-    if not src.exists():
+    try:
+        from cron.jobs import _record_mode, load_jobs
+        effective = json.dumps({"jobs": load_jobs()}, ensure_ascii=False, indent=2) if _record_mode() == "only" else None
+    except Exception as e:
+        logger.warning("Failed to read the cron jobs for the curator backup: %s", e)
+        return {**info, "reason": f"read error: {e}"}
+    if effective is None and not src.exists():
         return {**info, "reason": "no cron/jobs.json present"}
     try:
         # utf-8-sig, same dialect as cron/jobs.load_jobs: a Windows-editor BOM would otherwise break json.loads
         # AND be written into the backup.
-        raw = src.read_text(encoding="utf-8-sig")
+        raw = src.read_text(encoding="utf-8-sig") if effective is None else effective
     except OSError as e:
         logger.debug("Failed to read cron/jobs.json for backup: %s", e)
         return {**info, "reason": f"read error: {e}"}

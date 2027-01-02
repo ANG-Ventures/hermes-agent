@@ -398,12 +398,14 @@ def test_a_dashboard_save_with_an_untouched_script_keeps_its_live_change(tracked
     assert dashboard_save(script=script, deliver="origin")["deliver"] == "origin" and tracked.read_bytes() == before
 
 
-def test_a_dashboard_save_from_a_link_to_its_target_is_refused(tracked, dashboard_save):
+@pytest.mark.parametrize("stored, sent", [("alias.sh", "job.sh"), ("job.sh", "alias.sh"), ("./job.sh", "alias.sh")])
+def test_a_dashboard_save_between_a_link_and_its_target_is_refused(tracked, dashboard_save, stored, sent):
     from fastapi import HTTPException
 
-    tracked.write_text(json.dumps({"jobs": [_definition(FILE, script="alias.sh")]}))
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, script=stored)]}))
     with pytest.raises(HTTPException, match="Not changed: script"):
-        dashboard_save(script="job.sh", deliver="origin")
+        dashboard_save(script=sent, deliver="origin")
+    assert cj.get_job(FILE)["deliver"] != "origin"
 
 
 def test_a_dashboard_save_in_the_other_modes_stores_the_file_behind_a_link(tracked, dashboard_save, monkeypatch):
@@ -479,11 +481,10 @@ def test_the_curator_says_which_jobs_need_a_pull_request(tracked, monkeypatch):
 def test_a_rollback_restores_the_local_jobs_and_names_the_tracked_ones(tracked, tmp_path):
     from agent import curator_backup
 
+    _both_use(tracked, "old")
+    (tmp_path / "skills/old").mkdir(parents=True)
+    snapshot = curator_backup.snapshot_skills(reason="test")
     _both_use(tracked, "new")
-    snapshot = tmp_path / "snapshot"
-    snapshot.mkdir()
-    (snapshot / curator_backup.CRON_JOBS_FILENAME).write_text(json.dumps(
-        [{"id": jid, "name": jid, "skills": ["old"], "skill": "old"} for jid in (FILE, LOCAL)]))
     report = curator_backup._restore_cron_skill_links(snapshot)
     assert report["error"] is None and _skills(FILE, LOCAL) == [["new"], ["old"]]
     assert [e["job_id"] for e in report["needs_pull_request"]] == [FILE]
