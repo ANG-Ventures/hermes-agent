@@ -1,5 +1,6 @@
 """The owner-wake scan when the board is on another computer: how its home reads a board row by row
 (:class:`_RowByRow`), and how a gateway asks that home instead of reading the copy left here (:func:`_scan_boards`).
+Also how a gateway takes over the board's copy of the scan state (:func:`restore_checkpoint`).
 Split from ``gateway.kanban_owner_wake`` (its size); what it needs from there is imported where it is used, because
 that module imports this one."""
 from __future__ import annotations
@@ -243,3 +244,22 @@ def home_scan(state: dict, now: float) -> dict:
             cards[key] = now_card
     return {**{name: getattr(held, name) for name in _SCAN_STATE}, "cards": cards, "left_out": boards.left_out,
             "record": RECORD, "owed_wakes": record_switch.mode("owed_wakes")}
+
+
+def restore_checkpoint(state: WakeState, saved: dict) -> None:
+    """Take over *saved*, the board's copy of the scan state. Raises, with *state* as it was, when a part cannot be read
+    and there is a state file: the file's older position reads those events again. Without a file nothing else has the
+    held wakes and the position, so those are kept."""
+    # An empty list would read as "nothing held" and replace the held wakes without an error.
+    lists = [part for part in ("cursors", "reached", "owed", "pending") if not isinstance(saved.get(part, {}), dict)]
+    # Not ``reached``: it is past the rows in ``owed``, which would be lost without them.
+    held = {part: saved[part] for part in ("cursors", "pending") if part in saved and part not in lists}
+    try:
+        if lists:
+            raise ValueError(f"owner checkpoint: not a map: {lists}")
+        state._restore(saved)
+    except (ValueError, TypeError, AttributeError):
+        if state._persisted is not None:
+            raise
+        state._restore(held)
+        logger.warning("owner checkpoint partly unreadable, no state file: kept %d held cards", len(state.pending))
