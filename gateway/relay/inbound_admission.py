@@ -3,8 +3,12 @@ import asyncio
 import contextlib
 import contextvars
 import logging
+import time
 
-from gateway.relay.holder_switch import discord_holder
+from gateway.relay.begun_commands import has_begun
+from gateway.relay.holder_pager import page_until_taken
+from gateway.relay.holder_switch import process_has_holder
+from gateway.relay.media import to_holder
 from gateway.relay.transport import RedeliveryNeeded
 from gateway.session_ingress_live_turn import already_in_transcript, command_arrived, forget_command
 from persistence.core.errors import AuthorityRefusal
@@ -26,6 +30,7 @@ REGISTERED_WAIT_CONNECTS = 20
 #: ended, the chat gets ``GIVEN_UP_LINE``, and the chat's next message has its turn. Until then the next one waits,
 #: however slow this one is. Longer than a send waits for a link that is away (``holder_link.SEND_AGAIN_S``).
 ADMIT_WAIT_S = 300.0
+REFUSED_LINE = "⚠️ A message here was refused by this bot's gateway and was not read. Its operator has been told."
 GIVEN_UP_LINE = ("⚠️ A message here could not be taken in within 5 minutes and was not read. "
                  "Please send it again.")
 #: Commands that give the chat another conversation, or end what runs in it. One that an idle chat's session task
@@ -39,6 +44,7 @@ _STARTS_A_TURN = frozenset({"blueprint", "goal", "init", "learn", "moa", "plan",
 class AdmissionLanes(dict):
     """``(platform, chat id)`` -> the chat's latest admission task: what admission keeps on its adapter."""
 
+    refusals_paged = False  #: behind a holder: a person was paged that messages are refused for good
     gave_up_link = None  #: the link a delivery was last given up on: its unadmitted frames come again
 
     def __init__(self):
@@ -54,7 +60,7 @@ async def on_inbound(adapter, event):
     try:
         return await adapter._on_inbound(event)
     except Exception:
-        if discord_holder() is not None:
+        if process_has_holder():
             adapter._seen_inbound.pop(adapter._inbound_dedupe_key(event) or "", None)
         raise
 
@@ -126,6 +132,10 @@ def start_relay_command(adapter, event, dedupe_key):
             return
         if runner is not None and await asyncio.to_thread(already_in_transcript, runner, event):
             return  # a skill whose turn a killed gateway had begun: that turn is recovered from its row
+        if to_holder(adapter._transport) and await asyncio.to_thread(has_begun, event):
+            return
+        if not overtakes:  # a /stop waits for no file
+            await adapter.fetch_files(event)
         command_arrived(adapter, runner, event)
         await adapter.handle_message(event)
         # Accepted, such a command was started in the session's task (busy, it has run by now, inline).
@@ -171,7 +181,7 @@ def _start_in_lane(adapter, event, dedupe_key, work, *, overtakes=False, unanswe
         if done.cancelled() or done.exception() is not None:
             forget_command(event)
         # Its frame comes again, and must be handled then, not dropped as seen (see ``on_inbound``).
-        if not began or (not done.cancelled() and done.exception() is not None and discord_holder() is not None):
+        if not began or (not done.cancelled() and done.exception() is not None and process_has_holder()):
             if not began and unanswered is not None:
                 unanswered()
         elif dedupe_key is not None:  # the newest of them: its key may be gone, and the ACK may still be lost with the link
@@ -224,11 +234,13 @@ async def _admit_after(previous, adapter, runner, event, registered_by):
     # Asked last, and of the link, not of the delivery before this one in the chat: that one may have named no
     # link (no bufferId) and been admitted, with the given-up one before it.
     _comes_again(adapter, link)
+    await adapter.fetch_files(event)
+    _comes_again(adapter, link)
     # One try, and no wait in the chat's lane. An error (not a refusal) leaves the frame unacknowledged with the
     # link up, and the chat's later deliveries go on: the connector gives the frame again on its next link, where
     # admission runs in a new task. A holder is told of the failure by the transport (``inbound_failed``) and
     # stops offering a message that fails every time (``fabric.connector.ownership``).
-    await (_admit(adapter, runner, event) if discord_holder() is None else _admit_in_time(adapter, runner, event))
+    await (_admit_in_time(adapter, runner, event) if process_has_holder() else _admit(adapter, runner, event))
 
 
 async def _admit_in_time(adapter, runner, event):
@@ -253,10 +265,28 @@ async def _admit_in_time(adapter, runner, event):
     platform, chat_id = event.source.platform.value, str(event.source.chat_id)
     logger.error("relay inbound: message %s in %s chat %s was not admitted in %.0f s: given up, and the chat is told",
                  event.message_id, platform, chat_id, ADMIT_WAIT_S)
-    said = await adapter._send_with_retry(chat_id, GIVEN_UP_LINE, metadata=adapter._prompt_reply_metadata(event))
-    if not said.success:  # nobody was told: unacknowledged, it stays the holder's, which offers it again
-        raise TimeoutError(f"not admitted in {ADMIT_WAIT_S:.0f} s, and the chat could not be told: {said.error}")
+    await _say_dropped(adapter, event, GIVEN_UP_LINE, f"not admitted in {ADMIT_WAIT_S:.0f} s")
     remember_stopped(event)
+
+
+async def _say_dropped(adapter, event, line, why):
+    """Tell the chat of *event* that it is dropped. Not said: raises, and unacknowledged it stays the holder's."""
+    said = await adapter._send_with_retry(str(event.source.chat_id), line, metadata=adapter._prompt_reply_metadata(event))
+    if not said.success:
+        raise TimeoutError(f"{why}, and the chat could not be told: {said.error}")
+
+
+def _page_refusals(adapter, event, refusal):
+    """One page when messages begin to be refused for good: a mistake in the settings does it to every one."""
+    lanes = adapter._admission_lanes
+    if lanes.refusals_paged:
+        return
+    lanes.refusals_paged = True
+    text = (f"Discord gateway: a message in chat {event.source.chat_id} was refused for good ({refusal.reason}) and "
+            f"dropped; the chat is told. If the profile or identity settings are wrong, every message goes this way. "
+            f"See the gateway's log. Not said again until a message is taken.")
+    logger.error("relay: %s", text)  # health: allow HX017 -- the page's own words: a chat id and a reason
+    _with_the_adapter(adapter, asyncio.create_task(page_until_taken(f"refused-{int(time.time())}", text, log=logger)))
 
 
 def _comes_again(adapter, link):
@@ -299,7 +329,11 @@ async def _admit(adapter, runner, event):
             raise
         logger.warning("relay inbound refused (%s) for %s chat=%s; acknowledged, not replayed",
                        exc.reason, event.source.platform.value, event.source.chat_id)
+        if to_holder(adapter._transport):
+            _page_refusals(adapter, event, exc)
+            await _say_dropped(adapter, event, REFUSED_LINE, f"refused for good ({exc.reason})")
         return
+    adapter._admission_lanes.refusals_paged = False  # one is taken again: refusals after this are another episode
     if receipt is None and getattr(event, '_consumer_reply', None):
         # A post_gateway_admission plugin consumed it (never committed); its reply is
         # sent off this reader, like an executed admission's.

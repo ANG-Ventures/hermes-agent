@@ -385,10 +385,9 @@ async def test_a_refusal_that_only_says_the_link_went_is_no_acknowledgement(tmp_
 
 
 def _behind_a_holder(monkeypatch):
-    from gateway.relay import holder_switch, inbound_admission
-    holder = holder_switch.Holder('http://127.0.0.1:1', '999', 'fixture-gateway')
-    for module in (holder_switch, inbound_admission):
-        monkeypatch.setattr(module, 'discord_holder', lambda **_kwargs: holder)
+    from gateway.relay import holder_switch, inbound_admission, ws_transport
+    for module in (holder_switch, inbound_admission, ws_transport):
+        monkeypatch.setattr(module, 'process_has_holder', lambda: True)
 
 
 #: Ends of an admission that leave its frame unacknowledged with the link up, and what a holder is told of each

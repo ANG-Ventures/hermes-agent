@@ -21,9 +21,12 @@ import logging
 import mimetypes
 import os
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -51,6 +54,15 @@ _UPLOAD_RETRY_DELAYS_S = (2.0, 5.0)
 # POST /relay/media (401 bad bearer, 413 too large, 400 client fault, 503 store
 # down), so a 403 is an intermediary refusing on its own. 401/400/413/415 are final.
 _UPLOAD_RETRY_STATUSES = frozenset({403, 408, 429, 500, 502, 503, 504})
+
+#: A file a Discord holder keeps for us: how long one try may take in all (25 MB at 1.7 Mbit/s), however steadily it
+#: trickles, and for how long the files of one message are tried again. ``_REQUEST_TIMEOUT_S`` is for one network read.
+FILE_TRY_S = 120.0
+FILE_WAIT_S = 300.0
+_FILE_AGAIN_S = (0.5, 1.0, 2.0, 5.0)  # the last one from then on
+#: Files from a holder are fetched on threads of their own: slow ones must not use up the process's shared threads,
+#: which the task that reads the link waits for too.
+_FILE_THREADS = ThreadPoolExecutor(8, thread_name_prefix="relay-file")
 
 # Discord's CDN (and other public hosts) 403 urllib's default UA, which
 # silently killed every CDN pass-through download. Always send a descriptive UA.
@@ -263,38 +275,73 @@ class RelayMediaClient:
         *sha256* is what a sealed link says of the file, with its *mime*: other bytes are refused, and neither the
         name nor the type is then read from the answer, which anyone on the way can have written.
         """
+        return (await self._download_try(url, suggested_name, sha256, mime))[0]
+
+    async def download_from_holder(
+        self, url: str, *, suggested_name: Optional[str], sha256: str, mime: Optional[str],
+        link_up: Callable[[], bool], until: float,
+    ) -> Optional[tuple[str, str]]:
+        """``download_with_name`` of a file a Discord holder keeps until its message is acknowledged: tried again up to
+        *until* (``time.monotonic``), each try ended after ``FILE_TRY_S``. None when the holder has it no more, answered
+        with other bytes, or that time is over. Raises ``ConnectionError`` once the message's link is gone (*link_up*): the
+        holder gives the message again on the next one, and the file with it."""
+        tries = 0
+        while True:
+            got, again = await self._download_try(url, suggested_name, sha256, mime, within_s=FILE_TRY_S)
+            if got is not None or not again:
+                return got
+            if not link_up():
+                raise ConnectionError("the link went while a file of the message was fetched")
+            wait = _FILE_AGAIN_S[min(tries, len(_FILE_AGAIN_S) - 1)]
+            tries += 1
+            if time.monotonic() + wait >= until:
+                logger.error("relay media: %s was not fetched in %d tries: given up", url, tries)
+                return None
+            await asyncio.sleep(wait)
+
+    async def _download_try(
+        self, url: str, suggested_name: Optional[str], sha256: Optional[str], mime: Optional[str],
+        within_s: Optional[float] = None,
+    ) -> tuple[Optional[tuple[str, str]], bool]:
+        """One GET, ended after *within_s* when that is given: the file, and whether another try may do better."""
         if not url:
-            return None
+            return None, False
         needs_auth = self.is_relay_media_url(url)
         if not needs_auth:
             self._warn_foreign_rehost(url)
         if needs_auth and not self.enabled:
-            return None
+            return None, False
         headers = {"User-Agent": _MEDIA_USER_AGENT}
         if needs_auth:
             headers["Authorization"] = f"Bearer {self._bearer()}"
 
-        def _get() -> Optional[tuple[str, str]]:
+        gone = threading.Event()
+
+        def _get() -> tuple[Optional[tuple[str, str]], bool]:
+            ends = time.monotonic() + within_s if within_s is not None else None
+            if gone.is_set():
+                return None, False
             try:
                 # Inside the try: a malformed URL (`https://[::1/…`) raises ValueError here.
                 req = urllib.request.Request(url, headers=headers)
-                with open_credentialed_url(req, timeout=_REQUEST_TIMEOUT_S) as resp:
+                timeout = _REQUEST_TIMEOUT_S if within_s is None else min(_REQUEST_TIMEOUT_S, within_s)
+                with open_credentialed_url(req, timeout=timeout) as resp:
                     length = resp.headers.get("Content-Length")
                     declared = int(length) if length else None
                     if declared is not None and declared > MEDIA_MAX_BYTES:
                         logger.warning("relay media download too large: %s", url)
-                        return None
-                    data = resp.read(MEDIA_MAX_BYTES + 1)
+                        return None, False
+                    data = resp.read(MEDIA_MAX_BYTES + 1) if ends is None else _read_until(resp, ends, gone)
                     # A bounded read returns a short fixed-length body without raising.
                     if declared is not None and len(data) != declared:
                         logger.warning("relay media download incomplete: %s", url)
-                        return None
+                        return None, True
                     if not data or len(data) > MEDIA_MAX_BYTES:
-                        return None
+                        return None, False
                     if sha256 and hashlib.sha256(data).hexdigest() != sha256:
                         logger.error("relay media: what %s answered is not the file the holder named on the link: "
                                      "refused. A program between the two may have written it", url)
-                        return None
+                        return None, False
                     # Extension matters: vision/file tools sniff by extension.
                     # Prefer suggested/content-disposition name, then mime, then .bin.
                     name = clean_attachment_filename(suggested_name) or ("" if sha256 else _content_disposition_filename(
@@ -309,12 +356,33 @@ class RelayMediaClient:
                     fd, tmp_path = tempfile.mkstemp(prefix="relay_media_", suffix=ext)
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(data)
-                    return tmp_path, name
+                    return (tmp_path, name), False
+            except urllib.error.HTTPError as exc:
+                logger.warning("relay media download failed for %s: %s", url, exc)
+                return None, exc.code in _UPLOAD_RETRY_STATUSES or exc.code == 401  # a bearer that aged on the way
             except (urllib.error.URLError, http.client.HTTPException, ValueError, OSError) as exc:
                 logger.warning("relay media download failed for %s: %s", url, exc)
-                return None
+                return None, not isinstance(exc, ValueError)
 
-        return await asyncio.get_running_loop().run_in_executor(None, _get)
+        try:
+            return await asyncio.get_running_loop().run_in_executor(None if within_s is None else _FILE_THREADS, _get)
+        except asyncio.CancelledError:
+            gone.set()  # its thread would hold up the end of the process
+            raise
+
+
+def _read_until(resp: Any, ends: float, gone: threading.Event) -> bytes:
+    """Blocking. The body of *resp*, or a ``TimeoutError`` at *ends*, however many bytes still come, or once nobody
+    waits for it (*gone*)."""
+    data = bytearray()
+    while len(data) <= MEDIA_MAX_BYTES:
+        if gone.is_set() or time.monotonic() >= ends:
+            raise TimeoutError(f"still not whole, with {len(data)} bytes read")
+        chunk = resp.read1(1 << 16)
+        if not chunk:
+            break
+        data += chunk
+    return bytes(data)
 
 
 def to_holder(transport: Any) -> bool:

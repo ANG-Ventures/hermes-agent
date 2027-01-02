@@ -190,6 +190,9 @@ class DiscordOutbound:
             return _failed(f"unsupported op {action.get('op')}")
         if self._adapter._client is None:
             return _failed(_DISCORD_DOWN)
+        if link is not None and self._server.is_other_gateways(link):
+            logger.warning("connector: %s refused, asked on link %s: %s", op, link.name, _LINK_REPLACED)
+            return _failed(_LINK_REPLACED)
         for chat_id in {str(one) for one in (action.get("chat_id"), (action.get("metadata") or {}).get("thread_id"))
                         if one}:
             ours = await self._is_our_chat(chat_id)

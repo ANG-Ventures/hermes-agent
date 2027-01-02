@@ -38,12 +38,12 @@ from gateway.relay.egress import (
     is_egress_decline,
     log_decline,
 )
+from gateway.relay.adapter_behind_holder import BehindHolderMixin
 from gateway.relay.holder_link import SEND_AGAIN_S, SendOnce, framed, may_ask_again, part_posted
-from gateway.relay.holder_switch import discord_holder
+from gateway.relay.holder_switch import process_has_holder
 from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound, start_relay_command
 from gateway.relay.media import RelayMediaClient, client_of, document_name, file_sha256, not_taken, to_holder
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
-from gateway.session_ingress_live_turn import let_go
 from datetime import UTC
 
 logger = logging.getLogger(__name__)
@@ -121,7 +121,7 @@ def _profile_from_session_key(session_key: str) -> Optional[str]:
     return None if profile == "default" else profile
 
 
-class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePlatformAdapter):
+class RelayAdapter(SendOnce, BehindHolderMixin, RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePlatformAdapter):
     """Generic relay adapter advertising a connector-negotiated capability profile."""
 
     # The connector splits to max_message_length (never pre-truncate); its result cannot report a lost chunk.
@@ -855,6 +855,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             logger.warning("relay handshake failed: %s", exc)
             return False
         self._apply_descriptor(descriptor)
+        self._tell_who_may_talk()
         # Only the production WebSocket transport exposes `auth_revoked`.
         if hasattr(self._transport, "auth_revoked"):
             self._start_revocation_monitor()
@@ -875,6 +876,8 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         # Inbound replay dedupe: the relay leg is at-least-once — on WS re-handshake the connector replays its
         # durable buffer, and a long turn straddling a quiet socket drop got re-run (final answer 2-5x).
         # Platform message identity is stable across replays.
+        if await self._may_not_talk(event):
+            return None  # acknowledged: nobody here will read it
         runner = getattr(self._message_handler, '__self__', None)
         native = getattr(runner, 'session_authority', None) is not None and not event.get_command()
         dedupe_key = None if native else self._inbound_dedupe_key(event)
@@ -895,7 +898,8 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             # never also dispatched as chat.
             if consumed := await self._consume_prompt_response(event):
                 return consumed if isinstance(consumed, asyncio.Task) else None  # a command's: ACKed on its end
-            await self._localize_inbound_media(event)
+            if not self._leave_files_for_lane(event, runner):
+                await self._localize_inbound_media(event)
         except asyncio.CancelledError:
             # Teardown cancels the reader mid-frame, before admission and before the ACK, so the
             # connector replays this frame; the replay must be admitted, not dropped as seen.
@@ -912,19 +916,6 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         if getattr(runner, 'session_authority', None) is not None:
             return start_relay_command(self, event, dedupe_key)
         await self.handle_message(event)
-
-    async def note_command_starts(self, event: Any) -> bool:
-        """A typed command is about to act: a holder forgets it first, so a gateway killed now does not run it again."""
-        await let_go(event)
-        return True
-
-    def note_inbound_settled(self, event: Any) -> None:
-        """The gateway is done with *event* and no transcript row will say so, or has stored it for the next process."""
-        task = asyncio.get_running_loop().create_task(let_go(event))
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
-
-    note_inbound_stored = note_inbound_settled
 
     _SEEN_INBOUND_MAX = 512
 
@@ -1032,11 +1023,6 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         except Exception:
             logger.debug("slack session-thread stamp failed", exc_info=True)
 
-    async def _localize_inbound_media(self, event) -> None:
-        """Download connector attachments, retaining metadata for each surviving file."""
-        from gateway.relay.adapter_inbound_media import localize_inbound_media
-        await localize_inbound_media(event, self._get_media_client)
-
     def prime_routing_cache(self, event) -> None:
         """Fill cold scope/user egress caches for a restored turn; preserve newer live routing."""
         if event is None or getattr(event, "source", None) is None:
@@ -1121,6 +1107,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         from gateway.relay.ws_transport import _env_disconnect_budget_s
         _started = time.monotonic()
         _budget = _env_disconnect_budget_s()
+        self._end_telling()
         # Stop the revocation monitor first so it can't fire a spurious fatal
         # during/after a deliberate teardown.
         if self._revocation_monitor is not None:
@@ -1303,13 +1290,14 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             descriptor = self.descriptor
         return self._stamp_format_hints(descriptor, str(platform_value), metadata)
 
-    async def send(
+    async def _send_once(
         self,
         chat_id: str,
         content: str,
         reply_to: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
+        """Send a relayed message (``SendOnce.send``)."""
         send_metadata = dict(metadata or {})
         explicit_platform = send_metadata.pop("_relay_logical_platform", None)
         # Consumer-declared interim send (commentary, tail flush): NOT the turn-final,
@@ -1344,15 +1332,11 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         # this send into a thread it just created, the result carries thread_id (+
         # initial name). The conversation was keyed on the PARENT channel, so this is
         # the only place the gateway learns where the reply landed.
-        try:
-            _at_thread = result.get("thread_id")
-            _at_name = result.get("auto_thread_name")
-            if _at_thread and _at_name:
-                self._auto_thread_by_chat[str(chat_id)] = (str(_at_thread), str(_at_name))
-                if len(self._auto_thread_by_chat) > 256:
-                    self._auto_thread_by_chat.pop(next(iter(self._auto_thread_by_chat)), None)
-        except Exception:
-            pass
+        _at_thread, _at_name = result.get("thread_id"), result.get("auto_thread_name")
+        if _at_thread and _at_name:
+            self._auto_thread_by_chat[str(chat_id)] = (str(_at_thread), str(_at_name))
+            if len(self._auto_thread_by_chat) > 256:
+                self._auto_thread_by_chat.pop(next(iter(self._auto_thread_by_chat)), None)
         # Wake the rename lane on EVERY send into this chat: "nowhere new" is an
         # answer it should get now rather than by outlasting a timeout.
         waiter = self._auto_thread_waiters.get(str(chat_id))
@@ -1684,7 +1668,7 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             action["sha256"] = sha256
             if to_holder(self._transport):  # and so is its name
                 action["filename"] = shown_name or document_name(source)
-        behind_holder = discord_holder() is not None
+        behind_holder = process_has_holder()
         send = partial(self._gated_op, chat_id, action, platform=platform, surface_declines=True, surface_ambiguous=True)
         result = await (self._file_posted_once(action, send) if behind_holder and source_is_path else send())
         if result is None:

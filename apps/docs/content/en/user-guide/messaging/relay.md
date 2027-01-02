@@ -160,7 +160,7 @@ platforms:
 
 On the holder's computer, make a directory with a `config.yaml` that has the gateway's `discord:` and
 `platforms.discord` settings, and a `.env` with `DISCORD_BOT_TOKEN`, the gateway's other `DISCORD_*` and
-`GATEWAY_ALLOW*` lines (the holder decides who may talk to the bot) and `GATEWAY_RELAY_SECRET`. The secret is any long random string, the
+`GATEWAY_ALLOW*` lines and `GATEWAY_RELAY_SECRET`. The secret is any long random string, the
 same in the gateway's `.env`. `group_sessions_per_user`, `thread_sessions_per_user` and `gateway.multiplex_profiles`
 must be the gateway's too: both sides derive a chat's session key from them. Then run, under a supervisor that
 restarts it:
@@ -191,6 +191,23 @@ bot post a file of its own, or give the gateway a file nobody sent. It can keep 
 `forwarded: true` it can also read each file, as it can read each message. The gateway gives a file only while the link
 is up, and waits for the link up to 4 minutes, so a program that takes the port after the holder went is given none.
 `localhost` in `url` is dialled as `127.0.0.1`, where the holder listens.
+
+Who may talk to the bot is set on the gateway's computer alone: its allowed users and roles, and the people approved
+with `hermes pairing`. The gateway tells the holder at each connection and within seconds of a change, and checks each
+message again itself, so a person you remove is refused at once. The holder keeps what it was last told for its next
+start. The same lines in the holder's directory count only until the gateway has connected for the first time. Which
+channels the bot listens in, and who may press an approval card under `require_admin_for_exec_approval`, are still read
+from the holder's own `config.yaml`: change those on both computers.
+
+One gateway and one holder belong together. A second gateway with the same `gateway_id` gets no link while the first
+one answers, and the holder pages. A gateway gives no link to a holder that ran beside the one it was linked to: that
+one holds messages that were answered already. To go on with such a holder, stop it, move its
+`connector/holder-<bot_id>.db` away and start it again. Nothing can see a gateway with `connection: local` on a third
+computer that uses the same bot token: it answers every message a second time.
+
+An attachment is fetched again for up to 5 minutes when the link fails, and the chat is told of one that could not be
+fetched. When there is no link for 5 minutes, or the gateway refuses a message for good, it pages once if the fleet
+pager is installed on its computer; the chat of a refused message is told.
 
 Update the gateway and the holder together. An older version on one side gets no link, or a link on which no attachment
 is taken or given, while text still passes; the gateway's log says which side is older.

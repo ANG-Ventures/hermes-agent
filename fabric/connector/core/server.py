@@ -11,6 +11,7 @@ import json
 import logging
 import secrets
 import ssl
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
@@ -32,6 +33,13 @@ UNAUTHORIZED_CLOSE = 4401
 #: in time (a slow gateway, or an older one), was made for another connection, or a line came without the link's seal.
 NOT_PROVEN_CLOSE, NOT_PROVEN = 4408, "no link_proof in time"
 OTHER_LINK = "the proof is of another connection; is holder.forwarded the same on both sides?"
+#: Close code for a gateway whose name another gateway process already has a working link under.
+SECOND_GATEWAY_CLOSE, SECOND_GATEWAY = 4409, "another gateway with this name is connected"
+#: How long the gateway that has the link may take to say that it is still there, when another one dials.
+ALIVE_WAIT_S = 10.0
+#: How long the place of a gateway whose link broke is kept for it, from another one that already ran by then.
+#: Both are shorter together than a gateway waits for the answer to its hello.
+LINK_BACK_S = 10.0
 _HEARTBEAT_S = 60.0
 
 Frame = dict[str, Any]
@@ -50,6 +58,14 @@ class Link:
     generation: int = 0
     #: The address it dialled from, for the log.
     remote: str = ""
+    #: The gateway process, by its own sealed word (``holder_peer.INSTANCE``), and for how long it had run when it
+    #: dialled. "" for one that does not say.
+    instance: str = ""
+    up_s: float = 0.0
+    alive: asyncio.Event = field(default_factory=asyncio.Event)  # it answered a ``link_check``
+
+    def is_other_process(self, other: "Link") -> bool:
+        return bool(self.instance and other.instance and self.instance != other.instance)
 
     @property
     def name(self) -> str:
@@ -99,11 +115,17 @@ class ConnectorServer:
         self.on_link_ready: Optional[Callable[[Link, str], Awaitable[None]]] = None
         #: Called with the older and the newer link when a gateway dialled while its earlier link was open.
         self.on_link_replaced: Optional[Callable[[Link, Link], None]] = None
+        #: Called with the link that stays and the one refused, when a second gateway process with its name dialled.
+        self.on_second_gateway: Optional[Callable[[Link, Link], None]] = None
+        #: What the ``descriptor`` frame says of this connector (``gateway.relay.holder_peer``).
+        self.about: Callable[[], Optional[dict[str, Any]]] = lambda: None
         #: Also called for a link a newer one replaced; ``link_for`` then already names the newer one.
         self.on_link_down: Optional[Callable[[Link], Awaitable[None]]] = None
-        self.handlers: dict[str, FrameHandler] = {"hello": self._on_hello, "outbound": self._on_outbound}
+        self.handlers: dict[str, FrameHandler] = {"hello": self._on_hello, "outbound": self._on_outbound,
+                                                 "link_alive": self._on_link_alive}
         self._fronted: dict[str, tuple[str, CapabilityDescriptor]] = {}
         self._links: dict[str, Link] = {}
+        self._broke: dict[str, tuple[Link, float]] = {}  # the last link of a gateway that did not say goodbye, and when
         self._accepted = 0
         self._tasks: set[asyncio.Task[Any]] = set()
         self._runner: Optional[web.AppRunner] = None
@@ -145,6 +167,11 @@ class ConnectorServer:
     def is_current(self, link: Link) -> bool:
         """False for a link that a newer one of its gateway replaced, or that closed."""
         return self._links.get(link.gateway_id) is link
+
+    def is_other_gateways(self, link: Link) -> bool:
+        """Whether the place of *link* is another gateway process's by now."""
+        current = self._links.get(link.gateway_id)
+        return current is not None and current.is_other_process(link)
 
     async def deliver(self, gateway_id: str, event: Mapping[str, Any], buffer_id: Optional[str] = None) -> bool:
         """Push one inbound event to a session host. False: no ready link for the event's platform, or it closed."""
@@ -190,12 +217,22 @@ class ConnectorServer:
         # The bearer says nothing of who shows it: a process that caught it (the gateway dials whoever listens on
         # its port) opened a link with it. Both sides prove on this socket that they have the secret, before the
         # link counts for anything, the gateway's current link included.
-        seal = await self._proven(request.remote, ws, gateway_id)
-        if seal is None:
+        proven = await self._proven(request.remote, ws, gateway_id)
+        if proven is None:
             return ws
+        seal, about = proven
         self._accepted += 1
-        link = Link(gateway_id, ws, seal, generation=self._accepted, remote=str(request.remote or ""))
+        link = Link(gateway_id, ws, seal, generation=self._accepted, remote=str(request.remote or ""),
+                    instance=str(about.get("instance") or ""), up_s=float(about.get("up_s") or 0.0))
+        if (first := await self._working_link_of_another(link)) is not None:
+            logger.warning("connector: link %s refused: %s is another gateway process with the same name, and its link "
+                         "works. Both would be given the same messages", link.name, first.name)
+            if self.on_second_gateway is not None:
+                self.on_second_gateway(first, link)
+            await ws.close(code=SECOND_GATEWAY_CLOSE, message=SECOND_GATEWAY.encode())
+            return ws
         older = self._links.get(gateway_id)
+        self._broke.pop(gateway_id, None)
         self._links[gateway_id] = link
         if older is not None:  # the host dialled again; its old socket is dead or about to be
             if self.on_link_replaced is not None and not older.ws.closed:
@@ -213,13 +250,52 @@ class ConnectorServer:
         finally:
             if self._links.get(gateway_id) is link:
                 del self._links[gateway_id]
+                if ws.close_code != 1000:
+                    self._broke[gateway_id] = link, time.monotonic()
             if self.on_link_down is not None:
                 await self.on_link_down(link)
         return ws
 
-    async def _proven(self, remote: Optional[str], ws: web.WebSocketResponse, gateway_id: str) -> Optional[LinkSeal]:
-        """This link's seal, once the caller has proved that it is *gateway_id* on this very connection, and this
-        side has proved itself to it. None for any other caller: that is logged, and *ws* is closed."""
+    async def _working_link_of_another(self, link: Link) -> Optional[Link]:
+        """The link that keeps the place *link* asks for: another gateway process has it, and answers. Two gateways
+        with one name took the link from each other, and a message one had taken in and not acknowledged went to the
+        other too. None: *link* may have the place, and nothing else ran since that was found."""
+        while True:
+            older = self._links.get(link.gateway_id)
+            if older is None:
+                broke, at = self._broke.get(link.gateway_id, (None, 0.0))
+                since = time.monotonic() - at
+                # One that began after the break is most likely the next gateway on that computer: no wait.
+                if broke is None or not link.is_other_process(broke) or link.up_s < since or since >= LINK_BACK_S:
+                    return None
+                await asyncio.sleep(0.1)
+            elif not link.is_other_process(older):
+                return None
+            elif await self._answers(older):
+                return older
+            elif self._links.get(link.gateway_id) is older:
+                return None
+
+    @staticmethod
+    async def _answers(link: Link) -> bool:
+        link.alive.clear()
+        try:
+            async with asyncio.timeout(ALIVE_WAIT_S):
+                if not await link.send({"type": "link_check"}):
+                    return False
+                await link.alive.wait()
+        except TimeoutError:
+            return False
+        return True
+
+    async def _on_link_alive(self, link: Link, _frame: Frame) -> None:
+        link.alive.set()
+
+    async def _proven(self, remote: Optional[str], ws: web.WebSocketResponse,
+                      gateway_id: str) -> Optional[tuple[LinkSeal, Frame]]:
+        """This link's seal and what the gateway says of itself, once the caller has proved that it is *gateway_id* on
+        this very connection, and this side has proved itself to it. None for any other caller: that is logged, and
+        *ws* is closed."""
         nonce, seal = secrets.token_hex(16), None
         here = FORWARDED if self._forwarded else tcp_link(ws.get_extra_info("peername"), ws.get_extra_info("sockname"))
         answer = await self._answer_to_challenge(ws, nonce)
@@ -235,7 +311,9 @@ class ConnectorServer:
                     "program on the port the gateway dials passes its login on, or platforms.discord.holder.forwarded "
                     "is not the same on both sides")
         elif await ws_send(ws, {"type": "link_proven", "proof": seal.proof()}):
-            return seal
+            about = answer.get("gateway")
+            vouched = isinstance(about, str) and seal.vouches(about, answer.get("gateway_mac"))
+            return seal, json.loads(about) if vouched else {}
         else:
             return None
         logger.warning("connector: link from %s as %s refused: its bearer was good, and %s", remote, gateway_id, said)
@@ -276,8 +354,10 @@ class ConnectorServer:
             logger.warning("connector: %s asked for %s bot %r, which is not held here; check its "
                            "GATEWAY_RELAY_PLATFORMS and GATEWAY_RELAY_BOT_IDS", link.gateway_id, platform, bot_id)
             return
+        about = self.about()
+        # The version again, and under the seal: the challenge has none.
         if not await link.send({"type": "descriptor", "descriptor": json.loads(descriptor.to_json()),
-                                "link_version": LINK_VERSION}):  # again, and under the seal: the challenge has none
+                                "link_version": LINK_VERSION, **({"holder": about} if about else {})}):
             return
         link.fronts[platform] = bot_id
         if self.on_link_ready is not None:

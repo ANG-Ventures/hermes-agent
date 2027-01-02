@@ -27,14 +27,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import secrets
 import time
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 from fabric.contracts import wire
 from fabric.lease import HolderWord, sleep_counting_clock
-from gateway.relay.holder_switch import discord_holder
+from gateway.relay.holder_switch import process_has_holder
 from gateway.relay.prompt_resolvers import close_prompt
 from gateway.run_turn_final_reconcile import FINISHING_STREAMED_REPLY
 
@@ -120,15 +122,70 @@ class SendOnce:
         #: until that reply is sent to the chat whole, in its place (``_cut_beginning_removed``). By message:
         #: two cut replies in one chat are two notes, and each is spent by its own reply only.
         self._cut_beginnings: dict[str, dict[str, str]] = {}
+        #: chat id -> the first piece of a streamed reply whose stream ended before the holder said whether it is
+        #: posted: its send, to be made again under its key for the message's id.
+        self._first_pieces: dict[str, _FirstPiece] = {}
+
+    async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
+                   metadata: Optional[dict[str, Any]] = None) -> Any:
+        """The adapter's send. Behind a holder, the first piece of a streamed reply (``expect_edits``) goes under a key
+        of its own, and one that got no answer is made again when the link is there: the holder posts it once and
+        says its id, and the stream goes on in that message. Without an id the whole reply was posted under it, and
+        its opening showed twice."""
+        send = self._send_once  # ty: ignore[unresolved-attribute]  # the adapter's one send frame
+        if _send_key.get() is not None or not (metadata or {}).get("expect_edits") or not process_has_holder():
+            return await send(chat_id, content, reply_to=reply_to, metadata=metadata)
+        piece = _FirstPiece(secrets.token_hex(16), content, reply_to, metadata, time.monotonic() + SEND_AGAIN_S)
+        self._first_pieces.pop(str(chat_id), None)
+        result = await self._send_piece(chat_id, piece)
+        if not _outcome_unknown(result):
+            return result
+        self._first_pieces[str(chat_id)] = piece  # the turn can end this call while it waits: then the reply asks
+        result = await self._piece_again(chat_id, piece, result)
+        if self._first_pieces.get(str(chat_id)) is piece and not _outcome_unknown(result):
+            del self._first_pieces[str(chat_id)]
+        return result
+
+    async def _send_piece(self, chat_id: str, piece: "_FirstPiece") -> Any:
+        token = _send_key.set(piece.key)
+        try:
+            return await self._send_once(  # ty: ignore[unresolved-attribute]  # the adapter's
+                chat_id, piece.content, reply_to=piece.reply_to, metadata=piece.metadata)
+        finally:
+            _send_key.reset(token)
+
+    async def _piece_again(self, chat_id: str, piece: "_FirstPiece", result: Any) -> Any:
+        """*piece* made again under its key until the holder answers. A try that found no link says nothing of an
+        earlier one that was written: its outcome stays unknown, which the stream must not take for "not posted"."""
+        while (time.monotonic() < piece.until and await self._link_again(piece.until - time.monotonic())):
+            again = await self._send_piece(chat_id, piece)
+            if not _outcome_unknown(again) and not _no_link(again):
+                return again
+            await asyncio.sleep(1.0)  # no answer again, with the link said to be there: no spin
+        raw = result.raw_response if isinstance(result.raw_response, Mapping) else {}
+        result.raw_response = {**raw, "delivery_uncertain": True}
+        return result
+
+    async def _first_piece_of(self, chat_id: Any, content: Any) -> Optional[str]:
+        """The id of the message with the first piece of the reply *content*, when its stream ended without one."""
+        piece = self._first_pieces.get(str(chat_id))
+        if piece is None or not piece.begins(content):
+            return None
+        del self._first_pieces[str(chat_id)]
+        if time.monotonic() >= piece.until:
+            return None
+        result = await self._piece_again(str(chat_id), piece, _not_asked())
+        return str(result.message_id) if result.success and result.message_id else None
 
     async def _send_with_retry(self, *args: Any, **kwargs: Any) -> Any:
         send = super()._send_with_retry  # ty: ignore[missing-attribute]  # the adapter's, after this mixin
-        if _send_key.get() is not None or discord_holder() is None:
+        if _send_key.get() is not None or not process_has_holder():
             return await send(*args, **kwargs)
         token, until = _send_key.set(secrets.token_hex(16)), time.monotonic() + SEND_AGAIN_S
         try:
             chat_id = args[0] if args else kwargs.get("chat_id")
-            cut = self._cut_beginning_of(chat_id, args[1] if len(args) > 1 else kwargs.get("content"))
+            content = args[1] if len(args) > 1 else kwargs.get("content")
+            cut = self._cut_beginning_of(chat_id, content) or await self._first_piece_of(chat_id, content)
             result = await send(*args, **kwargs)
             unknown = result if _outcome_unknown(result) else None
             if unknown is None and not _no_link(result):
@@ -151,7 +208,7 @@ class SendOnce:
     def SPLITS_OVERSIZED_FINAL_EDIT(self) -> bool:
         """Behind a holder the gateway's last edit of a reply carries all of it (``edit_message``), so a reply
         whose stream was cut is finished in the message it began."""
-        return discord_holder() is not None
+        return process_has_holder()
 
     async def edit_message(self, chat_id: str, message_id: str, content: str, *, finalize: bool = False,
                            metadata: Optional[dict[str, Any]] = None) -> Any:
@@ -165,7 +222,7 @@ class SendOnce:
         refused a continuation), the message is noted: the reply is sent whole next, and the noted message is
         removed when that is posted."""
         edit = self._edit_once  # ty: ignore[unresolved-attribute]  # the adapter's one edit frame
-        if not (finalize and FINISHING_STREAMED_REPLY.get()) or discord_holder() is None:
+        if not (finalize and FINISHING_STREAMED_REPLY.get()) or not process_has_holder():
             return await edit(chat_id, message_id, content, finalize=finalize, metadata=metadata)
         token, until = _send_key.set(secrets.token_hex(16)), time.monotonic() + SEND_AGAIN_S
         try:
@@ -245,7 +302,7 @@ class SendOnce:
         answer is still not known: None when no try was written, so no card can be there; else a success marked
         ``ambiguous``. The card may be in the chat: taken down here, its buttons were dead and the turn went on
         unanswered. If it is not there, the prompt ends by its own timeout."""
-        behind_holder = discord_holder() is not None
+        behind_holder = process_has_holder()
 
         def ask() -> Awaitable[Optional[dict]]:
             return self._gated_op(  # ty: ignore[unresolved-attribute]  # the adapter's
@@ -297,7 +354,7 @@ class SendOnce:
         """A button of a card this gateway process did not post was pressed: True, the press is spent. Behind a
         holder there is no other gateway: the card is this one's, from before its restart, and the presser is
         told that it expired. The press did nothing and said nothing, and the buttons stayed on."""
-        if discord_holder() is None:
+        if not process_has_holder():
             logger.debug("relay prompt_response %s (option=%s) belongs to another gateway instance — ignoring",
                          prompt_id, option_id)
             return True
@@ -314,6 +371,31 @@ class SendOnce:
             return False
         await transport.wait_platform_ready("discord", wait_s)
         return bool(transport.is_platform_ready("discord"))
+
+
+#: The end of a stream's piece that the whole reply need not have: a cursor, a fence closed for display.
+_PIECE_END = 8
+
+
+@dataclass(frozen=True)
+class _FirstPiece:
+    key: str
+    content: str
+    reply_to: Optional[str]
+    metadata: Optional[dict[str, Any]]
+    until: float  # the holder and Discord know the key for about as long
+
+    def begins(self, reply: Any) -> bool:
+        piece = self.content.strip()
+        same = len(os.path.commonprefix([piece, _whole(reply)]))
+        # A piece as short as its possible end must be there whole: "OK" does not begin "On it".
+        return same > 0 and same >= (len(piece) - _PIECE_END if len(piece) > 3 * _PIECE_END else len(piece))
+
+
+def _not_asked() -> Any:
+    from gateway.platforms.base import SendResult
+
+    return SendResult(success=False, error="not asked")
 
 
 def _no_answer(error: Optional[str]) -> bool:
@@ -393,7 +475,7 @@ def framed(adapter: Any, action: dict) -> dict:
     written into a link that went dark arrives when the link is back, after the edit that finished the reply),
     and with the frame header when the adapter has a holder link."""
     key, op = _send_key.get(), action.get("op")
-    behind_holder = discord_holder() is not None
+    behind_holder = process_has_holder()
     finishing = FINISHING_STREAMED_REPLY.get() and op == "edit" and behind_holder
     if op == "edit" and behind_holder:
         action = {**action, "edit_seq": _edit_seq()}
