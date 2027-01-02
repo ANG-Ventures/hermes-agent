@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 from gateway.kanban_home_link import home_link
+from gateway.kanban_owner_wake_rows import log_declined
 
 if TYPE_CHECKING:
     from gateway.kanban_owner_wake import PrHealthFn, WakeState, _Board
@@ -157,6 +158,7 @@ def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], 
         return None
     if pointer is None:
         ow.scan(state, now, ow.default_pr_health() if pr_health is None and default_health else pr_health)
+        log_declined(runner, state)
         return ow._Board()
     home_link(runner).held = _held(state)
     _mark_held_away(state)
@@ -182,6 +184,8 @@ def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], 
     state.unread = {str(k): float(v) for k, v in got["unread"].items()}
     state.resume = dict(got["resume"])
     _mark_held_away(state)      # what this scan queued is held away too
+    state.declined = list(got.get("declined") or ())    # a home on older code does not say
+    log_declined(runner, state)
     return ow._Board(got["cards"])
 
 
@@ -223,10 +227,10 @@ def home_scan(state: dict, now: float) -> dict:
     if state.get("record") != RECORD:
         return {**state, "cards": {}, "left_out": {"": "board left out: gateway older than home"}}
     within = state.get("within")
-    held = SimpleNamespace(**{name: dict(state.get(name) or {}) for name in _SCAN_STATE})
+    held = SimpleNamespace(**{name: dict(state.get(name) or {}) for name in _SCAN_STATE}, declined=[])
     boards = BoardsLeftOut()
     began = time.monotonic()
-    scan(cast(WakeState, held), now, default_pr_health(),      # scan touches _SCAN_STATE only
+    scan(cast(WakeState, held), now, default_pr_health(),      # scan touches _SCAN_STATE and ``declined`` only
          each=_RowByRow(boards, None if within is None else began + within))
     cards: dict = {}
     after, last = held.resume.pop("|card", None), None
@@ -245,7 +249,7 @@ def home_scan(state: dict, now: float) -> dict:
             json.dumps(now_card)
             cards[key] = now_card
     return {**{name: getattr(held, name) for name in _SCAN_STATE}, "cards": cards, "left_out": boards.left_out,
-            "record": RECORD, "owed_wakes": record_switch.mode("owed_wakes")}
+            "record": RECORD, "owed_wakes": record_switch.mode("owed_wakes"), "declined": held.declined}
 
 
 # What loses a wake when it is gone: the held wakes, and the positions that say what was read. Not ``comment_floor``:

@@ -853,6 +853,7 @@ class WakeState:
         # Where a scan on the board's home ran out of time: board -> the owed row it read last, "|card" -> the held
         # card it read last. The next scan starts after it, so no owed row or held card waits behind the same one.
         self.resume: dict[str, Any] = {}
+        self.declined: list = []     # kanban_owner_wake_rows.note_declined; not saved
         self.checkpoint_profile = None
         self.checkpoint_unread = False   # the board's copy could not be read: no scan and no write until it is
         self._file_sha: Optional[str] = None  # of the file as this process last read or wrote it
@@ -1193,7 +1194,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
             marks = ",".join("?" for _ in SCAN_KINDS)
             select = (f"SELECT e.id, e.task_id, e.kind, e.payload, e.run_id, e.created_at, "
                       f"{actor} AS actor_sid, {actor_profile} AS actor_profile, "
-                      f"t.session_id AS home_sid, t.title, t.body, t.boomerang_wake, t.result, t.assignee ")
+                      f"t.session_id AS home_sid, t.title, t.body, t.boomerang_wake, t.result, t.assignee, {_rows.SUBSCRIBED} ")
             events = "FROM task_events e JOIN tasks t ON t.id = e.task_id "
             new = f"WHERE e.id > ? AND e.kind IN ({marks}) ORDER BY e.id LIMIT ?"
             params = (cursor, *SCAN_KINDS, SCAN_LIMIT)
@@ -1244,8 +1245,8 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
 def _queue_row(state: WakeState, slug: str, r: Any, item: Optional[dict], now: float) -> int:
     """Hold one classified event for its card's owner. Returns events queued (0 or 1). Raises, with nothing held,
     when what it would hold cannot be written as JSON: one BLOB in there and no state is saved."""
-    if item is None:
-        return 0
+    if item is None or "declined" in item:
+        return _rows.note_declined(state, slug, r, item)
     rkey = routed_recipient(item)
     line = not rkey and _oph.is_line(item["kind"]) and _oph.routes(r["home_sid"])
     key = f"{slug}|{r['task_id']}" + (f"|to:{rkey}" if rkey else _oph.LINE_KEY if line else "")
@@ -1315,18 +1316,18 @@ def routed_recipient(item: dict) -> str:
 
 
 def _classify_handback(kb: Any, conn: Any, r: Any, item: dict, pr_health: Optional[PrHealthFn],
-                       memo: dict) -> Optional[dict]:
+                       memo: dict) -> dict:
     payload = item["payload"] or {}
     if _oph.is_handback(item["actor_profile"], r["home_sid"]):
         return {**item, "trigger": TRIGGER_HANDBACK, "reason": _clip(payload.get("summary"), 400)}
     # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
     # operator writes a fresh review_requested that wakes as usual.
     if kb.review_on_hold(conn, r["task_id"], payload.get("reviewer")):
-        return None
+        return {**item, "declined": "review-hold"}
     verdict = handback_pr_verdict(kb, conn, {"id": r["task_id"], "result": r["result"]}, payload,
                                   r["run_id"], pr_health, memo)
     if not verdict["state"]:
-        return None
+        return {**item, "declined": "pr-not-red"}
     return {**item, "trigger": TRIGGER_RED_HANDBACK, "pr_state": verdict["state"], "red_keys": verdict["keys"]}
 
 
@@ -2001,7 +2002,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             logger.warning("kanban owner-wake: cannot re-read %s (%s); retrying", key, exc)
             continue
         if current is None or wake_off(current.get("body")):
-            state.pending.pop(key, None)  # card gone, or opted out while held
+            await _rows.drop_card(runner, state, key, current, "wake-off" if current else "card-gone", now, mode)
             continue
         card["items"] = await _rows.live_items(runner, card, current, now, mode)
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
@@ -2029,8 +2030,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                    else "home is not a chat origin" if not is_chat_origin(entry)
                    else f"owner profile {owner_profile!r} is not an operator profile")
             _log_needs_input_cut(key, card["items"], [], why)
-            logger.debug("kanban owner-wake: %s has no live operator home here; line only", key)
-            state.pending.pop(key, None)
+            await _rows.drop_card(runner, state, key, current, "no-live-home", now, mode)
             continue
         own = {str(card.get("home_sid") or ""), str(getattr(entry, "session_id", "") or "")}
         # t_f3323c8a W8b: "children ready" is news even to the session that closed
