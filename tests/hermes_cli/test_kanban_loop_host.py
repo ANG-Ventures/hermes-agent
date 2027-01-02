@@ -1168,7 +1168,7 @@ def test_the_per_run_home_has_the_views_the_lane_plugins_read(card, home, tmp_pa
     for name, view in views.items():
         (home / "config" / name).write_text(json.dumps(view), encoding="utf-8")
     assert stub_mod.main() == 0
-    sent.append(kanban_helper_stub._start({"task_id": card, "profile": "alpha", "goal": "g", "grant": "G"}, types.SimpleNamespace(
+    sent.append(kanban_helper_stub._start({"task_id": card, "profile": "alpha", "goal": "g", "grant": "G"}, types.SimpleNamespace(session="S",
         commit=COMMIT, host="pool-1"), [{"model": "m", "provider": "p", "hosts": []}], home / "profiles" / "alpha"))
     without, config, helper = (loop_remote.make_home(json.loads(json.dumps(start)), tmp_path / "runs").parents[1]
                                / "config" for start in sent)
