@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 from agent.turn_facade_lease import turn_owner
 from gateway.kanban_boomerang_wake import _busy_fork_parent, _gateway_stopping
@@ -63,10 +63,10 @@ class ForkRelaunch:
         self._stop.set()
         self._interrupt()
 
-    def prepare(self, *, wait_s: Optional[float] = None) -> bool:
+    def prepare(self) -> bool:
         """False: the gateway is stopping, the unit stays with the next boot. True: go on, with or without a parent."""
         started = time.monotonic()
-        deadline = started + (LIVE_PARENT_WAIT_S if wait_s is None else wait_s)
+        deadline = started + LIVE_PARENT_WAIT_S
         unit = self._record.get("delegation_id")
         while not self._stop.is_set():
             if _gateway_stopping(self._runner):
@@ -74,6 +74,8 @@ class ForkRelaunch:
             view = live_fork_view(self._runner, self._record.get("route") or {})
             if view is not None:
                 self._parent._live_fork_parent = view
+                # The child runner reads the sandbox and the cwd of its parent's terminal under this id.
+                self._parent._current_task_id = getattr(view, "_current_task_id", None)
                 logger.info("async_delegation_fork_relaunch delegation_id=%s parent=live waited_s=%.0f",
                             unit, time.monotonic() - started)
                 return True

@@ -64,7 +64,7 @@ from agent.subagents.registry import (
     child_interrupt_message, get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents,
     set_spawn_paused, steer_subagent,
 )
-from tools.delegate_tool_routing import persist_task_route
+from tools.delegate_tool_routing import keep_refusals, persist_task_route, record_refusals
 from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
@@ -3979,6 +3979,7 @@ def _build_durable_background_spec(
     task_schemas: Optional[list[Optional[dict[str, Any]]]] = None,
     skills: Optional[list[str]] = None,
     routing_cfg: Optional[dict[str, Any]] = None,
+    refused: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """Build the non-secret restart intent for a routable gateway session. Call-level inputs that
     delegate_task applies outside ``task_list`` (top-level ``images`` / ``output_schema`` / ``skills``)
@@ -4050,6 +4051,7 @@ def _build_durable_background_spec(
         if "skills" not in task and skills is not None:
             persisted["skills"] = list(skills)
         persisted_tasks.append(persisted)
+    record_refusals(persisted_tasks, refused or [])
 
     effective_agent = next((c for c in children or () if c is not None), parent_agent)
     effective_provider = creds.get("provider") or getattr(effective_agent, "provider", None)
@@ -4834,8 +4836,9 @@ def _delegate_task_impl(
     routes, _routes_err = _hot_path_routes(task_list, cfg, routing_cfg, _own_route, _inherits, parent_agent)
     if _routes_err:
         return tool_error(_routes_err)
-    if not _recovery_spec:  # a recovered unit is that work's own next run, never a second copy of it
-        routes = refuse_waiting_duplicates(task_list, routes, parent_agent)
+    # A recovered unit is that work's own next run, never a second copy of it.
+    routes = (keep_refusals(task_list, routes) if _recovery_spec
+              else refuse_waiting_duplicates(task_list, routes, parent_agent))
     runnable = [r for r in routes if not r.error]
     if not runnable:
         return tool_error(" ".join(dict.fromkeys(r.error for r in routes)))
@@ -5627,6 +5630,7 @@ def _delegate_task_impl(
                 task_schemas=task_schemas,
                 skills=skills,
                 routing_cfg=routing_cfg,
+                refused=refused,
             )
         except Exception as exc:
             logger.error(

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from tools.async_delegation_store import _carries_credential, persistable_fallback_chain, redact_url
-from tools.delegate_tool_fork import recovered_fork_parent
+from tools.delegate_tool_fork import DISPATCH_REFUSAL, recovered_fork_parent
 from utils.urls import is_unrouted_base_url
 
 _ROUTING_FILTERS = frozenset({"providers_allowed", "providers_ignored", "providers_order", "provider_sort",
@@ -201,3 +202,15 @@ def recovered_task_parent(parent, task, record, *, inherits, delegation_cfg, tra
 
     chosen = recovered_fork_parent(parent, task, record, transcript, rebuild)
     return chosen, inherits or route is not None or chosen is not parent
+
+
+def record_refusals(tasks, refused):
+    """Keep each dispatch refusal on its recorded task: no child was built for it, and its caller was told so."""
+    for entry in refused:
+        tasks[entry["task_index"]][DISPATCH_REFUSAL] = entry["error"]
+
+
+def keep_refusals(tasks, routes):
+    """*routes* of a recorded unit, where a task refused at its dispatch stays refused with the same line."""
+    return [replace(route, error=task[DISPATCH_REFUSAL]) if task.get(DISPATCH_REFUSAL) else route
+            for task, route in zip(tasks, routes)]

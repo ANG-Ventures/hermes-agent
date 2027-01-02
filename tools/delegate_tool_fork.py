@@ -277,9 +277,14 @@ def resolve_inherit_mode(inherit_context: Any, inherit_mode: Any) -> Optional[st
     return "fork" if inherit_context else None
 
 
+#: The key a recorded task keeps its dispatch refusal under: the caller was told, so no relaunch may run it.
+DISPATCH_REFUSAL = "dispatch_refusal"
+
+
 def is_fork_task(task: Any) -> bool:
-    """A recorded task that was dispatched as a fork."""
-    return isinstance(task, dict) and bool(task.get("inherit_context") or task.get("inherit_mode"))
+    """A recorded task that was dispatched as a fork; one its dispatch refused is not started again."""
+    return (isinstance(task, dict) and bool(task.get("inherit_context") or task.get("inherit_mode"))
+            and not task.get(DISPATCH_REFUSAL))
 
 
 #: Where an agent keeps the children its interrupt() reaches, and a stop it already got.

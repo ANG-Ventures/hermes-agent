@@ -16,7 +16,10 @@ from gateway import fork_relaunch
 from run_agent import AIAgent
 from tests.tools.test_delegate_tool_fork_mode import _PIN, _SEAT, _anthropic_response, _patches, _warm_parent
 from tests.tools.test_fork_pin_kept_until_served import _durable_fork_record
+from terminal_backends.process_registry import process_registry
+from tests.tools.test_delegate_sign_grant_background import _clean_queue_and_context, _parent, _patch  # noqa: F401  (fixture)
 from tools.delegate_detached import build_parent_and_runner
+from tools.delegate_tool_fork import ForkRefused
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
 
@@ -43,7 +46,7 @@ def _unserved_live_agent():
     return live
 
 
-def _run(monkeypatch, gateway, record, *, wait_s=30.0):
+def _run(monkeypatch, gateway, record):
     """The gateway's relaunch of *record*: ``(result, requests, recovered parent)``."""
     requests = []
 
@@ -66,7 +69,7 @@ def _run(monkeypatch, gateway, record, *, wait_s=30.0):
         built = build_parent_and_runner(record, "CONTINUE", {}, resolve_default=_runtime, resolve_for_provider=_runtime)
         runner, _interrupt = fork_relaunch.relaunch_runner(gateway, record, built)
         try:
-            assert runner.prepare(wait_s=wait_s) is True
+            assert runner.prepare() is True
             return runner(), requests, built[2]
         finally:
             built[2].close()
@@ -97,9 +100,63 @@ def test_the_relaunch_waits_for_the_sessions_next_answer_and_forks_on_its_seat(m
     assert live._active_children == []   # a stop of the session's turn does not reach the unit's fork
 
 
+def test_the_relaunched_fork_runs_in_its_sessions_sandbox(monkeypatch):
+    """The parent rebuilt from the record never ran a turn: its children were aliased to the "default" container."""
+    live, aliases = _warm_parent(), {}
+    record = _restarted_record(monkeypatch, live.session_id)
+    monkeypatch.setattr("tools.terminal_tool.register_container_alias", aliases.__setitem__)
+    try:
+        data, _, _ = _run(monkeypatch, _gateway(live), record)
+    finally:
+        live.close()
+    assert [r["status"] for r in data["results"]] == ["completed"], data
+    assert live._current_task_id and list(aliases.values()) == [live._current_task_id]
+
+
+def test_a_fork_refused_at_dispatch_stays_refused_after_a_restart(monkeypatch):
+    """The caller was told it did not run; after the restart the parent has a seat, so a retry would start it."""
+    specs, built, admit = [], [], False
+
+    def body(task_index, goal, *_a, **_kw):
+        return {"task_index": task_index, "status": "completed", "summary": goal, "api_calls": 1,
+                "duration_seconds": 0.0, "model": "m", "exit_reason": "completed"}
+
+    dt, child = _patch(monkeypatch, body)
+    real_spec = dt._build_durable_background_spec
+
+    def spec(**kw):
+        specs.append(real_spec(**kw))
+        return specs[-1]
+
+    def build(**kw):
+        if kw["inherit_mode"] == "fork" and not admit:
+            raise ForkRefused("turn_complete", "claude-alr")
+        built.append(kw["goal"])
+        return child
+
+    monkeypatch.setattr(dt, "_build_durable_background_spec", spec)
+    monkeypatch.setattr(dt, "_build_child_preserving_parent_tools", build)
+    out = json.loads(dt.delegate_task(background=True, parent_agent=_parent(), tasks=[
+        {"goal": "fork the conversation", "inherit_mode": "fork"}, {"goal": "read the brief"}]))
+    assert out["child_states"][0] == "refused" and built == ["read the brief"], out
+    process_registry.completion_queue.get(timeout=20)
+
+    record, admit = json.loads(json.dumps(specs[0][0])), True
+    record.update(delegation_id="deleg_cut", attempt={"attempt_id": "deleg_cut:g1", "generation": 1, "redispatch_count": 1})
+    run = dt.build_recovered_delegation_runner(record, "CONTINUE", _parent())
+    assert fork_relaunch.relaunch_runner(_gateway(), record, (run, None, None)) == (run, None)   # no fork to wait for
+    assert ad._store._restart_payload(record, 0.0, 0.0, died_before_start=False)["forks"] is False
+    monkeypatch.setattr("tools.delegate_tool_routing.recover_route_parent", lambda parent, *_a, **_kw: parent)
+    results = run()["results"]
+    assert built == ["read the brief"] * 2
+    assert [r["status"] for r in results] == ["error", "completed"]
+    assert results[0]["error"] == str(ForkRefused("turn_complete", "claude-alr"))
+
+
 def test_with_no_live_parent_the_refusal_says_dispatch_again(monkeypatch):
     record = _restarted_record(monkeypatch, "20261018_200000_parent")
-    data, requests, _ = _run(monkeypatch, _gateway(), record, wait_s=0)
+    monkeypatch.setattr(fork_relaunch, "LIVE_PARENT_WAIT_S", 0)
+    data, requests, _ = _run(monkeypatch, _gateway(), record)
     assert requests == []
     assert "dispatch it again from this session" in data["error"] and "reason=seat_known" in data["error"]
 
