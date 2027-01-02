@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import socket
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -108,7 +109,7 @@ def test_a_drain_on_the_first_home_reaches_the_moved_one(homes):
     assert [(h.name, h.state) for h in _pool(moved).pool_hosts] == [("ace-ai", "active")]
     (moved / "state" / "fleet-roles-runtime.json").unlink()     # the roles came and the state did not
     lost = _pool(moved)
-    assert not lost.pool_hosts and "ace-ai" in lost.warnings[0]
+    assert not lost.pool_hosts and "fleet-roles-runtime.json" in lost.warnings[0]
 
 
 def test_a_drain_only_the_destination_knows_is_not_dropped(homes):
@@ -138,6 +139,71 @@ def test_a_drain_only_the_destination_knows_is_not_dropped(homes):
     assert khf.check(moved, first_says("draining", "2026-12-31T09:00:00Z")) == {}               # still drained
     own.write_text("{damaged", encoding="utf-8")
     assert khf.ROLES_STATE in khf.check(moved, first_says("active", "2026-12-31T11:00:00Z"))
+
+
+@pytest.mark.parametrize("fields", [{"state": []}, {"state": None}, {}])
+def test_an_own_record_whose_state_is_no_word_is_a_drain_and_named(homes, fields):
+    """Prism d09021a2c212, and the same record when a move or a feed would replace it."""
+    first, moved, use = homes
+    record = {"schema": 1, "mirror": False, "hosts": {"ace-ai": {**fields, "last_change": {"at": "2026-12-31T00:00:00Z"}}}}
+    khf._write(moved / khf.ROLES_STATE, json.dumps(record).encode())
+    sent = khf.bundle(use(first))
+    use(moved)
+    for why in (khf.check(moved, sent), khf.take(moved, sent)["want"]):
+        assert f"ace-ai (its state is {fields.get('state')!r})" in why[khf.ROLES_STATE]
+    assert json.loads((moved / khf.ROLES_STATE).read_text(encoding="utf-8")) == record
+    use(first)                          # a home that is asked nothing of a stamp: what its pool reads
+    khf._write(first / khf.ROLES_STATE, json.dumps(record).encode())
+    pool = _pool(first)
+    assert [h.state for h in pool.pool_hosts] == ["draining"] and "ace-ai" in pool.warnings[0]
+
+
+@pytest.mark.parametrize("first_has_state", [True, False])      # the destination's file is replaced, or removed
+def test_a_drain_made_while_the_files_are_taken_is_not_lost(homes, monkeypatch, first_has_state):
+    """The writer holds the file's lock, as hermes-home's ``roles_runtime.store`` does, and comes after the judgement."""
+    import fcntl
+    first, moved, use = homes
+    own, drained = moved / khf.ROLES_STATE, '{"schema": 1, "mirror": false, "hosts": {"ace-ai": {"state": "draining"}}}'
+    active = json.dumps({"schema": 1, "mirror": False, "hosts": {"ace-ai": {"state": "active"}}})
+    khf._write(own, active.encode())
+    if first_has_state:
+        khf._write(first / khf.ROLES_STATE, active.replace("false", "true").encode())
+    sent = khf.bundle(use(first))
+    use(moved)
+
+    def drain():
+        with open(own.with_suffix(".lock"), "a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            own.write_text(drained, encoding="utf-8")
+    writer, judge = threading.Thread(target=drain), khf._drops_a_drain
+
+    def judged(root, sent):
+        why = judge(root, sent)
+        writer.start()
+        writer.join(0.3)                # without the lock it is done here, and what it wrote is then replaced
+        return why
+    monkeypatch.setattr(khf, "_drops_a_drain", judged)
+    assert khf.take(moved, sent)["want"] == {}
+    writer.join(10)
+    assert own.read_text(encoding="utf-8") == drained
+    assert [(h.name, h.state) for h in _pool(moved).pool_hosts] == [("ace-ai", "draining")]
+
+
+def test_a_drain_state_gone_from_the_moved_home_is_not_confirmed_and_is_sent_again(homes):
+    """Prism 70903b123a87: the sender's digest still matched the stamp, and the tracked row read as active."""
+    first, moved, use = homes
+    (first / khf.ROLES_STATE).write_text('{"schema": 1, "mirror": false, "hosts": {"ace-ai": {"state": "draining"}}}',
+                                         encoding="utf-8")
+    has = khf.take(moved, khf.bundle(use(first)))["units"]
+    (moved / khf.ROLES_STATE).unlink()
+    use(moved)
+    assert khf.ROLES_STATE in khf.fault(moved) and not _pool(moved).pool_hosts          # before any send
+    got = khf.take(moved, khf.bundle(use(first), has))
+    use(moved)
+    assert "gone" in got["want"][khf.ROLES_STATE] and not _pool(moved).pool_hosts
+    assert khf.take(moved, khf.bundle(use(first), got["units"]))["want"] == {}
+    use(moved)
+    assert [(h.name, h.state) for h in _pool(moved).pool_hosts] == [("ace-ai", "draining")]
 
 
 @pytest.mark.parametrize("incoming,tracked,kept", [
