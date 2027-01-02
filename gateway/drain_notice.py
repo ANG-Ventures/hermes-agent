@@ -439,7 +439,7 @@ async def _drop_command(runner: Any, adapter: Any, event: Any, path: str) -> Non
     try:
         result = await adapter._send_with_retry(
             chat_id=source.chat_id, content=NOT_RUN.format(command=event.get_command()),
-            metadata=runner._thread_metadata_for_source(source))
+            metadata={**(runner._thread_metadata_for_source(source) or {}), "_interim_send": True})
         error = None if result.success else (result.error or "refused")
     except Exception as exc:  # health: allow BLE001 -- any adapter's send failure means the same: not told
         error = type(exc).__name__

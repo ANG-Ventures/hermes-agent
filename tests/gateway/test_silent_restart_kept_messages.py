@@ -402,6 +402,8 @@ async def test_a_command_whose_file_cannot_be_deleted_is_dropped_and_told(home, 
     assert ran == ["newer"] and not life.runner._startup_restore_queue
     await async_wait_until(lambda: not kept(life.runner).queued, what="the end of the retries")
     assert sorted(life.sent) == ["I did not run /undo after the restart, please send it again", "answer to newer"]
+    marks = {text: bool((metadata or {}).get("_interim_send")) for _, text, metadata in life.adapter.sent_calls}
+    assert marks["I did not run /undo after the restart, please send it again"]  # unmarked, it seals a live stream
     assert "PHASE=restart_command_dropped" in caplog.text
     await life.stop()
     after = await _started(home, notices)
