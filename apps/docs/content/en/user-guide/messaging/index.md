@@ -421,8 +421,8 @@ gateway:
 - Any message, voice note, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
   Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
   the API server cancels nothing, unless it answers the question itself.
-- A question that the agent stopped waiting for (`agent.clarify_timeout`) still gets its text and call. An answer, or the
-  agent withdrawing the question, ends both.
+- A question that the agent stopped waiting for (`agent.clarify_timeout`) still gets its text and call. Both then say that
+  the buttons have expired and to type the answer in the chat. An answer, or the agent withdrawing the question, ends both.
 - A text or call that an agent sends him by hand through `get-ace-attention` cancels only the question it names: by the
   ask id (`A47`), the same link or the same words. One that names no question, or another one, cancels nothing.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
