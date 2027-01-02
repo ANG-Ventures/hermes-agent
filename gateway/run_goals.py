@@ -739,8 +739,7 @@ class GatewayGoalsMixin:
             if getattr(self, "_draining", False) is True:
                 # No turn starts here any more. This turn finished, so no resume continues the goal: the
                 # continuation waits for the next boot (its replay re-checks the goal round).
-                await runner._preserve_followup_across_restart(_quick_key, followup, None)
-                return True
+                return await runner._preserve_followup_across_restart(_quick_key, followup, None)
             runner._enqueue_fifo(_quick_key, followup, adapter)
             return True
         except Exception as exc:  # health: allow BLE001 -- best-effort follow-up after reply delivery
@@ -882,10 +881,13 @@ class GatewayGoalsMixin:
     async def _pause_gate(self, event: Any, source: Any, is_internal: bool) -> Optional[str]:
         """The emergency stop at the inbound handler: None lets the turn start, "" refuses it silently, else the
         notice for its sender. Internal events pass ``_hm_estop_gate``, so the goal's own are held here."""
-        if await self._hold_goal_turn(event, source):
-            if is_internal and not getattr(event, "_absorbed_person_input", False):
-                return ""
-            is_internal = False  # a typed /goal resume, or a person's message merged into the wake: they get the notice
+        held = await self._hold_goal_turn(event, source)
+        if held and getattr(event, "_absorbed_person_input", False):
+            from gateway.goal_chain import shed_goal_prompt
+            shed_goal_prompt(event)  # what is left is the person's message, gated as one
+            held = is_internal = False
+        if held:  # a typed /goal resume gets the notice, also where a person's reply passes; "": resumed since
+            return "" if is_internal else self._hm_estop_gate(event, source, False, held=True) or ""  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
         return self._hm_estop_gate(event, source, is_internal)  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
 
     async def _goal_followup_dropped(self, event: Any, source: Any, session_id: str) -> bool:

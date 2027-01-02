@@ -74,8 +74,8 @@ async def test_a_continuation_waits_for_the_resume(gateway):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("carries", ["the goal only", "a person's message"])
-async def test_a_continuation_queued_behind_a_running_turn_waits_too(gateway, carries):
+@pytest.mark.parametrize("carries", ["the goal only", "a person's message", "a person's voice note"])
+async def test_a_continuation_queued_behind_a_running_turn_waits_too(gateway, tmp_path, carries):
     """The in-band drain starts the next turn itself: it never reaches the handler. A person's message merged
     into the wake runs, as one queued on its own does there, without the goal's prompt."""
     runner, ran = gateway.runner, []
@@ -85,15 +85,25 @@ async def test_a_continuation_queued_behind_a_running_turn_waits_too(gateway, ca
         return {"final_response": "ok", "messages": []}
 
     runner._run_agent = _run_agent
-    runner._prepare_profile_scoped_inbound_message_text = AsyncMock(side_effect=lambda *, event, **_: event.text)
+    if carries != "a person's voice note":
+        runner._prepare_profile_scoped_inbound_message_text = AsyncMock(side_effect=lambda *, event, **_: event.text)
     runner._rotate_durable_active_turn = AsyncMock(return_value=True)
     runner._refresh_agent_cache_message_count = AsyncMock()
     queued = runner._synthetic_prompt_event(
         gateway.source, goals.GoalManager(SID).next_continuation_prompt(), internal=True, wake_kind="goal")
     queued._goal_round = goals.goal_round_key(gateway.goal)
-    if carries != "the goal only":
+    if carries == "a person's message":
         queued._goal_prompt, queued._absorbed_person_input = queued.text, True
         queued.text += "\n\nand the README"
+    elif carries == "a person's voice note":  # transcribed by the drain before it asks about the pause
+        from gateway.platforms.base import merge_pending_message_event
+        clip = tmp_path / "note.ogg"
+        clip.write_bytes(b"OggS")
+        merge_pending_message_event({gateway.key: queued}, gateway.key, MessageEvent(
+            text="", message_type=MessageType.VOICE, source=gateway.source, media_urls=[str(clip)], media_types=["audio/ogg"]))
+        runner._transcribe_one_clip = AsyncMock(return_value=("and the README", '"and the README"'))
+        await runner._transcribe_pending_audio_event_once(queued)
+        assert CONTINUATION in queued._gateway_pending_stt_text
     from gateway.queue_mgmt import mark_inflight
     mark_inflight(runner, gateway.key, queued)
     turn = SimpleNamespace(
@@ -103,15 +113,23 @@ async def test_a_continuation_queued_behind_a_running_turn_waits_too(gateway, ca
     await runner._run_agent_queued_followup(
         turn, adapter=None, pending=queued.text, pending_event=queued, response="", result={"interrupted": True, "messages": []},
         stream_task=None)
-    assert ran == ([] if carries == "the goal only" else ["and the README"])
+    if carries == "the goal only":
+        assert ran == []
+    else:
+        (message,) = ran
+        assert "and the README" in message and CONTINUATION not in message
     estop.disengage()
     (event,) = await gateway.scan()
     assert event.text.startswith(CONTINUATION) and "README" not in event.text
 
 
 @pytest.mark.asyncio
-async def test_the_owner_is_told_when_the_goal_he_resumes_is_held(gateway):
-    """``/goal resume`` queues its turn as the owner's, not as an internal event."""
+@pytest.mark.parametrize("confirming", [False, True])
+async def test_the_owner_is_told_when_the_goal_he_resumes_is_held(gateway, monkeypatch, confirming):
+    """``/goal resume`` queues its turn as the owner's, not as an internal event. An open slash confirmation lets
+    his replies through the pause, and the goal's prompt is none."""
+    from approval import slash_confirm
+    monkeypatch.setattr(slash_confirm, "get_pending", lambda key: {"command": "new"} if confirming else None)
     event = MessageEvent(text=goals.GoalManager(SID).next_continuation_prompt(), message_type=MessageType.TEXT,
                          source=gateway.source)
     event.wake_kind, event._goal_round = "goal", goals.goal_round_key(gateway.goal)
@@ -177,6 +195,19 @@ async def test_the_held_one_stays_until_the_newer_is_queued(gateway, monkeypatch
     estop.disengage()
     with monkeypatch.context() as patch:
         patch.setattr(gateway.runner, "_enqueue_fifo", Mock(side_effect=OSError("the gateway died here")))
+        await _judged_turn(gateway)
+    assert gateway.received == []
+    assert len(await gateway.scan()) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_held_one_stays_when_the_newer_cannot_be_kept_for_the_next_boot(gateway, monkeypatch):
+    estop.engage()
+    await _judged_turn(gateway)
+    estop.disengage()
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway.runner, "_draining", True)
+        patch.setattr("gateway.fork_ext.restart_followups.spool_followup", Mock(side_effect=OSError("disk full")))
         await _judged_turn(gateway)
     assert gateway.received == []
     assert len(await gateway.scan()) == 1

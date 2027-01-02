@@ -324,7 +324,7 @@ class GatewayInboundMixin(
         return False
 
     def _hm_estop_gate(
-        self, event: MessageEvent, source: SessionSource, is_internal: bool
+        self, event: MessageEvent, source: SessionSource, is_internal: bool, *, held: bool = False
     ) -> Optional[str]:
         """Global emergency-stop (`hermes pause`) notice when this turn must be blocked, else None.
         Placed after auth so unauthorized senders can't probe pause state. An internal event passes, but a
@@ -337,7 +337,7 @@ class GatewayInboundMixin(
         except ImportError:
             return None
         _paused_notice = _estop_paused_reply()
-        if _paused_notice is None or self._hm_estop_turn_allowed(event, source):
+        if _paused_notice is None or (not held and self._hm_estop_turn_allowed(event, source)):
             return None
         if self._mute_drops(event):
             return ""  # blocked, and a muted chat gets no pause notice either
