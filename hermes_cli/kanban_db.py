@@ -10487,12 +10487,12 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
 
 
 def _legacy_has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when ``task_id`` has an active block event, or the newest
-    ``gave_up`` says the block must wait for an operator.
+    """True when ``task_id`` has an active block event that only an operator
+    lifts, or the newest ``gave_up`` says the block must wait for one.
 
-    Creation-time holds are sticky while parentless, but unlike explicit
-    worker/operator blocks they may be released by ``recompute_ready`` after a
-    real ``blocks`` parent reaches a terminal state (:func:`_latest_block_source`).
+    An explicit worker/operator block is always sticky. A creation-time hold is
+    sticky until its parents release it (:func:`_parents_release_hold`), which a
+    parentless one never sees: the same rule as the wait rows.
 
     A breaker trip ``_record_task_failure`` stamped ``sticky`` — the clean-exit
     protocol-violation budget or a systemic same-error wave — trips on a policy
@@ -10503,8 +10503,9 @@ def _legacy_has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     ``failure_limit`` or ``assign_task`` to a fresh profile still releases it; a
     task with no such event at all (direct DB edit) auto-recovers.
     """
-    if _legacy_latest_block_source(conn, task_id) is not None:
-        return True
+    source = _legacy_latest_block_source(conn, task_id)
+    if source is not None:
+        return source != "initial_status" or not _parents_release_hold(conn, task_id)
     trip = conn.execute(
         "SELECT payload FROM task_events "
         "WHERE task_id = ? AND kind = 'gave_up' AND id > COALESCE("
@@ -10676,13 +10677,11 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
         f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
+    # Explicit worker/operator blocks always require an unblock. Parentless creation holds are the
+    # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
+    # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
     if cur_status == "blocked" and _has_sticky_block(conn, task_id):
-        # Explicit worker/operator blocks always require an unblock. Parentless creation holds are the
-        # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
-        # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
-        if _kwaits.mode() == "on" or _latest_block_source(conn, task_id) != "initial_status" or not (
-                parents or _creation_dependency_released(conn, task_id)):
-            return None
+        return None
     # An unreleased after-merge edge is open even past a done parent.
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
         return None
