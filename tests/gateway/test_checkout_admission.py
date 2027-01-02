@@ -1316,7 +1316,7 @@ def test_lease_released_publisher_clears_at_once(store):
     assert me.publish().get("shared_with")
     peer.publish()
     peer.stop_lease()
-    # The peer's own record, not the "newest" of SERVE: on a coarse-mtime kernel (6.12, nas-fleet
+    # The peer's own record, not the "newest" of SERVE: on a coarse-mtime kernel (6.12, a ZFS host
     # runners) peer's release and me's publish share one mtime, and hash-ordered readdir picks either.
     assert store.read_consumer(SERVE, peer.instance)["lease_released"] is True
     assert "shared_with" not in me.publish()
@@ -1381,7 +1381,7 @@ def test_lease_thread_renews_while_serving_loop_is_stalled(store):
 
 def test_unchanged_publish_tick_writes_and_fsyncs_nothing(store, monkeypatch):
     """t_dd40e9f2: an idle publisher re-wrote its record (mkstemp + 2 fsyncs +
-    rename) every 2 s tick, ~2.7k per 30 min on ACE-AI's OS drive. An unchanged
+    rename) every 2 s tick, ~2.7k per 30 min on a pool host's OS drive. An unchanged
     tick now writes nothing; the record is still refreshed every refresh_s (so
     published_at never reads stale) and any change is written at once."""
     mono = [1000.0]
@@ -1408,7 +1408,7 @@ def test_unchanged_publish_tick_writes_and_fsyncs_nothing(store, monkeypatch):
 
 def test_ack_writes_never_fsync_but_the_hold_does(store, monkeypatch):
     """t_dd40e9f2 (F5): every ack write did a file fsync + a dir fsync, each a
-    forced ext4 journal commit (~5.7k per 30 min on ACE-AI, 76% of all gateway
+    forced ext4 journal commit (~5.7k per 30 min on a pool host, 76% of all gateway
     fsyncs). A liveness ack is not fsynced (lost in a crash = stale = true);
     the operator's hold.json, which keeps the checkout closed, still is."""
     fsyncs = []
@@ -1469,7 +1469,7 @@ class _WriteStall:
 
 
 def test_interleaved_same_name_publish_never_hides_a_live_peer(store, monkeypatch):
-    """t_3275003d shape 1 (intermittent ACE-AI / ACE-MEDIA red of the killed-9 test
+    """t_3275003d shape 1 (intermittent pool-host red of the killed-9 test
     below, ``'QUIESCENT' == 'UNKNOWN'``): two live publishers under one name. A
     computes its record, is descheduled before the write; B publishes; A's write
     lands last. A's record was computed before B existed, so if A's write can

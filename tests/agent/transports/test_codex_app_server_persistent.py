@@ -929,7 +929,7 @@ async def test_gateway_slash_selection_drives_a_session_only_app_server_trial(fa
 
 # ---- operator send-back 531b4163: endpoints, preflight /stop, terminal completion, gateway approvals ----------
 
-#: Real ``config/read`` answers of codex-cli 0.177.1 (``cfgread_probe.py`` on ci-box, t_470c9456): a user
+#: Real ``config/read`` answers of codex-cli 0.177.1 (``cfgread_probe.py`` on a CI host, t_470c9456): a user
 #: config.toml relay, and a ``-c`` session flag.
 RELAY_CONFIG = {"config": {"chatgpt_base_url": "https://relay.example/backend-api/", "model_providers": {},
                            "openai_base_url": "https://relay.example/v1"},

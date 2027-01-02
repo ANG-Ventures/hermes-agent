@@ -1,6 +1,6 @@
 """t_f68d74f9: after a lease ends, no agent-browser may start against that lease's CDP URL.
 
-nas-fleet 2026-11-23 22:46:24Z: 44 s after lease 14856 was released, the run's end-of-task ``cleanup_browser`` sent
+A pool host, 2026-11-23 22:46:24Z: 44 s after lease 14856 was released, the run's end-of-task ``cleanup_browser`` sent
 ``close`` with the session's stale ``--cdp http://127.0.0.1:35263``. The URL was no longer a live lease, so it took the
 non-lease path: the SHARED socket dir, session "default", a screen DISPLAY. A new lease on that ephemeral port would
 then be driven by that stale daemon.

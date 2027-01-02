@@ -32,7 +32,7 @@ WORKER_HOOKS = (
 def _signal_gone(pid, sig):
     """The reclaim's SIGTERM finds the fake worker pid already gone. Without it the
     reclaim signals the real pid 98765, which is a live thread on some hosts
-    (ACE-AI 2026-12-06), and the live-system guard refuses (t_f6ab6ac0)."""
+    (a pool host 2026-12-06), and the live-system guard refuses (t_f6ab6ac0)."""
     raise ProcessLookupError(pid)
 
 @pytest.fixture

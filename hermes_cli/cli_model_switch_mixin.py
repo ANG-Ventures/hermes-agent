@@ -78,9 +78,11 @@ def stored_session_route(session_meta, *, current_model, current_provider):
     hard-fails on it (the TUI gateway keeps it when a base_url exists)."""
     from persistence.conversation.sessions import parse_model_config
     from persistence.gateway.routing import resume_route
+    from hermes_cli.runtime_provider_custom import resumable_billing_provider
     stored_model, runtime = resume_route(parse_model_config(session_meta.get("model_config")),
                                          model=session_meta.get("model"),
-                                         billing_provider=str(session_meta.get("billing_provider") or ""),
+                                         billing_provider=resumable_billing_provider(
+                                             session_meta.get("billing_provider"), session_meta.get("billing_base_url")),
                                          billing_base_url=str(session_meta.get("billing_base_url") or ""))
     if not stored_model:
         return None

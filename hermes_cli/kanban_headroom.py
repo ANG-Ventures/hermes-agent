@@ -4,7 +4,7 @@
 list (first OK-band host, then least ``projected()`` with priority as the tie).
 With ``<root>/config/fleet-hosts.json`` present it now asks
 ``placement.choose()`` (vendored from hermes-home, #3945): headroom gate ->
-Job overrides (affinity / continuity / priority) -> ci-box first while under
+Job overrides (affinity / continuity / priority) -> the default_first host first while under
 its physical cores -> most headroom. The order of ``kanban-pool.json``
 ``priority`` is no longer read on that path; the list only enumerates hosts.
 
@@ -155,7 +155,7 @@ def sample_fields(load5: Optional[float], remote_now: Optional[float], text: str
     for k in ("mem_available_gb", "psi_cpu_some10", "psi_mem_some10", "system_pct") + V2_FIELDS + UTIL_FIELDS:
         out[k] = _num(doc.get(k))
     out.update({k: doc.get(k) for k in SWAP_FIELDS})
-    # the latency-SLO guard (ACE-AI voice hub): True refuses in admit_class; only a real bool is carried
+    # the latency-SLO guard (a voice service): True refuses in admit_class; only a real bool is carried
     if isinstance(doc.get("slo_breach"), bool):
         out["slo_breach"] = doc["slo_breach"]
     # t_163921b8 serving gate (Prism 0e8402372c2d): the linux sampler's ``serving``. Dropped here, every

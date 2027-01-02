@@ -92,7 +92,7 @@ def test_same_size_rewrite_with_equal_mtime_is_seen(home):
 def _coarse_stat(monkeypatch, path, **fixed):
     """Serve ``path``'s stat with ``fixed`` fields pinned: a filesystem whose timestamps did not
     move between two writes (ZFS on 6.12 keeps mtime and ctime equal for ~98% of back-to-back
-    in-place rewrites, measured on nas-fleet)."""
+    in-place rewrites, measured on a ZFS host)."""
     import pathlib
 
     real = pathlib.Path.stat

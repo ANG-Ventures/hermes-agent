@@ -380,6 +380,8 @@ receipts refuse the second copy, but only the newest 50 receipts are kept.
 One delivery path for "owner gateway still up" and "owner gateway restarted". The card is the
 signal; the registry stays the delivery truth (RD-3).
 
+- **A child that fails while its siblings run.** The runner writes a `delegation_child_failed` event on its card; the
+  watcher's next pass sends the parent the early failure notice and records `delegation_child_failed_told`.
 - **Card-end watcher.** In the existing idle delivery loop `_async_delegation_watcher`
   (`gateway/run_notifications.py:2054`, 2 s interval), throttled to every 5 s, once per served
   profile under `_each_secondary_ledger`'s scope binding (the launch profile in its own): ONE

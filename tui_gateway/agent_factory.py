@@ -161,7 +161,9 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     # billing column; then nested ``gateway_runtime`` before the TUI's top-level keys, then a routable
     # ``billing_provider`` (#125942).
     from persistence.gateway.routing import resume_route
-    model, route = resume_route(model_config, model=row.get("model"), billing_provider=row.get("billing_provider"),
+    from hermes_cli.runtime_provider_custom import resumable_billing_provider
+    model, route = resume_route(model_config, model=row.get("model"),
+                                billing_provider=resumable_billing_provider(row.get("billing_provider"), row.get("billing_base_url")),
                                 billing_base_url=row.get("billing_base_url"))
     provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
     service_tier = str(model_config.get("service_tier") or "").strip()

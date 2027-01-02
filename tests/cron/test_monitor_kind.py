@@ -314,6 +314,35 @@ def test_unchanged_output_suppresses_agent_run(hermes_env, monkeypatch):
     assert "no_change" in doc
 
 
+@pytest.mark.parametrize("fire", ["tick", "manual", "external"])
+def test_a_monitor_without_any_payload_key_is_paused_as_empty(hermes_env, monkeypatch, fire):
+    """Stored without prompt, script and skill keys and with unchanged output, it must not keep polling."""
+    from cron import jobs, scheduler
+    from cron.scheduler_provider import InProcessCronScheduler
+    from tools.cronjob_tools import _execute_job_now
+
+    job_id = _make_monitor_job(hermes_env, "echo 'state A'\n")["id"]
+    observed: dict = {}
+    _install_agent_stubs(monkeypatch, observed)
+    scheduler.run_job(jobs.get_job(job_id))
+    payload = {"prompt", "script", "skill", "skills"}
+    jobs.save_jobs([{k: v for k, v in row.items() if k not in payload} for row in jobs.load_jobs()])
+
+    if fire == "tick":
+        assert jobs.trigger_job(job_id)
+        scheduler.tick(verbose=False, sync=True)
+    elif fire == "manual":
+        _execute_job_now(jobs.get_job(job_id))
+    else:
+        InProcessCronScheduler().fire_due(job_id)
+
+    (row,) = jobs.load_jobs()
+    assert (row["enabled"], row["state"]) == (False, "paused")
+    assert "nothing to run" in row["last_error"]
+    assert not payload & set(row)
+    assert observed["agent_runs"] == 1
+
+
 def test_changed_output_injects_diff(hermes_env, monkeypatch):
     from cron.jobs import get_job
     from cron.scheduler import run_job

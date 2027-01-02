@@ -13,6 +13,16 @@ def is_automated_message(message) -> bool:
                 or isinstance(getattr(message, "webhook_id", None), int))
 
 
+def sent_as(message: Any, text: str, type_of: Callable[[Any], Any]) -> dict[str, Any]:
+    """``MessageEvent.record_sender``'s account of ``message``: who wrote it, where it stands (for one that opened a
+    thread, the channel), what it is by its own first file (``type_of``), and its ``text``."""
+    files = getattr(message, "attachments", None)
+    return {"from_id": str(message.author.id), "chat_id": str(message.channel.id), "text": text,
+            "kind": type_of(files[0]).value if files else "text",
+            "forwarded": bool(getattr(message, "message_snapshots", None)),
+            "edited": getattr(message, "edited_at", None) is not None}
+
+
 class DiscordAuthorizationMixin:
     _client: Any
     _guild_member_has_role: Callable[..., bool]

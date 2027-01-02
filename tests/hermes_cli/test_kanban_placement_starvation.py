@@ -53,7 +53,7 @@ def _portable(pool, body, skills):
 
 # -- (a) an unnamed host-bound card is placed --------------------------------
 
-def test_unnamed_servarr_card_with_the_live_matrix_places_on_ace_ai(tmp_path):
+def test_unnamed_servarr_card_with_the_live_matrix_places_on_its_host(tmp_path):
     """RED ON BASE: () forever (haos/unifi at 255 from every host)."""
     pool = _pool(tmp_path / "fleet")
     skills = ("media-homelab-servarr",)

@@ -9,6 +9,10 @@ from dataclasses import dataclass, replace
 from hermes_cli import kanban_records as rec
 
 
+# Every value of decisions.proof. Live writers give the first five; a rebuild and an archive import give the others.
+DECISION_PROOFS = frozenset({"operator", "grant", "worker_run", "machine", "unverified", "rebuilt", "imported"})
+
+
 @dataclass(frozen=True)
 class Decision:
     id: int
@@ -59,8 +63,18 @@ def decision(task_id: str, kind: str, subject: str, *, proofs: Collection[str],
              conn: sqlite3.Connection | None = None) -> Decision | None:
     """The newest decision whose proof is one of ``proofs``, None when that one is a withdrawal. A row with another proof
     neither answers nor withdraws: a worker's or a machine's line cannot replace an operator's. No default: the reader
-    names what it accepts."""
-    rows = [d for d in decisions(task_id=task_id, kind=kind, subject=subject, conn=conn) if d.proof in proofs]
+    names what it accepts, as labels of ``DECISION_PROOFS``.
+
+    ``round_cap``: a row is NOT yet an override. Also check that its ``reason`` is the bare line ``OPERATOR OVERRIDE:
+    round cap``: a line with more words after it makes a row too ("... round cap and budget"). Such a row can hide an
+    older bare one; a reader that must see that one goes through :func:`decisions`.
+    """
+    if isinstance(proofs, str):
+        raise TypeError(f"proofs takes a collection of labels, not the string {proofs!r}")
+    accepted = frozenset(proofs)
+    if unknown := accepted - DECISION_PROOFS:
+        raise ValueError(f"no such proof: {sorted(map(repr, unknown))}; known: {sorted(DECISION_PROOFS)}")
+    rows = [d for d in decisions(task_id=task_id, kind=kind, subject=subject, conn=conn) if d.proof in accepted]
     return rows[0] if rows and rows[0].value != "reopened" else None
 
 

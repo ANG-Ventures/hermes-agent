@@ -4,7 +4,7 @@ Tests that stop a child with SIGTERM let it print ``READY`` and then ``time.slee
 parent signals as soon as it reads the line. If the signal's C handler runs after the
 interpreter's last pending-signal check and before ``clock_nanosleep`` starts, the Python handler
 is only queued: the sleep is not interrupted and the child sits out the whole sleep. Measured on
-ci-box (CPython 3.14.8, load ~220/256): 20 of 60 000 such children were still asleep 10 s after
+A CI host (CPython 3.14.8, load ~220/256): 20 of 60 000 such children were still asleep 10 s after
 SIGTERM, with SigPnd 0, SIGTERM caught, wchan hrtimer_nanosleep. Main run 47402600271 shows the
 same stacks (only the main thread, parked in clock_nanosleep at the sleep line).
 

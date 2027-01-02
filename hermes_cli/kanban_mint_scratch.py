@@ -1,7 +1,7 @@
 """A worktree card anchored on a checkout whose origin is an upstream we do not own mints as scratch (t_efd1497a).
 
 Measured (t_b720fdea, Studio board, 30 days to 2026-11-19): 4 of the 5 ``workspace_kind`` Studio overrides were
-send-back reruns of cards minted ``--workspace worktree:/Users/alexgierczyk/.hermes/hermes-agent``. That
+send-back reruns of cards minted ``--workspace worktree:~/.hermes/hermes-agent``. That
 checkout fetches from NousResearch/hermes-agent and pushes to ANG-Ventures/hermes-agent. Once the first run
 leaves ``.worktrees/<id>`` on the Studio, every rerun needs its branch pushed to origin first, origin is not ours,
 and the porter keeps the card on the Studio (``not_portable:workspace_kind:origin_not_ours``) until an operator

@@ -46,7 +46,7 @@ jobs:
     # fork 2026-09-18: the original "4 CPU / 8g container ceiling" reading was
     # MEASURED AND FALSIFIED. Replayed this exact job at 5f7235803f inside the
     # real pool container shape (`--cpus 4 --memory 8g`, node:26-bookworm) on
-    # ACE-AI:
+    # A pool host:
     #   * full run-workspace-checks.mjs, idle host:  all 10 checks pass,
     #     check:test:ui 307.8s / 229.3s
     #   * same, with 3 extra pool-shaped containers pinning the host at

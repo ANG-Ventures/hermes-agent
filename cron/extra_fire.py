@@ -149,16 +149,71 @@ def _died_queued(job: dict[str, Any], claimed: Optional[datetime]) -> bool:
 def slot_unused(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     """Whether a one-shot's pending slot is not the one *attempt* (an executions row) ran for: a run-now ahead of
     the slot, or a slot the job was moved to since. The attempt names its slot, except a run-now, which used none
-    that was still to come when it was claimed. A run-now queued since covers the slot, it does not replace it."""
+    that was still to come when it was claimed."""
     from cron.jobs import _instant_before, _parse_aware
 
-    slot = _parse_aware(restore_target(job))
+    claimed = _parse_aware(attempt.get("claimed_at"))
+    died_queued = _died_queued(job, claimed)
+    slot = _parse_aware(restore_target(job))  # under a queued run-now, the slot it saved
     if slot is None or (job.get("schedule") or {}).get("kind") != "once":
         return False
-    if (ran_for := _parse_aware(attempt.get("scheduled_instant"))) is not None:
+    if not died_queued and (ran_for := _parse_aware(attempt.get("scheduled_instant"))) is not None:
         return ran_for.timestamp() != slot.timestamp()
-    claimed = _parse_aware(attempt.get("claimed_at"))
     return claimed is not None and _instant_before(claimed, slot)
+
+
+def left_slot(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
+    """``slot_unused`` while the dead claim is still on *job*: its stamp proves an extra fire, also when the slot was
+    moved behind it since. Such a slot is due now, so that the passes after this one see it without the claim."""
+    from cron.jobs import _hermes_now
+
+    if slot_unused(job, attempt):
+        return True
+    if (job.get("schedule") or {}).get("kind") != "once" or not is_extra(job):
+        return False
+    settle(job, _hermes_now().isoformat())
+    return True
+
+
+def asked_since(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
+    """A run-now queued after *attempt* was claimed: another run, whatever became of that one."""
+    from cron.jobs import _parse_aware
+
+    claimed = _parse_aware(attempt.get("claimed_at"))
+    return claimed is not None and queued(job) and not _died_queued(job, claimed)
+
+
+def _past_grace(job: dict[str, Any], now: datetime) -> bool:
+    """Nobody started the queued run-now in its grace, and no store outage or dispatch hold explains that."""
+    from cron import store_health
+    from cron.dispatch_hold import grace_starts_at
+    from cron.jobs import ONESHOT_GRACE_SECONDS, _current_cron_store, _parse_aware
+
+    asked = _parse_aware(job.get("manual_run_at"))
+    if asked is None:
+        return False
+    cron_dir, due_at = _current_cron_store().cron_dir, asked.timestamp()
+    return (now.timestamp() - grace_starts_at(cron_dir, due_at, ONESHOT_GRACE_SECONDS) > ONESHOT_GRACE_SECONDS
+            and not store_health.outage_covers(cron_dir, due_at, ONESHOT_GRACE_SECONDS))
+
+
+def request_waits(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
+    """A one-shot whose slot *attempt* used up still owes a run-now queued since, one the next scan would start."""
+    from cron.jobs import _hermes_now
+    from cron.missed_runs import job_catches_up
+
+    return ((job.get("schedule") or {}).get("kind") == "once" and asked_since(job, attempt)
+            and (job_catches_up(job) or not _past_grace(job, _hermes_now())))
+
+
+def keep_request(job: dict[str, Any], success: bool, error: Optional[str], status: Optional[str] = None) -> None:
+    """Record the outcome of the run that used up the slot, and leave only the queued run-now (``request_waits``)."""
+    from cron.jobs import _record_run_outcome, _hermes_now
+
+    request = {**held_markers(job), RESTORE_KEY: None}
+    _record_run_outcome(job, success, error, None, status, _hermes_now().isoformat())
+    job.update(request)
+    _free_dispatch(job)
 
 
 def keep_slot(job: dict[str, Any], attempt: dict[str, Any]) -> None:
@@ -170,8 +225,11 @@ def keep_slot(job: dict[str, Any], attempt: dict[str, Any]) -> None:
     if _died_queued(job, _parse_aware(attempt.get("claimed_at"))):
         job["next_run_at"] = job[RESTORE_KEY]
     if not queued(job):
-        for key in _MARKERS:
-            job.pop(key, None)
+        drop_markers(job)
+    _free_dispatch(job)
+
+
+def _free_dispatch(job: dict[str, Any]) -> None:
     repeat = job.get("repeat")
     if not isinstance(repeat, dict):
         return
@@ -180,71 +238,50 @@ def keep_slot(job: dict[str, Any], attempt: dict[str, Any]) -> None:
         repeat["completed"] = min(int(repeat.get("completed") or 0), times - 1)
 
 
-def keep_run_now(job: dict[str, Any], attempt: dict[str, Any], error: Optional[str], *,
-                 success: bool = False, status: Optional[str] = "unknown") -> bool:
-    """*attempt* used up a one-shot's slot, and a run-now asked for since is still within its grace: record that
-    run's outcome (by default lost) and leave only the run-now due, with no slot under it to come back. False: nothing written."""
-    from cron.jobs import ONESHOT_GRACE_SECONDS, _elapsed_seconds, _parse_aware, _record_run_outcome, _hermes_now
-
-    claimed, now = _parse_aware(attempt.get("claimed_at")), _hermes_now()
-    if (not queued(job) or job["schedule"].get("kind") != "once" or claimed is None or _died_queued(job, claimed)
-            or _elapsed_seconds(now, _parse_aware(job["manual_run_at"])) > ONESHOT_GRACE_SECONDS):
-        return False
-    run_now = {**held_markers(job), RESTORE_KEY: None}
-    _record_run_outcome(job, success, error, None, status, now.isoformat())
-    job.update(run_now)
-    keep_slot(job, attempt)
-    return True
-
-
-def record_under_run_now(job_id: str, attempt: dict[str, Any], success: bool, error: Optional[str]) -> bool:
-    """``keep_run_now`` on the stored job, for a lost run whose real outcome is known. False: nothing written."""
+def slot_used_or_release(job_id: str, attempt: dict[str, Any], success: bool = False, error: Optional[str] = None,
+                         status: Optional[str] = None) -> bool:
+    """True, and nothing written: the lost run took the job's slot and nothing else waits. Else the pending slot of a
+    one-shot is not the one it was for: like a hand run's, its ledger row stays and the job only loses the dead claims,
+    as a ``last_run_at`` would say the job ran. Or a run-now was queued since: the outcome given here is recorded and the
+    run-now stays. Also False without the fire fence, when ``mark_job_run`` writes nothing either."""
     from cron.jobs import _under_fire_fence, _with_job, save_jobs
 
     def apply(jobs, _i, job):
-        kept = keep_run_now(job, attempt, error, success=success, status=None)
-        if kept:
-            save_jobs(jobs)
-        return kept
-
-    return _under_fire_fence(job_id, lambda: _with_job(job_id, apply, False))
-
-
-def slot_used_or_release(job_id: str, attempt: dict[str, Any], lost: str = "") -> bool:
-    """True, and nothing written: the lost run took the job's slot. Else the pending slot of a one-shot is not the one
-    it was for: like a hand run's, its ledger row stays and the job only loses the dead claims, as a ``last_run_at``
-    would say the job ran. Also False without the fire fence, when ``mark_job_run`` writes nothing either, and when
-    the lost run is recorded here, as *lost*, because a run-now outlives it (``keep_run_now``)."""
-    from cron.jobs import _under_fire_fence, _with_job, save_jobs
-
-    def apply(jobs, _i, job):
-        if not slot_unused(job, attempt):
-            if not lost or not keep_run_now(job, attempt, lost):
-                return True
-            save_jobs(jobs)
-            return False
+        if left_slot(job, attempt):
+            keep_slot(job, attempt)
+        elif request_waits(job, attempt):
+            keep_request(job, success, error, status)
+        else:
+            return True
         for claim in ("fire_claim", "run_claim"):
             if job.get(claim) is not None:
                 job[claim] = None
-        keep_slot(job, attempt)
         save_jobs(jobs)
         return False
 
     return _under_fire_fence(job_id, lambda: _with_job(job_id, apply, True))
 
 
-def drop_expired(job: dict[str, Any]) -> bool:
-    """A queued run-now nobody started within its grace is dropped, and only it: the slot it was ahead of is due again.
-    False when *job* (the stored record) has no such slot."""
-    if not queued(job) or job[RESTORE_KEY] is None:
+def drop_expired(job: dict[str, Any], now: datetime) -> bool:
+    """A one-shot's queued run-now nobody started within its grace is dropped, and only it: the slot it was ahead of
+    counts again. ``catch_up`` starts it late, but not in place of a slot that is due by now."""
+    from cron.missed_runs import job_catches_up
+
+    if (not queued(job) or job[RESTORE_KEY] is None or (job.get("schedule") or {}).get("kind") != "once"
+            or job.get("fire_claim") or job.get("run_claim") or not _past_grace(job, now)
+            or job_catches_up(job) and _future_slot(job[RESTORE_KEY], now)):
         return False
     job["next_run_at"] = job[RESTORE_KEY]
-    for key in _MARKERS:
-        job.pop(key, None)
+    drop_markers(job)
     return True
 
 
 _MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt")
+
+
+def drop_markers(job: dict[str, Any]) -> None:
+    for key in _MARKERS:
+        job.pop(key, None)
 
 
 def held_markers(job: dict[str, Any]) -> dict[str, Any]:
@@ -269,12 +306,17 @@ def settle(job: dict[str, Any], now: str) -> None:
     run-now queued during the run (``queued``) is left for its own claim. A slot that passed while
     the run was in flight: a one-shot fires at once; a recurring job DROPS it and takes its next
     natural occurrence, as on a scheduled run (the tick's pre-run advance has usually moved it
-    already, and keeping it due would make every tick during the run log a lost-claim fire)."""
+    already, and keeping it due would make every tick during the run log a lost-claim fire). A one-shot's
+    slot under a queued run-now moves too, or this run's ``last_run_at`` would read as a run of it."""
     from cron.jobs import compute_next_run
 
-    if queued(job) or _future_slot(job.get("next_run_at"), datetime.fromisoformat(now)):
+    once = job.get("schedule", {}).get("kind") == "once"
+    if _future_slot(restore_target(job), datetime.fromisoformat(now)):
         return
-    if job.get("schedule", {}).get("kind") == "once":
+    if queued(job):
+        if once and job[RESTORE_KEY] is not None:
+            job[RESTORE_KEY] = now
+    elif once:
         job["next_run_at"] = now
     else:
         job["next_run_at"] = compute_next_run(

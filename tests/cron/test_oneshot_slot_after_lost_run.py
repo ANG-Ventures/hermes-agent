@@ -275,6 +275,7 @@ def test_a_fresh_run_now_outlives_the_slots_own_lost_run(home, clock, monkeypatc
     clock["now"] += timedelta(seconds=20)
     _boot(monkeypatch, "the next boot")
     assert InProcessCronScheduler().recover_interrupted() == 1
+    assert jobs.get_job(jid)["last_status"] == "unknown"
     assert _dispatch() == [jid]
     again = InProcessCronScheduler().claim_fire(jid)
     assert again and again["manual_run_prompt"] == "Try again."
@@ -323,5 +324,8 @@ def test_an_old_queued_run_now_does_not_take_a_slot_that_came_during_the_stop(ho
     clock["now"] = datetime.fromisoformat(SLOT) + timedelta(minutes=1)
     _boot(monkeypatch, "the next boot")
     InProcessCronScheduler().recover_interrupted()
-    assert _dispatch() == []  # the run-now is past its grace: dropped, and only it
-    _runs_once_at(clock, jid, SLOT, late=True)
+    assert _dispatch() == [jid]  # the run-now is past its grace: dropped, and only it
+    claimed = InProcessCronScheduler().claim_fire(jid)
+    assert claimed and not claimed.get("manual_run_at") and not claimed.get("manual_run_prompt")
+    assert jobs.claim_dispatch(jid) and jobs.mark_job_run(jid, True, expected_fire_owner=claimed["fire_claim"]["by"])
+    assert jobs.get_job(jid)["state"] == "completed"

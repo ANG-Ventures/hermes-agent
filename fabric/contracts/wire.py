@@ -54,7 +54,7 @@ CALL_FRESH_MS = 60_000
 
 #: name -> where it is set (``key`` inside ``where``), the values it takes, and the default. Every default is
 #: today's path. ``values`` None = a host id. ``or_mapping``: the key may instead hold a mapping whose field of that
-#: name is the value (``placement.sessions: {mode: fabric, host: msa2-3}``; ``host`` is the profile's pin).
+#: name is the value (``placement.sessions: {mode: fabric, host: host-a}``; ``host`` is the profile's pin).
 SWITCHES: dict[str, dict[str, Any]] = {
     "placement.sessions": {"key": "placement.sessions", "where": "a profile's config.yaml",
                            "values": ("local", "fabric"), "default": "local", "or_mapping": "mode"},

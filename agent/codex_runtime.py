@@ -170,15 +170,15 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
     from agent.dispatch_route import recorded_provider
     from agent.prompt_cache_lifecycle import session_totals_lock
     from agent.turn_usage import (
-        add_session_usage, billing_name_column, cache_clock_column, unlatch_compressor_on_usage_less_response, usage_cost_or_unknown,
+        add_session_usage, billing_columns, cache_clock_column, unlatch_compressor_on_usage_less_response, usage_cost_or_unknown,
     )
 
     usage = getattr(turn, "token_usage_last", None)
     compressor = getattr(agent, "context_compressor", None)
 
     def billing(**extra):
-        return dict(model=agent.model, billing_provider=agent.provider, billing_base_url=agent.base_url, api_call_count=1,
-                    **billing_name_column(recorded_provider(agent), agent.provider), **extra)
+        return dict(model=agent.model, billing_base_url=agent.base_url, api_call_count=1,
+                    **billing_columns(recorded_provider(agent), agent.provider), **extra)
     if not isinstance(usage, dict) or not usage:
         with session_totals_lock(agent):
             agent.session_api_calls += 1

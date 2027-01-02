@@ -349,7 +349,7 @@ def test_fresh_matrix_row_covering_the_vault_lets_that_host_take_it(tmp_path):
 
 # -- t_388c4ab2: the re-route's Studio pin carries the requires: line #138's drop needs -----------------
 # Live 2026-11-09 03:29-04:48 (t_a57beae6, t_3473dd0e): the tick wrote a BARE `host: studio`,
-# effective_pin() dropped it (no requires: reason), the next spawn landed on mbp-2026 again, and the
+# effective_pin() dropped it (no requires: reason), the next spawn landed on the same host again, and the
 # second capability block paged #alerts as placement_unroutable.
 
 STUDIO_CAPS = frozenset({"studio-state", "fleet-ssh", "docker", "browser-session"})

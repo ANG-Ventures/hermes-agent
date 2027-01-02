@@ -257,9 +257,9 @@ def test_a_killed_hand_run_leaves_the_queued_run_now(env):
 
 
 @pytest.mark.parametrize("rc, status", [(0, "ok"), (3, "error")])
-@pytest.mark.parametrize("boot", [True, False], ids=["the-next-boot", "a-reap-tick"])
-def test_a_fresh_run_now_outlives_the_settled_run_of_the_slot(env, boot, rc, status):
-    """The script ran for the one-shot's own slot and ended before recovery: its outcome is recorded, and the run-now
+@pytest.mark.parametrize("settled_by", ["the-next-boot", "a-reap-tick", "a-reap-tick-after-the-boot"])
+def test_a_fresh_run_now_outlives_the_settled_run_of_the_slot(env, settled_by, rc, status):
+    """The script ran for the one-shot's own slot and outlived its gateway: its outcome is recorded once, and the run-now
     asked for since still runs, once, with its own prompt. The spent slot does not come back."""
     from datetime import timedelta
 
@@ -275,14 +275,17 @@ def test_a_fresh_run_now_outlives_the_settled_run_of_the_slot(env, boot, rc, sta
     _gateway_dies_mid_run(env, job["id"], started, "import cron.scheduler as s; s.tick(verbose=False)")
     assert latest_execution(job["id"])["scheduled_instant"] == slot
     trigger_job(job["id"], "Follow up.")
+    if settled_by == "a-reap-tick-after-the-boot":
+        _restarted_gateway_recovers()
+        assert get_job(job["id"])["last_status"] == "unknown"
     release.touch()
     _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
-    if boot:
+    if settled_by == "the-next-boot":
         _restarted_gateway_recovers()
     else:
         _reap_tick()
 
-    assert get_job(job["id"])["last_status"] == status
+    assert (get_job(job["id"])["last_status"], get_job(job["id"])["failure_streak"]) == (status, int(rc != 0))
     assert _records(env) == []
     assert [j["id"] for j in get_due_jobs()] == [job["id"]]
     again = InProcessCronScheduler().claim_fire(job["id"])

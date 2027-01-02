@@ -148,6 +148,9 @@ def state_path() -> Path:
 class BoomerangWakeState:
     """Retry counters keyed by task id, persisted on every change."""
 
+    #: Claim keys whose card or board is gone: their reports stay for the operator and are not pruned.
+    retired: "frozenset | set" = frozenset()
+
     def __new__(cls, path: Optional[Path] = None):
         if cls is BoomerangWakeState and (path is None or Path(path).name == STATE_FILENAME):
             from hermes_cli import record_switch
@@ -470,6 +473,10 @@ class BoomerangWakeState:
                 if not entry["blocked_budget_exhausted"]:
                     blocked[str(entry["task_id"])] = spent + 1
                     data["blocked_spent"] = blocked
+            if _row_mode(self) and entry.get("row") == "crash_first_occurrence" and not entry.get("restart_redispatch"):
+                retries = self._retries_of(data)
+                retries[entry["task_id"]] = retries.get(entry["task_id"], 0) + 1
+                data["retries"] = retries
             claims[key] = wake_queue.ledger_row(dict(entry))
             data["claims"] = claims
             self._write(data)
@@ -613,9 +620,10 @@ class BoomerangWakeState:
             if len(str(prev.get("turn") or "")) > len(str(merged.get("turn") or "")):
                 merged["turn"] = prev["turn"]
             dead[delegation_id] = merged
-            if len(dead) > DEAD_LETTER_KEEP:
-                order = sorted(dead, key=lambda k: float((dead[k] or {}).get("dead_at") or 0) if isinstance(dead[k], dict) else 0)
-                for k in order[:len(dead) - DEAD_LETTER_KEEP]:
+            live = [k for k, v in dead.items() if not (isinstance(v, dict) and v.get("claim_key") in self.retired)]
+            if len(live) > DEAD_LETTER_KEEP:
+                order = sorted(live, key=lambda k: float((dead[k] or {}).get("dead_at") or 0) if isinstance(dead[k], dict) else 0)
+                for k in order[:len(live) - DEAD_LETTER_KEEP]:
                     dead.pop(k, None)
             data["dead_letters"] = dead
             self._write(data)
@@ -3444,7 +3452,7 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     the live history frozen at ``fork_cut``, a prefix of a request the parent already cached. None when
     there is none now (the history moved, no answer named the seat yet: t_86917191); the caller then queues.
 
-    Probe 2026-12-08 (ace-media, claude-apr relay): a child cut this way while the parent sat in a
+    Probe 2026-12-08 (a pool host, claude-apr relay): a child cut this way while the parent sat in a
     40 s tool call read 16,022 of 16,166 prompt tokens on its first call, same seat as the parent."""
     from agent.route_snapshot import snapshot_parent
     from tools.delegate_tool_fork import _parent_history, cut_is_cached, fork_cut, fork_seat_unrecorded
@@ -4366,7 +4374,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
             "event": "dispatch", "delegation_id": entry["delegation_id"],
             "task_summary": f"boomerang-wake {task_id} {kind}"[:120], "dispatched_at": _now_iso(),
             "expected_artifacts": [], "max_minutes": MAX_MINUTES, "pgrep_pattern": None})
-        if disposition.row == "crash_first_occurrence" and not redispatch:
+        if disposition.row == "crash_first_occurrence" and not redispatch and not _row_mode(state):
             await asyncio.to_thread(state.bump_retry, task_id)   # D-13: one automatic retry
         track(key, run_entry(runner, entry, state) if pooled else wake_queue.run_queued(runner, entry, state, run_entry))
         logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s path=%s delegation=%s",

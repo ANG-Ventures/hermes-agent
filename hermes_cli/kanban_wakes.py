@@ -172,6 +172,16 @@ def _board_slug(board):
     return None if _board_gone(board) else kb.resolve_board_alias(board or kb.DEFAULT_BOARD)
 
 
+def local_owner_checkpoint(profile, snapshot, *, seed=False):
+    """A scanner's profile-wide cursor belongs here, never on a remote board."""
+    from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
+
+    if coordinator.away() is not None:
+        return False, None
+    with kb.pin_first_board_resolution(), db.connect_closing(board="default") as conn, kb.write_txn(conn):
+        return True, _checkpoint(conn, profile, "owner", snapshot, seed=seed)
+
+
 def _card(conn, task_id):
     from hermes_cli import kanban_db_notify
 
@@ -206,7 +216,10 @@ def gateway_op(action, board=None, **args):
         if _board_gone(board):
             return None  # transient read errors must propagate
         with db.connect_closing(board=board, readonly=True) as conn:
-            return _boom_read(conn, **args)
+            found = _boom_read(conn, **args)
+        if found is None or args.get("closed") is not None or args.get("events") is not None:
+            return found
+        return [*found, kb.resolve_board_alias(board or kb.DEFAULT_BOARD)]   # its name now: a renamed board has two
     if action in ("gone", "slug"):
         slug = _board_slug(board)
         return slug is None if action == "gone" else slug
@@ -225,6 +238,11 @@ def gateway_op(action, board=None, **args):
         if action == "defer":
             return _save_pending(conn, **args)
         if action == "owner":
+            if (checkpoint := args.pop("checkpoint", None)) and kb.board_for_conn(conn) == kb.DEFAULT_BOARD:
+                try:
+                    _checkpoint(conn, checkpoint[0], "owner", checkpoint[1])
+                except sqlite3.Error:
+                    _log.warning("owner checkpoint unavailable during claim", exc_info=True)
             for event_id, kind in args["events"]:
                 owe(conn, task_id=args["task_id"], cause_event_id=event_id,
                     recipient=args["recipient"], trigger=kind)
@@ -385,11 +403,11 @@ def _import_pending(conn, *, row, profile):
         if wake and wake["id"] in {ref[0] for ref in refs}:
             continue
         if wake is None or wake["state"] == "owed":
-            wid, _ = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
+            wid, created = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
             gen, attempts = conn.execute("SELECT gen, attempts FROM owed_wakes WHERE id=?", (wid,)).fetchone()
             row["wake_refs"] = refs + [[wid, gen + 1, attempts]]
             _save_pending(conn, row=row, profile=profile, refs=[[wid, gen, attempts]])
-            return row
+            return {**row, "_import_added": created}
         if wake["state"] in ("deferred", "claimed") and (ref := _pending_ref(wake)):
             row["wake_refs"] = refs + [ref]
             return row
@@ -399,6 +417,21 @@ def _import_pending(conn, *, row, profile):
 
 
 _BOOM_HOT = "holder='boomerang' AND state IN ('claimed','deferred','delivered','dead')"
+
+
+def _checkpoint(conn, profile, name, snapshot=None, *, seed=False):
+    if snapshot is not None:
+        conn.execute("CREATE TABLE IF NOT EXISTS wake_checkpoints (profile TEXT, name TEXT, snapshot TEXT, "
+                     "PRIMARY KEY(profile, name))")
+        conflict = "NOTHING" if seed else "UPDATE SET snapshot=excluded.snapshot"
+        saved = conn.execute(f"INSERT INTO wake_checkpoints VALUES (?,?,?) ON CONFLICT DO {conflict}",
+                             (profile, name, _json(snapshot)))
+        if saved.rowcount:
+            return None
+    elif not conn.execute("SELECT 1 FROM sqlite_master WHERE name='wake_checkpoints'").fetchone():
+        return None
+    row = conn.execute("SELECT snapshot FROM wake_checkpoints WHERE profile=? AND name=?", (profile, name)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def _boom_read(conn, *, profile, closed=None, events=None):
@@ -424,7 +457,16 @@ def _boom_read(conn, *, profile, closed=None, events=None):
         # A closed claim can be recorded beside a delivery that somebody else settled: the holder is not asked.
         return [rows("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?", *key)
                 for key in closed]
-    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT)]
+    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT), _checkpoint(conn, profile, "budgets"),
+            _retired(conn, profile)]
+
+
+def _retired(conn, profile):
+    """The undelivered reports of deleted cards."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='retired_reports'").fetchone():
+        return []
+    return [json.loads(row[0]) for row in conn.execute(
+        "SELECT detail FROM retired_reports WHERE json_extract(detail,'$.gateway_profile')=?", (profile,))]
 
 
 def _boom_hot(conn, profile):
@@ -445,7 +487,7 @@ def _boom_recipient(conn, task, entry):
     return sub and sub[0]
 
 
-def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, boards=None, shadow=False):
+def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, boards=None, shadow=False, budgets=None):
     if shadow:
         # A comparison must never acquire a lease or fence a notifier/owner claim.
         conn.execute('CREATE TABLE IF NOT EXISTS boomerang_shadow (profile TEXT, task TEXT, event INTEGER, '
@@ -458,9 +500,16 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
     conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
     if importing and not again and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
         return
+    if budgets is not None:
+        _checkpoint(conn, profile, "budgets", budgets)
     counts = dict(open=0, handbacks=0, dead_letters=0)
     left = _boom_hot(conn, profile) if again else {}
+    # The files may still have the report of a deleted card as one to send: it stays retired.
+    retired = {tuple(report["claim_key"].split("|")[1:]) for item in _retired(conn, profile)
+               for part in ("handbacks", "dead_letters") for report in item[part].values()} if importing else ()
     for task, event, ref, detail in changes:
+        if (task, str(event)) in retired:
+            continue
         ref = ref or left.pop((task, event), None)
         claim_data = detail.get('claim') or {}
         pending, dead = detail['handbacks'], detail['dead_letters']

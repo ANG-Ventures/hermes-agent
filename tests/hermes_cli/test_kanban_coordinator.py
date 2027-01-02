@@ -58,9 +58,13 @@ def hosts(tmp_path, monkeypatch):
                 "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT"):
         monkeypatch.delenv(var, raising=False)
 
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, "synthetic-token")        # a home gives its board to its operator only
+
     def use(name: str) -> Path:
         root = tmp_path / name
-        root.mkdir(exist_ok=True)
+        if not root.exists():
+            (root / "kanban").mkdir(parents=True)
+            (root / "kanban" / "operator-token").write_text("synthetic-token")
         (names / name).write_text(str(root))
         monkeypatch.setenv("HERMES_HOME", str(root))
         monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
@@ -309,6 +313,7 @@ def test_a_lost_answer_never_leaves_two_homes_writing(hosts, monkeypatch, acts, 
     monkeypatch.setattr(_LostReply, "acts", acts)
     monkeypatch.setattr(_LostReply, "deaf", deaf)
     monkeypatch.setattr(kco, "End", _LostReply)
+    monkeypatch.setattr(kco.steps, "ASK_S", 0)          # asked once more, not for minutes
     plan = kco.MovePlan(to="b", remote_cmd=REMOTE_CMD)
     if state == "away":
         assert kco.move(plan)["epoch"] == 1
@@ -481,12 +486,11 @@ def test_a_refused_move_changes_no_board_file_and_a_staged_copy_is_compared_by_c
 
 
 @needs_rsync
-def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts):
+def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts, monkeypatch):
     a = hosts("a")
     task = _card_with_file()
     kb.create_board("temporary", name="Temporary")
     kbc.connect(board="temporary").close()
-    (a / "kanban" / "operator-token").write_text("synthetic-token")
     kb.create_board("files", name="Files")          # an attachment may be named like a database
     with kbc.connect_closing(board="files") as conn:
         odd = kb.create_task(conn, title="odd", assignee="alpha")
@@ -498,8 +502,13 @@ def test_a_board_or_token_removed_on_the_new_home_does_not_come_back(hosts):
     (b / "kanban" / "operator-token").unlink()
     kb.remove_board("temporary", archive=False)
     hosts("a")
-    kco.move(kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD))
-    assert not kb.board_exists("temporary") and not (a / "kanban" / "operator-token").exists()
+    back = kco.MovePlan(to="here", reach="a", remote_cmd=REMOTE_CMD)
+    with pytest.raises(kco.MoveRefused, match="has no operator token"):
+        kco.move(back)
+    (b / "kanban" / "operator-token").write_text("another-token")
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, "another-token")
+    kco.move(back)
+    assert not kb.board_exists("temporary") and (a / "kanban" / "operator-token").read_text() == "another-token"
     assert _attachment(task)[1].id == task
 
 
@@ -713,6 +722,8 @@ def test_the_receiver_drops_its_own_identity(monkeypatch):
     assert "HERMES_KANBAN_TASK" not in os.environ and os.environ["PATH"] != "/not/taken"
 
 
+@pytest.mark.slow_test(180, reason="two whole moves and a dozen `hermes` calls, each a process of its own; 34 to 41 s "
+                                   "measured on ci-box at load 90 to 170")
 @needs_rsync
 def test_move_to_the_other_computer_work_the_card_there_and_move_back(hosts, monkeypatch):
     a = hosts("a")
@@ -840,7 +851,8 @@ def test_the_answer_to_settle_outlives_the_next_move(hosts):
     shutil.copytree(a / "kanban" / "attachments", b / "kanban" / "attachments")
     shutil.copytree(a / "kanban" / kco.STAGING / "out", b / "kanban" / kco.STAGING / "in-one" / "db")
     kco.unpack(b, "one")
-    kco.pack(b, final=True, token="two")
+    kco.pack(b, final=True, token="two", to_home="c-host")
+    kco.asking(b, "two")
     kco.point(b, state=kco.AWAY, home="c-host", epoch=2, token="two")
     assert kco.settle(b, "one") == {"taken": True, "epoch": 1, "dbs": {}}
     assert kco.settle(b, "three") == {"taken": False}
@@ -853,6 +865,8 @@ def test_a_board_with_a_linear_checkpoint_is_writable_on_the_new_home(hosts, tmp
     _fake, card, *_rest = setup(tmp_path, monkeypatch)
     home = kb.kanban_home()
     Path(os.environ["FAKE_SSH_HOSTS"], "enrolled").write_text(str(home))
+    (home / "kanban").mkdir(exist_ok=True)
+    (home / "kanban" / "operator-token").write_text("synthetic-token")
     (tmp_path / "b" / "config.yaml").write_bytes((home / "config.yaml").read_bytes())
     kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
     b = hosts("b")
@@ -1900,7 +1914,8 @@ def test_a_home_that_died_between_its_receipt_and_its_pointer_still_answers_take
     assert kco.read_pointer(b).state == kco.MOVING              # it wrote nothing as the board's home yet
     assert kco.settle(b, "one") == {"taken": True, "epoch": 1, "dbs": {}}
     assert kco.read_pointer(b).state == kco.HERE
-    kco.pack(b, final=True, token="two")
+    kco.pack(b, final=True, token="two", to_home="c-host")
+    kco.asking(b, "two")
     kco.point(b, state=kco.AWAY, home="c-host", epoch=2, token="two")
     assert kco.settle(b, "one")["taken"] is True                # also after the board moved on
 
