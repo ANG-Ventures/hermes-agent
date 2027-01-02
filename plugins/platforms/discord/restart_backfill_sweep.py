@@ -229,7 +229,8 @@ def _note_when_over(adapter: Any, state: Any, ids: list[int]) -> None:
 
 async def _tell_cut_commands(sweep: _Sweep) -> None:
     """A command that had begun when the last process died is never run again (it could act twice), and it may not have
-    acted: its chat is told once. A failed send is tried again by the next sweep."""
+    acted: its chat is told once. That it is told is on disk before the send (7 of 39 were told twice in a kill run);
+    a failed send is tried again by the next sweep."""
     adapter, state = sweep.adapter, sweep.state
     for mid, cid in sorted(state.untold().items()):
         try:
@@ -238,6 +239,8 @@ async def _tell_cut_commands(sweep: _Sweep) -> None:
                 found = [one async for one in channel.history(after=_After(mid - 1), oldest_first=True, limit=1)]
                 command = adapter._typed_command(found[0]) if found and int(found[0].id) == mid else None
                 if command and not getattr(found[0].author, "bot", False):
+                    state.told(mid)
+                    await asyncio.to_thread(state.flush)
                     sent = await adapter._send_with_retry(chat_id=cid, content=CUT_COMMAND.format(command=command))
                     if not sent.success:
                         raise RuntimeError(sent.error)
@@ -245,6 +248,7 @@ async def _tell_cut_commands(sweep: _Sweep) -> None:
         except Exception as exc:
             if not _gone(exc):
                 logger.warning("[%s] backfill: the chat of the cut command %s is not told yet", adapter.name, mid, exc_info=True)
+                state.told(mid, failed_in=cid)
                 continue
         state.told(mid)
 

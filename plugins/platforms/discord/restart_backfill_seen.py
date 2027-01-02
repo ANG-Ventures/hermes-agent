@@ -239,9 +239,13 @@ class SeenChatsState:
         with self._lock:
             return dict(self._untold)
 
-    def told(self, message_id: int) -> None:
+    def told(self, message_id: int, *, failed_in: str | None = None) -> None:
+        """Its chat is told; *failed_in* that chat: it was not after all."""
         with self._lock:
-            self._untold.pop(message_id, None)
+            if failed_in:
+                self._untold[message_id] = failed_in
+            else:
+                self._untold.pop(message_id, None)
         self._writer.schedule()
 
     def _open_gaps_locked(self) -> None:

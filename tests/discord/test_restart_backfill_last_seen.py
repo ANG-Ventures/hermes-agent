@@ -1038,6 +1038,24 @@ async def test_a_command_killed_as_it_began_is_told_to_its_chat_once_and_not_run
     assert _texts(adapter) == []
 
 
+@pytest.mark.asyncio
+async def test_a_kill_right_after_the_chat_was_told_does_not_tell_it_again(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm, at_the_send = _Chat(987176, dm_with=PERSON), {}
+    _put_back(await _begins_and_dies(adapter, home, dm.say(_id(20), "/status")))
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    _client(adapter, [], dms=[dm])
+
+    async def send(chat_id, content, **_kw):
+        at_the_send.update(_files(home))
+        return SimpleNamespace(success=True)
+    adapter._send_with_retry = send
+    await adapter._backfill_missed_messages()
+    adapter._restart_recovery._writer.wait_idle()
+    _put_back(at_the_send)
+    assert at_the_send and _DiscordRestartRecoveryState().untold() == {}
+
+
 @pytest.mark.parametrize("ends", ["over", "stopped by the gateway's stop"])
 @pytest.mark.asyncio
 async def test_only_a_command_that_was_not_over_is_told(home, ends):
