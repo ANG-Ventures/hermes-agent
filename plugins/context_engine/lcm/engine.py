@@ -14,10 +14,11 @@ import re
 import sqlite3
 import threading
 import time
-from collections import Counter, deque
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from agent.context_compressor import ContextCompressor
 from agent.context_engine import ContextEngine
 from agent.conversation_compression_deadline import note_local_progress
 from agent.redact import redact_sensitive_json as _redact_secrets_json
@@ -2405,9 +2406,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 current_tokens=current_tokens,
                 focus_topic=focus_topic,
             )
-        finally:
-            # Serves the map calls of one compaction; kept longer it holds the whole chat (frontier 0 after in-place).
-            self._stored_row_identity_cache = {}
         self._mark_compression_not_degraded()
         self._last_compression_made_progress = self._last_compression_status == "compacted"
         return strip_unbound_thinking(messages, compressed, self.provider, self.base_url)
@@ -2939,8 +2937,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
     def _build_fail_open_fallback_compressor(self) -> Any:
-        from agent.context_compressor import ContextCompressor
-
         return ContextCompressor(
             model=self.model or "unknown",
             threshold_percent=self.threshold_percent,
@@ -5758,6 +5754,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
         )
 
+    def _is_summary_row(self, msg: Dict[str, Any]) -> bool:
+        """A summary no person wrote: the engine's own, or a handoff the host's compressor left in the list."""
+        return self._is_replayed_context_scaffold_message(msg) or ContextCompressor._is_context_summary_content(
+            msg.get("content"))
+
     def _restore_ingest_payload_placeholders_in_value(self, value: Any, *, session_id: str) -> Any:
         if isinstance(value, dict):
             return {
@@ -5898,276 +5899,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return False
         content = normalize_content_value(msg.get("content")) or ""
         return assistant_output_quarantine_reason(content) is not None
-
-    def _compacted_replay_stored_tail_overlap(
-        self,
-        new_messages: List[Dict[str, Any]],
-        original_new_messages: List[Dict[str, Any]],
-        full_replay: List[Dict[str, Any]],
-        ignored_new_messages: Optional[List[bool]] = None,
-    ) -> int:
-        """Count leading ``new_messages`` rows that already exist as the stored tail.
-
-        Dup-on-replay fix. After a compaction the replayed active context is
-        ``[scaffold/summary head] + [fresh tail of already-stored rows]``. The
-        cursor only skips the scaffold *system* head, so the (already-stored)
-        fresh tail — and any summary node row — get re-ingested as duplicates.
-        Return how many leading rows of ``new_messages`` form a contiguous run
-        that exactly matches the END of the durable store; those are already
-        persisted and must be skipped.
-
-        Hard safety gates (preserve the deliberate dup-over-loss guarantee):
-        - Returns 0 unless the FULL replay carries scaffold evidence in its head
-          (``_is_replayed_context_scaffold_message``). A genuinely-new
-          tail-only delta has no scaffold head and is NEVER de-duplicated, so a
-          real new message that coincidentally repeats the durable tail is
-          still ingested (dup-over-loss).
-        - Only a contiguous run anchored at the exact stored tail counts; a
-          partial/interior match returns 0.
-        """
-        if not new_messages or not self._session_id:
-            return 0
-        candidate = self._compacted_replay_candidates(
-            new_messages, full_replay, ignored_new_messages
-        )
-        if not candidate:
-            return 0
-
-        try:
-            session_count = self._store.get_session_count(self._session_id)
-        except Exception:  # pragma: no cover - defensive
-            return 0
-        if session_count <= 0:
-            return 0
-
-        # Pull a stored tail at least as long as the candidate run.
-        tail_limit = min(max(len(candidate) * 2, 64), session_count)
-        stored_rows = self._store.get_session_tail(self._session_id, limit=tail_limit)
-        stored_tail = [
-            self._message_replay_identity(row, stored_row=True)
-            for row in stored_rows
-            if not self._matches_ignore_message_patterns(row, stored_row=True)
-        ]
-        if not stored_tail:
-            return 0
-
-        # Match the leading candidate run against a suffix of the stored tail
-        # that ends at the true end of the store.
-        #
-        # 🔴 DUP-OVER-LOSS (Greptile #107 P1): pick the SMALLEST matching run,
-        # never the largest. When the stored tail contains a REPEATING identity
-        # pattern (e.g. store ends [A,B,A,B,A,B] and the replay is the kept fresh
-        # tail [A,B,A,B] followed by GENUINELY-NEW turns [A,B]), the longest
-        # match overshoots the real fresh-tail boundary and skips the new turns
-        # as "overlap" — silent data loss. Content alone cannot distinguish a
-        # replayed stored row from a new row with identical content, so we bias
-        # toward NEW: the real kept-fresh-tail length T is always in the matching
-        # set, so the smallest matching run is provably <= T and therefore never
-        # skips a genuinely-new row. Worst case under repetition we skip too few
-        # (a few residual dups the dedup pass cleans), never too many.
-        best = 0
-        max_run = min(len(candidate), len(stored_tail))
-        for run in range(1, max_run + 1):
-            cand_ids = [ident for _idx, ident in candidate[:run]]
-            if cand_ids == stored_tail[-run:]:
-                best = run
-                break
-        if best == 0:
-            return 0
-
-        # Translate the candidate-run length back to an absolute count of leading
-        # new_messages rows (including any interleaved scaffold/summary rows up
-        # to the last matched candidate row).
-        last_matched_new_idx = candidate[best - 1][0]
-        return last_matched_new_idx + 1
-
-    def _compacted_replay_candidates(
-        self,
-        new_messages: List[Dict[str, Any]],
-        full_replay: List[Dict[str, Any]],
-        ignored_new_messages: Optional[List[bool]] = None,
-    ) -> list[tuple[int, tuple[str, str, str, str]]]:
-        """Durable-row candidates of a scaffold-headed post-compaction replay.
-
-        Returns ``(new_messages index, replay identity)`` for every row that
-        could already be stored, or ``[]`` when the replay does not carry the
-        strong compaction scaffold in the head before the first candidate
-        (dup-over-loss gate shared by both stored-tail overlap checks).
-        """
-        if not new_messages or not self._session_id:
-            return []
-
-        # Identities of the candidate rows. Skip scaffold rows AND summary-node
-        # rows (the compaction summary assistant message), which are active
-        # context only and never stored as durable transcript rows.
-        candidate = [
-            (idx, self._message_replay_identity(msg))
-            for idx, msg in enumerate(new_messages)
-            if not self._is_replayed_context_scaffold_message(msg)
-            and not self._is_summary_node_replay_message(msg)
-            and not (
-                ignored_new_messages[idx]
-                if (ignored_new_messages is not None and idx < len(ignored_new_messages))
-                else self._matches_ignore_message_patterns(msg)
-            )
-        ]
-        if not candidate:
-            return []
-
-        # 🔴 SCAFFOLD MUST BE IN THE HEAD THAT PRECEDES THE STORED-TAIL RUN
-        # (Greptile #107 P1, 2nd): the overlap skip is only safe for a genuine
-        # post-compaction replay, whose shape is [scaffold/summary head] +
-        # [already-stored fresh tail]. So the scaffold evidence must sit in the
-        # head BEFORE the first candidate row — every new_messages row up to the
-        # first candidate must be scaffold/summary-only, and the head (incl. the
-        # part of full_replay that precedes new_messages) must contain real
-        # scaffold evidence. `_is_replayed_context_scaffold_message` also matches
-        # a preserved-objective message regardless of role/position; if such a
-        # message appears INTERLEAVED with genuinely-new turns (not as a clean
-        # compaction head), this gate must NOT fire, or we'd drop real new rows
-        # that coincidentally match the stored tail.
-        first_candidate_idx = candidate[0][0]
-        head_before_run = new_messages[:first_candidate_idx]
-        # Every row before the first candidate must be scaffold/summary scaffolding
-        # (i.e. the candidate run starts immediately after a pure scaffold head).
-        if any(
-            not self._is_replayed_context_scaffold_message(msg)
-            and not self._is_summary_node_replay_message(msg)
-            for msg in head_before_run
-        ):
-            return []
-        # And real scaffold evidence must exist in that head — either in the
-        # rows preceding new_messages within the full replay (the scaffold system
-        # row is typically cut by the cursor) or in head_before_run itself.
-        # 🔴 Require the STRONG compaction signal (the LCM system note or an
-        # actual summary-node row), NOT the weak preserved-objective prefix
-        # alone: a genuinely-new user turn can legitimately start with
-        # "[Current user objective preserved from compacted history]" and
-        # `_is_replayed_context_scaffold_message` matches it regardless of
-        # role/position, so trusting it as proof-of-replay drops real new rows
-        # (Greptile #107 P1, 2nd). The strong signal only appears in a true
-        # post-compaction active context.
-        replay_head = list(full_replay or [])
-        if new_messages:
-            cut = len(replay_head) - len(new_messages)
-            preceding = replay_head[:cut] if cut > 0 else []
-        else:
-            preceding = replay_head
-        has_scaffold = any(
-            self._is_strong_compaction_scaffold(msg)
-            for msg in (list(preceding) + list(head_before_run))
-        )
-        if not has_scaffold:
-            return []
-        return candidate
-
-    def _rebind_replay_stored_window_overlap(
-        self,
-        new_messages: List[Dict[str, Any]],
-        full_replay: List[Dict[str, Any]],
-    ) -> int:
-        """Count leading re-bind replay rows already stored since their anchor.
-
-        Fallback for ``_compacted_replay_stored_tail_overlap`` on the re-bind
-        path only (t_0877ab8b). That check needs the replayed fresh tail to be
-        an EXACT suffix of the store, which fails whenever the store holds a
-        row the host transcript does not carry: orphan-recovery tool rows,
-        background-review rows, or an earlier duplicate replay. Each miss then
-        re-appends the whole fresh tail, and the extra rows make the next
-        proof fail too (84% of a week's live rows were such duplicates).
-
-        Here the first candidate row is the anchor. Take its LAST occurrence in
-        the stored tail; every stored row after it was ingested after the host
-        had that row, so the transcript must contain it. Consume the leading
-        candidates against the multiset of stored rows from the anchor on and
-        stop at the first one with no stored copy left. Rows past that point
-        are appended.
-
-        Loss safety: the anchor is the last occurrence, so the window is the
-        smallest one possible and a shorter window only leaves more rows to
-        append. A new row that repeats an already-stored row is appended
-        because the older copy's count is used up by the replayed original.
-        The only way to drop a new row is if it exactly matches a row that is
-        in the store but was never in the transcript (a store-only row), and
-        that row falls inside the window. The same strong-scaffold gate as the
-        exact-suffix check applies, so a delta with no anchor is never
-        deduplicated.
-        """
-        if not new_messages or not self._session_id:
-            return 0
-        candidate = self._compacted_replay_candidates(new_messages, full_replay)
-        if not candidate:
-            return 0
-        try:
-            session_count = self._store.get_session_count(self._session_id)
-        except Exception:  # pragma: no cover - defensive
-            return 0
-        if session_count <= 0:
-            return 0
-        tail_limit = min(max(len(candidate) * 4, 256), session_count)
-        stored_rows = self._store.get_session_tail(self._session_id, limit=tail_limit)
-        stored_tail = [
-            self._message_replay_identity(row, stored_row=True)
-            for row in stored_rows
-            if not self._matches_ignore_message_patterns(row, stored_row=True)
-        ]
-        anchor_identity = candidate[0][1]
-        anchor = None
-        for pos in range(len(stored_tail) - 1, -1, -1):
-            if stored_tail[pos] == anchor_identity:
-                anchor = pos
-                break
-        if anchor is None:
-            return 0
-        remaining = Counter(stored_tail[anchor:])
-        consumed = 0
-        for _idx, identity in candidate:
-            if remaining[identity] <= 0:
-                break
-            remaining[identity] -= 1
-            consumed += 1
-        if consumed == 0:
-            return 0
-        return candidate[consumed - 1][0] + 1
-
-    def _is_strong_compaction_scaffold(self, msg: Dict[str, Any]) -> bool:
-        """Return true ONLY for the strong post-compaction active-context markers.
-
-        Unlike ``_is_replayed_context_scaffold_message`` (which also matches the
-        weak ``[Current user objective preserved from compacted history]``
-        prefix that a genuinely-new user turn could legitimately start with),
-        this recognizes only signals that appear EXCLUSIVELY in a real
-        post-compaction active context: the LCM system note, or a synthesized
-        summary-node row. Used to gate the stored-tail overlap skip so a
-        non-compaction replay carrying a preserved-objective message can never
-        trigger a (data-losing) overlap skip. (Greptile #107 P1, 2nd.)
-        """
-        role = str(msg.get("role") or "")
-        content = normalize_content_value(msg.get("content")) or ""
-        if role == "system" and (
-            "[Note: This conversation uses Lossless Context Management (LCM)." in content
-            and "Earlier turns have been compacted into hierarchical summaries below." in content
-        ):
-            return True
-        return self._is_summary_node_replay_message(msg)
-
-    @staticmethod
-    def _is_summary_node_replay_message(msg: Dict[str, Any]) -> bool:
-        """Return true for a compaction summary-node row in the active replay.
-
-        These are synthesized at compaction (``[Recent Summary (dN, node …)]`` /
-        ``[Session Arc …]`` / ``[Durable …]`` with ``[Expand for details: …]``)
-        and live in active context only — never persisted as durable transcript
-        rows, so they must not anchor or block the stored-tail overlap scan.
-        """
-        content = normalize_content_value(msg.get("content")) or ""
-        stripped = content.lstrip()
-        return (
-            stripped.startswith("[Recent Summary")
-            or stripped.startswith("[Session Arc")
-            or stripped.startswith("[Durable")
-        ) and "[Expand for details:" in content
-
 
     def _redact_active_replay_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         redacted_replay_messages: list[Dict[str, Any]] = []
@@ -6324,14 +6055,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             scan_start=scan_start,
             ignored_messages=ignored_original_messages,
         )
-        # Fork: when the cursor reconcile advances PAST durable (non-scaffold) rows
-        # the already-stored fresh tail is accounted for by the cursor itself, so
-        # the stored-tail overlap guard (the fallback for a *scaffold-only* advance)
-        # must be suppressed to avoid double-counting (Greptile #107 P1, 3rd).
         # Turn-start cost contract (t_49c1f7d7): memoise replay identities for
         # the reconcile + cached-prefix checks, which re-identify the same rows.
         with self._replay_identity_memo_scope():
-            reconcile_consumed_durable_tail = False
             reconciled_this_call = False
             reconcile_messages = None
             if self._ingest_cursor_needs_reconcile:
@@ -6340,17 +6066,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._ingest_cursor = self._resume_cursor(messages, replay_messages, reconcile_messages, by_id)
                 self._ingest_cursor_needs_reconcile = False
                 reconciled_this_call = True
-                # Did the reconcile advance the cursor PAST durable (non-scaffold)
-                # rows? If so the already-stored fresh tail is ALREADY accounted for
-                # by the cursor, and the stored-tail overlap guard below — which is
-                # only the fallback for a *scaffold-only* cursor advance — must NOT
-                # run, or it double-counts and strips a genuinely-new row that
-                # coincidentally repeats the last stored identity (Greptile #107 P1,
-                # 3rd). When the reconcile only skipped the scaffold head
-                # (no durable rows consumed), the guard is still needed.
-                reconcile_consumed_durable_tail = bool(self._ingest_cursor) and bool(
-                    self._effective_replay_identities(reconcile_messages[: self._ingest_cursor])
-                )
             cursor = min(max(self._ingest_cursor, 0), n)
             if cursor > 0:
                 cached_source_identities = getattr(self, "_last_active_replay_source_identities", None)
@@ -6376,23 +6091,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._session_id, cursor, n,
         )
 
-        text_start = self._skip_stored_replay_tail(
-            messages,
-            replay_messages,
-            cursor,
-            reconciled_this_call=reconciled_this_call,
-            reconcile_consumed_durable_tail=reconcile_consumed_durable_tail or by_id is not None,
-        )
-        known_uids = self._known_after_binding(messages, reconcile_messages, text_start, known_uids, by_id)
+        known_uids = self._known_after_binding(messages, reconcile_messages, cursor, known_uids, by_id)
         new_indexes = self._rows_to_store(
-            messages, replay_messages, text_start, known_uids, ignored=ignored_original_messages,
+            messages, replay_messages, cursor, known_uids, ignored=ignored_original_messages,
             reconciled_this_call=reconciled_this_call,
         )
         if not new_indexes:
             if cursor < n:
                 self._ingest_cursor = n
-            if cursor < text_start == n:
-                return replay_messages
             cached_replay = self._cached_active_replay_messages(messages, replay_messages)
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
@@ -6492,7 +6198,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 if not active_replay_placeholder:
                     replay_text_stripped = replay_text.strip()
                     if (
-                        self._is_context_summary_content(replay_text)
+                        self._is_summary_row(replay_msg)
                         or replay_text_stripped.startswith(_PRESERVED_OBJECTIVE_CONTEXT_PREFIX)
                         or replay_text_stripped.startswith(_PRESERVED_TODO_CONTEXT_PREFIX)
                     ):
@@ -8252,7 +7958,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             content = msg.get("content")
             # Skip context compaction summaries — they are synthetic, not
             # real user intent.
-            if self._is_context_summary_content(content):
+            if self._is_summary_row(msg):
                 continue
             text = (text_content_for_pattern_matching(content) or "").strip()
             if self._matches_ignore_message_patterns(msg) or self._is_volatile_ignored_quarantine_placeholder(
@@ -8284,22 +7990,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         if len(focus) > _AUTO_FOCUS_MAX_CHARS:
             focus = focus[: _AUTO_FOCUS_MAX_CHARS - 1].rstrip() + "…"
         return focus
-
-    @staticmethod
-    def _is_context_summary_content(content: Any) -> bool:
-        """Check whether message content is a synthetic context summary.
-
-        Only checks string content — LCM/ Hermes compression summaries are
-        always stored as plain strings, never as structured multimodal parts.
-        """
-        if not isinstance(content, str):
-            return False
-        return (
-            "CONTEXT COMPACTION" in content
-            or "CONTEXT SUMMARY" in content
-            or "Earlier turns have been compacted" in content
-            or "Earlier turns were compacted" in content
-        )
 
     @staticmethod
     def _extract_expand_hint(summary: str) -> str:
