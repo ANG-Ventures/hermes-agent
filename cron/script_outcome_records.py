@@ -141,7 +141,7 @@ def begin(job_id: str, execution_id: Optional[str]) -> Optional[Path]:
     if base is None:
         return None
     try:
-        from cron.executions import _process_start_time, started_by_hand
+        from cron.executions import _process_start_time, receipt_identity
         from cron.jobs import _ensure_cron_dir, _secure_dir
 
         _ensure_cron_dir(base.parent)
@@ -152,7 +152,7 @@ def begin(job_id: str, execution_id: Optional[str]) -> Optional[Path]:
             "owner_pid": os.getpid(),
             "owner_started_at": _process_start_time(os.getpid()),
             "started_at": time.time(),
-            "hand_run": started_by_hand(str(execution_id)),
+            **receipt_identity(str(execution_id)),
         })
         return base
     except Exception:
@@ -362,8 +362,8 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     released. A second settler that read the same record earlier then finds it gone and applies
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
-    from cron.executions import get_execution, is_hand_run, latest_execution
-    from cron.extra_fire import slot_unused, slot_used_or_release
+    from cron.executions import get_execution, is_hand_run, latest_attempt
+    from cron.extra_fire import request_waits, slot_unused, slot_used_or_release
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -389,15 +389,17 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         # reconcile/claimed_at comparisons see one zone (Prism 2146c280fe76 / a73e1cb4acd6).
         finished_at = datetime.fromtimestamp(finished, tz=_hermes_now().tzinfo)
         finished_iso = finished_at.isoformat()
-        latest = latest_execution(job_id)
+        latest = latest_attempt(job_id)
         # A hand run never grades the job, so a newer attempt or outcome is no reason to drop its output.
-        # Nor does a run that left a one-shot's pending slot unused: the job is still to run there, or has run since.
-        attempt = get_execution(execution_id)
+        # Nor does a run that left a one-shot's pending slot unused, or a run-now queued since: the job is still to
+        # run there, or has run since.
+        attempt = get_execution(execution_id) or (meta if meta.get("claimed_at") else None)
         job = get_job(job_id)
         newer = _newer_attempt(latest, execution_id, meta)
         once = bool(job) and (job.get("schedule") or {}).get("kind") == "once"
-        unused = once and bool(attempt) and slot_unused(job, attempt)
-        hand = bool(meta.get("hand_run")) or is_hand_run(attempt) or unused or (once and newer)
+        by_hand = bool(meta.get("hand_run")) or is_hand_run(attempt)  # no claim or slot of the job is its own
+        unused = once and not by_hand and bool(attempt) and (slot_unused(job, attempt) or request_waits(job, attempt))
+        hand = by_hand or unused or (once and newer)
         if not hand and newer:
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
             # its own result is the current one.

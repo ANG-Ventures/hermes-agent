@@ -554,13 +554,27 @@ def is_hand_run(record: Optional[dict[str, Any]]) -> bool:
     return record is not None and record.get("source") == HAND_RUN_SOURCE
 
 
-def started_by_hand(execution_id: str) -> bool:
-    """``is_hand_run`` for a receipt about to be written. The receipt keeps the answer because retention can prune
-    the row first. Best-effort: a ledger that cannot be read must not cost the run its receipt."""
+def receipt_identity(execution_id: str) -> dict[str, Any]:
+    """What a receipt about to be written keeps of its ledger row, as retention can prune the row first: who started
+    the run, and the slot it is for. Best-effort: a ledger that cannot be read must not cost the run its receipt."""
     try:
-        return is_hand_run(get_execution(execution_id))
+        row = get_execution(execution_id) or {}
     except (sqlite3.Error, OSError):
-        return False
+        row = {}
+    return {"hand_run": is_hand_run(row), **{key: row.get(key) for key in ("claimed_at", "scheduled_instant")}}
+
+
+def started_by_hand(execution_id: str) -> bool:
+    return receipt_identity(execution_id)["hand_run"]
+
+
+# A fire that lost the claim to a live run: its receipt says that it was asked for, not that it ran.
+CLAIM_NOT_ACQUIRED = "Fire claim was not acquired"
+CLAIM_LOST = "Fire claim lost; execution was not started."
+
+
+def is_refused(record: dict[str, Any]) -> bool:
+    return record.get("status") == "failed" and record.get("error") in (CLAIM_NOT_ACQUIRED, CLAIM_LOST)
 
 
 def create_execution(
@@ -1183,6 +1197,18 @@ def get_execution(execution_id: str) -> Optional[dict[str, Any]]:
 def latest_execution(job_id: str) -> Optional[dict[str, Any]]:
     rows = list_executions(job_id=job_id, limit=1)
     return rows[0] if rows else None
+
+
+def latest_attempt(job_id: str) -> Optional[dict[str, Any]]:
+    """The newest run that can have held the job's fire claim: a refused fire and a hand run never do, and their newer
+    rows must not stand for the run that did."""
+    with _transaction() as conn:
+        row = conn.execute(
+            """SELECT * FROM executions WHERE job_id=? AND source != ?
+               AND NOT (status='failed' AND coalesce(error, '') IN (?, ?))
+               ORDER BY julianday(claimed_at) DESC, claimed_at DESC, id DESC LIMIT 1""",
+            (str(job_id), HAND_RUN_SOURCE, CLAIM_NOT_ACQUIRED, CLAIM_LOST)).fetchone()
+    return _public_record(row) if row is not None else None
 
 
 def live_inflight_execution(job_id: str) -> Optional[dict[str, Any]]:
