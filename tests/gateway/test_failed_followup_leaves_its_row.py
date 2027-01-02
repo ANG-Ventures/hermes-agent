@@ -26,13 +26,14 @@ REFUSAL = RuntimeError("refused")
 
 
 def _turn(tmp_path, monkeypatch, texts, *, fails, began=False, error=CONTENTION, look=None,
-          locked=False, unresolved=False, opener_id=True):
+          locked=False, unresolved=False, opener_id=True, handle=True):
     """The turn *texts[0]* opens, with the others queued behind it; the one that reads *fails* ends in *error*, before
     its agent was made or (*began*) after that wrote its row. *look* replaces the error reply's look for a row.
     *locked*: another writer holds the database from the error until the reply is there. *unresolved*: the error is
     raised where the turn's model and credentials are resolved, which makes it a failed result. *opener_id* false: the
-    opening message has no platform id, as a wake has none. Returns the ``(role, text,
-    platform id)`` of each row the model reads next, the reply, and how long it took from the error."""
+    opening message has no platform id, as a wake has none. *handle* false: the runner and its agents hold no session
+    database, so no agent writes a row; the store can. Returns the ``(role, text, platform id)`` of each row the model
+    reads next, the reply, and how long it took from the error."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     source = _source()
@@ -46,6 +47,8 @@ def _turn(tmp_path, monkeypatch, texts, *, fails, began=False, error=CONTENTION,
             self.tools = []
 
         def run_conversation(self, message, **kwargs):
+            if not handle:
+                return {"final_response": f"re: {message}", "messages": [], "api_calls": 1}
             seed_messages(db, sid, {"role": "user", "content": message, "platform_message_id": f"id-{message}",
                                     "display_metadata": kwargs.get("persist_user_display_metadata")})
             if message == fails:
@@ -57,7 +60,7 @@ def _turn(tmp_path, monkeypatch, texts, *, fails, began=False, error=CONTENTION,
     adapter = HookRecordingAdapter()
     runner = _make_runner(adapter)
     runner.session_store, runner._async_session_store = store, AsyncSessionStore(store)
-    runner._session_db = db     # as in the gateway: the store's own handle
+    runner._session_db = db if handle else None     # as in the gateway: the store's own handle
 
     async def emit(*_args, **_kwargs):
         return None
@@ -173,3 +176,14 @@ def test_an_answered_wake_is_not_written_again_for_the_follow_up_behind_it(tmp_p
     """A wake has no platform id to be found by: writing "the turn's message" for the follow-up would repeat it."""
     rows, *_ = _turn(tmp_path, monkeypatch, ["one", "two"], fails="two", unresolved=True, opener_id=False)
     assert [row for row in rows if row[0] != "session_meta"] == _answered("one") + _failed("two", FAILED_TURN_NOTICE)
+
+
+@pytest.mark.parametrize("opener_id", [True, False], ids=["a message", "a wake"])
+@pytest.mark.parametrize("handle", [False, True], ids=["its agent wrote no row", "its agent wrote its row"])
+def test_the_turn_before_an_unresolved_follow_up_is_one_row(tmp_path, monkeypatch, handle, opener_id):
+    """An agent without a session database answers and writes nothing: the gateway then writes the opening message too,
+    before the follow-up. One that wrote its row gets no second one."""
+    rows, *_ = _turn(tmp_path, monkeypatch, ["one", "two"], fails="two", unresolved=True, error=RuntimeError("no credentials"),
+                     handle=handle, opener_id=opener_id)
+    opener = _answered("one") if handle else [("user", "one", "id-one" if opener_id else None)]
+    assert [row for row in rows if row[0] != "session_meta"] == opener + _failed("two", FAILED_TURN_NOTICE)

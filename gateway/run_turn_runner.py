@@ -1839,9 +1839,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         except Exception as exc:
             # Model/credential resolution failed before the turn began. The log gets the exception class
             # only (its text can carry URLs or credentials, t_470c9456); the chat gets the commands that fix
-            # it. The result is a FAILED turn: a one-shot client exits non-zero, transcript persistence closes
-            # the turn, and an API receipt reports failure, never a completed turn with an apology. No agent was made,
-            # so the message has no row yet: ``never_began`` has the transcript writer write it (t_ad308aa4).
+            # it. The result is a FAILED turn: a one-shot client exits non-zero, an API receipt reports failure, and
+            # transcript persistence writes the message, which no agent was made to write, and closes the turn.
             logger.warning("Model resolution failed for session %s: %s", ctx.session_key or "", type(exc).__name__)
             from agent.turn_failure_copy import stamp_failure
             from gateway.run import SessionRouteUnavailableError, _redact_gateway_user_facing_secrets
@@ -1854,8 +1853,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             else:
                 text, reason, retryable = _resolution_failure_reply(exc, ctx.source.platform)
             return stamp_failure({"final_response": _redact_gateway_user_facing_secrets(text), "messages": [],
-                                  "api_calls": 0, "tools": [], "failed": True, "completed": False,
-                                  "agent_persisted": False, "never_began": True,
+                                  "api_calls": 0, "tools": [], "failed": True, "completed": False, "agent_persisted": False, "never_began": True,
                                   "error": _redact_gateway_user_facing_secrets(str(exc)),
                                   **_resolution_failure_identity(exc, policy, runner)}, reason, retryable)
         from gateway.session_authorities import active_authority

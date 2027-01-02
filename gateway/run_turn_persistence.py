@@ -53,7 +53,7 @@ logger = logging.getLogger("gateway.run")
 FOLLOWUP_ROW_WAIT_S = 1.0
 
 
-def name_failed_followup(event: Any, prepared: Any) -> None:
+def _name_failed_followup(event: Any, prepared: Any) -> None:
     """The event of the turn around the queued follow-up *event* names the follow-up that failed: that one, or one
     that ran inside it."""
     from gateway.session_context import _SESSION_TURN_EVENT
@@ -71,8 +71,16 @@ def named_if_it_fails(event: Any, prepared: Any) -> Iterator[str]:
     try:
         yield prepared.persistence_owner
     except Exception:
-        name_failed_followup(event, prepared)
+        _name_failed_followup(event, prepared)
         raise
+
+
+def named_if_it_never_began(event: Any, prepared: Any, result: dict[str, Any]) -> dict[str, Any]:
+    """*result*, of the queued follow-up *event*. When no agent was made for it, the event of the turn around it names
+    it, and the transcript writer records it (``_hmwa_persist_turn_transcript``)."""
+    if result.get("never_began"):
+        _name_failed_followup(event, prepared)
+    return result
 
 
 def _acp_launch(runner, source) -> bool:
@@ -835,18 +843,22 @@ class GatewayTurnPersistenceMixin:
                 # turn: the replay that fails here still writes its own row, so it is not replayed again.
                 from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
                 followup = getattr(event, "failed_followup", None) if agent_result.get("never_began") else None
-                if followup is not None:
-                    # The result is of a queued follow-up no agent was made for; *event*'s own turn ran and has its row.
-                    await store.append_input(sid, await self._hmwa_masked_user_entry(*followup, ts),
-                                             unless=followup[1].persistence_owner)
-                elif event.message_id and await store.has_platform_message_id(
+                if event.message_id and await store.has_platform_message_id(
                         sid, str(event.message_id), unless_flag=UNANSWERED_VOICE_NOTE_KEY):
                     logger.info(
                         "Skipping duplicate user turn (message_id=%s) in session %s",
                         event.message_id, sid,
                     )
+                elif followup is not None:
+                    # *event*'s own turn ran. Its agent wrote its row, unless it held no session database.
+                    _placed = getattr(event, "placed_input_owner", None)
+                    await store.append_input(sid, _user_row, unless=_placed or prepared.persistence_owner,
+                                             sent_to=None if _placed else prepared.persistence_session_id)
                 else:
                     await _append(_user_row)
+                if followup is not None:   # the failed result is of this queued follow-up, which no agent was made for
+                    await store.append_input(sid, await self._hmwa_masked_user_entry(*followup, ts),
+                                             unless=followup[1].persistence_owner)
                 # Close the failed turn: a user-only tail lets alternation repair merge this request
                 # into an unrelated future message and replay stale side effects (#107070).
                 notice = (agent_result["final_response"] if agent_result.get("failure_reason") == "oversized_user_message"

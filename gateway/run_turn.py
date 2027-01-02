@@ -204,7 +204,7 @@ class _DeliveryStageClock:
 from gateway.run_turn_prepare import GatewayTurnPrepareMixin, RouteOrigin  # RouteOrigin is imported from here
 from gateway.run_background import GatewayBackgroundMixin
 from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
-from gateway.run_turn_persistence import GatewayTurnPersistenceMixin, name_failed_followup, named_if_it_fails
+from gateway.run_turn_persistence import GatewayTurnPersistenceMixin, named_if_it_fails, named_if_it_never_began
 from gateway.run_turn_final_reconcile import settle_final_media
 
 
@@ -2305,9 +2305,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             raise
         await _run_followup_processing_hook(
             _hook_adapter, _turn_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
-        if followup_result.get("never_began"):
-            name_failed_followup(_turn_event, _record)
-        merged = _preserve_queued_followup_history_offset(result, followup_result)
+        merged = _preserve_queued_followup_history_offset(result, named_if_it_never_began(_turn_event, _record, followup_result))
         # The TERMINAL turn owns the ledger identity of the outer final send (bracketed against the chain's
         # first event): else an identical-text terminal reply marks a refused first reply delivered and it is
         # never redelivered. Fill only while absent: the innermost recursion wins.
