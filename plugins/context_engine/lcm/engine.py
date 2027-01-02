@@ -698,9 +698,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     """
 
     def __init__(self, config: LCMConfig | None = None,
-                 hermes_home: str = "", stores_messages: bool = True):
+                 hermes_home: str = "", stores_messages: bool = True, registers: bool = True):
         self._config = config or LCMConfig.from_env()
-        self._hermes_home, self._stores_messages = hermes_home, stores_messages
+        self._hermes_home, self._stores_messages, self._registers = hermes_home, stores_messages, registers
         self._assertion_extraction_metrics_lock = threading.RLock()
         self._assertion_extraction_idle = threading.Event()
         self._assertion_extraction_idle.set()
@@ -3210,7 +3210,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
     def _register_active_engine_binding(self) -> None:
-        if not self._session_id:
+        if not self._session_id or not self._registers:
             return
         self._bound_at = time.monotonic()
         register_active_engine(self)

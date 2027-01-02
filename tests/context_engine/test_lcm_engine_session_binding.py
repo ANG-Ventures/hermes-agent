@@ -7,9 +7,12 @@ turn. The other agent's next turn was then compared with that session's rows.
 
 Real agents, the real loader and the real hook; only the provider is absent.
 """
+import contextvars
+import json
 import logging
 import os
 import sqlite3
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -107,6 +110,49 @@ def test_a_session_without_an_engine_is_stored_under_its_own_id(build, caplog):
     assert stored() == {A: texts(chat("a", 5)), B: texts(chat("b", 5))}
 
 
+def test_a_turn_end_does_not_take_the_one_call_engine_of_another_turn_end(build, monkeypatch):
+    """Two turn ends of one session without an engine: the second has its engine when the first closes its own."""
+    from plugins.context_engine.lcm.engine import LCMEngine
+    build(B)
+    ingest, engines = LCMEngine.ingest, []
+    second_has_its_engine, first_is_over = threading.Event(), threading.Event()
+    second = threading.Thread(target=contextvars.copy_context().run, args=(fire_turn_end, A, chat("a", 4)))
+
+    def paused(engine, messages):
+        engines.append(engine)
+        if len(engines) == 1:
+            second.start()
+            assert second_has_its_engine.wait(30)
+        else:
+            second_has_its_engine.set()
+            assert first_is_over.wait(30)
+        ingest(engine, messages)
+
+    monkeypatch.setattr(LCMEngine, "ingest", paused)
+    fire_turn_end(A, chat("a", 2))
+    first_is_over.set()
+    second.join(30)
+    assert len(engines) == 2 and engines[0] is not engines[1]
+    assert stored() == {A: texts(chat("a", 4))}
+
+
+def test_a_gateway_turn_without_an_engine_is_found_by_its_lane(build):
+    """Through the real end of a turn: the session id alone does not say which chat of the gateway it is."""
+    from agent.turn_finalizer import _apply_output_hooks
+    lane = "agent:main:discord:1"
+    a = build(A, gateway_session_key=lane, platform="discord")
+    with sqlite3.connect(get_hermes_home() / "lcm.db") as conn:  # as if its engine had never been bound
+        conn.execute("DELETE FROM lcm_lifecycle_state")
+    a.context_compressor.shutdown()
+    a.context_compressor = None
+    _apply_output_hooks(a, "a says 1", logging.getLogger(__name__), platform="discord", effective_task_id="task",
+                        turn_id="turn", original_user_message="a says 0", messages=chat("a", 2))
+    found = json.loads(build(B).context_compressor.handle_tool_call(
+        "lcm_grep", {"query": "says", "session_scope": "all", "conversation_id": lane}))
+    assert {(hit["session_id"], hit["conversation_id"]) for hit in found["results"]} == {(A, lane)}
+    assert stored() == {A: texts(chat("a", 2))}
+
+
 def test_the_built_in_compressor_does_not_make_a_session_without_an_engine_store_its_history_again(build):
     build(B)
     fire_turn_end(A, chat("a", 6))
@@ -157,8 +203,6 @@ def test_a_turn_stays_in_its_profile_when_two_profiles_have_a_session_of_the_sam
 @pytest.mark.parametrize("a_has_engine", [True, False])
 def test_a_compaction_of_one_chat_has_nothing_of_another(build, monkeypatch, a_has_engine):
     """The reader's leak probe on hermes-agent#3097."""
-    import json
-
     import plugins.context_engine.lcm.engine as lcm
     from plugins.context_engine.lcm.dag import SummaryNode
     monkeypatch.setattr(lcm, "summarize_with_escalation", lambda *a, **k: ("OWN-SUMMARY", 1))

@@ -450,7 +450,9 @@ def _store_without_engine(session_id: str, history: list, hermes_home: str, *, p
     with one_config_read():
         # By id: each turn compares the history anew, and after the built-in compressor has shortened it, a comparison by
         # text finds no start and stores the whole of it again every turn.
-        engine = LCMEngine(config=replace(LCMConfig.from_env(), replay_identity="uid"), hermes_home=hermes_home)
+        # Not registered: another turn end of this session would take it, and find it closed.
+        engine = LCMEngine(config=replace(LCMConfig.from_env(), replay_identity="uid"), hermes_home=hermes_home,
+                           registers=False)
     try:
         if first_time(engine._store, "no engine", session_id):
             logger.warning("LCM session=%s has no engine of its own: its turns are stored at their end only", session_id)
