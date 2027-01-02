@@ -540,8 +540,13 @@ def test_notes_go_once_no_on_is_left_that_one_could_be_for(open_store, monkeypat
         _unreadable(store, down)
         assert store.set_session_yolo(KEY, False)
     assert [path.name.partition("-")[2] for path in store._yolo_grants.folder.iterdir()] == ["off"]
-    store = _reopen(open_store, store)
-    assert not any(store._yolo_grants.folder.iterdir()) and store._entries[KEY].yolo is False
+    left = []
+    for _ in range(2):  # the first start still finds the ON in state.db, and its save may yet fail
+        store = _reopen(open_store, store)
+        assert store._entries[KEY].yolo is False
+        store._ensure_loaded()  # the next look-up saves what the load owes
+        left.append(len([*store._yolo_grants.folder.iterdir(), *store.sessions_dir.glob(".yolo-*")]))
+    assert left == [2, 0]
 
 
 def _unlistable(store, patch):
@@ -785,13 +790,117 @@ async def test_an_off_while_the_records_cannot_be_looked_up_holds_when_they_are_
 
 
 @pytest.mark.asyncio
-async def test_an_off_noted_only_in_a_folder_that_was_lost_is_not_called_saved(chat, open_store, monkeypatch):
-    """The folder that comes back in its place does not have the note."""
+@pytest.mark.parametrize("beside", [True, False])
+async def test_an_off_noted_only_in_a_folder_that_was_lost_is_not_called_saved(chat, open_store, monkeypatch, beside):
+    """The folder that comes back in its place does not have the note; the one *beside* it stays."""
     runner, _event, store = _started_again(chat, open_store)
     with _record_folder(_away, store), monkeypatch.context() as down:
         _unreadable(store, down)
-        _refuse_state_db(store, down)
-        assert await _say(runner, "off") == await _say(runner, "status") == t("gateway.yolo.disabled_unsaved")
+        if not beside:
+            touch = Path.touch
+            down.setattr(Path, "touch", lambda path, **kw: touch(path, **kw) if path.parent.name == ".yolo" else _refuse())
+        said = t("gateway.yolo.disabled" if beside else "gateway.yolo.disabled_unsaved")
+        assert await _say(runner, "off") == said
+        assert await _say(runner, "status") == (t("gateway.yolo.status_off") if beside else said)
+    if beside:
+        assert _reopen(open_store, store)._entries[KEY].yolo is False
+
+
+@pytest.mark.parametrize("off_at", [0, 1])
+def test_an_off_holds_over_two_starts_without_the_record_folder(open_store, monkeypatch, off_at):
+    """Both starts cannot read state.db; the second one finds a new folder. Then the old one is put back."""
+    store = _switched_on(open_store)
+    store.close_all_db_handles()
+    with _record_folder(_away, store):
+        for start in range(2):
+            store = open_store()
+            with monkeypatch.context() as down:
+                _unreadable(store, down)
+                _routes(store)
+                if start == off_at:
+                    assert switch_gateway_yolo(KEY, False, store) == "disabled"
+                assert store.yolo_off_doubt(KEY) == ("" if start >= off_at else "unread")
+            store._yolo_grants.folder.mkdir(exist_ok=True)  # as the ON of another chat does
+            store.close_all_db_handles()
+        _file(store).unlink(missing_ok=True)
+    for _ in range(3):
+        store = _reopen(open_store, store)
+        assert store._entries[KEY].yolo is False
+
+
+def test_an_on_switched_off_for_want_of_its_record_is_not_called_off_before_that_is_saved(open_store, monkeypatch):
+    store = _switched_on(open_store)
+    store.close_all_db_handles()
+    with _record_folder(_away, store):
+        store._yolo_grants.folder.mkdir()
+        store = open_store()
+        with monkeypatch.context() as down:
+            _refuse_state_db(store, down)
+            _routes(store)
+            assert store.yolo_off_doubt(KEY) == "unread"
+        store._state.routing_db_retry_at = 0.0
+        store._ensure_loaded()
+        assert store.yolo_off_doubt(KEY) == "" and _state_db_row(store)["yolo_toggle"] is False
+
+
+@pytest.mark.parametrize("act", ["off", "new"])
+def test_a_gateway_killed_before_state_db_has_the_off_starts_with_it(open_store, monkeypatch, act):
+    """The record cannot be deleted, and the folder takes no note."""
+    store = _switched_on(open_store)
+    folder = store._yolo_grants.folder
+
+    class Killed(BaseException):
+        pass
+
+    def kill(*_args, **_kwargs):
+        raise Killed
+    folder.chmod(0o500)
+    with monkeypatch.context() as patch:
+        for name in ("replace_routing_entries", "upsert_routing_entry"):
+            patch.setattr(store._routing_persistence.routing, name, kill)
+        with pytest.raises(Killed):
+            _off_or_new(store, act)
+    folder.chmod(0o700)
+    for _ in range(3):
+        store = _reopen(open_store, store)
+        assert not store._entries[KEY].yolo
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client", [False, True])
+async def test_an_off_is_done_although_the_start_cannot_save_its_own_repair(chat, open_store, monkeypatch, client):
+    """A full disk; the first look-up loads the index and prunes the route of an old session that never ran."""
+    runner, event = chat
+    store, old, ghost = runner.session_store, datetime.now() - timedelta(days=3), KEY[:-1] + "99"
+    store.set_session_yolo(KEY, True)
+    with store._lock:
+        store._entries[ghost] = replace(store._entries[KEY], session_key=ghost, session_id="ghost", yolo=None,
+                                        yolo_grant=None, created_at=old, updated_at=old)
+    store._save_index()
+    store.close_all_db_handles()
+    store = runner.session_store = open_store()
+    runner.__dict__.pop("_async_session_store", None)
+    clear_session(KEY)
+    with monkeypatch.context() as full_disk:
+        _refuse_state_db(store, full_disk)
+        full_disk.setattr(session_persistence, "write_routing_file", _refuse)
+        if client:
+            connection, ref, params = _client(runner, event)
+            assert (await busy_config(connection, ref, {**params, "value": "0"}, write=True))["value"] == "0"
+        else:
+            assert await _say(runner, "off") == t("gateway.yolo.disabled")
+    for _ in range(2):
+        store = _reopen(open_store, store)
+        assert not store._entries[KEY].yolo
+
+
+def test_a_turn_that_restores_while_the_off_lets_go_of_its_tools_does_not_arm_it(open_store, monkeypatch):
+    store = _switched_on(open_store)
+    clear_session(KEY)
+    read = store._entries[KEY].yolo
+    monkeypatch.setattr(approval_gate, "_release_permission_mode_dependents", lambda key: restore_gateway_yolo(key, read))
+    switch_gateway_yolo(KEY, False, store)
+    assert is_session_yolo_enabled(KEY) is False
 
 
 def test_an_on_found_without_its_record_stays_off_when_the_record_is_put_back(open_store):

@@ -246,7 +246,7 @@ class RoutingIndexState:
         or its record of the lost routes could not be, unless this process created it: it may have been switched off.
         The value of state.db's index, once read, replaces that."""
         key, waits = entry.session_key, self.awaits_db_reconcile
-        lost = in_file or key in self.broken_rows
+        lost = in_file or key in self.broken_rows or (self.grants is not None and self.grants.revoked_launch(key))
         if lost or ((waits or self.lost_routes_unread) and key not in self.staged_routes):
             entry.yolo = False
             entry.yolo_unconfirmed = waits
@@ -279,7 +279,8 @@ class RoutingIndexState:
         self.drop_routes_locked(disputed + unchanged)
         self.disputed_file_routes.clear()
         for key in {entry.session_key for entry in self.receipt_entries} - durable - lost:
-            if (entry := self.entries.get(key)) is not None and entry.yolo_unconfirmed and not self.lost_routes_unread:
+            if (entry := self.entries.get(key)) is not None and entry.yolo_unconfirmed and not self.lost_routes_unread \
+                    and not (self.grants is not None and self.grants.revoked_launch(key)):
                 entry.yolo = None  # no row either: nobody's choice is recorded, so the launch decides
         self.receipt_entries.clear()
         self.staged_routes.clear()
@@ -620,7 +621,10 @@ class RoutingIndexState:
         """state.db's row *raw* as read: its /yolo ON is off if the owner took it back since (``yolo_grants``). One that
         names no record is judged once the routes are complete (``YoloGrants.settle``)."""
         row = _json_object(raw)
-        if row is None or not _yolo_choice(row) or "yolo_grant" not in row or grants.holds(row["yolo_grant"]):
+        if row is None or not _yolo_choice(row):
+            return raw
+        grants.notes_needed = True
+        if "yolo_grant" not in row or grants.holds(row["yolo_grant"]):
             return raw
         return json.dumps(_switched_off(row))
 

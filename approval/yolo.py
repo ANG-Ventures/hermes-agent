@@ -116,9 +116,9 @@ def _switch_gateway_yolo(session_key: str, enabled: bool, store: Any, stored_onl
         except Exception:
             logger.warning("failed to persist session yolo=%s for %s", enabled, session_key, exc_info=True)
             outcome = "enable_refused" if enabled else "disabled_unsaved"
-    (approval.enable_session_yolo if outcome.startswith("enabled") else approval.disable_session_yolo)(session_key)
     with approval._lock:  # the owner's word is newer than the stored value a turn starting now has read
         approval._launch_yolo_applied.add(session_key)
+    (approval.enable_session_yolo if outcome.startswith("enabled") else approval.disable_session_yolo)(session_key)
     if outcome == "enable_refused" and off_status(session_key, store) == "status_unread":
         return "status_unread"  # an older ON may be stored
     return outcome

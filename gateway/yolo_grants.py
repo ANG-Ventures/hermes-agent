@@ -12,7 +12,9 @@ A row that names no record has an older release's ON. The first start that can r
 
 An OFF or /new that cannot know which record it takes back (state.db is unread, the chat has no route yet, the delete
 failed) leaves a note, ``<chat>-off``: no ON of that chat stands, whatever state.db has. An ON said after it makes that
-``<chat>-off-<record>``: only this one does. A note is a file name too, so a full disk takes it.
+``<chat>-off-<record>``: only this one does. A note is a file name too, so a full disk takes it. It is also left beside
+the folder, ``.yolo-<chat>-off``, and only that one is counted on: the folder may be broken, or another one than the next
+start finds there.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import re
 import secrets
 import time
 from collections.abc import Iterable
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -50,6 +53,7 @@ def _record(name: object) -> Optional[str]:
 class YoloGrants:
     def __init__(self, sessions_dir: Path) -> None:
         self.folder = Path(sessions_dir) / ".yolo"
+        self._sessions_dir = Path(sessions_dir)
         self.settled_mark = Path(sessions_dir) / ".yolo_settled"  # not in the folder: a lost folder is no first start
         # The records given here that state.db has not taken -> when that was given up, inf while the command still runs
         self._unsaved: dict[Optional[str], float] = {}
@@ -58,6 +62,7 @@ class YoloGrants:
         # one, with the record of an ON taken back since, so what is written here meanwhile proves nothing.
         self._lost = False
         self._missed = False  # an ON was read as off for want of a record while the folder was lost
+        self.notes_needed = False  # state.db, as this process read it, lacks an OFF or may: a note must stay until it has it
         self._said_on: list[str] = []
 
     def _names(self) -> list[str]:
@@ -93,35 +98,48 @@ class YoloGrants:
     def noted(self, session_key: str) -> bool:
         """Whether an OFF of the chat is noted that no later ON goes over: nothing stored can bring it back."""
         try:
-            return None in self._notes(session_key).values() and not self._lost
+            return self._noted_beside(session_key)
         except OSError:
             return False
 
+    def _beside(self, chat: str) -> Path:
+        return self._sessions_dir / f".yolo-{chat}-off"
+
+    def _noted_beside(self, session_key: str) -> bool:
+        try:
+            os.stat(self._beside(_chat(session_key)))
+            return True
+        except FileNotFoundError:
+            return False
+
     def _notes(self, session_key: str) -> dict[str, Optional[str]]:
-        """The notes of an OFF in *session_key*'s chat: file -> the one record given after it, if any."""
+        """The notes in the folder of an OFF in *session_key*'s chat: file -> the one record given after it, if any."""
         chat = f"{_chat(session_key)}-"
         return {name: note[1] for name in self._names() if name.startswith(chat) and (note := _NOTE.fullmatch(name))}
 
     def allows(self, session_key: str, name: Optional[str]) -> bool:
         """Whether no OFF noted for *session_key*'s chat is newer than its ON *name*. May raise OSError."""
-        return all(record is not None and record == _record(name) for record in self._notes(session_key).values())
+        return not self._noted_beside(session_key) and all(
+            record is not None and record == _record(name) for record in self._notes(session_key).values())
 
     def give(self, session_key: str, *, note: bool = False) -> str:
         """Record an ON of *session_key*; returns its name. *note*: an older ON of the chat may be stored that is not
         known here; it stays off. Raises OSError when it cannot be recorded."""
         chat, record = _chat(session_key), secrets.token_hex(8)
-        if (notes := self._notes(session_key)) or note:
+        if (notes := self._notes(session_key)) or note or self._noted_beside(session_key):
             self._touch(f"{chat}-off-{record}")
         name = f"{chat}-{record}"
         self._touch(name)
         for old in notes:
             (self.folder / old).unlink(missing_ok=True)
+        self._beside(chat).unlink(missing_ok=True)
         self._unsaved[record] = float("inf")
         return name
 
-    def _touch(self, name: str) -> None:
-        self.folder.mkdir(parents=True, exist_ok=True)
-        (self.folder / name).touch(mode=0o600)
+    def _touch(self, name: str | Path) -> None:
+        path = self.folder / name  # a whole path stays what it is
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(mode=0o600)
 
     def holds(self, name: object) -> bool:
         """Whether the ON called *name* was not taken back. One that cannot be looked up was."""
@@ -172,7 +190,7 @@ class YoloGrants:
                note: bool = False) -> bool:
         """Take back every ON of *session_key* but *keep*, with *held*, the one its row names, and *others*. *note*: one
         may be stored that is not known here. True when this alone keeps the chat off after a restart: *held* was there
-        and none is left, or the OFF is noted, and in the folder the next start will read."""
+        and none is left, in the folder the next start will read, or the OFF is noted beside that."""
         chat, records = f"{_chat(session_key)}-", {_record(name) for name in (held, *others)} - {None}
         try:
             found = [name for name in self._names()
@@ -185,19 +203,34 @@ class YoloGrants:
         left = left or len(removed) < len(found)
         noted = False
         if keep is None and (note or left or not self._settled()):
-            try:
-                self._touch(f"{chat}off")
-                noted = True
-            except OSError as exc:
-                logger.warning("gateway.session: could not note the /yolo off of %s: %s", session_key, exc)
-        if removed or noted:
-            fsync_directory(self.folder)  # it may be all that is left of this OFF
-        return not self._lost and (noted or (_record(held) in removed and not left))
+            beside = self._beside(chat[:-1])
+            for path in (beside, f"{chat}off"):
+                try:
+                    self._touch(path)
+                    noted = noted or path is beside
+                except OSError as exc:
+                    logger.warning("gateway.session: could not note the /yolo off of %s in %s: %s", session_key, path, exc)
+        if noted:
+            fsync_directory(self._sessions_dir)  # it may be all that is left of this OFF
+        if removed:
+            fsync_directory(self.folder)
+        return noted or (not self._lost and _record(held) in removed and not left)
+
+    def forget_notes(self, session_key: str) -> None:
+        """state.db has the chat as never switched: a note would turn a ``--yolo`` launch off at the next start."""
+        try:
+            for path in (self._beside(_chat(session_key)), *(self.folder / name for name in self._notes(session_key))):
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("gateway.session: the /yolo off noted of %s stays: %s", session_key, exc)
 
     def moved(self, old_keys: Iterable[str], key: str) -> None:
         """The chat of *old_keys* is now *key*'s: its files are found under that."""
         chats = {_chat(old) for old in old_keys} - {_chat(key)}
         try:
+            for chat in chats:
+                with suppress(FileNotFoundError):
+                    self._beside(chat).rename(self._beside(_chat(key)))
             for name in self._names():
                 chat, _, rest = name.partition("-")
                 if chat in chats:
@@ -207,20 +240,21 @@ class YoloGrants:
 
     def profile_renamed(self, keys: Iterable[str], old_prefix: str, new_prefix: str) -> None:
         """A profile was renamed while no gateway ran: *keys* are the routes of the store now."""
-        if self.folder.is_dir():
-            for key in keys:
-                if key.startswith(new_prefix):
-                    self.moved([old_prefix + key[len(new_prefix):]], key)
+        for key in keys:
+            if key.startswith(new_prefix):
+                self.moved([old_prefix + key[len(new_prefix):]], key)
 
     def settle(self, entries: dict[str, SessionEntry], held: dict[str, dict[str, Any]]) -> bool:
         """Let each ON of state.db's routes, just read (*held*: rows of a platform not registered yet), stand only with
-        its record, filed under the key the route has now, and against no noted OFF. The first time, those of an older
-        release get one. A chat whose row is off keeps no record: an older gateway beside this one may have said it.
+        its record, filed under the key the route has now, and against no noted OFF. That holds also against the
+        ``--yolo`` a local session was launched with. The first time, those of an older release get one. A chat whose row
+        is off keeps no record: an older gateway beside this one may have said it.
         Names the chats that are ON in the log: a store put back from a copy may bring back an ON. True when it
         switched one off."""
         given: Optional[list[str]] = None if self._settled() else []
         standing, off = set(), set()
         on: list[str] = []
+        launch_off = False
         for key, entry in entries.items():
             if entry.yolo:
                 origin = entry.origin
@@ -230,6 +264,9 @@ class YoloGrants:
                 elif name != entry.yolo_grant:
                     entry.yolo_grant = name
                 standing.add(name)
+            elif entry.yolo is None and self.revoked_launch(key):
+                entry.yolo = False
+                launch_off = self.notes_needed = True
             if not entry.yolo:
                 off.add(key)
             else:
@@ -262,19 +299,27 @@ class YoloGrants:
             self._tidy(off, {_record(name) for name in standing} - {None})
         except OSError as exc:
             logger.warning("gateway.session: the /yolo records are looked through again at the next start: %s", exc)
-        return switched
+        return switched or launch_off
+
+    def revoked_launch(self, session_key: str) -> bool:
+        """Whether the route, which no row has a choice of, is a local session's whose OFF is noted: without that the
+        ``--yolo`` it was launched with decides."""
+        return session_key.split(":")[2:3] == ["local"] and self.noted(session_key)
 
     def _tidy(self, off: set[str], standing: set[Optional[str]]) -> None:
-        """Delete the records of the chats that are *off*, and, once no ON is *standing* that one could be for, the notes."""
-        if not (names := self._names()):
-            return
+        """Delete the records of the chats that are *off*, and, once state.db had no ON that one could be for, the notes:
+        beside the folder only of those chats, as a route that is lost may be found again."""
+        names = self._names()
         chats = {_chat(key) for key in off}
         dropped = [self.drop(name) for name in names
                    if (record := _record(name)) and name[:16] in chats and record not in standing and record not in self._unsaved]
-        if not standing and all(dropped) and not self._unsaved:
+        if not standing and all(dropped) and not self._unsaved and not self.notes_needed and not self.doubted():
             for name in names:
                 if _NOTE.fullmatch(name):
                     (self.folder / name).unlink(missing_ok=True)
+            for name in os.listdir(self._sessions_dir):
+                if name.startswith(".yolo-") and name.endswith("-off") and name[6:22] in chats:
+                    (self._sessions_dir / name).unlink(missing_ok=True)
 
     def _record_for(self, key: str, name: Optional[str], chat: Any, given: Optional[list[str]]) -> Optional[str]:
         """The file of the ON that *key*'s row has with the record *name*; None when it does not stand. *given*: the

@@ -27,7 +27,7 @@ import {
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { type GuardedModelSwitchResult, surfaceModelSwitchConfirm } from '@/lib/guarded-model-switch'
 import { applyReasoningSlashResult, reasoningSlashParams } from '@/lib/reasoning-slash'
-import { readSessionYolo, setSessionYolo } from '@/lib/yolo-session'
+import { readSessionYolo, setSessionYolo, tileSessionYolo } from '@/lib/yolo-session'
 import { openCommandPalettePage } from '@/store/command-palette'
 import { markCompressDeferred } from '@/store/compaction'
 import { type ComposerAttachment, setComposerDraft } from '@/store/composer'
@@ -1297,7 +1297,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
         yolo: async ({ arg, sessionHint }) => {
           const sid = sessionHint || activeSessionIdRef.current
           const word = arg.trim().toLowerCase()
-          const active = $yoloActive.get()
+          const active = sid && sid !== activeSessionIdRef.current ? tileSessionYolo(sid) : $yoloActive.get()
 
           // Only a bare /yolo toggles: any other word must not switch approvals off.
           if (!['', 'off', 'on', 'status'].includes(word)) {
@@ -1333,6 +1333,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
           try {
             const active = await setSessionYolo(requestGateway, sid, next)
+            updateSessionState(sid, state => (state.yolo === active ? state : { ...state, yolo: active }))
             appendSessionTextMessage(sid, 'system', copy.yoloSystem(active))
           } catch {
             notify({ kind: 'error', title: copy.yoloTitle, message: copy.yoloToggleFailed })

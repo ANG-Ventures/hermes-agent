@@ -471,7 +471,7 @@ export const arChat = {
     warningLine: message => `تحذير: ${message}`,
     yoloArmed: 'YOLO مفعل',
     yoloOff: 'YOLO معطل',
-    yoloSystem: active => (active ? 'YOLO مفعل للنظام' : 'YOLO معطل للنظام'),
+    yoloSystem: active => (active ? 'YOLO مفعل لهذه الجلسة' : 'YOLO معطل لهذه الجلسة'),
     yoloTitle: 'وضع YOLO',
     yoloToggleFailed: 'فشل تبديل YOLO',
     yoloUsage: 'الاستخدام: /yolo [on|off|status]. لم يتغيّر شيء.',

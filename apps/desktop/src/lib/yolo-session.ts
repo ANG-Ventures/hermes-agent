@@ -1,8 +1,15 @@
 import { $gateway } from '@/store/gateway'
 import { $activeSessionId, setYoloActive } from '@/store/session'
-import { requestForOwnedSession } from '@/store/session-states'
+import { $sessionStates, requestForOwnedSession } from '@/store/session-states'
 
 export type GatewayRequester = <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
+
+/** What the owner answered last for each session, for one in a side tile: `$yoloActive` is the main chat's. */
+const answered = new Map<string, boolean>()
+
+/** What a bare `/yolo` typed in a side tile's session flips. */
+export const tileSessionYolo = (sessionId: string): boolean =>
+  $sessionStates.get()[sessionId]?.yolo ?? answered.get(sessionId) ?? false
 
 /**
  * Toggle per-session YOLO (approval bypass) via gateway `config.set` — the same
@@ -25,6 +32,8 @@ export async function setSessionYolo(
   })
 
   const active = result?.value === '1'
+
+  answered.set(sessionId, active)
 
   // The user may have gone to a draft or another session meanwhile: an ON shown there would arm the draft.
   if ($activeSessionId.get() === sessionId) {

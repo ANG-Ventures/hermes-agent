@@ -184,7 +184,13 @@ async def yolo_config(connection, ref, params, write):
     runner = connection.authority.runner
     policy = policy_for_source(runner, live.source)
     store = getattr(runner, 'session_store', None)
-    entry = await runner.async_session_store.lookup_by_session_key(live.route) if store is not None else None
+    off = write and value is not None and not _YOLO_WORDS[str(value).strip().lower()]
+    try:
+        entry = await runner.async_session_store.lookup_by_session_key(live.route) if store is not None else None
+    except Exception:
+        if not off:
+            raise
+        entry = None  # as in the messaging /yolo: a failed look-up must not keep an OFF from being done
     restore_gateway_yolo(live.route, getattr(entry, 'yolo', None), launch=bool(policy is not None and policy.yolo))
     # After a restart only the persisted copy is set until the next turn re-arms it: still ON.
     persisted = getattr(entry, 'yolo', False) is True

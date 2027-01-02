@@ -340,8 +340,12 @@ class SessionLifecycleMixin(SessionStoreHost):
         return stored
 
     def _store_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
-        self._ensure_loaded()
         grants = self._yolo_grants
+        try:
+            self._ensure_loaded()
+        except Exception:  # a start's own repair of the index could not be saved: that must not keep an OFF from being noted
+            if enabled or not self._loaded:
+                raise
         with self._lock:
             held = entry.yolo_grant if (entry := self._entries.get(session_key)) is not None else None
             doubt = self._doubts_yolo_locked(session_key)
@@ -367,17 +371,18 @@ class SessionLifecycleMixin(SessionStoreHost):
             if revoked:
                 logger.warning("gateway.session: /yolo is off for %s, but its route was not saved: %s",
                                session_key, exc, exc_info=True)
-                grants.revoke(session_key, note=True)  # state.db still has the ON: also should its record come back
+            grants.revoke(session_key, held, given, note=True)  # state.db still has the ON: also should its record come back
+            with self._lock:
+                if (entry := self._entries.get(session_key)) is not None and entry.yolo and entry.yolo_grant in (held, given):
+                    entry.yolo = False
+            if revoked:
                 return True
-            if enabled:
-                grants.revoke(session_key, held, given, note=True)
-                with self._lock:
-                    if (entry := self._entries.get(session_key)) is not None and entry.yolo and entry.yolo_grant in (held, given):
-                        entry.yolo = False
             raise
         if not enabled:
             # Without a record gone or a note, one that only sessions.json took would go with that file.
-            in_store = self._routing_file_is_only_copy or self._routing_persistence is None or self.yolo_on_is_stored()
+            in_store = self._routing_file_is_only_copy or self.yolo_on_is_stored()
+            if enabled is None and in_store and not doubt and entry is not None:
+                grants.forget_notes(session_key)
             return revoked or ((saved or not doubt) and in_store)
         grants.revoke(session_key, held, keep=given if saved else None)  # not saved: the route went meanwhile
         grants.not_taken(given)
@@ -401,7 +406,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             entry, pending = self._entries.get(session_key), state.routing_db_sync_pending
             waits = state.awaits_db_reconcile and not self._routing_file_is_only_copy
             unread = waits or (entry is None and self._doubts_yolo_locked(session_key))
-        if not unread and entry is not None and grants.doubted():
+        if not unread and entry is not None and (pending or grants.doubted()):
             unread = self._stored_yolo_is_on(session_key)
         if said is False and (unread or pending):
             return "unsaved"

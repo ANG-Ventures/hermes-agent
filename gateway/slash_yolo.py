@@ -47,8 +47,13 @@ async def unsaved_off_note(runner: Any, session_key: str) -> str:
 async def _run(runner: Any, event: MessageEvent, request: str, session_key: str) -> str:
     from gateway.slash_access import policy_for_runner_source
     store = runner.session_store
-    # Only looked up: a save that fails here must not keep an OFF from being done.
-    entry = await runner.async_session_store.lookup_by_session_key(session_key) if store is not None else None
+    try:  # only looked up, but that may load the index and save a repair of it
+        entry = await runner.async_session_store.lookup_by_session_key(session_key) if store is not None else None
+    except Exception:
+        if request != "off":
+            raise
+        logger.warning("no route looked up for the /yolo off of %s", session_key, exc_info=True)
+        entry = None
     on = getattr(entry, "yolo", None) is True or is_session_yolo_enabled(session_key)
     if request == "status":
         return "status_on" if on else await _off_status(runner, event, session_key, entry)
