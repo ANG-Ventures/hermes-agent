@@ -372,7 +372,10 @@ def overlay_pool(pool_path, tracked: dict) -> dict:
     state = read_pool_state(pool_path)
     if state is None and Path(pool_path).exists():      # `pool-mirror on` between the two reads: its pool is in there now
         tracked = json.loads(Path(pool_path).read_text(encoding="utf-8-sig"))
-    return _join_pool(tracked, state)
+    try:
+        return _join_pool(tracked, state)
+    except TypeError as exc:                    # a list entry that is a list or a dict
+        raise ValueError(f"{pool_path}: a list in the pool or its state file holds no plain values: {exc}") from None
 
 
 def load_pool(pool_path) -> dict:

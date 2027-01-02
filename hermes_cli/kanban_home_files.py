@@ -368,16 +368,25 @@ def _drops_a_drain(root: Path, sent: dict) -> str:
 
 def _own_pool_change(root: Path, sent: dict) -> str:
     """Why this home's ``POOL_STATE`` is neither replaced nor removed, or "": no send wrote it, so a command run on this
-    computer did, and a host it disabled would take cards again."""
+    computer did, and a host it disabled would take cards again. Nor is it removed while the tracked file here reads
+    otherwise without it: ``pool-mirror on`` wrote the changes to the first home's tracked file, which is not sent."""
     path = root / POOL_STATE
     if POOL_STATE not in sent["digests"]:
         return ""
     try:
-        if _sha(path.read_bytes()) in (sent["digests"][POOL_STATE], (read_stamp(root).get("units") or {}).get(POOL_STATE)):
+        own = _sha(path.read_bytes())
+        if sent["digests"][POOL_STATE] is None:
+            pool = root / "fleet" / "kanban-pool.json"
+            if roles_runtime.load_pool(pool) == json.loads(pool.read_text(encoding="utf-8-sig")):
+                return ""
+            return (f"the first home has no such file (its pool mirror is on), and {pool} does not have the changes that "
+                    f"{path} holds; it is not removed. Turn the mirror off there again, or commit its kanban-pool.json "
+                    "and bring it here")
+        if own in (sent["digests"][POOL_STATE], (read_stamp(root).get("units") or {}).get(POOL_STATE)):
             return ""
     except FileNotFoundError:
         return ""
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return f"{path} cannot be read, so it is not written over: {type(exc).__name__}: {exc}"
     return (f"{path} has a pool change made on this computer; it is not written over. Make the change on the first home "
             "as well, then move this file away")

@@ -203,8 +203,16 @@ def test_a_host_disabled_on_the_first_home_is_disabled_on_the_moved_one(homes):
     (moved / khf.POOL_STATE).unlink()
     assert khf.POOL_STATE in khf.fault(moved)
     khf.take(moved, sent)
-    (first / khf.POOL_STATE).unlink()                                # the mirror is on again there
-    assert khf.take(moved, khf.bundle(use(first)))["want"] == {} and not (moved / khf.POOL_STATE).exists()
+    # Prism 34f44412972a: the mirror is on again there, so the change is in that home's tracked file, which is not sent
+    (first / khf.POOL_STATE).unlink()
+    (first / "fleet/kanban-pool.json").write_text(json.dumps(off), encoding="utf-8")
+    back = khf.bundle(use(first))
+    use(moved)
+    assert "mirror is on" in khf.take(moved, back)["want"][khf.POOL_STATE] and (moved / khf.POOL_STATE).exists()
+    assert khf.POOL_STATE in khf.fault(moved) and not _pool(moved).pool_hosts
+    (moved / "fleet/kanban-pool.json").write_text(json.dumps(off), encoding="utf-8")       # the commit is here too
+    assert khf.take(moved, back)["want"] == {} and not (moved / khf.POOL_STATE).exists()
+    assert _pool(moved).disabled == ("ace-ai",)
 
 
 def test_a_pool_change_made_on_the_moved_home_is_not_written_over(homes):
