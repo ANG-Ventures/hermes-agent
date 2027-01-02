@@ -6,16 +6,20 @@ pool computer had run it: its tools ran twice. ``tests/fabric/kill_rig.py`` show
 real kill; these are the two halves on the real ``SessionHost`` and the real turn path."""
 import asyncio
 import threading
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from fabric.session import host as session_host
 from gateway import fabric_turn, host_pin
 from gateway.inbound_record import Sent
+from run_agent import AIAgent
 from tests.fabric.handoff_rig import Computer, Stack
 from tests.fabric.test_placed_turn_record import answered, chat, killed_while_it_waits, sent_to, spoken_rows, users
-from tests.fabric.test_session_host import SID
+from tests.fabric.test_session_host import SID, grant
+from tests.fabric.test_session_host import Computer as FencedComputer
 from tests.fabric.test_session_placement_paths import persisted
+from tests.run_agent._run_agent_helpers import _mock_response
 from tests.waiting import async_wait_until
 
 A = {"id": "placed-a", "message": "buy one ticket"}
@@ -287,6 +291,35 @@ def test_a_turn_whose_begin_cannot_be_written_down_asks_no_model(tmp_path, monke
         finally:
             stack.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("why", ["the begin cannot be written down", "the lease ran out"])
+def test_a_turn_the_fence_stops_sends_a_provider_that_does_not_stream_nothing(why):
+    """Prism 3cfe631143cf: only the streaming call looked at the stop before it asked, so a real agent without streaming
+    sent the request and was stopped while it waited."""
+    asked = []
+    with (patch("tools.schemas.get_tool_definitions", return_value=[]), patch("agent.process_bootstrap.OpenAI"),
+          patch("tools.schemas.check_toolset_requirements", return_value={})):
+        agent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", quiet_mode=True,
+                        skip_context_files=True, skip_memory=True, session_id=SID)
+    agent.client, agent._disable_streaming, agent._cached_system_prompt = MagicMock(), True, "You are helpful."
+    provider = MagicMock()
+    provider.chat.completions.create.side_effect = lambda **request: asked.append(request) or _mock_response(content="done")
+    here = FencedComputer()
+    here.fence.agents[SID] = agent
+    if why == "the begin cannot be written down":
+        here.lease.adopt(grant("host-a", 1), here.lease.now())
+        here.fence.begins[SID] = MagicMock(side_effect=OSError("disk full"))
+
+    def hook(name, **call):
+        if name == "pre_api_request":
+            here.fence.before_model_call(**call)
+        return []
+    with (patch("hermes_cli.lifecycle.has_hook", side_effect=lambda name: name == "pre_api_request"),
+          patch("hermes_cli.lifecycle.invoke_hook", side_effect=hook), patch.object(agent, "_persist_session"),
+          patch.object(agent, "_create_request_openai_client", return_value=provider)):
+        ran = agent.run_conversation("buy one ticket")
+    assert asked == [] and ran["interrupted"] and SID in here.fence.stopped
 
 
 def test_a_refusal_of_the_new_message_leaves_the_one_that_ran_before_in_the_gateways_record(tmp_path, monkeypatch):

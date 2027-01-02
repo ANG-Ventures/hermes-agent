@@ -2233,6 +2233,8 @@ def interruptible_api_call(agent, api_kwargs: dict, *, dispatch: Optional[dict] 
     per-request client (interrupts close only that one); a stale-call detector
     kills the connection and raises so the main retry loop can back off / rotate
     credentials / fall back."""
+    if agent._interrupt_requested:  # as the streaming variant: a ``pre_api_request`` hook can stop the turn
+        raise InterruptedError("Agent interrupted before API call")
     forget_duet_served_model(agent)
     # Nested-pool contexts (cron, delegated children) wedge on a worker thread
     # (#62151): run inline. See should_use_direct_api_call.
