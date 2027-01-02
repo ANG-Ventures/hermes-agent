@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import secrets
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -50,8 +51,8 @@ class YoloGrants:
     def __init__(self, sessions_dir: Path) -> None:
         self.folder = Path(sessions_dir) / ".yolo"
         self.settled_mark = Path(sessions_dir) / ".yolo_settled"  # not in the folder: a lost folder is no first start
-        # The ONs given here that state.db has not taken -> when that was given up, inf while the command still runs
-        self.unsaved: dict[str, float] = {}
+        # The records given here that state.db has not taken -> when that was given up, inf while the command still runs
+        self._unsaved: dict[Optional[str], float] = {}
 
     def _names(self) -> list[str]:
         try:
@@ -78,7 +79,7 @@ class YoloGrants:
         self._touch(name)
         for old in notes:
             (self.folder / old).unlink(missing_ok=True)
-        self.unsaved[name] = float("inf")
+        self._unsaved[record] = float("inf")
         return name
 
     def _touch(self, name: str) -> None:
@@ -97,13 +98,25 @@ class YoloGrants:
         except OSError:
             return None
 
+    def said_at(self, name: Optional[str]) -> Optional[float]:
+        """When the ON *name* was said here, if state.db has not taken it since."""
+        return self._unsaved.get(_record(name))
+
+    def taken(self, name: Optional[str]) -> None:
+        self._unsaved.pop(_record(name), None)
+
+    def not_taken(self, name: Optional[str]) -> None:
+        """The command that gave *name* is over: from now on an OFF that gets into state.db is newer."""
+        if _record(name) in self._unsaved:
+            self._unsaved[_record(name)] = time.time()
+
     def drop(self, name: Optional[str]) -> bool:
         """Delete the record *name*; False when that failed."""
-        if _record(name) is None or name is None:
+        if name is None or _record(name) is None:
             return True
-        self.unsaved.pop(name, None)
+        self.taken(name)
         try:
-            (self.folder / name).unlink(missing_ok=True)
+            (self.folder / (self._file_of(name) or name)).unlink(missing_ok=True)  # a route that moved renamed it
             return True
         except OSError as exc:
             logger.warning("gateway.session: could not take back the /yolo record %s: %s", name, exc)
@@ -183,7 +196,7 @@ class YoloGrants:
         try:
             if given is not None:
                 self.settled_mark.touch(mode=0o600)
-            self._tidy(off, standing - {None})
+            self._tidy(off, {_record(name) for name in standing} - {None})
         except OSError as exc:
             logger.warning("gateway.session: the /yolo records are looked through again at the next start: %s", exc)
 
@@ -193,8 +206,8 @@ class YoloGrants:
             return
         chats = {_chat(key) for key in off}
         dropped = [self.drop(name) for name in names
-                   if _record(name) and name[:16] in chats and name not in standing and name not in self.unsaved]
-        if not standing and all(dropped) and not self.unsaved:
+                   if (record := _record(name)) and name[:16] in chats and record not in standing and record not in self._unsaved]
+        if not standing and all(dropped) and not self._unsaved:
             for name in names:
                 if _NOTE.fullmatch(name):
                     (self.folder / name).unlink(missing_ok=True)
@@ -218,7 +231,7 @@ class YoloGrants:
             if own or given is None:
                 return next((file for file in own if self.holds(file) and self.allows(key, file)), None)
             name = self.give(key)
-            del self.unsaved[name]  # it is no ON said here: one that state.db has as off by now stays off
+            self.taken(name)  # it is no ON said here: one that state.db has as off by now stays off
             given.append(" ".join(map(str, chat)) if chat else key)
             return name
         except OSError as exc:

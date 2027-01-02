@@ -349,6 +349,7 @@ class SessionLifecycleMixin(SessionStoreHost):
             if revoked:
                 logger.warning("gateway.session: /yolo is off for %s, but its route was not saved: %s",
                                session_key, exc, exc_info=True)
+                grants.revoke(session_key, note=True)  # state.db still has the ON: also should its record come back
                 return True
             if enabled:
                 grants.revoke(session_key, held, given, note=True)
@@ -359,8 +360,7 @@ class SessionLifecycleMixin(SessionStoreHost):
         if not enabled:
             return revoked or saved or not doubt
         grants.revoke(session_key, held, keep=given if saved else None)  # not saved: the route went meanwhile
-        if given in grants.unsaved:  # only sessions.json took it: from now on a newer OFF in state.db wins
-            grants.unsaved[given] = time.time()
+        grants.not_taken(given)
         return saved
 
     def yolo_on_is_stored(self) -> bool:

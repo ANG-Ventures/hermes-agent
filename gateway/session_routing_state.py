@@ -134,6 +134,18 @@ def _switched_off(row: dict[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in row.items() if name != "yolo_grant"} | {"yolo": False, "yolo_toggle": False}
 
 
+def _says_off(raw: Optional[str], row: dict[str, Any], said_at: Optional[float], moved: bool) -> bool:
+    """Whether state.db's row *raw* switches off the ON of *row*, about to be saved over it. *said_at*: when that ON was
+    said here, if state.db never had it: only a newer row does then. *moved*: *raw* is under an old key of that route,
+    which another Slack workspace's route may have too."""
+    if raw is None:
+        return False
+    stored = _json_object(raw) or {}
+    if _yolo_choice(stored) or (said_at is not None and _updated_at(stored) <= said_at):
+        return False
+    return not moved or _scope(stored) in (None, _scope(row))
+
+
 def _agreed(found: dict[str, dict[str, Any]], newest: str) -> dict[str, Any]:
     """The *newest* of one chat's rows (*found*), with /yolo off unless all of them have the same choice."""
     return _switched_off(found[newest]) if len({_yolo_choice(row) for row in found.values()}) > 1 else found[newest]
@@ -753,65 +765,62 @@ class SessionStoreHost:
         return state.grants
 
     def _doubts_yolo_locked(self, session_key: str) -> bool:
-        """Whether state.db may have an ON of this chat that the index does not show: it is unread, or the chat has no
-        route yet while some route is ON (a rename or a workspace's claim may make that one its own), or the route's
+        """Whether state.db may have an ON of this chat that the index does not show: it is unread, or lacks a save, or the
+        chat has no route yet while some route is ON (a rename or a workspace's claim may make that one its own), or the route's
         own ON has no record. An OFF is noted then. Lock held."""
         state = self._state
         if state.awaits_db_reconcile and not self._routing_file_is_only_copy:
             return True
         if (entry := state.entries.get(session_key)) is not None:
-            return bool(entry.yolo and not entry.yolo_grant)
+            return state.routing_db_sync_pending or bool(entry.yolo and not entry.yolo_grant)
         return any(entry.yolo for entry in state.entries.values()) or any(map(_yolo_choice, state.unparsed_routes.values()))
 
     def _take_yolo_back(self, session_key: str, entry: SessionEntry) -> None:
         """A reset of the chat's route *entry* takes its /yolo back, before the save, which can fail."""
         with self._lock:
-            note = self._state.awaits_db_reconcile and self._doubts_yolo_locked(session_key)
+            note = self._doubts_yolo_locked(session_key)
         self._yolo_grants.revoke(session_key, entry.yolo_grant, note=note)
 
     def _yield_to_stored_offs(self, store: Any, data: dict[str, dict[str, Any]]) -> dict[str, Optional[str]]:
-        """Switch off in *data*, routes about to be saved, each /yolo ON that state.db has as off or cleared by now: another
-        gateway on this store was told so, and an OFF wins whoever writes last. Not an ON said here that state.db has not
-        taken yet, unless its row is newer. Returns the rows read, which the write compares (``expected``). Called
-        under ``save_lock``, so never waits for ``_lock``, whose holder may wait for that."""
-        scope, state, read = self._routing_scope(), self._state, {}
+        """Switch off in *data*, routes about to be saved, each /yolo ON whose record is gone or that state.db has as off
+        or cleared by now: another gateway on this store was told so, and an OFF wins whoever writes last. Returns the
+        rows read, which the write compares (``expected``). Called under ``save_lock``, so never waits for ``_lock``,
+        whose holder may wait for that."""
+        scope, state, grants = self._routing_scope(), self._state, self._yolo_grants
+        read: dict[str, Optional[str]] = {}
         for key, row in data.items():
             if not _yolo_choice(row):
                 continue
             name = row.get("yolo_grant")
-            said = self._yolo_grants.unsaved.get(name)
             # A route that moved is still under its old key there.
-            for old in (key, *(old for old, (now, _) in list(state.unsaved_moves.items()) if now == key and old not in data)):
-                read[old] = raw = store.routing.routes_of_key(old).get(scope)
-                stored = _json_object(raw) if raw is not None else None
-                if raw is None or (stored and (_yolo_choice(stored) or (said is not None and _updated_at(stored) <= said))):
-                    continue
-                if old != key and _scope(stored or {}) not in (None, _scope(row)):
-                    continue
-                logger.warning("gateway.session: /yolo of %s is off: another gateway on this store was told so", key)
-                data[key] = _switched_off(row)
-                self._yolo_grants.drop(name)
-                if (entry := state.entries.get(key)) is not None and entry.yolo and entry.yolo_grant == name:
-                    entry.yolo = False
-                    disable_session_yolo(key)
-                break
+            keys = [key, *(old for old, (now, _) in list(state.unsaved_moves.items()) if now == key and old not in data)]
+            read.update((old, store.routing.routes_of_key(old).get(scope)) for old in keys)
+            if grants.holds(name) and not any(_says_off(read[old], row, grants.said_at(name), old != key) for old in keys):
+                continue
+            logger.warning("gateway.session: /yolo of %s is off: another gateway on this store was told so", key)
+            data[key] = _switched_off(row)
+            grants.drop(name)
+            if (entry := state.entries.get(key)) is not None and entry.yolo and entry.yolo_grant == name:
+                entry.yolo = False
+                disable_session_yolo(key)
         return read
 
     def _write_routes(self, store: Any, data: dict[str, dict[str, Any]], write: Callable[..., _T]) -> _T:
         """``write(**kwargs)``, a write of the routes *data* to state.db, after ``_yield_to_stored_offs``; again when
         one of the rows that read changed in between."""
-        for attempt in range(5):
+        attempts = 5
+        while True:
             read = self._yield_to_stored_offs(store, data)
             try:
                 result = write(**({"expected": read} if read else {}))
+                break
             except StoredRouteChanged:
-                if attempt == 4:
+                attempts -= 1
+                if not attempts:
                     raise
-                continue
-            for row in data.values():
-                self._yolo_grants.unsaved.pop(row.get("yolo_grant"), None)
-            return result
-        raise AssertionError("unreachable")
+        for row in data.values():
+            self._yolo_grants.taken(row.get("yolo_grant"))
+        return result
 
     def _upsert_route(self, store: Any, session_key: str, entry_json: str, **kwargs: Any) -> str:
         """Save the one route *entry_json* to state.db. Returns what was written: its /yolo may be off by now."""
@@ -844,6 +853,7 @@ class SessionStoreHost:
         def _owner_key_for_session_id(self, session_id: Optional[str]) -> Optional[str]: ...
         def _named_profile_for_key(self, session_key: Optional[str]) -> Optional[str]: ...
         def _profile_home_for_key(self, session_key: Optional[str]) -> Optional[Path]: ...
+        def _routing_scope(self) -> str: ...
         def _routing_data_locked(self) -> dict[str, Any]: ...
         def _routing_save_locked(self, *replaced: str) -> tuple[dict[str, Any], int]: ...
         def _persist_routing_data(self, data: dict[str, Any], generation: int) -> bool: ...
