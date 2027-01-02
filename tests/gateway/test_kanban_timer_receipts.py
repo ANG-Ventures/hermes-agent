@@ -17,11 +17,16 @@ from hermes_cli import kanban_db as kb
 
 from tests.gateway import test_kanban_boomerang_wake_dispatch as dispatch
 from tests.gateway._kanban_wake_tick import tick
-from tests.gateway.test_kanban_wake_rows import _fresh_memo, _queue, _rows  # noqa: F401
+from tests.gateway.test_kanban_wake_rows import _fresh_memo, _queue, _rows as _all_rows  # noqa: F401
 from tests.gateway.test_kanban_wake_window import _window
 
 env = dispatch.env
 CLUSTER = 13
+
+
+def _rows():
+    """Without the handback the end of a park writes again: these cards have no subscription, and its row says so."""
+    return [r for r in _all_rows() if r["kinds"] != ["review_requested"]]
 
 
 def _parked(env, reason) -> str:

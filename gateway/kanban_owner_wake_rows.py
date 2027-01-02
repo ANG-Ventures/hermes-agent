@@ -38,16 +38,17 @@ def note_declined(state: Any, slug: str, r: Any, item: Optional[dict]) -> int:
         return 0
     if card and not card["subs"]:
         why = item["declined"] if item else "wake-off" if wake_off(r["body"]) else _WHY.get(kind, "not-news")
-        state.declined.append([slug, r["task_id"], kind, int(r["id"]), str(r["home_sid"] or ""), why])
+        state.declined.append([slug, r["task_id"], kind, int(r["id"]), r["created_at"], str(r["home_sid"] or ""), why])
     return 0
 
 
 def log_declined(runner: Any, state: Any) -> None:
-    """Blocking. The rows of what the scan declined, here or on the board's home."""
+    """Blocking. The rows of what the scan declined, here or on the board's home. A finished card loses its subscription
+    when the notifier has delivered the end, before this scan: those events were the notifier's too."""
     declined, state.declined = state.declined, []
-    for board, task_id, kind, event, home_sid, why in declined:
+    for board, task_id, kind, event, made_at, home_sid, why in declined:
         try:
-            if _serves(runner, home_sid):
+            if not _fresh.notifier_read(board, task_id, made_at) and _serves(runner, home_sid):
                 _fresh.log_unsent(board, task_id, kind, event, cls=why, stage="owner-wake")
         except Exception as exc:  # health: allow BLE001 -- a row that cannot be written must not cost the tick its wakes
             logger.warning("kanban owner-wake: no release-log row for event %s of %s (%s): %s", event, task_id, why, exc)
