@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import sqlite3
 import sys
@@ -27,8 +28,10 @@ from typing import Any, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as rec
 from hermes_cli.kanban_records_prs import IMPLEMENTS, _key, prs_for_card
-from hermes_cli.kanban_records_schema import step_now
+from hermes_cli.kanban_records_schema import STEP_KINDS, step_now
 from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN
+
+_log = logging.getLogger(__name__)
 
 
 def _said(payload: Optional[str]) -> dict:
@@ -131,11 +134,18 @@ def _newest(conn: sqlite3.Connection, task_id: str, *kinds: str) -> Optional[int
 
 
 def cycle_steps(conn: sqlite3.Connection, task_id: str, before: int, stamp: Optional[tuple] = None) -> tuple[Optional[list], bool]:
-    """The answer of ``kanban_db._review_cycle_scan`` from the recorded steps."""
+    """The answer of ``kanban_db._review_cycle_scan`` from the recorded steps, or from the events of a card whose steps
+    are not all there (:func:`steps_missing`)."""
     # The hand-off that began the cycle: the newest one, but not one that a raw move made up as long as there is another.
-    began, last_inside, inside = stamp or (conn.execute(
-        "SELECT COALESCE(max(CASE WHEN NOT repaired THEN event_id END), min(event_id)) FROM review_steps "
-        "WHERE task_id = ? AND kind = 'review_requested' AND event_id < ?", (task_id, before)).fetchone()[0], True, True)
+    newest, oldest = conn.execute(
+        "SELECT max(CASE WHEN NOT repaired THEN event_id END), min(event_id) FROM review_steps "
+        "WHERE task_id = ? AND kind = 'review_requested' AND event_id < ?", (task_id, before)).fetchone()
+    began, last_inside, inside = stamp or (newest or oldest, True, True)
+    known = oldest if stamp else newest   # with a step this old there, none after it is missing
+    if (known is None or known > began) and steps_missing(conn, task_id, stamp[0] if stamp else 0, before - 1, "steps"):
+        from hermes_cli.kanban_db import _event_cycle_scan
+
+        return _event_cycle_scan(conn, task_id, before, stamp)
     if began is None:
         return None, True
     swaps: list = []
@@ -159,12 +169,27 @@ def cycle_steps(conn: sqlite3.Connection, task_id: str, before: int, stamp: Opti
     return swaps, last_inside
 
 
+def steps_missing(conn: sqlite3.Connection, task_id: str, after: int, last: int, field: str) -> bool:
+    """An event of the card later than ``after``, up to ``last``, has no step: it is from before the triggers, and no ``records rebuild
+    --apply`` has run since. Then the events are what tells. Each such read is one ``records_unfilled`` line in the log.
+
+    The triggers write every step from the day they are there, so what is missing is older than what is there. A reader
+    that has found a step old enough for its answer need not ask, and so reads no event."""
+    gap = conn.execute(f"SELECT 1 FROM task_events e WHERE e.task_id = ? AND +e.kind IN ({STEP_KINDS}) AND e.id > ? AND e.id <= ? "
+                       "AND NOT EXISTS (SELECT 1 FROM review_steps s WHERE s.event_id = e.id) LIMIT 1",
+                       (task_id, after, last)).fetchone()
+    if gap:
+        _log.warning("records_unfilled name=reviews key=%s field=%s: read from the events; run 'records rebuild --apply'", task_id, field)
+    return gap is not None
+
+
 def _newest_but_comments(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
     return conn.execute("SELECT max(id) FROM task_events WHERE task_id = ? AND kind <> 'commented'", (task_id,)).fetchone()[0]
 
 
 def entered_review(conn: sqlite3.Connection, task_id: str, trigger: int) -> Optional[int]:
-    """The event that last put the card into review at or before the event ``trigger``."""
+    """The event that last put the card into review at or before the event ``trigger``. None: no step says so, which is
+    no answer while :func:`steps_missing`."""
     return conn.execute("SELECT max(event_id) FROM review_steps WHERE task_id = ? AND event_id <= ? AND phase = 'in'",
                         (task_id, trigger)).fetchone()[0]
 
