@@ -63,6 +63,8 @@ def test_a_tick_under_way_claims_no_card_after_the_last_copy(hosts, monkeypatch)
     second = (cards - {started[0]}).pop()
     assert len(started) == 1
     assert _status(a / "kanban.db", second) == _status(a / "kanban" / kco.STAGING / "out" / "kanban.db", second) == "ready"
+    with contextlib.closing(sqlite3.connect(a / "kanban.db")) as conn:      # not claimed and given back either
+        assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (second,)).fetchone() == (0,)
 
 
 def test_a_claim_on_a_connection_from_before_the_close_is_refused(hosts):
