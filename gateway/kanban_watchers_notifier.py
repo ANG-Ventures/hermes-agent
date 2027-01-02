@@ -987,8 +987,10 @@ def _no_facts() -> dict:
 
 def home_facts(items: list) -> list:
     """On the board's home: ``board_facts`` for each ``{board, sub, events, ask}`` a gateway claimed, in order. One
-    answer per item; an item that cannot be read answers ``{"error": ...}`` and the others still answer."""
-    from hermes_cli import kanban_db as kb
+    answer per item, with ``auto`` when a helper of the asking gateway may take an event; an item that cannot be read
+    answers ``{"error": ...}`` and the others still answer."""
+    from hermes_cli import kanban_db as kb, kanban_board_home
+    helpers = kanban_board_home.rows_on()       # their claims are rows here, or they are nowhere both sides can read
     out: list = []
     tick = _TickFacts()
     with _pin_first(), contextlib.ExitStack() as stack:
@@ -999,10 +1001,12 @@ def home_facts(items: list) -> list:
                 if board not in conns:
                     conns[board] = stack.enter_context(contextlib.closing(_kbc().connect(board=board)))
                 conn = conns[board]
-                facts = board_facts(kb, conn, board, sub, [kb.Event(**ev) for ev in item["events"]],
-                                    kb.get_task(conn, sub["task_id"]), {**item["ask"], "auto": False}, tick)
-                facts.pop("auto")
-                out.append({**facts, "home_echo_ids": sorted(facts["home_echo_ids"])})
+                ask: Any = {**item["ask"], "auto": helpers and item["ask"].get("auto") is True}
+                with kanban_board_home.asked_by(ask.get("switches")):
+                    facts = board_facts(kb, conn, board, sub, [kb.Event(**ev) for ev in item["events"]],
+                                        kb.get_task(conn, sub["task_id"]), ask, tick)
+                auto = facts.pop("auto")
+                out.append({**facts, "home_echo_ids": sorted(facts["home_echo_ids"]), **({"auto": auto} if auto else {})})
             except Exception as exc:  # health: allow BLE001 -- one unreadable item must not cost the others their answer
                 logger.warning("kanban notifier: board facts for %s unread: %s", item.get("sub"), exc, exc_info=True)
                 out.append({"error": f"{type(exc).__name__}: {exc}"})
@@ -1017,8 +1021,10 @@ def _home_answer(got: Any, key: str, left_out: dict) -> list:
 
 def _facts_from_wire(got: dict) -> dict:
     """``home_facts``' answer as ``board_facts`` returns it: JSON made the event ids strings and the set a list."""
+    from gateway.kanban_wake_disposition import Disposition
     facts = {key: {int(ev_id): value for ev_id, value in (got.get(key) or {}).items()} for key in _EVENT_KEYED_FACTS}
-    return {**facts, "home_echo_ids": {int(ev_id) for ev_id in got.get("home_echo_ids") or ()}, "auto": {}}
+    return {**facts, "home_echo_ids": {int(ev_id) for ev_id in got.get("home_echo_ids") or ()},
+            "auto": {int(ev_id): Disposition(*value) for ev_id, value in (got.get("auto") or {}).items()}}
 
 
 class _Collector:
@@ -1158,7 +1164,7 @@ class _Collector:
         """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
         from gateway import kanban_wake_defer
         from gateway.kanban_home_link import home_link
-        from hermes_cli import record_switch
+        from hermes_cli import kanban_board_home, record_switch
         from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, at_home
         link = home_link(self.runner)
         _HomeQuiet.since.clear()
@@ -1191,14 +1197,14 @@ class _Collector:
         link.answered(pointer, left_out)
         if not claimed:
             return self.deliveries
-        # Boomerang-wake keeps its retry counters in a file on THIS computer and its child works the card: off
-        # while the board is away, so every wake surfaces (what its stop file does).
+        # A helper's claim is a row on the home, which both sides read; without those none starts and every wake surfaces.
+        self.auto_on = self.auto_on and kanban_board_home.rows_on() and link.mode_at(pointer) == "on"
         ready = [(got, row, inputs) for got, row in zip(claimed, rows) if (inputs := self._inputs_or_put_back(row))]
         claimed, rows, local = [r[0] for r in ready], [r[1] for r in ready], [r[2] for r in ready]
         try:
             answers = at_home("notify-facts", pointer, items=[
                 {"board": row["board"], "sub": row["sub"], "events": got["events"],
-                 "ask": {**ask, "self_ids": sorted(ask["self_ids"])}}
+                 "ask": {**ask, "self_ids": sorted(ask["self_ids"]), "switches": kanban_board_home.switches()}}
                 for row, got, (_extra, ask) in zip(rows, claimed, local)])
         except Exception as exc:  # health: allow BLE001 -- the cursors have moved: a call that times out, too, costs only the facts
             answers = [{"error": str(exc)}] * len(rows)
@@ -1409,7 +1415,7 @@ class _Collector:
     def _inputs_or_put_back(self, row: dict) -> Optional[tuple[dict, dict]]:
         """``_local_inputs`` of a claimed row; None when they cannot be read, its claim put back."""
         try:
-            return self._local_inputs(row["board"], row["sub"], row["events"], row["task"], auto=False)
+            return self._local_inputs(row["board"], row["sub"], row["events"], row["task"], auto=self.auto_on)
         except Exception as exc:  # health: allow BLE001 -- the other claims of the tick are still delivered
             logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
                            row["sub"]["task_id"], row["board"], exc)

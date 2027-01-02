@@ -89,8 +89,11 @@ def on(entry: dict) -> bool:
     the last good copy may still say true."""
     from gateway.kanban_wake_child_route import wake_child_cfg
     from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
+    from hermes_cli.kanban_coordinator import away
 
     try:
+        if away() is not None:      # the closer's scripts and the operator's verbs stay with the board's home
+            return False
         config = ConfigStore.active().read(ConfigLayer.MERGED, on_error=OnReadError.RAISE, readonly=True)
         chats = wake_child_cfg(config.get("delegation") or {}).get("wide_actions")
     except Exception as exc:  # health: allow BLE001 -- an unreadable switch is off

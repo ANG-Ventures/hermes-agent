@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional
 
 from gateway import kanban_owner_wake as _ow
 from gateway.kanban_wake_rules import rules_text
+from hermes_cli.kanban_board_home import on_board_home
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +157,7 @@ def _fleet_prs(*texts: Any, metadata: Any = None) -> list:
     return [(ref.repo, int(ref.number)) for ref in _op.extract_pr_refs(*texts, metadata=metadata) if _op.is_fleet_ref(ref)]
 
 
+@on_board_home()
 def _read_card(entry: dict) -> tuple[str, list, list]:
     """The card as ``kanban show`` prints it, less its history, the fleet PRs its last handback names, and those the
     waking event's own text names."""

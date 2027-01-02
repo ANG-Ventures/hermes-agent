@@ -442,6 +442,12 @@ def _fenced_kanban_root() -> str:
         return "1"
 
 
+#: A card-event helper's grant for its own card on a board that is on another computer (``hermes_cli.kanban_helper_door``);
+#: set around the helper's start, and only then.
+KANBAN_HELPER_DOOR: ContextVar[str] = ContextVar("kanban_helper_door", default="")
+KANBAN_HELPER_DOOR_ENV = "HERMES_KANBAN_HELPER_DOOR"
+
+
 def scrub_kanban_env(env: Mapping[str, str] | MutableMapping[str, str]) -> dict[str, str]:
     """Remove worker identity, retaining board/location and an inherited write fence.
 
@@ -461,6 +467,8 @@ def scrub_kanban_env(env: Mapping[str, str] | MutableMapping[str, str]) -> dict[
         del cleaned["HERMES_SESSION_SOURCE"]
     inherited = str(env.get(DELEGATED_CHILD_ENV_MARKER) or "")
     cleaned[DELEGATED_CHILD_ENV_MARKER] = inherited if inherited and inherited != "1" else _fenced_kanban_root()
+    if door := KANBAN_HELPER_DOOR.get():
+        cleaned[KANBAN_HELPER_DOOR_ENV] = door
     return cleaned
 
 

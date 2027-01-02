@@ -683,9 +683,11 @@ import copy  # noqa: E402
 import contextvars  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
-from gateway import kanban_boomerang_yes as _yes  # noqa: E402
+from gateway import kanban_boomerang_yes as _yes, kanban_wake_board as wake_board  # noqa: E402
 from gateway import kanban_wake_land_note as _land_note, kanban_wake_timer  # noqa: E402
+from gateway.kanban_wake_board import _owner_candidates  # noqa: E402
 from gateway.kanban_wake_rules import rules_text, verdict_rules  # noqa: E402
+from hermes_cli.kanban_board_home import on_board_home, row_off, stopped  # noqa: E402
 from gateway.kanban_wake_verdict import ACTIONS, VERDICT_REASONS, WHY_WAITS_FIELDS, VerdictError, _first_line, parse_verdict  # noqa: E402, F401
 import re  # noqa: E402
 import secrets  # noqa: E402
@@ -699,6 +701,7 @@ MAX_MINUTES = 45            # ledger max_minutes; the reconciler cancels a live 
 # cannot be cut into a fork yet (mid-turn with no complete turn, or still the pending sentinel).
 # A mid-turn parent with a complete turn forks at once. Past this the dispatch fails; it never folds.
 PARENT_BUSY_WAIT_S = 300.0
+DOOR_S = (MAX_MINUTES + 5) * 60.0    # a helper's grant on a board elsewhere: its budget, and the cancel after it
 CANCEL_WAIT_S = 60.0        # §5.7: bounded wait for a cancelled child to exit
 RECEIPT_KIND = "boomerang_wake_executed"
 DELIVERED_KIND = "boomerang_handback_delivered"  # chat-line delivered marker (per delegation)
@@ -922,7 +925,7 @@ def park_return(payload: Optional[dict], task: Any) -> bool:
         return False
     if not kb.is_human_reviewer((payload or {}).get("reviewer") or _field(task, "assignee")):
         return False
-    return not park_return_stop_file_path().exists()
+    return not stopped(park_return_stop_file_path())
 
 
 def human_reviewer(payload: Optional[dict], task: Any) -> bool:
@@ -933,7 +936,7 @@ def human_reviewer(payload: Optional[dict], task: Any) -> bool:
     reviewer = (payload or {}).get("reviewer") or _field(task, "assignee")
     if not kb.is_human_reviewer(reviewer):
         return False
-    return not review_handoff_stop_file_path().exists()
+    return not stopped(review_handoff_stop_file_path())
 
 
 def operator_read(task: Any) -> bool:
@@ -941,7 +944,7 @@ def operator_read(task: Any) -> bool:
     the row's stop file is present."""
     from hermes_cli.kanban_operator_read import REQUIRED_RE
 
-    return bool(REQUIRED_RE.search(_field(task, "body") or "")) and not operator_read_stop_file_path().exists()
+    return bool(REQUIRED_RE.search(_field(task, "body") or "")) and not stopped(operator_read_stop_file_path())
 
 
 def review_episode_answered(state: "BoomerangWakeState", board: Optional[str], task_id: str,
@@ -986,6 +989,20 @@ def _episode_claims(state: "BoomerangWakeState", board: Optional[str], task_id: 
                     event_id: Any) -> Optional[list]:
     """The first-read child claims (_EPISODE_ROWS) of the episode the deadman page ``event_id`` names, or None
     when the page is not an explicit cycle-0 page of a ``review_requested`` episode of this card."""
+    review = _episode_review(board, task_id, event_id)
+    if review is None:
+        return None
+    base = claim_key(board, task_id, review)
+    if _row_mode(state):
+        claim = state.get_claim(base)
+        return [claim] if claim and claim.get('row') in _EPISODE_ROWS else []
+    return [c for key, c in state.claims().items()
+            if (key == base or key.startswith(base + "#")) and c.get("row") in _EPISODE_ROWS]
+
+
+@on_board_home()
+def _episode_review(board: Optional[str], task_id: str, event_id: Any) -> Optional[int]:
+    """Id of the ``review_requested`` event whose episode the cycle-0 deadman page ``event_id`` names, else None."""
     from hermes_cli import kanban_db as kb
 
     conn = _readonly(kb, board)
@@ -1004,20 +1021,15 @@ def _episode_claims(state: "BoomerangWakeState", board: Optional[str], task_id: 
                            "AND kind = 'review_requested'", (episode, task_id)).fetchone()
     finally:
         conn.close()
-    if row is None:
-        return None
-    base = claim_key(board, task_id, row[0])
-    if _row_mode(state):
-        claim = state.get_claim(base)
-        return [claim] if claim and claim.get('row') in _EPISODE_ROWS else []
-    return [c for key, c in state.claims().items()
-            if (key == base or key.startswith(base + "#")) and c.get("row") in _EPISODE_ROWS]
+    return None if row is None else int(row[0])
 
 
 def row_enabled(name: str) -> bool:
     """Per-row kill switch ``kanban.boomerang_wake_rows.<name>`` (default True), read every tick.
     Only an explicit ``false`` turns a row off; an unreadable config leaves it on (the
     process-wide stop is the ``state/boomerang-wake.disabled`` file, see ``enabled()``)."""
+    if (off := row_off(name)) is not None:      # the board's home answers for a gateway elsewhere: that one's switch
+        return not off
     try:
         from hermes_cli.config import load_config_readonly
 
@@ -1212,6 +1224,7 @@ def _pr_and_head(kb: Any, conn: Any, task_id: str) -> tuple:
     return (f"{pr[0]}#{pr[1]}" if pr else None), head
 
 
+@on_board_home()
 def card_snapshot(board: Optional[str], task_id: str) -> dict:
     """Status, assignee, newest event id and own-PR head of a card, read now (blocking)."""
     from hermes_cli import kanban_db as kb
@@ -1478,6 +1491,7 @@ def _receipt_in(events: Any, delegation_id: str) -> bool:
                for e in events for p in (e.payload if isinstance(e.payload, dict) else {},))
 
 
+@on_board_home()
 def board_has_receipt(board: Optional[str], task_id: str, delegation_id: str) -> bool:
     from hermes_cli import kanban_db as kb
 
@@ -1492,7 +1506,7 @@ def _moved_noise_filter_on() -> bool:
     from hermes_constants import get_hermes_home
 
     try:
-        return not (get_hermes_home() / "state" / MOVED_NOISE_STOP_FILE).exists()
+        return not stopped(get_hermes_home() / "state" / MOVED_NOISE_STOP_FILE)
     except Exception:   # unknown = today's strict rule
         return False
 
@@ -1639,6 +1653,7 @@ def _owner_notice_event(conn: Any, entry: dict) -> bool:
         return False
 
 
+@on_board_home(lost=lambda _exc, entry: entry.get("kind") == "mechanical_wake")
 def _closed_news(entry: dict) -> bool:
     """:func:`_owner_notice_event` for a handback row. Unreadable: a mechanical wake may be it, and False drops it."""
     if entry.get("event_id") is None:
@@ -1886,6 +1901,7 @@ def owner_comment_card_read_enabled() -> bool:
     return os.environ.get("BOOMERANG_OWNER_COMMENT_CARD_READ") != "0"
 
 
+@on_board_home()
 def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool = False,
                          no_fork: bool = False) -> Optional[str]:
     """Re-read the summarized handback, owner comments and PRs, never the child snapshot.
@@ -2090,8 +2106,9 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
                 or not _first_line(resolution.get("check")) or not finding["evidence"]):
             return {"ok": False, "action": "surface", "reason": "block resolution not established",
                     "summary": summary, "surface": True, **finding}
-    if action == "surface":
-        return _surface_result(live, summary, finding)
+    done = wake_board.without_the_board({**entry, **live}, action, summary, finding, child_final_message, handback, wake_home)
+    if done is not None:
+        return done
     conn = kb.connect(board=live.get("board"))
     try:
         def on_board() -> dict:
@@ -2192,6 +2209,7 @@ def _review_entry_id(kb: Any, conn: Any, task_id: str, trigger: int) -> Optional
     return None
 
 
+@on_board_home()
 def deadman_owner_acted(entry: dict) -> bool:
     """Check operator provenance since review began, not merely since child dispatch.
 
@@ -2279,12 +2297,14 @@ def _verdict_on_card(comments: list, summary: str, tag: str) -> bool:
     author were such repeats). Kill switch: ``<HERMES_HOME>/state/boomerang-one-comment.disabled``."""
     from hermes_constants import get_hermes_home
 
-    if (get_hermes_home() / "state" / ONE_COMMENT_STOP_FILE).exists():
+    if stopped(get_hermes_home() / "state" / ONE_COMMENT_STOP_FILE):
         return False
     return any(c.author == AUTHOR and c.body.startswith(f"{MARKER} ") and summary in c.body
                and tag[:-1] in c.body for c in comments)
 
 
+@on_board_home(lost=lambda exc, entry, _result: logger.warning(
+    "kanban boomerang-wake: breadcrumb on %s not written: %s", entry.get("task_id"), exc))
 def _breadcrumb(entry: dict, result: dict) -> None:
     """The card's ``boomerang:`` comment, once per delegation and only when no executor comment of that delegation
     carries the same summary. Best-effort: a failure logs and never
@@ -2327,6 +2347,7 @@ def enqueue_handback(entry: dict, result: dict, *, state: BoomerangWakeState, st
     _breadcrumb(entry, result)
 
 
+@on_board_home(encode=sorted, decode=set)
 def _board_delivered(board: Optional[str], task_id: str, delegation_id: str) -> set:
     from hermes_cli import kanban_db as kb
 
@@ -2337,6 +2358,7 @@ def _board_delivered(board: Optional[str], task_id: str, delegation_id: str) -> 
         conn.close()
 
 
+@on_board_home()
 def _mark_delivered(board: Optional[str], task_id: str, delegation_id: str, part: str) -> None:
     """The delivered marker; written from a send receipt and nowhere else."""
     from hermes_cli import kanban_db as kb
@@ -2384,6 +2406,8 @@ def _permanent_send_error(error: str, kind: Optional[str]) -> bool:
 _DISCORD_UNKNOWN_CHANNEL = re.compile(r"(?<!\d)404\D{1,20}?(?<!\d)10003(?!\d)")
 
 
+@on_board_home(encode=lambda exc: str(exc) if exc else None, decode=lambda why: RuntimeError(why) if why else None,
+               lost=lambda exc, *_args: exc)
 def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> Optional[Exception]:   # why it was not written
     from hermes_cli import kanban_db as kb
     try:
@@ -2980,17 +3004,9 @@ def _surfaced_summary(kb: Any, conn: Any, task_id: str, delegation_id: str) -> O
 def record_surface(entry: dict, summary: str, *, whole: bool = False) -> bool:
     """One executor-authored ``surfaced:`` comment per claim (keyed by delegation id). ``whole``: it is all the child
     said, so a mechanical wake's comment id goes to the ledger (t_b213fc7f, :mod:`gateway.kanban_wake_land_note`)."""
-    from hermes_cli import kanban_db as kb
-
-    conn = kb.connect(board=entry.get("board"))
-    try:
-        if _surfaced_summary(kb, conn, entry["task_id"], entry["delegation_id"]) is not None:
-            return False
-        with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
-            cid = kb.add_comment(conn, entry["task_id"], AUTHOR,
-                                 f"{MARKER} surfaced: {summary or 'no summary'} (delegation {entry['delegation_id']})")
-    finally:
-        conn.close()
+    cid = wake_board.surfaced_comment(entry, summary)
+    if cid is None:
+        return False
     if whole and entry.get("row") == ROW_MECHANICAL_WAKE:
         try:
             ledger_append(_land_note.id_row(entry, cid, _now_iso()))
@@ -3052,6 +3068,7 @@ def _stale_read_reason(reason: str) -> Optional[str]:
     return reason if reason in _STALE_READ_REASONS else None
 
 
+@on_board_home()
 def record_stale_read(entry: dict, result: dict) -> bool:
     """t_e86eeab2: ONE card comment when a child's ``surface`` was refused because the PR merged, or (round 3) because
     the card was done/archived after a send-back, or (t_53549b28 R4, kill switch BOOMERANG_OWNER_COMMENT_CARD_READ=0)
@@ -3169,9 +3186,7 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
     try:
         home_sid = entry.get("home_sid") or ""
         if entry.get("kind") == "blocked":
-            from hermes_cli import kanban_db as kb
-
-            current = await asyncio.to_thread(_ow.read_card, kb, entry.get("board"), entry["task_id"])
+            current = await asyncio.to_thread(wake_board.card_now, entry.get("board"), entry["task_id"])
             # Never fall back to a former owner when a card was rehomed or lost its home.
             home_sid = (current or {}).get("session_id") or ""
         home = await asyncio.to_thread(_entry_home, getattr(runner, "session_store", None),
@@ -3253,6 +3268,7 @@ class WakeHookRefused(Exception):
         self.line, self.approval = line, approval   # approval: a human's yes was needed and not given
 
 
+@on_board_home(lost=lambda _exc, _entry: "?")
 def _card_status(entry: dict) -> str:
     from hermes_cli import kanban_db as kb
 
@@ -3625,6 +3641,7 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     from agent.subagents.card_event import HAS_CHAIN, LEAN
     from agent.subagents.spawn import delegate_task
     from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
+    from hermes_cli import kanban_helper_door
 
     # t_cc0f520a: the child runs detached from the home session's turn. Anything that interrupts the home
     # agent (/stop, /queue, a lease loss, a watchdog) fanned out over its ``_active_children`` to every wake
@@ -3653,8 +3670,9 @@ def _run_child_once(parent: Any, goal: str, mode: str, route: Optional[dict]) ->
     chain_token = HAS_CHAIN.set((CURRENT_ROUTE.get() or {}).get("chain") is not None)
     lean_token = LEAN.set(lean is not None)
     try:
-        raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode),
-                            studio_reason="boomerang wake: works on the live board with this host's operator scripts")
+        with kanban_helper_door.opened(_WAKE_ENTRY.get(), DOOR_S):
+            raw = delegate_task(goal=goal, parent_agent=parent, **fresh, **delegate_kwargs(route, mode),
+                                studio_reason="boomerang wake: works on the live board with this host's operator scripts")
     finally:
         LEAN.reset(lean_token)
         HAS_CHAIN.reset(chain_token)
@@ -3859,6 +3877,7 @@ def citation_retry_goal(entry: dict, refusal: str, final: Any) -> str:
             f"{_quoted(final)}")
 
 
+@on_board_home()
 def _store_read_attachment(entry: dict, text: str) -> tuple:
     """``(filename, attachment id)`` of the child's read stored on its card."""
     from hermes_cli import kanban_db as kb
@@ -4441,62 +4460,6 @@ async def notifier_dispatch(runner: Any, d: dict, sub: dict, board: Optional[str
     return {k for k in wake_kinds if not owned.get(k)}
 
 
-def _owner_candidates(board: str, task_id: str, items: list) -> dict:
-    """Owner-wake side, worker thread: ``{event_id: Disposition}`` of the AUTO items."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_records_pr_state import card_held
-
-    conn = _readonly(kb, board)
-    try:
-        task = kb.get_task(conn, task_id)
-        if task is None or not opted_in(task):
-            return {"task": task}
-        retries = BoomerangWakeState().retries(task_id)
-        out: dict = {"task": task}
-        memo: dict = {}
-        for i in items:
-            payload = dict(i.get("payload") or {})
-            if i.get("kind") == "review_requested":
-                # queued only when its fleet PR is red/dirty, or (no pr_state: surface) on an operator-homed card
-                payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
-                               human_reviewer=human_reviewer(i.get("payload"), task), operator_read=operator_read(task),
-                               merge_hold=wake_queue.merge_hold(task_id, lambda: kb.list_comments(conn, task_id),
-                                                                lambda: card_held(conn, task_id)))
-                if row_enabled(ROW_REVIEW_ALL_ANSWERED):
-                    payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
-            disp = classify_event(str(i.get("kind") or ""), payload, task, retries)
-            if disp.row == ROW_REVIEW_DEADMAN and not row_enabled(ROW_REVIEW_DEADMAN):
-                continue   # row off: the owner-wake delivers the deadman page as today's turn
-            if disp.row == ROW_MECHANICAL_WAKE and not row_enabled(ROW_MECHANICAL_WAKE):
-                continue   # row off: the owner-wake delivers the mechanical wake as today's turn
-            if disp.verdict == "auto":
-                out[int(i["event_id"])] = disp
-        return out
-    finally:
-        conn.close()
-
-
-def _owner_all_answered(kb: Any, conn: Any, task: Any, item: dict, memo: dict) -> Optional[bool]:
-    """Owner-wake twin of review_payload's ``prism_all_answered`` (same refs, health, texts)."""
-    fn = _health_fn()
-    if fn is None:
-        return None
-    try:
-        row = conn.execute("SELECT run_id FROM task_events WHERE id = ?", (int(item["event_id"]),)).fetchone()
-        run_id = row[0] if row else None
-        run = _handback_run(kb, conn, run_id)
-        refs = _handback_refs(kb, conn, _field(task, "result"), item.get("payload"), run_id, run=run)
-        if len(refs) != 1:
-            return None
-        key = (refs[0].repo.lower(), int(refs[0].number))
-        if key not in memo:
-            memo[key] = fn(refs[0].repo, int(refs[0].number))
-    except Exception as exc:
-        logger.debug("kanban boomerang-wake: owner-wake prism read for %s failed (%s)", _field(task, "id"), exc)
-        return None
-    return _all_keys_answered(_field(task, "id"), refs[0], _field(task, "result"), item.get("payload"), run, memo)
-
-
 async def owner_wake_filter(runner: Any, card: dict, items: list, entry: Any, *, dispatch_on: bool) -> list:
     """Owner-wake: items minus those a claim owns (the notifier's, or one dispatched here when ``dispatch_on``)."""
     try:
@@ -4729,6 +4692,7 @@ _CLOSED_STATUSES = frozenset({"done", "archived"})
 _CLOSED_NOTICE_KINDS = frozenset({"completed", "archived"})
 
 
+@on_board_home()
 def _closed_verdict(entry: dict) -> Optional[tuple]:
     """``(status, "receipt", None)`` / ``(status, "surfaced", summary)`` when the card is closed and
     this delegation's verdict is on the board, else None."""

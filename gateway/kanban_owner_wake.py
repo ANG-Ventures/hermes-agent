@@ -1212,7 +1212,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                     continue
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
-                            else _classify_row(kb, conn, r, pr_health, memo, each is None, modes))
+                            else _classify_row(kb, conn, r, pr_health, memo, each is None or each.assess, modes))
                     queued += _queue_row(state, slug, r, item, now)
                 except Exception as exc:
                     if passed:  # that row only: named, passed, and read again
@@ -1270,11 +1270,11 @@ def _queue_row(state: WakeState, slug: str, r: Any, item: Optional[dict], now: f
 class _Board:
     """How one :func:`tick` reads the board after its scan: on this computer, or, with the board on another one,
     from its home's answer (``cards``, :func:`home_scan`). What else a tick reads of the board (the redundancy
-    filter, the land in flight, a boomerang child's claim) would read the copy left here, so away it is off: a wake
-    too many, never one too few."""
+    filter, the land in flight) would read the copy left here, so away it is off: a wake too many, never one too few.
+    ``helpers``: away, a boomerang child may take an event (both computers keep its claims as rows of the board)."""
 
-    def __init__(self, cards: Optional[dict] = None) -> None:
-        self.cards = cards
+    def __init__(self, cards: Optional[dict] = None, helpers: bool = False) -> None:
+        self.cards, self.helpers = cards, helpers
 
     def read_card(self, kb: Any, key: str, card: dict) -> Optional[dict]:
         if self.cards is None:
@@ -1287,7 +1287,7 @@ class _Board:
 
     def boomerang_on(self) -> bool:
         from gateway import kanban_boomerang_wake as _ah
-        return self.cards is None and _ah.enabled()
+        return (self.cards is None or self.helpers) and _ah.enabled()
 
     @staticmethod
     def keeps(item: dict, now: float) -> bool:
