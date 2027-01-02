@@ -46,10 +46,11 @@ An `UPDATE tasks SET status = 'review'` from a shell writes the hand-off event a
 process can write that one. With the switch on, the card shows its earlier reviewer until the next `assign`, hand-over or
 `records rebuild --apply`; `--check` names it. This is accepted. In the 14 days to 2027-01-02 there was no such move among
 20,147 entries into review on all boards of the fleet (`task_status_audit.source = 'unknown'`; the last was on 2026-11-08).
-A trigger in the file cannot do it: it would also run for every Hermes process, before that process writes the cycle itself.
+A trigger in the file would need the rules for when a cycle ends and goes on again in SQL, next to the same rules in
+`kanban_records_reviews.py`, and it would also run for every Hermes process.
 
 ## Size
 
-About 2,900 rows (0.2 MB) a day on the fleet's default board. A step of a closed card goes when its event has gone from the
-board (hermes-home `scripts/kanban-events-retention.py`). A reopened card gets its events back, and the triggers write
-their steps again.
+About 2,900 rows (0.2 MB) a day on the fleet's default board. A step of a closed card goes when its event has moved to
+`kanban-archive.db` (hermes-home `scripts/kanban-events-retention.py`, rule R13). A reopened card gets those events back,
+and the triggers write their steps again. A step whose event was deleted in another way stays.

@@ -170,8 +170,8 @@ def cycle_steps(conn: sqlite3.Connection, task_id: str, before: int, stamp: Opti
 
 
 def steps_missing(conn: sqlite3.Connection, task_id: str, after: int, last: int, field: str) -> bool:
-    """An event of the card later than ``after``, up to ``last``, has no step: it is from before the triggers, and no ``records rebuild
-    --apply`` has run since. Then the events are what tells. Each such read is one ``records_unfilled`` line in the log.
+    """An event of the card later than ``after``, up to ``last``, has no step: it is from before the triggers, and no
+    ``records rebuild --apply`` has run since. Then the events tell. Each such read is one ``records_unfilled`` log line.
 
     The triggers write every step from the day they are there, so what is missing is older than what is there. A reader
     that has found a step old enough for its answer need not ask, and so reads no event."""
