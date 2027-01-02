@@ -210,10 +210,11 @@ class _Verdict:
     settled: bool  # nothing left to wait for once every ``closed`` PR is waived
 
 
-def _merged_successor(ref, query_fn: QueryFn, now: float, budget: list) -> tuple[bool, Optional[str]]:
+def _merged_successor(ref, query_fn: QueryFn, now: float, budget: list,
+                      thread_fn: Optional[_sopen.ThreadFn] = None) -> tuple[bool, Optional[str]]:
     """``(known, successor)`` for a CLOSED ``ref``: the merged same-repo PR its trusted close line names, else None.
     ``known`` is False while GitHub is unreadable or the budget is spent: the caller retries on a later tick."""
-    thread_fn = _sopen._default_thread()
+    thread_fn = thread_fn or _sopen._default_thread()
     if thread_fn is None:
         return True, None
     key = (id(thread_fn), ref.repo, ref.number)
@@ -238,7 +239,8 @@ def _merged_successor(ref, query_fn: QueryFn, now: float, budget: list) -> tuple
     return state is not None, str(successor) if state == "MERGED" else None
 
 
-def _judge(refs: list, states: list, query_fn: QueryFn, now: float, budget: list) -> _Verdict:
+def _judge(refs: list, states: list, query_fn: QueryFn, now: float, budget: list,
+           thread_fn: Optional[_sopen.ThreadFn] = None) -> _Verdict:
     closed: list[str] = []
     superseded: dict[str, str] = {}
     settled = True
@@ -246,7 +248,7 @@ def _judge(refs: list, states: list, query_fn: QueryFn, now: float, budget: list
         if state != "CLOSED":
             settled = settled and state == "MERGED"
             continue
-        known, successor = _merged_successor(ref, query_fn, now, budget)
+        known, successor = _merged_successor(ref, query_fn, now, budget, thread_fn)
         if successor is not None:
             superseded[str(ref)] = successor
         elif known:
@@ -290,6 +292,7 @@ def release_merged_edges(
     conn: sqlite3.Connection,
     *,
     query_fn: Optional[QueryFn] = None,
+    thread_fn: Optional[_sopen.ThreadFn] = None,
     max_lookups: int = MAX_LOOKUPS_PER_TICK,
     now: Optional[float] = None,
 ) -> list[tuple[str, str]]:
@@ -336,7 +339,7 @@ def release_merged_edges(
         _LAST_CHECKED[parent_id] = now
         # No short-circuit: every ref is read, so the cache fills evenly.
         states = [_state(r, query_fn, now, budget, prefetched) for r in refs]
-        verdict = _judge(refs, states, query_fn, now, budget)
+        verdict = _judge(refs, states, query_fn, now, budget, thread_fn)
         if verdict.closed or verdict.settled:
             verdicts[parent_id] = verdict
     released: list[tuple[str, str]] = []
