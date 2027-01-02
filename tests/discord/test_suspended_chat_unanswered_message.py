@@ -166,6 +166,83 @@ async def test_a_new_message_does_not_erase_a_notice_that_was_not_stored(home, m
     assert await gateway.start() == [], "told once"
 
 
+def _cut_and_suspended(gateway, text):
+    """A turn of the chat's newest conversation was cut, and a breaker suspended the conversation."""
+    gateway.heard(5, text)
+    key = gateway.entry().session_key
+    gateway.store.mark_resume_pending(key, "shutdown_timeout")
+    gateway.store.suspend_session(key)
+    gateway.store._update_entry(key, lambda e: (setattr(e, "active_turn_token", None), setattr(e, "active_turn_started_at", None)))
+
+
+@pytest.mark.asyncio
+async def test_two_replaced_conversations_are_both_told(home, monkeypatch):  # noqa: F811
+    """Only the newest was kept when a third conversation began."""
+    gateway = _Gateway(home, monkeypatch)
+    for text in ("first question", "second question"):
+        _cut_and_suspended(gateway, text)
+    gateway.store.get_or_create_session(gateway.source)
+
+    owed = await gateway.start()
+
+    assert ["your earlier message here was not answered" in text for _chat, text, _marker in owed] == [True, True]
+    assert await gateway.start() == [], "told once"
+
+
+@pytest.mark.asyncio
+async def test_a_notice_stored_while_the_conversation_is_replaced_erases_no_other(home, monkeypatch):  # noqa: F811
+    from gateway.session import AsyncSessionStore
+    from gateway.session_lifecycle import untold_cut_turns
+    from gateway.stuck_loop_counts import _tell_cut_turn
+
+    gateway = _Gateway(home, monkeypatch)
+    for text in ("first question", "second question"):
+        _cut_and_suspended(gateway, text)
+    store, entry = gateway.store, gateway.entry()
+    second = entry.session_id
+    older, _newer = untold_cut_turns(entry)
+    from gateway import delivery_ledger
+    stored = delivery_ledger.record_boot_notice
+
+    def replaced_meanwhile(**row):
+        store.get_or_create_session(gateway.source)
+        return stored(**row)
+    monkeypatch.setattr(delivery_ledger, "record_boot_notice", replaced_meanwhile)
+
+    await _tell_cut_turn(AsyncSessionStore(store), entry, older)
+
+    assert [cut.session_id for cut in untold_cut_turns(gateway.entry())] == [second]
+
+
+@pytest.mark.asyncio
+async def test_the_notice_of_a_replaced_conversation_reads_its_own_profiles_store(tmp_path, monkeypatch):
+    from persistence_assembly import open_persistence, profile_scope
+    from gateway.session import AsyncSessionStore
+    from gateway.session_lifecycle import CutTurn
+    from gateway.stuck_loop_counts import _tell_cut_turn
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    launch, work = tmp_path / "launch", tmp_path / "profiles" / "work"
+    for folder in (launch, work):
+        folder.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    store = SessionStore(sessions_dir=launch / "sessions", config=GatewayConfig(multiplex_profiles=True))
+    store._profile_home_cache["work"] = work
+    with open_persistence(profile_scope(home=work)) as other:
+        seed_session(other, "old", "discord")
+        seed_messages(other, "old", {"role": "user", "content": "question", "platform_message_id": "42"})
+    told = MagicMock()
+    monkeypatch.setattr("gateway.delivery_ledger.record_boot_notice", told)
+    source = SimpleNamespace(platform=Platform.DISCORD, chat_id="1", thread_id=None, chat_type="dm", user_id="7",
+                             user_name="alice", scope_id=None, profile="work")
+    entry = SimpleNamespace(session_key="agent:work:discord:dm:1", origin=source, transport_profile="work")
+
+    await _tell_cut_turn(AsyncSessionStore(store), entry, CutTurn("old", time.time(), replaced=True))
+
+    assert told.call_count == 1, "no message was found in the launch profile's store"
+    store.close_all_db_handles()
+
+
 @pytest.mark.parametrize("hours, told", [(3, True), (25, False)])
 @pytest.mark.asyncio
 async def test_a_gateway_that_was_down_for_hours_still_tells_the_chat(home, monkeypatch, caplog, hours, told):  # noqa: F811
@@ -203,10 +280,12 @@ async def test_a_notice_goes_out_when_its_adapter_connects_after_the_boot_claim(
     runner._schedule_resume_pending_sessions = lambda **_k: 0
     runner._queue_claimed_obligations = lambda rows: queued.extend(rows) or []
     runner._redeliver_failed_obligations_for_platform = AsyncMock()
+    runner._arm_flood_timers_for_waiting_rows = AsyncMock()
     monkeypatch.setattr("gateway.channel_directory.build_channel_directory", AsyncMock())
     await runner._install_reconnected_adapter(Platform.DISCORD, gateway.adapter)
 
     assert ["not answered" in row["content"] for row in queued] == [True], "it waits for the next restart"
+    assert runner._arm_flood_timers_for_waiting_rows.await_count, "a row taken over inside its wait has no timer"
 
 
 @pytest.mark.parametrize("reason", ["verification_required", "background_completion_pending"])

@@ -938,7 +938,9 @@ async def test_a_command_killed_while_it_waited_runs_once_at_the_next_start(home
 
 
 @pytest.mark.parametrize("typed", ["heard live", "while away"])
-@pytest.mark.parametrize("killed, runs_again", [("before it acts", True), ("as it acts", False), ("by a power cut", False)])
+@pytest.mark.parametrize("killed, runs_again", [
+    ("before it acts", True), ("as it acts", False), ("by a power cut", False), ("after the clock was set", True),
+    ("as the append failed", True)])
 @pytest.mark.asyncio
 async def test_a_command_counts_as_finished_only_when_it_acts(home, monkeypatch, typed, killed, runs_again):
     """It was on disk as finished 45 to 200 ms before a busy event loop let it act: 11 of 711 were lost to a kill there."""
@@ -971,9 +973,13 @@ async def test_a_command_counts_as_finished_only_when_it_acts(home, monkeypatch,
         at_the_kill.setdefault("as it acts", None)
 
     adapter._restart_recovery._writer.wait_idle()
-    _put_back(at_the_kill["before it acts" if killed == "by a power cut" else killed])
+    _put_back(at_the_kill["as it acts" if killed == "as it acts" else "before it acts"])
     if killed == "by a power cut":  # the line that says it began may be lost with the page cache
+        monkeypatch.setattr("plugins.platforms.discord.restart_backfill_seen.machine_boot", lambda: "the next boot")
+    elif killed == "after the clock was set":
         monkeypatch.setattr("psutil.boot_time", lambda: time.time() + 1)
+    elif killed == "as the append failed":  # the disk took the id and not the end of the line
+        next(iter(home.rglob("*.begun"))).write_text(str(command.id))
     adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
     _admits(adapter)
     _client(adapter, [], dms=[dm])
@@ -1406,6 +1412,28 @@ async def test_a_photo_that_joined_a_stored_prompt_and_is_not_in_its_file_runs_b
     adapter._dispatched.clear()
     await adapter._backfill_missed_messages()
     assert _texts(adapter) == ["the photo"], "no row of its own yet: the next start runs it, and not the prompt"
+
+
+@pytest.mark.asyncio
+async def test_a_message_split_from_a_restored_prompt_is_written_down_before_the_prompt_can_finish(home, monkeypatch):
+    """The first write failed: the next turn hook writes it, or the prompt's row stands for the photo at a later start."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987192)
+    _admits(adapter)
+    first, second = chat.say(_id(60), "restored"), chat.say(_id(50), "the photo")
+    for message in (first, second):
+        await adapter._heard_message(message)
+    adapter._restart_recovery.joined(first.id, [first.id, second.id])
+    state = _restarted(adapter)
+    adapter.mark_platform_message_held(str(first.id))
+    with monkeypatch.context() as broken:
+        broken.setattr(state, "flush", lambda: False)
+        await adapter.note_joined(SimpleNamespace(message_id=str(first.id)))
+    assert _DiscordRestartRecoveryState(persist_interval_s=0.0).turn_of(second.id) == first.id, "not on disk"
+
+    await adapter.note_joined(SimpleNamespace(message_id=str(first.id)))
+
+    assert _DiscordRestartRecoveryState(persist_interval_s=0.0).turn_of(second.id) == 0
 
 
 @pytest.mark.asyncio

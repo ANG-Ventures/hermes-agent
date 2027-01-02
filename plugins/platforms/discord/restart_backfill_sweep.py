@@ -170,8 +170,9 @@ def event_ids(state: Any, event: Any) -> list[Any]:
 
 async def split_from_restored(adapter: Any) -> None:
     """Before the sweep looks and before a turn's row can exist: ``SeenChatsState.split_from_restored``."""
-    if adapter._restart_recovery.split_from_restored(adapter.platform_message_is_held):
-        await asyncio.to_thread(adapter._restart_recovery.flush)
+    state = adapter._restart_recovery
+    if state.split_from_restored(adapter.platform_message_is_held) and await asyncio.to_thread(state.flush):
+        state.split_saved()
 
 
 def turn_row_id(event: Any) -> Any:

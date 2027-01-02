@@ -17,8 +17,6 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-import psutil
-
 logger = logging.getLogger(__name__)
 
 _DISCORD_EPOCH_MS = 1420070400000
@@ -30,6 +28,12 @@ def snowflake_at(epoch_s: float) -> int:
 
 def epoch_of(message_id: int) -> float:
     return ((message_id >> 22) + _DISCORD_EPOCH_MS) / 1000
+
+
+def machine_boot() -> str:
+    """Names this boot of the machine. Not a boot time: setting the clock moves that."""
+    from hermes_cli.kanban_db_connect import _boot_id
+    return _boot_id()
 
 
 def _as_id(raw: Any) -> int:
@@ -103,12 +107,13 @@ class SeenChatsState:
     flush: Callable[[], bool]
 
     def _init_seen(self) -> None:
-        # Commands that began, one id a line, beside the state file. A line is written on the event loop right before
+        # Commands that began, the ids of each in a line that ends in a dot, beside the state file. A line is written on the event loop right before
         # the command acts, which the state file is too slow for; it survives a kill, not a power cut.
         self._begun_path = self._state_path().with_suffix(".begun")
         self._begun_lock = threading.Lock()
         self._begun_is_ours = False            # the file holds only what this process began
-        self._starting: dict[int, float] = {}  # a command about to act -> when that was written down
+        self._starting: dict[int, str] = {}    # a command about to act -> the machine's boot when that was written down
+        self._split_unsaved = False            # what ``split_from_restored`` did is not on disk yet
         self._seen: dict[str, dict[str, Any]] = {}
         self._seen_max = 0   # the newest message id heard in any chat; before any, when Discord first connected
         self._first = 0      # when Discord first connected: nothing from before it is read
@@ -167,31 +172,31 @@ class SeenChatsState:
         open_ids = {mid for rec in chats.values() for mid in rec.get("h", ())}
         if joined := {str(mid): turn for mid, turn in self._joined.items() if mid in open_ids}:
             seen["joined"] = joined
-        if starting := {str(mid): at for mid, at in self._starting.items() if mid in open_ids}:
+        if starting := {str(mid): boot for mid, boot in self._starting.items() if mid in open_ids}:
             seen["starting"] = starting
         return {"seen": seen}
 
     def _may_have_acted(self, starting: Any) -> set[int]:
         """Of the commands a dead process was about to run, those that are not run again: each that began, and each
-        written down before the machine last started, which can have lost the line that says so."""
+        written down before the machine last started, which can have lost the line that says so. A line without its dot
+        is of an append that failed, and that command did not run."""
         if not isinstance(starting, dict) or not starting:
             return set()
         try:
-            begun = {_as_id(line) for line in self._begun_path.read_text(encoding="utf-8-sig").split()}
+            lines = self._begun_path.read_text(encoding="utf-8-sig").splitlines()
+            begun = {_as_id(mid) for line in lines if line.endswith(" .") for mid in line.split()[:-1]}
         except FileNotFoundError:
             begun = set()
         except OSError:
             return {_as_id(mid) for mid in starting}  # cannot tell: never twice
-        booted = psutil.boot_time()
-        return {_as_id(mid) for mid, at in starting.items()
-                if _as_id(mid) in begun or not isinstance(at, (int, float)) or at <= booted}
+        return {_as_id(mid) for mid, boot in starting.items() if _as_id(mid) in begun or boot != machine_boot()}
 
     def command_about_to_start(self, message_ids: Iterable[Any]) -> bool:
         """Write down that these commands begin next, still unfinished until ``command_begins``. False when it could
         not be written. BLOCKING, as ``flush`` is."""
-        ids, now = self.unfinished_of(message_ids), time.time()
+        ids, boot = self.unfinished_of(message_ids), machine_boot()
         with self._lock:
-            self._starting.update(dict.fromkeys(ids, now))
+            self._starting.update(dict.fromkeys(ids, boot))
         if not self.flush():
             return False
         with self._begun_lock:
@@ -204,7 +209,7 @@ class SeenChatsState:
         """These commands act now: no later start runs them. One short append, so it runs on the event loop: between
         it and the command no other task gets a turn."""
         with open(self._begun_path, "a", encoding="utf-8") as file:
-            file.write("".join(f"{_as_id(mid)}\n" for mid in message_ids))
+            file.write(f"\n{' '.join(str(_as_id(mid)) for mid in message_ids)} .")  # the line before may be cut short
         self.settled(message_ids)
 
     def _open_gaps_locked(self) -> None:
@@ -413,14 +418,19 @@ class SeenChatsState:
 
     def split_from_restored(self, restored: Callable[[int], bool]) -> bool:
         """A turn restored from the gateway's files holds the messages its file names, and ``restored`` says so of each.
-        One that an earlier process joined to it after the file was written is not in it: it runs by itself. True when
-        there was one: the caller writes that to disk before the turn's row can exist."""
+        One that an earlier process joined to it after the file was written is not in it: it runs by itself. True until
+        that is on disk (``split_saved``): the caller writes it before the turn's row can exist."""
         with self._lock:
             left = [mid for mid, turn in self._joined.items()
                     if mid not in self._taken and restored(turn) and not restored(mid)]
             for mid in left:
                 del self._joined[mid]
-        return bool(left)
+            self._split_unsaved = self._split_unsaved or bool(left)
+            return self._split_unsaved
+
+    def split_saved(self) -> None:
+        with self._lock:
+            self._split_unsaved = False
 
     def joined_into(self, message_ids: Iterable[Any]) -> list[int]:
         """The unfinished messages that were joined into the turns of these."""

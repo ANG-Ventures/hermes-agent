@@ -384,9 +384,9 @@ async def tell_unanswered(runner: Any) -> int:
 async def _tell_cut_turn(store: Any, entry: Any, cut: Any) -> None:
     from gateway.bot_peer_notices import automatic_notices_allowed
     from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_boot_notice
-    from gateway.session_lifecycle import UNANSWERED_KEY
 
     origin, key = entry.origin, entry.session_key
+    await store.hint_session_owner(cut.session_id, key)  # a replaced one is in no route: a named profile's has its own store
     count = unanswered_messages(await store.load_transcript_rows(cut.session_id))
     if count and cut.expired:
         logger.warning("PHASE=unanswered_notice_expired key=%s messages=%d: the turn was cut over a day ago, the chat "
@@ -404,10 +404,9 @@ async def _tell_cut_turn(store: Any, entry: Any, cut: Any) -> None:
             chat_id=origin.chat_id, thread_id=origin.thread_id, adapter_profile=entry.transport_profile,
             routing_metadata={k: getattr(origin, k) for k in ("scope_id", "user_id", "profile")})
         logger.warning("PHASE=unanswered_notice key=%s messages=%d", key, count)
-    if cut.replaced:
-        await store.set_session_metadata(key, UNANSWERED_KEY, None)
-    else:
+    if not cut.replaced:
         await store.clear_resume_pending(key, marked_at=entry.last_resume_marked_at)
+    await store.unanswered_told(key, cut.session_id)  # also when a message replaced it during the write
 
 
 async def keep_telling_unanswered(runner: Any) -> None:

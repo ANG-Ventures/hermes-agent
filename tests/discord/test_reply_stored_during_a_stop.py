@@ -56,3 +56,18 @@ async def test_a_turn_the_stop_cancelled_before_any_reply_still_resumes(home, mo
 
     assert await gateway.start() == []
     assert gateway.entry().resume_pending
+
+
+@pytest.mark.asyncio
+async def test_a_stored_reply_the_ledger_refused_once_is_sent_by_the_next_start(home, monkeypatch):  # noqa: F811
+    """The clean start threw away the marker, the only record that the reply was not sent."""
+    gateway = _Gateway(home, monkeypatch)
+    await _stopped_during(gateway, reply="the answer")
+
+    def refuses(**_row):
+        raise OSError("disk full")
+    with monkeypatch.context() as broken:
+        broken.setattr("gateway.delivery_ledger.record_crash_left_reply", refuses)
+        assert await gateway.start() == []
+
+    assert [text for _chat, text, _marker in await gateway.start()] == ["the answer"]
