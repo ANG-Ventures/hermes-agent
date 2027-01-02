@@ -376,7 +376,7 @@ async def tell_unanswered(runner: Any) -> int:
             try:
                 await _tell_cut_turn(runner.async_session_store, entry, cut)
             except Exception:
-                failed += 1
+                failed += not cut.expired  # an old one ends the retries; the next start looks at it once more
                 logger.warning("Suspended chat %s: its unanswered message is not told yet", entry.session_key, exc_info=True)
     return failed
 
@@ -386,12 +386,13 @@ async def _tell_cut_turn(store: Any, entry: Any, cut: Any) -> None:
     from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_boot_notice
 
     origin, key = cut.origin, entry.session_key
-    await store.hint_session_owner(cut.session_id, key)  # a replaced one is in no route: a named profile's has its own store
-    count = unanswered_messages(await store.load_transcript_rows(cut.session_id))
-    if count and cut.expired:
-        logger.warning("PHASE=unanswered_notice_expired key=%s messages=%d: the turn was cut over a day ago, the chat "
-                       "is not told", key, count)
-    elif count and automatic_notices_allowed(origin):
+    count = 0
+    if cut.expired:  # not read: a transcript that never can be would be tried every hour for ever
+        logger.warning("PHASE=unanswered_notice_expired key=%s: the turn was cut over a day ago, the chat is not told", key)
+    else:
+        await store.hint_session_owner(cut.session_id, key)  # a replaced one is in no route: a named profile's has its own store
+        count = unanswered_messages(await store.load_transcript_rows(cut.session_id))
+    if count and automatic_notices_allowed(origin):
         if not await asyncio.to_thread(ledger_enabled):
             logger.warning("Suspended chat %s has an unanswered message and cannot be told: "
                            "gateway.delivery_ledger is off", key)

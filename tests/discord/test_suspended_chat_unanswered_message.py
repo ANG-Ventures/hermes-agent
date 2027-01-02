@@ -286,6 +286,26 @@ async def test_a_gateway_that_was_down_for_hours_still_tells_the_chat(home, monk
 
 
 @pytest.mark.asyncio
+async def test_a_transcript_that_cannot_be_read_is_given_up_after_a_day(home, monkeypatch, caplog):  # health: allow F811 -- pytest fixture
+    """It was tried every hour until the process ended: whether the cut is a day old was asked after the read."""
+    gateway = _Gateway(home, monkeypatch)
+    await _cut_twice(gateway)
+    gateway.heard(5, "second question")
+    monkeypatch.setattr("gateway.stuck_loop_counts.UNANSWERED_RETRY_S", 0.01)
+    monkeypatch.setattr("gateway.session.SessionStore.load_transcript_rows", MagicMock(side_effect=OSError("unreadable")))
+    assert await gateway.start() == []
+    retries = list(gateway.runner.__dict__.get("_background_tasks", ()))
+    gateway.runner._redeliver_pending_obligations = AsyncMock()
+    assert retries, "within the day it is tried again"
+
+    monkeypatch.setattr("gateway.session_lifecycle.UNANSWERED_NOTICE_WITHIN_S", -1)
+    await asyncio.wait_for(asyncio.gather(*retries), 20)
+
+    assert "PHASE=unanswered_notice_expired" in caplog.text
+    assert not gateway.entry().resume_pending, "and the state ends"
+
+
+@pytest.mark.asyncio
 async def test_a_notice_goes_out_when_its_adapter_connects_after_the_boot_claim(home, monkeypatch):  # noqa: F811
     gateway = _Gateway(home, monkeypatch)
     await _cut_twice(gateway)

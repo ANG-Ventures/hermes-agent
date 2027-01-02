@@ -271,17 +271,46 @@ async def carry_silently(runner: Any, event: Any, route: str) -> bool:
     return True
 
 
+def _place(source: Any) -> tuple:
+    return source.platform, source.profile, source.chat_id, source.thread_id
+
+
 def park_during_start(runner: Any, event: Any) -> None:
     """Queue inbound until the start is done. It waits in memory: with restart notices off it is stored too, so
     that the next process answers it if this one dies first, and only then is nobody told that it waits.
-    Not awaited: the chat would count as busy meanwhile, and its next message would get a busy reply."""
+    Not awaited: the chat would count as busy meanwhile, and its next message would get a busy reply.
+    One that was still on its way here when a later one of its chat was parked goes in front of that one. What an
+    earlier process left is not parked here, and stays in front."""
     runner._queue_startup_restore_event(event)
+    event._hermes_parked = True
+    queue, place = runner._startup_restore_queue, _place(event.source)
+    parked = [(n, e) for n, e in enumerate(queue) if getattr(e, "_hermes_parked", False) is True and _place(e.source) == place]
+    at, after = next(((n, e) for n, e in parked if e._received_at > event._received_at), (0, None))
+    if after is not None:
+        queue.insert(at, queue.pop())
     if not restart_notices_off(runner, event.source):
         return
     route, state = runner._session_key_for_source(event.source), kept(runner)
     event._hermes_kept_ts = state.last_ts = max(time.time(), state.last_ts + 2e-6)  # its place in the replay
+    if after is not None:
+        before = max((e._hermes_kept_ts for n, e in parked if n < at), default=after._hermes_kept_ts - 2e-6)
+        event._hermes_kept_ts = (before + after._hermes_kept_ts) / 2
     event._hermes_storing = runner._retain_background_task(asyncio.create_task(_store_or_tell(
         runner, event, None if _never_kept(runner, event, route) else _store(runner, route, event, admitted=False))))
+
+
+def parked_with_those_before(runner: Any, event: Any, session_key: str) -> bool:
+    """Park *event*, which found its chat busy, when no turn runs there: the chat is busy only while its message
+    before this one is parked. In the adapter's slot a second command replaced the first, and a message queued behind a
+    command waited until the chat's next turn: parking a command starts none. Who sent it is checked when it is stored
+    and when it is replayed, as for a message that finds the chat idle: to wait for that here would let a later one
+    overtake it."""
+    if (not getattr(runner, "_startup_restore_in_progress", False) or event.internal
+            or getattr(event, "_hermes_startup_restore_replay", False) or runner._is_session_running(session_key)):
+        return False
+    park_during_start(runner, event)
+    event._gateway_accepted = True
+    return True
 
 
 async def _store_or_tell(runner: Any, event: Any, stored: Optional[asyncio.Future]) -> None:

@@ -109,6 +109,8 @@ class SeenChatsState:
         self._begun_lock = threading.Lock()
         self._begun_is_ours = False            # the file holds only what this process began
         self._starting: dict[int, str] = {}    # a command about to act -> the machine's boot when that was written down
+        self._acting: dict[int, str] = {}      # message id -> chat: a command that began and is not over
+        self._untold: dict[int, str] = {}      # message id -> chat: one a dead process had begun; the chat is not told yet
         self._split_unsaved = False            # what ``split_from_restored`` did is not on disk yet
         self._seen: dict[str, dict[str, Any]] = {}
         self._seen_max = 0   # the newest message id heard in any chat; before any, when Discord first connected
@@ -125,7 +127,10 @@ class SeenChatsState:
             return
         # An id later than now was stored under a wrong clock: read as now, or nothing is recovered until then.
         limit = snowflake_at(now)
-        acted = self._may_have_acted(raw.get("starting"))
+        acted, over = self._may_have_acted(raw.get("starting"))
+        cut = raw.get("acting")
+        self._untold = {_as_id(mid): str(cid) for mid, cid in (cut.items() if isinstance(cut, dict) else ())
+                        if _as_id(mid) and _as_id(mid) not in over}
         chats = raw.get("chats")
         for cid, rec in (chats.items() if isinstance(chats, dict) else ()):
             if not isinstance(rec, dict) or not _as_id(rec.get("c")):
@@ -134,7 +139,9 @@ class SeenChatsState:
             entry["r"] = _ranges(rec.get("r"), entry["c"], limit)
             entry["l"] = _heard(rec.get("l"), entry["c"])
             unfinished = rec.get("h")
-            entry["o"] = {_as_id(mid) for mid in (unfinished if isinstance(unfinished, list) else ())} - {0} - acted
+            unfinished = {_as_id(mid) for mid in (unfinished if isinstance(unfinished, list) else ())} - {0}
+            entry["o"] = unfinished - acted
+            self._untold.update(dict.fromkeys((unfinished & acted) - over, str(cid)))
             for key in ("u", "gid"):
                 if rec.get(key):
                     entry[key] = str(rec[key])
@@ -170,23 +177,25 @@ class SeenChatsState:
             seen["joined"] = joined
         if starting := {str(mid): boot for mid, boot in self._starting.items() if mid in open_ids}:
             seen["starting"] = starting
+        if acting := {str(mid): cid for mid, cid in {**self._untold, **self._acting}.items()}:
+            seen["acting"] = acting
         return {"seen": seen}
 
-    def _may_have_acted(self, starting: Any) -> set[int]:
+    def _may_have_acted(self, starting: Any) -> tuple[set[int], set[int]]:
         """Of the commands a dead process was about to run, those that are not run again: each that began, and each
         written down before the machine last started, which can have lost the line that says so. A line without its dot
-        is of an append that failed, and that command did not run."""
-        if not isinstance(starting, dict) or not starting:
-            return set()
+        is of an append that failed, and that command did not run. Second: the commands that were over."""
+        starting = starting if isinstance(starting, dict) else {}
         try:
             lines = self._begun_path.read_text(encoding="utf-8-sig").splitlines()
-            begun = {_as_id(mid) for line in lines if line.endswith(" .") for mid in line.split()[:-1]}
         except FileNotFoundError:
-            begun = set()
+            lines = []
         except OSError:
-            return {_as_id(mid) for mid in starting}  # cannot tell: never twice
+            return {_as_id(mid) for mid in starting}, set()  # cannot tell: never twice
+        begun, over = ({_as_id(mid) for line in lines if line.endswith(end) for mid in line.split()[:-1]}
+                       for end in (" .", " !"))
         now = machine_boot()  # "" where a boot has no name (Windows): that proves nothing, so never twice
-        return {_as_id(mid) for mid, boot in starting.items() if _as_id(mid) in begun or not now or boot != now}
+        return {_as_id(mid) for mid, boot in starting.items() if _as_id(mid) in begun or not now or boot != now}, over
 
     def command_about_to_start(self, message_ids: Iterable[Any]) -> bool:
         """Write down that these commands begin next, still unfinished until ``command_begins``. False when it could
@@ -207,7 +216,37 @@ class SeenChatsState:
         it and the command no other task gets a turn."""
         with open(self._begun_path, "a", encoding="utf-8") as file:
             file.write(f"\n{' '.join(str(_as_id(mid)) for mid in message_ids)} .")  # the line before may be cut short
+        with self._lock:
+            for mid in map(_as_id, message_ids):
+                chat = self._held.get(mid) or next((cid for cid, rec in self._seen.items() if mid in rec["o"]), None)
+                if chat:
+                    self._acting[mid] = chat
         self.settled(message_ids)
+
+    def command_over(self, message_ids: Iterable[Any]) -> None:
+        """These commands ran to their end: the next start has nothing to tell their chats."""
+        ids = [mid for mid in map(_as_id, message_ids) if self._acting.pop(mid, None)]
+        if not ids:
+            return
+        try:
+            with open(self._begun_path, "a", encoding="utf-8") as file:
+                file.write(f"\n{' '.join(map(str, ids))} !")
+        except OSError:
+            logger.debug("could not note that a command is over", exc_info=True)  # the next write of the state says it
+
+    def untold(self) -> dict[int, str]:
+        """The commands that had begun when an earlier process died, each with its chat."""
+        with self._lock:
+            return dict(self._untold)
+
+    def told(self, message_id: int, *, failed_in: str | None = None) -> None:
+        """Its chat is told; *failed_in* that chat: it was not after all."""
+        with self._lock:
+            if failed_in:
+                self._untold[message_id] = failed_in
+            else:
+                self._untold.pop(message_id, None)
+        self._writer.schedule()
 
     def _open_gaps_locked(self) -> None:
         self._gap_gen += 1
@@ -270,6 +309,8 @@ class SeenChatsState:
         with self._lock:
             self._taken.update(taken)
             self._held.update(held)
+            self._acting = earlier._acting  # shared: the command that runs now ends in the earlier one
+            self._untold = {mid: cid for mid, cid in self._untold.items() if mid not in taken}
             for rec in self._seen.values():
                 rec["o"] -= held.keys()
 

@@ -33,7 +33,8 @@ message it heard or ran is not given again.
 A command, heard live or typed while away, is unfinished until it begins (``note_command_starts``): parked while the
 gateway starts or queued behind a turn when the process died, it is run by the next start. That it is about to begin
 is on disk first, and that it began is one short append right before it acts, so it never runs twice: a kill before
-the append leaves it to the next start. One a sweep gives is not run when the state cannot be written (the folder is
+the append leaves it to the next start, and after one behind it, until the command is over, the next start tells the
+chat once that it may not have run (``_tell_cut_commands``). One a sweep gives is not run when the state cannot be written (the folder is
 not writable), neither here nor when it begins (``command_starts``).
 
 Cost at start, one request in flight at a time through discord.py's rate limiter: a guild chat costs a request
@@ -70,6 +71,7 @@ RUN_WITHIN_S = 86400.0
 # can bring it back later than that gateway did. Given up: a message that waited longer behind a turn, or whose
 # gateway stayed down longer, when the process died.
 UNFINISHED_WITHIN_S = 900.0
+CUT_COMMAND = "⚠️ The gateway stopped as /{command} began, so it may not have run. Send it again if it did not."
 
 
 @dataclass
@@ -199,6 +201,7 @@ async def command_starts(adapter: Any, event: Any) -> bool:
         prepared = await asyncio.to_thread(state.command_about_to_start, starting)
         if prepared:
             state.command_begins(starting)
+            _note_when_over(adapter, state, starting)
             return True
     except Exception:
         logger.debug("[%s] could not record a command", adapter.name, exc_info=True)
@@ -212,6 +215,42 @@ async def command_starts(adapter: Any, event: Any) -> bool:
     logger.warning("[%s] backfill: the command in message %s was not run: the restart-recovery state could not be "
                    "written", adapter.name, ", ".join(map(str, swept)))
     return False
+
+
+def _note_when_over(adapter: Any, state: Any, ids: list[int]) -> None:
+    """The command is over when the task that runs it ends: whatever path it took, its reply is out by then. One that a
+    stop of the gateway cancelled is not."""
+    def ended(task: asyncio.Task) -> None:
+        if not (task.cancelled() and getattr(adapter.gateway_runner, "_draining", False) is True):
+            state.command_over(ids)
+    if (task := asyncio.current_task()) is not None:
+        task.add_done_callback(ended)
+
+
+async def _tell_cut_commands(sweep: _Sweep) -> None:
+    """A command that had begun when the last process died is never run again (it could act twice), and it may not have
+    acted: its chat is told once. That it is told is on disk before the send (7 of 39 were told twice in a kill run);
+    a failed send is tried again by the next sweep."""
+    adapter, state = sweep.adapter, sweep.state
+    for mid, cid in sorted(state.untold().items()):
+        try:
+            if mid > sweep.oldest:
+                channel = adapter._client.get_channel(int(cid)) or await adapter._client.fetch_channel(int(cid))
+                found = [one async for one in channel.history(after=_After(mid - 1), oldest_first=True, limit=1)]
+                command = adapter._typed_command(found[0]) if found and int(found[0].id) == mid else None
+                if command and not getattr(found[0].author, "bot", False):
+                    state.told(mid)
+                    await asyncio.to_thread(state.flush)
+                    sent = await adapter._send_with_retry(chat_id=cid, content=CUT_COMMAND.format(command=command))
+                    if not sent.success:
+                        raise RuntimeError(sent.error)
+                    logger.warning("[%s] PHASE=cut_command_told msg_id=%s", adapter.name, mid)
+        except Exception as exc:
+            if not _gone(exc):
+                logger.warning("[%s] backfill: the chat of the cut command %s is not told yet", adapter.name, mid, exc_info=True)
+                state.told(mid, failed_in=cid)
+                continue
+        state.told(mid)
 
 
 def _session_of(store: Any, source: Any) -> Optional[str]:
@@ -556,6 +595,7 @@ async def run(adapter: Any, *, now: float) -> None:
         sweep.long_away = not floor or now - epoch_of(floor) >= _ARCHIVE_AFTER_S
         known, dm_users = state.known_chat_ids(), state.dm_user_ids()
         if adapter._client is not None:
+            await _tell_cut_commands(sweep)
             await _sweep_seen(sweep, chats)
         done = {cid for cid, _rec in chats}
         if floor and adapter._client is not None:

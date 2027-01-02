@@ -992,6 +992,115 @@ async def test_a_command_counts_as_finished_only_when_it_acts(home, monkeypatch,
     assert _texts(adapter) == ["/status"] * runs_again
 
 
+def _told(adapter, *results):
+    """The texts the gateway sends by itself; each send has one of *results* (True: it arrived)."""
+    texts, outcomes = [], iter(results)
+
+    async def send(chat_id, content, **_kw):
+        texts.append((chat_id, content))
+        return SimpleNamespace(success=next(outcomes, True), error="refused")
+    adapter._send_with_retry = send
+    return texts
+
+
+async def _begins_and_dies(adapter, home, message, *, written=False):
+    """The kill comes between the line that says the command began and its first action; *written*: and the state file
+    was written in between."""
+    adapter._note_heard(message)
+    assert await adapter.note_command_starts(SimpleNamespace(message_id=str(message.id)))
+    if written:
+        assert adapter._restart_recovery.flush()
+    at_the_kill = _files(home)
+    adapter._restart_recovery._writer.wait_idle()
+    return at_the_kill
+
+
+@pytest.mark.parametrize("written", [False, True])
+@pytest.mark.asyncio
+async def test_a_command_killed_as_it_began_is_told_to_its_chat_once_and_not_run(home, written):
+    """It was dropped and nobody was told: written down as begun, and killed before its own first action."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987173, dm_with=PERSON)
+    _put_back(await _begins_and_dies(adapter, home, dm.say(_id(20), "/restart now"), written=written))
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    _admits(adapter)
+    _client(adapter, [], dms=[dm])
+    told = _told(adapter, False)
+
+    await adapter._backfill_missed_messages()
+    assert len(told) == 1, "this send failed"
+    for _start in range(2):
+        _restarted(adapter)
+        await adapter._backfill_missed_messages()
+
+    assert [chat for chat, _text in told] == [str(dm.id)] * 2, "the next start tries again, and then it is told"
+    assert "/restart began, so it may not have run" in told[1][1] and "\n" not in told[1][1]
+    assert _texts(adapter) == []
+
+
+@pytest.mark.asyncio
+async def test_a_kill_right_after_the_chat_was_told_does_not_tell_it_again(home):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm, at_the_send = _Chat(987176, dm_with=PERSON), {}
+    _put_back(await _begins_and_dies(adapter, home, dm.say(_id(20), "/status")))
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    _client(adapter, [], dms=[dm])
+
+    async def send(chat_id, content, **_kw):
+        at_the_send.update(_files(home))
+        return SimpleNamespace(success=True)
+    adapter._send_with_retry = send
+    await adapter._backfill_missed_messages()
+    adapter._restart_recovery._writer.wait_idle()
+    _put_back(at_the_send)
+    assert at_the_send and _DiscordRestartRecoveryState().untold() == {}
+
+
+@pytest.mark.parametrize("ends", ["over", "stopped by the gateway's stop"])
+@pytest.mark.asyncio
+async def test_only_a_command_that_was_not_over_is_told(home, ends):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    adapter.gateway_runner = SimpleNamespace(_draining=ends != "over")
+    dm, begun = _Chat(987174, dm_with=PERSON), asyncio.Event()
+    command = dm.say(_id(20), "/status")
+
+    async def runs():
+        await _begins_and_dies(adapter, home, command, written=True)
+        begun.set()
+        if ends != "over":
+            await asyncio.Event().wait()
+    task = asyncio.create_task(runs())
+    await asyncio.wait_for(begun.wait(), 10)
+    if ends != "over":
+        task.cancel()
+    await asyncio.wait({task})
+    await asyncio.sleep(0)
+    files = _files(home)  # killed here: the state file still says that it runs
+    _put_back(files)
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    _client(adapter, [], dms=[dm])
+    told = _told(adapter)
+    await adapter._backfill_missed_messages()
+
+    assert len(told) == (ends != "over")
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_runs_while_the_adapter_is_replaced_is_not_told(home):
+    """The new adapter reads the state file of the process it is in."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987175, dm_with=PERSON)
+    await _begins_and_dies(adapter, home, dm.say(_id(20), "/status"), written=True)
+    earlier, adapter._restart_recovery = adapter._restart_recovery, _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    adapter._restart_recovery.adopt(earlier)
+    _client(adapter, [], dms=[dm])
+    told = _told(adapter)
+    await adapter._backfill_missed_messages()
+    assert told == []
+
+    assert list(_DiscordRestartRecoveryState().untold()) == [dm.messages[0].id], "a kill now: it is not over"
+
+
 def _files(home):
     return {path: path.read_bytes() for path in home.rglob("discord_restart_recovery.*")}
 
