@@ -155,6 +155,46 @@ async def test_a_job_result_labelled_goal_still_runs(gateway):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cleared", [False, True])
+@pytest.mark.parametrize("merged", [False, True])
+async def test_a_job_result_labelled_goal_outlives_the_goal(gateway, merged, cleared):
+    """Drained behind a running turn, also after ``/goal clear`` swept the queue: it is no turn of the loop's."""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.wake import GATEWAY_WAKE_META
+    runner, ran = gateway.runner, []
+
+    async def _run_agent(**turn):
+        ran.append(turn["message"])
+        return {"final_response": "ok", "messages": []}
+
+    runner._run_agent = _run_agent
+    runner._prepare_profile_scoped_inbound_message_text = AsyncMock(side_effect=lambda *, event, **_: event.text)
+    runner._rotate_durable_active_turn = AsyncMock(return_value=True)
+    runner._refresh_agent_cache_message_count = AsyncMock()
+    result = MessageEvent(text="job 1 result", message_type=MessageType.TEXT, source=gateway.source, internal=True,
+                          wake_kind="goal", metadata={GATEWAY_WAKE_META: True})  # as ``deliver_wake`` builds it
+    slot = gateway.adapter._pending_messages
+    slot[gateway.key] = result
+    if merged:
+        merge_pending_message_event(slot, gateway.key, MessageEvent(
+            text="and the README", message_type=MessageType.TEXT, source=gateway.source), merge_text=True)
+    goals.GoalManager(SID).clear()
+    if cleared:
+        assert runner._clear_goal_pending_continuations(gateway.key, gateway.adapter) == 0
+    assert slot.pop(gateway.key) is result
+    from gateway.queue_mgmt import mark_inflight
+    mark_inflight(runner, gateway.key, result)
+    turn = SimpleNamespace(
+        source=gateway.source, session_id=SID, session_key=gateway.key, run_generation=None, _interrupt_depth=0, history=[],
+        _status_thread_metadata=None, context_prompt="", channel_prompt=None, result_holder=[None])
+    await runner._run_agent_queued_followup(
+        turn, adapter=None, pending=result.text, pending_event=result, response="", result={"interrupted": True, "messages": []},
+        stream_task=None)
+    (message,) = ran
+    assert "job 1 result" in message and ("and the README" in message) is merged
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("nonce", ["nonce", "{round}:nonce"])
 async def test_a_persons_message_id_shaped_like_a_goal_wake_is_still_a_persons(gateway, nonce):
     """The sender picks an email's Message-ID. Theirs is gated as any message, and the held prompt stays."""
