@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import zipfile
 from argparse import Namespace
 from pathlib import Path
@@ -336,6 +337,48 @@ def test_asking_whether_an_empty_file_is_a_database_keeps_its_lock(tmp_path):
         conn.execute("BEGIN IMMEDIATE")
         assert not is_database_file(tmp_path / "new.sqlite")
         assert _second_process_begins(tmp_path / "new.sqlite") == "database is locked"
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("way", ["quick", "full", "export"])
+def test_a_copy_keeps_the_write_lock_on_a_database_with_nothing_in_it_yet(home, tmp_path, monkeypatch, way):
+    """Prism 15725b491d12: it is an empty file, and was copied as a plain one."""
+    rel = "kanban/boards/work/new.sqlite"
+    (home / rel).parent.mkdir(parents=True)
+    with contextlib.closing(sqlite3.connect(home / rel, isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if way == "quick":
+            assert _snapshot(home)[1]["files"][rel] == 0
+        elif way == "full":
+            backup.run_backup(Namespace(output=str(tmp_path / "out.zip")))
+            with zipfile.ZipFile(tmp_path / "out.zip") as zf:
+                assert zf.read(rel) == b""
+        else:
+            _export(home, monkeypatch, tmp_path / "out.tar.gz")
+            with tarfile.open(tmp_path / "out.tar.gz") as tar:
+                assert [m.size for m in tar if m.name.endswith(rel)] == [0]
+        assert _second_process_begins(home / rel) == "database is locked"
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root writes in any folder")
+def test_an_export_keeps_the_lock_on_a_database_in_a_folder_that_takes_no_file(home, tmp_path, monkeypatch):
+    """There the export reads the database as a file when SQLite cannot copy it."""
+    from hermes_cli import backup_sqlite
+
+    monkeypatch.setattr(backup_sqlite._safe_copy_db, "__kwdefaults__", {"timeout_seconds": 0.2})
+    db = home / "notes/history.sqlite"
+    db.parent.mkdir()
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        conn.execute("BEGIN EXCLUSIVE")
+        db.parent.chmod(0o500)
+        try:
+            with pytest.raises(ValueError):
+                _export(home, monkeypatch, tmp_path / "out.tar.gz")
+        finally:
+            db.parent.chmod(0o700)
+        assert _second_process_begins(db) == "database is locked"
 
 
 def test_a_database_held_open_that_needs_a_rollback_is_a_database(tmp_path):

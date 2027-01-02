@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from agent.redact_partial_keys import _PRIVATE_KEY_ARMOR_RE
-from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, has_database_header, has_live_connection, read_header_bytes_preopen
+from hermes_cli.sqlite_safe_read import (
+    SQLITE_SIDECARS, copy_plain_file, has_database_header, has_live_connection, process_holds_open_fd, read_header_bytes_preopen)
 
 logger = logging.getLogger(__name__)
 
@@ -408,7 +409,7 @@ def _closed_wal_copy(source: Path, target: Path) -> bool:
     same before and after the copy, so no checkpoint ran meanwhile. Any other database SQLite opens there itself,
     and one it cannot copy is refused."""
     def unwritten() -> tuple[int, int] | None:
-        if (os.access(source.parent, os.W_OK) or has_live_connection(source)
+        if (os.access(source.parent, os.W_OK) or has_live_connection(source) or process_holds_open_fd(source)
                 or any(os.path.lexists(f"{source}{side}") for side in ("-wal", "-journal"))):
             return None
         info = source.stat()
@@ -463,17 +464,21 @@ def copy_cloned_file(source: str, target: str) -> str:
     """``copytree``'s copy function for a profile clone: ``shutil.copy2``, but a SQLite database goes through the backup
     API, which a write during the copy cannot tear, and its ``-wal``, ``-shm`` and ``-journal`` are not copied beside it.
     One SQLite cannot copy (damaged, or locked for good by a running browser) is cloned as plain files with its
-    sidecars, as they lie, and the log names it: it must not keep the rest of the profile from being cloned."""
+    sidecars, as they lie, and the log names it: it must not keep the rest of the profile from being cloned.
+    ValueError for one this process itself holds open: closing a raw copy's descriptor would drop its locks in mid-write."""
     from hermes_cli.backup_sqlite import _safe_copy_db
 
     path, copy = Path(source), Path(target)
     if any(path.name.endswith(side) and _is_database(path.with_name(path.name.removesuffix(side)), False) for side in SQLITE_SIDECARS):
         return target  # part of that database: taken with it
     if not _is_database(path, False):
-        return shutil.copy2(source, target)
+        return copy_plain_file(source, target)
     if _safe_copy_db(path, copy, timeout_seconds=_CLONE_LOCK_WAIT_SECONDS):
         shutil.copystat(source, target)
         return target
+    if process_holds_open_fd(path):
+        raise ValueError(f"cannot clone {source}: SQLite could not copy it (locked, or damaged), and this process has it "
+                         "open, so it cannot be copied as a plain file either; try again when it is not being written")
     logger.warning("clone: %s was copied as plain files, without SQLite; if it was being written, the copy may be damaged", source)
     for side in SQLITE_SIDECARS:
         if not os.path.islink(f"{source}{side}"):  # the tree copy makes the link itself; written through, it leads anywhere
@@ -595,7 +600,7 @@ def _stage_whole(profile_dir: Path, staged: Path, ignore, files, folded: dict) -
                          "profile, so the archive would hold the link and not the conversations; put the store "
                          "itself at that place and run the export again")
     refused: list[str] = []
-    shutil.copytree(profile_dir, staged, symlinks=True, dirs_exist_ok=True,
+    shutil.copytree(profile_dir, staged, symlinks=True, dirs_exist_ok=True, copy_function=copy_plain_file,
                     ignore=_snapshotting_databases(ignore, profile_dir, staged, refused, files))
     if refused:
         raise ValueError("refusing export: no archive was written, because a database in it would not be readable. "

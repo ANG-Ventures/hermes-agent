@@ -4,6 +4,8 @@ import logging
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +30,33 @@ def _clone() -> Path:
 def _rows(db: Path) -> tuple[str, int]:
     with contextlib.closing(sqlite3.connect(db)) as conn:
         return conn.execute("PRAGMA integrity_check").fetchone()[0], conn.execute("SELECT count(*) FROM t").fetchone()[0]
+
+
+_BROWSER = """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+conn.execute("CREATE TABLE t (v)")
+conn.execute("INSERT INTO t VALUES (1)")
+conn.execute("BEGIN EXCLUSIVE")
+print("locked", flush=True)
+sys.stdin.read()
+"""
+_OTHER_WRITER = """
+import sqlite3, sys
+try:
+    sqlite3.connect(sys.argv[1], isolation_level=None, timeout=0).execute("BEGIN IMMEDIATE")
+    print("acquired")
+except sqlite3.OperationalError as exc:
+    print(exc)
+"""
+
+
+@contextlib.contextmanager
+def _locked_by_a_browser(db: Path):
+    """Another process makes *db* and keeps it locked."""
+    with subprocess.Popen([sys.executable, "-c", _BROWSER, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as browser:
+        assert browser.stdout.readline() == "locked\n"
+        yield  # leaving closes its stdin, which ends it
 
 
 @pytest.mark.parametrize("mode", ["delete", "wal"])
@@ -74,10 +103,7 @@ def test_a_file_that_is_no_database_is_cloned_byte_for_byte(source):
 def test_a_database_that_stays_locked_does_not_stop_the_clone_and_is_named(source, monkeypatch, caplog):
     """A running browser keeps its databases locked for as long as it runs."""
     monkeypatch.setattr("hermes_cli.profiles_export_scrub._CLONE_LOCK_WAIT_SECONDS", 0.0)
-    with contextlib.closing(sqlite3.connect(source / "History", isolation_level=None)) as browser:
-        browser.execute("CREATE TABLE t (v)")
-        browser.execute("INSERT INTO t VALUES (1)")
-        browser.execute("BEGIN EXCLUSIVE")
+    with _locked_by_a_browser(source / "History"):
         with caplog.at_level(logging.WARNING):
             clone = _clone()
     assert _rows(clone / "History") == ("ok", 1)
@@ -98,9 +124,7 @@ def test_a_locked_databases_linked_sidecar_stays_a_link_and_its_target_is_not_wr
             found = sorted(entries, key=lambda e: e.name.endswith("-shm") is not link_first)
         return contextlib.nullcontext(iter(found))
 
-    with contextlib.closing(sqlite3.connect(source / "notes/History", isolation_level=None)) as browser:
-        browser.execute("CREATE TABLE t (v)")
-        browser.execute("BEGIN EXCLUSIVE")
+    with _locked_by_a_browser(source / "notes/History"):
         (source / "notes/History-shm").symlink_to("../../saved")
         (source.parent / "saved").write_text("beside the home")
         outside.parent.mkdir(exist_ok=True)
@@ -109,4 +133,25 @@ def test_a_locked_databases_linked_sidecar_stays_a_link_and_its_target_is_not_wr
         clone = _clone()
     assert os.readlink(clone / "notes/History-shm") == "../../saved"
     assert outside.read_text() == "beside the clone"
-    assert _rows(clone / "notes/History") == ("ok", 0)
+    assert _rows(clone / "notes/History") == ("ok", 1)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("empty", [False, True])
+def test_a_clone_keeps_the_write_lock_this_process_holds(source, monkeypatch, empty):
+    """Prism 091b71a8c957: the plain copy of a database this process keeps locked dropped the lock. That clone is
+    refused and leaves nothing behind; of a database with nothing in it yet the clone has an empty file."""
+    monkeypatch.setattr("hermes_cli.profiles_export_scrub._CLONE_LOCK_WAIT_SECONDS", 0.0)
+    db = source / "History"
+    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        if not empty:
+            conn.execute("CREATE TABLE t (v)")
+        conn.execute("BEGIN EXCLUSIVE")
+        if empty:
+            assert (_clone() / "History").read_bytes() == b""
+        else:
+            with pytest.raises(ValueError, match="History.*this process has it open"):
+                _clone()
+            assert not [p.name for p in (source / "profiles").iterdir() if "copy" in p.name]
+        other = subprocess.run([sys.executable, "-c", _OTHER_WRITER, str(db)], capture_output=True, text=True, check=True)
+        assert other.stdout == "database is locked\n"

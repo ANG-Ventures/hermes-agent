@@ -12,7 +12,9 @@ import contextlib
 import logging
 import os
 import secrets
+import shutil
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -391,6 +393,23 @@ def has_database_header(path: Path) -> bool:
     except sqlite3.Error as exc:  # locked, damaged behind its header, or with a journal to roll back: a database all the same
         return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
             sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_READONLY)
+
+
+def is_empty_file(path: Path | str) -> bool:
+    """Whether *path* is a regular file with nothing in it, without opening it: a database nothing was committed to yet
+    is one, and may be locked. No copy has to open it either, and closing it would drop this process's locks on it."""
+    info = os.stat(path)
+    return stat.S_ISREG(info.st_mode) and not info.st_size
+
+
+def copy_plain_file(source: str | Path, target: str | Path) -> str | Path:
+    """``shutil.copy2`` that makes the copy of an empty file without opening the file (:func:`is_empty_file`)."""
+    if not is_empty_file(source):
+        return shutil.copy2(source, target)
+    with open(target, "wb"):
+        pass
+    shutil.copystat(source, target)
+    return target
 
 
 def is_database_sidecar(path: Path) -> bool:
