@@ -238,4 +238,4 @@ def test_supersedes_retires_the_fact_it_names_to_the_letter(stores, make):
     _save(hs, "noted", "The NAS is blue. [captured from the rack log]")
     out = make("hindsight", supersedes_retires=True, show_source_message=True).remember(
         "The NAS is green.", supersedes="The NAS is blue. [captured from the rack log]")
-    assert out["retired"]["id"] == "noted"
+    assert out["old_save"]["id"] == "whole:noted"
