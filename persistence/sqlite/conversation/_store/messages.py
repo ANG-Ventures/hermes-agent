@@ -1461,7 +1461,7 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
         return False
     if holder._read_one(_DISPLAY_INDEX_MISSING_SQL, (session_id,)) is None:
         return True
-    if getattr(holder, "read_only", False):
+    if getattr(holder, "read_only", False) or holder._pinned_read_conn() is not None:  # a pinned read would not see it
         return False
 
     def _do(conn):
