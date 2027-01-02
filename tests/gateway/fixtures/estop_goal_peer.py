@@ -74,10 +74,22 @@ async def probe():
             await runner._goal_idle_wake_scan()
             receipt['paused'] = {'goal_turns': goal_turns(), 'rows': rows()}
             estop.disengage()
+            drop, cut = runner._drop_held_continuation, []
+
+            async def die(session_id, held):
+                cut.append(held)
+                raise OSError('the gateway died here')
+            runner._drop_held_continuation = die
+            await runner._goal_idle_wake_scan()
+            runner._drop_held_continuation = drop
+            receipt['cut_short'] = len(cut) == 1
             await runner._goal_idle_wake_scan()
             await until(lambda: rows() == ['terminal', 'terminal'], 'the continuation ran after the resume')
             await runner._goal_idle_wake_scan()
             receipt['resumed'] = {'goal_turns': goal_turns(), 'rows': rows()}
+            source = next(e.origin for e in runner.session_store.list_sessions() if e.session_id == sid)
+            await runner._admit_goal_continuation(source, cut[0]['prompt'], cut[0]['round'], None, cut[0]['id'])
+            receipt['admitted_again'] = rows()
     finally:
         await stop_gateway_api(api)
         peer.shutdown()

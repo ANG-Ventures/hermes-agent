@@ -676,11 +676,14 @@ class GatewayGoalsMixin:
         if raw_now is None or (raw_now != mgr._stored and not same_active_goal(state_now, mgr.state)):
             logger.info("goal continuation for %s dropped: goal changed during the status send", _sid)
             return
-        await self._drop_held_continuation(mgr.session_id, state_now)  # this one is queued in its place
-        await self._queue_goal_continuation(source, prompt, state_now, stop_epoch)
+        # Queued first: a gateway that dies in between still has the held one.
+        queued = await self._queue_goal_continuation(source, prompt, state_now, stop_epoch)
+        await self._drop_held_continuation(mgr.session_id, state_now.held_continuation if queued else None)
 
-    async def _admit_goal_continuation(self, source: Any, prompt: str, round_key: str, stop_epoch: int | None) -> bool:
-        """Put a continuation on the durable queue, or find one of its round waiting there. False: no such queue."""
+    async def _admit_goal_continuation(self, source: Any, prompt: str, round_key: str, stop_epoch: int | None,
+                                       nonce: str | None = None) -> bool:
+        """Put a continuation on the durable queue, or find one of its round waiting there. False: no such queue.
+        ``nonce`` names the continuation: one already admitted under it is not admitted again."""
         from gateway.session_automation import admit_route_wake, goal_wake_round
         runner = cast("GatewayRunner", self)
         principal = "automation:" + runner._session_key_for_source(source)
@@ -691,18 +694,18 @@ class GatewayGoalsMixin:
             return (is_goal and row.principal_id == principal
                     and (row_round == round_key or (row_round is None and row.payload.get("text") == prompt)))
         return await admit_route_wake(self, runner._delivery_adapter_for(source), source, prompt, "goal-continuation",
-                                      request_id=f"{round_key}:{uuid.uuid4().hex}", coalesce=waiting, stop_epoch=stop_epoch)
+                                      request_id=f"{round_key}:{nonce or uuid.uuid4().hex}", coalesce=waiting, stop_epoch=stop_epoch)
 
-    async def _queue_goal_continuation(self, source: Any, prompt: str, state: Any, stop_epoch: int | None) -> None:
+    async def _queue_goal_continuation(self, source: Any, prompt: str, state: Any, stop_epoch: int | None) -> bool:
         """Leave at most ONE continuation waiting per session and goal round: a trigger finding one
         already queued is coalesced into it. A started continuation is no longer waiting, so it never
-        blocks the successor its own post-turn judgment asks for."""
+        blocks the successor its own post-turn judgment asks for. False: it could not be queued."""
         runner = cast("GatewayRunner", self)
         round_key = goal_round_key(state)
         _quick_key = runner._session_key_for_source(source)
         from gateway.session_ingress import executing_admission
         if stop_epoch is not None and runner._route_stop_epoch(_quick_key) != stop_epoch:
-            return
+            return True  # /stop ended the chain: nothing is owed
         # A recovered turn or delegation report has no adapter task to drain a follow-up.
         # A chat on the fork's in-process queue always drains one: its continuation stays off the durable FIFO.
         if source.platform == Platform.LOCAL or (
@@ -710,23 +713,23 @@ class GatewayGoalsMixin:
                 and not chat_queue_in_process(self, source)):
             try:
                 if await self._admit_goal_continuation(source, prompt, round_key, stop_epoch):
-                    return
+                    return True
             except Exception:  # health: allow BLE001 -- best-effort like the FIFO enqueue below; traceback logged
                 logger.warning("goal continuation: admission failed", exc_info=True)
-                return
+                return False
             # Only a direct adapter handler without committed provenance needs the fallback.
             if source.platform == Platform.LOCAL or not runner._adapter_drains_after_turn(_quick_key):
-                return
+                return False
         # Enqueue via the adapter's FIFO so a user message already in flight preempts naturally.
         try:
             adapter = runner._delivery_adapter_for(source)
             if not adapter or not _quick_key:
-                return
+                return False
             pending = getattr(adapter, "_pending_messages", {}).get(_quick_key)
             # Check and enqueue in one loop step: nothing can admit a second one in between.
             if any(runner._is_goal_continuation_event(e) and getattr(e, "_goal_round", None) in (None, round_key)
                    for e in (pending, *(runner._overflow_queue(_quick_key) or ()))):
-                return
+                return True
             # Synthetic continuation from the goal judge, not authored by the human. Without ``internal``
             # the shared-multi-user sender prefix would stamp "[<user>] " onto it (impersonation; same
             # class as the boot-resume ghost message, 2026-07-10).
@@ -737,10 +740,12 @@ class GatewayGoalsMixin:
                 # No turn starts here any more. This turn finished, so no resume continues the goal: the
                 # continuation waits for the next boot (its replay re-checks the goal round).
                 await runner._preserve_followup_across_restart(_quick_key, followup, None)
-                return
+                return True
             runner._enqueue_fifo(_quick_key, followup, adapter)
+            return True
         except Exception as exc:  # health: allow BLE001 -- best-effort follow-up after reply delivery
             logger.debug("goal continuation: enqueue failed: %s", exc)
+            return False
 
     async def _post_turn_hooks_after_delivery(
         self, session_key: str, generation: int, *, agent_result: Any, source: Any, is_internal: bool,
@@ -895,7 +900,10 @@ class GatewayGoalsMixin:
         prompt is kept on the goal for the idle scan to start after the resume, unless the goal no longer wants it."""
         from agent.estop import check_paused
         from gateway.session_automation import goal_wake_round
+        from gateway.wake import GATEWAY_WAKE_META
         runner = cast("GatewayRunner", self)
+        if (getattr(event, "metadata", None) or {}).get(GATEWAY_WAKE_META):
+            return False  # a job result its sender labelled "goal" (``deliver_wake``): no turn of the loop's
         if not (runner._is_goal_continuation_event(event) or goal_wake_round(getattr(event, "message_id", None))[0]):
             return False
         if not check_paused("goal", logger):
@@ -913,7 +921,8 @@ class GatewayGoalsMixin:
 
         def _keep() -> bool:
             from hermes_cli.goals import GoalManager, held_wakes
-            return held_wakes.hold(GoalManager(session_id=sid), prompt)
+            return held_wakes.hold(GoalManager(session_id=sid), prompt, round_key=getattr(event, "_goal_round", None),
+                                   from_loop=bool(getattr(event, "_goal_self_continuation", False)))
 
         async with runner._goal_session_lock(sid):
             kept = await runner._run_in_executor_with_context(_keep)
@@ -1490,43 +1499,30 @@ class GatewayGoalsMixin:
         except Exception:
             return False
 
-    async def _drop_held_continuation(self, session_id: str, state: Any) -> None:
-        if state.held_continuation:
-            from hermes_cli.goals import GoalManager, held_wakes
-            await self._run_in_executor_with_context(lambda: held_wakes.drop(GoalManager(session_id=session_id)))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+    async def _drop_held_continuation(self, session_id: str, held: dict[str, Any] | None) -> None:
+        if not held:
+            return
+        from hermes_cli.goals import GoalManager, held_wakes
+        await self._run_in_executor_with_context(lambda: held_wakes.drop(GoalManager(session_id=session_id), held))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
     async def _requeue_held_continuation(self, entry: Any, source: Any) -> None:
         """After a pause, put a local chat's held continuation back on its durable queue: the scan can start no
-        turn there itself (no message handler)."""
+        turn there itself (no message handler). It leaves the goal only once it is on the queue, under its own id,
+        so a gateway that dies in between neither loses it nor runs it twice."""
         from agent.estop import is_engaged
         from gateway.session_authorities import active_authority
         from gateway.session_viewer_automation import viewer_driven
-        from hermes_cli.goals import GoalManager, held_wakes, undo_idle_wake
+        from hermes_cli.goals import GoalManager, held_wakes
         key, session_id = entry.session_key, entry.session_id
         if (getattr(self, "_draining", False) or key in getattr(self, "_running_agents", {}) or is_engaged()
                 or getattr(entry, "user_stopped_at", None) is not None or self._stop_latched(key)
                 or viewer_driven(active_authority(self), source.chat_id)):
             return
-
-        def _take():
-            mgr = GoalManager(session_id=session_id)
-            before = mgr.idle_wake_snapshot()
-            return held_wakes.take(mgr, time.time()), mgr.state, before, mgr.idle_wake_snapshot()
-
-        def _give_back(taken) -> None:
-            if taken[0]:
-                undo_idle_wake(session_id, *taken[2:])
-
         async with self._goal_session_lock(session_id):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-            taken = await self._claim_off_loop(_take, _give_back)
-            if not taken[0]:
-                return
-            admitted = False
-            try:
-                admitted = await self._admit_goal_continuation(source, taken[0], goal_round_key(taken[1]), None)
-            finally:
-                if not admitted:
-                    await asyncio.shield(self._run_in_executor_with_context(_give_back, taken))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            held = await self._run_in_executor_with_context(lambda: held_wakes.owed(GoalManager(session_id=session_id)))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            # The text as held: an edit since is put in when the turn starts (``_goal_continuation_is_current``).
+            if held and await self._admit_goal_continuation(source, held["prompt"], held["round"], None, held["id"]):
+                await self._drop_held_continuation(session_id, held)
 
     async def _goal_idle_wake_one(self, entry: Any, checkin_minutes: int, max_checkins: int, answer: Any = None) -> None:
         """Wake one idle session's goal when it is due. ``answer``: what the pre-turn probe said for it."""
@@ -1641,8 +1637,9 @@ class GatewayGoalsMixin:
                         source, prompt, internal=True, wake_kind="goal",
                         wake_sub=_goal_idle_wake_sub(prompt, mgr, max_checkins))
                     event._goal_idle_wake = True
-                    if before.get("held_continuation") and not after.get("held_continuation"):  # the loop's own, late
-                        event._goal_self_continuation = True  # ty: ignore[missing-attribute]  # as on the queued one
+                    held = before.get("held_continuation")
+                    if held and not after.get("held_continuation"):  # as the queued one was marked
+                        event._goal_self_continuation = held["from_loop"]  # ty: ignore[missing-attribute]
                         event.metadata["wake_sub"] = "continue"
                     event.metadata["gateway_session_key"] = quick_key
                     def _admit(key: str) -> bool:

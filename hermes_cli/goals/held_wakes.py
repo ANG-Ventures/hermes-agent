@@ -19,12 +19,18 @@ def note_hold(mgr: Any) -> None:
         mgr._claim_wake()
 
 
-def hold(mgr: Any, prompt: str) -> bool:
-    """Keep a continuation the pause stopped. A lost compare-and-set reloads the row, so it is tried again on that."""
+def hold(mgr: Any, prompt: str, *, round_key: Optional[str], from_loop: bool) -> bool:
+    """Keep a continuation the pause stopped, for the round it was queued for (None: a wake from before rounds were
+    recorded, the goal's round now). ``from_loop``: the loop queued it itself, so its turn queues no successor.
+    A lost compare-and-set reloads the row, so it is tried again on that."""
+    held = None
     for _ in range(3):
         if mgr.state is None or mgr.state.status != "active":
             return False
-        held = {"prompt": prompt, "round": goal_round_key(mgr.state)}
+        round_key = round_key or goal_round_key(mgr.state)
+        if goal_round_key(mgr.state) != round_key:
+            return False  # the goal was replaced or resumed meanwhile: the prompt is not this one's
+        held = held or {"id": uuid4().hex, "prompt": prompt, "round": round_key, "from_loop": from_loop}
         mgr.state.held_continuation = held
         mgr._claim_wake()
         if mgr.state is not None and mgr.state.held_continuation == held:
@@ -32,16 +38,18 @@ def hold(mgr: Any, prompt: str) -> bool:
     return False
 
 
-def drop(mgr: Any) -> None:
-    """A newer continuation takes the held one's place."""
-    if mgr.state is not None and mgr.state.held_continuation:
+def drop(mgr: Any, held: dict[str, Any]) -> None:
+    """*held* is on a queue now, or a newer continuation is. One held since stays."""
+    for _ in range(3):
+        if mgr.state is None or mgr.state.held_continuation != held:
+            return
         mgr.state.held_continuation = None
         mgr._claim_wake()
 
 
-def take(mgr: Any, now: float) -> Optional[str]:
-    """The held continuation's prompt, claimed for a turn that starts now; None when none is owed. A wait set since
-    goes first, a goal replaced or resumed since has its own continuation, and work still out reports by itself."""
+def owed(mgr: Any) -> Optional[dict[str, Any]]:
+    """The held continuation that may start now, else None. A wait set since goes first, a goal replaced or
+    resumed since has its own continuation, and work still out reports by itself."""
     from hermes_cli.goals.manager import count_active_delegations
     state = mgr.state
     held = state.held_continuation if state is not None and state.status == "active" else None
@@ -49,6 +57,14 @@ def take(mgr: Any, now: float) -> Optional[str]:
             or state.waiting_until or state.waiting_on_pid is not None or state.waiting_on_session is not None
             or state.waiting_on_owner is not None or (state.idle_wake_attempt or "").startswith("retry:")
             or count_active_delegations(mgr.session_id)):
+        return None
+    return held
+
+
+def take(mgr: Any, now: float) -> Optional[str]:
+    """The owed continuation's prompt, claimed for a turn that starts now; None when none is owed."""
+    held, state = owed(mgr), mgr.state
+    if held is None:
         return None
     prompt = held["prompt"]
     if state.edited_round_key:  # the kept text may predate the edit

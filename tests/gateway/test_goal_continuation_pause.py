@@ -10,13 +10,13 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from agent import estop
 from gateway.platforms.event import MessageEvent, MessageType
-from hermes_cli.goals import manager as goals
+from hermes_cli.goals import held_wakes, manager as goals
 from tests.gateway.fixtures.local_recovery_probe import child_env
 from tests.gateway.test_goal_pre_turn_probe import SID, rig as probe_rig
 
@@ -56,7 +56,7 @@ async def _judged_turn(gateway, *, event=None):
             session_entry=gateway.entry, source=gateway.source, final_response="did a step", event=event)
 
     gateway.adapter.set_message_handler(_running)
-    await gateway.adapter._process_message_background(opener, gateway.key)
+    gateway.adapter._start_session_processing(opener, gateway.key)
     while gateway.adapter._background_tasks:
         await asyncio.gather(*gateway.adapter._background_tasks)
 
@@ -120,7 +120,20 @@ async def test_the_owner_is_told_when_the_goal_he_resumes_is_held(gateway):
     assert "hermes resume" in await gateway.runner._handle_message(event)
     del gateway.runner._hm_admit_event
     estop.disengage()
-    assert len(await gateway.scan()) == 1
+    (event,) = await gateway.scan()
+    assert not event._goal_self_continuation  # the owner's step: its turn queues the next one
+
+
+@pytest.mark.asyncio
+async def test_a_job_result_labelled_goal_still_runs(gateway):
+    """A ``deliver_wake`` sender picks the label; only a turn of the goal loop is held."""
+    from gateway.wake import deliver_wake
+    estop.engage()
+    await deliver_wake(gateway.adapter, source=gateway.source, text="job 1 result", wake_kind="goal",
+                       metadata={"wake_sub": "check-in"})
+    while gateway.adapter._background_tasks:
+        await asyncio.gather(*gateway.adapter._background_tasks)
+    assert [event.text for event in gateway.received] == ["job 1 result"]
 
 
 @pytest.mark.asyncio
@@ -158,6 +171,27 @@ async def test_a_newer_continuation_takes_the_held_ones_place(gateway):
 
 
 @pytest.mark.asyncio
+async def test_the_held_one_stays_until_the_newer_is_queued(gateway, monkeypatch):
+    estop.engage()
+    await _judged_turn(gateway)
+    estop.disengage()
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway.runner, "_enqueue_fifo", Mock(side_effect=OSError("the gateway died here")))
+        await _judged_turn(gateway)
+    assert gateway.received == []
+    assert len(await gateway.scan()) == 1
+
+
+def test_a_goal_replaced_while_its_continuation_is_held_does_not_get_it(gateway):
+    """The write loses to the new goal, and the retry reads that goal's row."""
+    mgr = goals.GoalManager(SID)
+    asked_for = goals.goal_round_key(mgr.state)
+    goals.GoalManager(SID).set("write the docs")
+    assert not held_wakes.hold(mgr, "ship the feature", round_key=asked_for, from_loop=True)
+    assert goals.load_goal(SID).held_continuation is None
+
+
+@pytest.mark.asyncio
 async def test_a_resumed_continuation_that_starts_no_turn_stays_owed(gateway):
     estop.engage()
     await _judged_turn(gateway)
@@ -185,3 +219,5 @@ def test_a_local_chat_continues_after_the_resume(tmp_path):
     assert receipt["paused"]["goal_turns"] == 0, receipt
     assert result.returncode == 0, result.stdout + result.stderr
     assert receipt["resumed"]["goal_turns"] == 1, receipt
+    assert receipt["cut_short"], receipt  # the first scan after the resume died before it cleared the held one
+    assert receipt["resumed"]["rows"] == receipt["admitted_again"], receipt
