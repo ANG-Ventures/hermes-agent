@@ -278,6 +278,24 @@ async def test_an_answer_to_the_head_is_none_to_the_message_joined_to_it(home, n
 
 
 @pytest.mark.asyncio
+async def test_the_id_row_of_a_joined_message_is_no_sign_that_the_model_got_it(home):
+    """``_persist_telegram_aggregate_constituents`` stores it before the turn's own row; a kill comes between them."""
+    from persistence.conversation.messages import NewMessage
+    life = await _life(home)
+    await life.fetch("a", "b")
+    store = life.runner.session_store
+    session_id = store.get_or_create_session(_source()).session_id
+    store._persistence_for_session_id(session_id).messages.append(
+        session_id, NewMessage(role="user", content="", platform_message_id="b", observed=True))
+
+    second = await _life(home)
+    assert await second.take_leftovers() == ["a", "b"]
+    second.hold.set()
+    await second.answered("b")
+    await second.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_shutdown_keeps_the_file_of_what_was_joined_to_an_answered_message(home):
     life, joined, _tail = await _joined_leftovers(home)
     life.held.add("long")
