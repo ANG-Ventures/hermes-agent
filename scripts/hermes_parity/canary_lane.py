@@ -22,11 +22,13 @@ An input that names no test is RED too: an empty or unreadable registry or lane 
 manifest row may say ``not_covered`` instead), and a lane manifest that ``docs/sync/fork-canary-manifests.txt``
 lists but the tree lacks, or the other way round.
 
-Two shapes, because they catch different faults. ``tests/fork_canaries`` runs as ONE pytest process:
+Two shapes, because they catch different faults. The files of ``tests/fork_canaries`` SHARE a pytest process:
 a canary can pass alone yet stay green with its feature removed once another test's leftovers do the
-feature's work, and only the shared process shows that. The other ids run one process PER FILE, the
+feature's work, and only a shared process shows that. The other ids run one process PER FILE, the
 isolation ``scripts/run_tests.sh`` gives them: in one shared process those files break each other.
 ``--group files --part 2/6`` runs one of six parts of about equal time (``docs/sync/fork-canary-slow-files.txt``).
+``--group dir --part 1/3`` does the same for the directory: each part is one shared process over a third of it, so
+a canary meets the neighbours of its own part only. Without ``--part`` the whole directory is one process.
 
 Files that need real python-telegram-bot (``*_ptb.py``, or an ``importorskip("telegram")``) run under
 ``--ptb-python``, because the rest of the suite needs it ABSENT (``scripts/run_tests_parallel.py``
@@ -73,6 +75,8 @@ MANIFEST_LIST = "docs/sync/fork-canary-manifests.txt"
 SKIP_ALLOW = "docs/sync/fork-canary-skip-allow.txt"
 SLOW_FILES = "docs/sync/fork-canary-slow-files.txt"
 OTHER_FILE_S = 10.0   # weight of a file SLOW_FILES does not name (measured mean of the rest: 10.4 s)
+OTHER_CANARY_S = 1.4   # the same for a file of CANARY_DIR: its processes are shared, so a file costs its tests only
+TAIL_CHARS = 2000     # of pytest's output, shown for a process that left no report
 LANE_INPUTS = ("docs/sync/fork-features.json", "docs/sync/review/canary-lanes-", MANIFEST_LIST, SKIP_ALLOW,
                CANARY_DIR + "/", "scripts/hermes_parity/")
 REMEDY_MISSING = "repoint the nodeid at its successor, or drop it and record a coverage_gap"
@@ -94,6 +98,7 @@ HOME_VARS = {"OPERATOR_CI_WAIT_PY": "scripts/lib/operator_ci_wait.py", "PR_INTEN
 VENDORED = "hermes_cli/fleet_placement/VENDORED.json"
 PINNED_HOME_VARS = {"PLACEMENT_CANONICAL": "placement.py", "ADMISSION_CANONICAL": "admission.py",
                     "ADMISSION_DEMAND_CANONICAL": "admission_demand.py"}
+_SLOWEST = re.compile(r"^=+ slowest \d+ durations =+\n(?:\d.*\n)*", re.MULTILINE)
 _EXACT_ID = re.compile(r"[^\s*?\[\]:]+\.py::(?:\w+::)*test\w*(?:\[.*\])?")
 _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError)
 
@@ -209,7 +214,8 @@ def load_skip_allow(path: Path, result: LaneResult) -> dict[str, tuple[str, str,
     return allow
 
 
-def select_part(repo: Path, files: dict[str, list[str]], part: tuple[int, int]) -> dict[str, list[str]]:
+def select_part(repo: Path, files: dict[str, list[str]], part: tuple[int, int],
+                other_s: float = OTHER_FILE_S) -> dict[str, list[str]]:
     """Part k of n of the files, longest first. Only the tree decides the split, so the n jobs of a commit agree."""
     slow = {}
     if (repo / SLOW_FILES).is_file():
@@ -219,12 +225,25 @@ def select_part(repo: Path, files: dict[str, list[str]], part: tuple[int, int]) 
     index, count = part
     totals: list[float] = [0.0] * count
     parts: list[dict[str, list[str]]] = [{} for _ in range(count)]
-    for file in sorted(files, key=lambda f: (-slow.get(f, OTHER_FILE_S), f)):
+    for file in sorted(files, key=lambda f: (-slow.get(f, other_s), f)):
         k = totals.index(min(totals))
-        totals[k] += slow.get(file, OTHER_FILE_S)
+        totals[k] += slow.get(file, other_s)
         parts[k][file] = files[file]
     print(f"canary-lane: part {index}/{count} runs {len(parts[index - 1])} of {len(files)} files")
     return parts[index - 1]
+
+
+def select_canary_part(repo: Path, nodes: Sequence[str], part: tuple[int, int]) -> tuple[list[str], list[str]]:
+    """Part k of n of the canary directory -> (the files to run, the registered ids to judge).
+    An id whose file is gone stays in exactly one part, which reports it as not collected."""
+    present = {path.relative_to(repo).as_posix() for pattern in ("test_*.py", "*_test.py")   # pytest's python_files
+               for path in (repo / CANARY_DIR).rglob(pattern)}
+    files: dict[str, list[str]] = {file: [] for file in present}
+    for node in nodes:
+        if node != CANARY_DIR:
+            files.setdefault(node.split("::", 1)[0], []).append(node)
+    mine = select_part(repo, files, part, OTHER_CANARY_S)
+    return sorted(present & set(mine)), [CANARY_DIR, *(node for ids in mine.values() for node in ids)]
 
 
 def needs_ptb(repo: Path, file: str) -> bool:
@@ -263,28 +282,33 @@ def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int,
         report = Path(td) / "report.json"
         env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV or k.startswith("HERMES_TEST_")} | _FIXED_ENV
         env |= extra_env or {}
-        cmd = [python, "-m", "pytest", "-q", "-rfEs", "-o", "addopts=", "-p", "no:cacheprovider",
+        cmd = [python, "-m", "pytest", "-v", "--durations=25", "-rfEs", "-o", "addopts=", "-p", "no:cacheprovider",
                "-p", "no:randomly", "-p", "scripts.hermes_parity.canary_plugin",
                "--continue-on-collection-errors", "--canary-report", str(report), *nodeids]
         try:
             proc = subprocess.run(cmd, cwd=repo, env=env, stdin=subprocess.DEVNULL,
                                   text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, check=False, timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            return {"crash": f"timed out after {timeout_s}s", "rc": -1}
+        except subprocess.TimeoutExpired as exc:
+            # bytes on POSIX even with text=True. With -v the last line names the test that was running
+            output = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else exc.output or ""
+            return {"crash": f"timed out after {timeout_s}s; its output ends:\n{output[-TAIL_CHARS:]}", "rc": -1}
         if not report.exists():
-            return {"crash": proc.stdout[-2000:], "rc": proc.returncode}
+            return {"crash": proc.stdout[-TAIL_CHARS:], "rc": proc.returncode}
         data = json.loads(report.read_text(encoding="utf-8-sig"))
         data["rc"] = proc.returncode
+        slowest = _SLOWEST.search(proc.stdout)
+        data["slowest"] = slowest.group() if slowest else ""
         return data
 
 
 def _run_pass(python: str, repo: Path, units: dict[str, list[str]], result: LaneResult, *, jobs: int,
-              timeout_s: int, extra_env: dict[str, str] | None = None, rerun: bool = False) -> None:
+              timeout_s: int, extra_env: dict[str, str] | None = None, rerun: bool = False,
+              canary_paths: Sequence[str] = (CANARY_DIR,)) -> None:
     """Run each unit (a test file with its ids, or the canary directory) in its own pytest process.
-    ``rerun``: give each unit's red items their one second run."""
-    def args(unit: str) -> list[str]:
-        return [unit] if unit == CANARY_DIR else units[unit]   # the directory runs whole, registered or not
+    ``rerun``: give each unit's red items their one second run. ``canary_paths``: the files of a part of the directory."""
+    def args(unit: str) -> Sequence[str]:
+        return canary_paths if unit == CANARY_DIR else units[unit]   # every canary file runs, registered or not
 
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         futures = {unit: pool.submit(_run_file, python, repo, args(unit), timeout_s, extra_env) for unit in units}
@@ -300,7 +324,7 @@ def _run_pass(python: str, repo: Path, units: dict[str, list[str]], result: Lane
             for n in nodes:
                 one = _run_file(python, repo, [n], timeout_s, extra_env)
                 if "crash" in one:
-                    result.fail(f"NO REPORT {n} (rc {one['rc']}): {one['crash'][-400:].strip()}", n)
+                    result.fail(f"NO REPORT {n} (rc {one['rc']}): {one['crash'].strip()}", n)
                 else:
                     _classify_checked(n, [n], one, result)
                     # a session that ended any other way than "tests failed" is not a flake's
@@ -308,8 +332,10 @@ def _run_pass(python: str, repo: Path, units: dict[str, list[str]], result: Lane
                     known |= set(result.reds)
             continue
         if "crash" in data:
-            result.fail(f"NO REPORT {unit} (rc {data['rc']}): {data['crash'][-400:].strip()}", *nodes)
+            result.fail(f"NO REPORT {unit} (rc {data['rc']}): {data['crash'].strip()}", *nodes)
             continue
+        if unit == CANARY_DIR:   # CI keeps no other record of the times --part is balanced by
+            print(data["slowest"], end="")
         _classify_checked(unit, nodes, data, result)
         again[unit] = [i for i in result.reds if data["rc"] == 1 and i not in known]
     if rerun:
@@ -471,11 +497,14 @@ def run_lane(repo: Path, *, python: str, ptb_python: str | None, manifest: Path 
     # an entry names a registered test, a member of a registered file, or the function of a registered case
     unmatched = {entry for entry in result.allow
                  if not any(_expand(node, [entry]) or _expand(entry, [node]) for node in nodeids)}
-    if part:
+    canary_paths: Sequence[str] = (CANARY_DIR,)
+    if part and group == "dir":
+        canary_paths, directory[CANARY_DIR] = select_canary_part(repo, directory[CANARY_DIR], part)
+    elif part:
         files = select_part(repo, files, part)
     if group in ("all", "dir", "files"):
         units = {**(directory if group != "files" else {}), **(files if group != "dir" else {})}
-        _run_pass(python, repo, units, result, jobs=jobs, timeout_s=timeout_s, rerun=True)
+        _run_pass(python, repo, units, result, jobs=jobs, timeout_s=timeout_s, rerun=True, canary_paths=canary_paths)
     if group in ("all", "ptb"):
         if ptb_python is None:
             for node in (n for nodes in ptb.values() for n in nodes):
@@ -564,8 +593,8 @@ def changed_from(repo: Path, base: str) -> list[str]:
 
 def main(args) -> int:
     repo = Path(args.worktree).resolve() if args.worktree else gitops.repo_root(Path.cwd())
-    if args.part and args.group != "files":
-        raise SystemExit("canary-lane: --part splits --group files only")
+    if args.part and args.group not in ("dir", "files"):
+        raise SystemExit("canary-lane: --part splits --group dir or --group files only")
     changed = None
     if args.changed_file_list:
         changed = [ln.strip() for ln in Path(args.changed_file_list).read_text(encoding="utf-8-sig").splitlines() if ln.strip()]

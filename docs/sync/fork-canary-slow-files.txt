@@ -1,6 +1,8 @@
 # Files that take 40 s or more, used only to balance `canary-lane --group files --part K/N`.
 # <seconds> <file>, from the test durations of main's CI run 51217594057. A stale or missing line costs
 # balance, never coverage: every other file counts as 10 s.
+# The tests/fork_canaries lines at the end are for `--group dir --part K/N`: files of 5 s or more there, from a run of the
+# whole directory on 2027-01-01, scaled to the 500 s it then took in CI. Every other file there counts as 1.4 s.
 331 tests/gateway/test_kanban_boomerang_wake_dispatch.py
 307 tests/hermes_cli/test_kanban_linear_comment_index.py
 300 tests/cron/test_cron_script_runner.py
@@ -64,3 +66,29 @@
 41 tests/cron/test_cron_lane_handoff.py
 40 tests/hermes_cli/test_kanban_door_dispatch.py
 40 tests/tools/test_async_delegation_compaction.py
+39 tests/fork_canaries/test_fork_canary_plugin_platform_optin.py
+39 tests/fork_canaries/test_fork_canary_cli_source_label.py
+35 tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py
+33 tests/fork_canaries/test_fork_canary_stop_text_not_a_message.py
+31 tests/fork_canaries/test_fork_canary_kanban_wake_contract.py
+18 tests/fork_canaries/test_fork_canary_client_gone_stops_turn.py
+15 tests/fork_canaries/test_fork_canary_goal_loop_gc.py
+14 tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py
+13 tests/fork_canaries/test_fork_canary_boot_preload_imports_clean.py
+13 tests/fork_canaries/test_fork_canary_heredoc_write_then_run.py
+12 tests/fork_canaries/test_fork_canary_relay_cache_readback.py
+12 tests/fork_canaries/test_fork_canary_gateway_boot_preload.py
+11 tests/fork_canaries/test_fork_canary_reconcile_env_platform.py
+10 tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py
+9 tests/fork_canaries/test_fork_canary_client_never_stops_gateway.py
+8 tests/fork_canaries/test_fork_canary_sticky_fallback.py
+8 tests/fork_canaries/test_fork_canary_approvals_off_never_prompts.py
+8 tests/fork_canaries/test_fork_canary_lcm_host_seams.py
+7 tests/fork_canaries/test_fork_canary_gateway_stop_callers.py
+7 tests/fork_canaries/test_fork_canary_steer_cut_turn.py
+7 tests/fork_canaries/test_fork_canary_delegation_wake_receipt.py
+7 tests/fork_canaries/test_fork_canary_spilled_result_replay.py
+7 tests/fork_canaries/test_fork_canary_owner_inbox_note.py
+6 tests/fork_canaries/test_fork_canary_send_origin.py
+6 tests/fork_canaries/test_fork_canary_mem0_dedup_door.py
+5 tests/fork_canaries/test_fork_canary_delegation_restart.py
