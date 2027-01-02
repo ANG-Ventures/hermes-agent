@@ -130,7 +130,8 @@ def start(tmp_path, monkeypatch):
     """Start a gateway on the same home; its client creates its ``--yolo`` session (same request each time, so same
     id and route). Returns the store, the route and whether approvals are skipped. ``client=False``: the gateway is
     killed as soon as it has started, before any background work and before a client is back. While ``start.unread``
-    is true no store can read state.db's routing index."""
+    is true no store can read state.db's routing index, while ``start.record_unread`` is true not its record of the
+    routes it lost."""
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
@@ -160,6 +161,15 @@ def start(tmp_path, monkeypatch):
             return read(**kwargs)
 
         monkeypatch.setattr(rows, 'load_routing_entries', load_routing_entries)
+        meta = store._routing_persistence.state_meta
+        read_meta = meta.get
+
+        def get(key):
+            if start.record_unread and 'sessions_json_only_routes' in key:
+                raise sqlite3.OperationalError('disk I/O error')
+            return read_meta(key)
+
+        monkeypatch.setattr(meta, 'get', get)
         store._ensure_loaded()  # the index is loaded before the client comes back
         runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
         authority = start.authority = await initialize_session_authority(runner, profile_id='fixture', instance_id=instance)
@@ -174,7 +184,7 @@ def start(tmp_path, monkeypatch):
         policy = local_adapter(authority).policies[live.source.chat_id]
         return store, live.route, _session_yolo(authority, live.route, policy)
 
-    start.unread = False
+    start.unread = start.record_unread = False
     yield start
     for route in routes:
         clear_session(route)
@@ -431,6 +441,70 @@ async def test_an_outage_start_does_not_bring_back_a_yolo_revoked_on_a_recorded_
     third, _, enabled = await start('third')
     assert enabled is False, 'the next start revived a revoked --yolo'
     third.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_cannot_read_the_lost_routes_does_not_bring_a_revoked_launch_yolo_back(tmp_path, start):
+    """state.db answers with its routes, without the revoked session's, and only its record of the lost ones cannot be
+    read. A ``--yolo`` session that this process creates is not in doubt."""
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+
+    first, route, _ = await start('first', write_sessions_json=True)
+    first.flush()
+    assert first.set_session_yolo(route, False)
+    _edit_row(first, route)
+    first.close_all_db_handles()
+    await start('killed', client=False)
+    (tmp_path / 'sessions' / 'sessions.json').unlink()
+
+    start.record_unread = True
+    second, again, enabled = await start('second')
+    assert again == route
+    assert second._routing_db_loaded
+    assert enabled is False, 'an unread record revived a revoked --yolo'
+    new = create_local_session(
+        start.authority, SessionActor('owner', 'fixture', frozenset({'session:create', 'session:read'}), 'socket'),
+        {'source': 'cli', 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': [], 'yolo': True, 'request_id': 'new'})
+    assert second.lookup_by_session_key(start.authority.sessions[new.session_id].route).yolo is None
+    second.close_all_db_handles()
+
+    start.record_unread = False
+    third, _, enabled = await start('third')
+    assert enabled is False, 'the next start revived a revoked --yolo'
+    third.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('chosen', [None, False])
+async def test_a_resume_in_the_outage_of_a_session_known_by_its_receipt_keeps_no_off_nobody_sent(start, chosen):
+    """/resume puts a new entry in the place of the receipt's, and state.db turns out to have no row for the route. An
+    off the user sent in the outage stays. A local route only takes a session of its own receipt: an earlier part of the
+    compacted conversation."""
+    from persistence.conversation.sessions import NewSession
+
+    first, route, _ = await start('first')
+    parent = first.lookup_by_session_key(route).session_id
+    first.persistence.sessions.end(parent, 'compression')
+    first.persistence.sessions.create(NewSession(session_id='child', source='local', parent_session_id=parent))
+    first.flush()
+    _edit_row(first, route)
+    first.close_all_db_handles()
+
+    start.unread = True
+    second, _, enabled = await start('second')
+    assert enabled is False
+    loaded = second._entries[route]
+    if chosen is False:
+        second.set_session_yolo(route, False)
+    assert loaded.session_id == 'child'
+    resumed = second.switch_session(route, parent)
+    assert resumed is second._entries[route] is not loaded
+    assert resumed.yolo is False
+    start.unread = False
+    entry = second.lookup_by_session_key(route)
+    assert (entry.session_id, entry.yolo) == (parent, chosen)
+    second.close_all_db_handles()
 
 
 @pytest.fixture

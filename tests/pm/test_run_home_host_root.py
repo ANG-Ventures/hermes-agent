@@ -65,7 +65,7 @@ def test_a_run_home_shares_the_hosts_locations_and_keeps_its_own_state(tmp_path,
     from pm import plugins_state
 
     worker = tmp_path / ".hermes-worker"
-    if linked:  # ace-ai and ace-media keep the worker root on another drive
+    if linked:  # some pool hosts keep the worker root on another drive
         (tmp_path / "drive").mkdir()
         worker.symlink_to(tmp_path / "drive")
     home = _run_home(tmp_path, monkeypatch)

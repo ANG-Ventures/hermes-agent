@@ -2,7 +2,7 @@
 
 Why this exists
 ---------------
-The self-hosted ACE-AI runner containers are CFS-capped (``--cpus 2``), so
+The self-hosted runner containers are CFS-capped (``--cpus 2``), so
 ``/sys/fs/cgroup/cpu.max`` reads ``200000 100000`` while ``nproc`` inside the
 container still reports the host's 24 cores (``--cpus`` is a *quota*, not a
 cpuset). ``.github/workflows/tests.yml`` pinned ``HERMES_TEST_WORKERS: "12"``,
@@ -67,7 +67,7 @@ def _cgroup_v1(tmp_path: Path, quota: str, period: str) -> Path:
 
 
 def test_cgroup_v2_quota_is_ceil_of_quota_over_period(runner, tmp_path):
-    """The ACE-AI container shape: `--cpus 2` -> `200000 100000` -> 2 CPUs."""
+    """The self-hosted container shape: `--cpus 2` -> `200000 100000` -> 2 CPUs."""
     root = _cgroup_v2(tmp_path, "200000 100000\n")
     assert runner.effective_cpu_count(root) == (2, "cgroup-v2")
 

@@ -91,7 +91,7 @@ def board(kanban_home, monkeypatch):
         kcb.reset()
     # the in-tick copy must never run on this path: a call is a test failure
     monkeypatch.setattr(kwh, "carry_workspace", lambda *a, **k: pytest.fail("in-tick carry_workspace ran"))
-    # the orphan sweep reads the HOST process table every tick (3.9 s of the deleted-paths test's 20 s on ci-box,
+    # the orphan sweep reads the HOST process table every tick (3.9 s of the deleted-paths test's 20 s on a CI host,
     # ~5,800 processes, py-spy, t_c91d0450); no card here is terminal and this file tests the carry, not the sweep
     monkeypatch.setattr(kb, "sweep_terminal_workspace_orphans", lambda conn, **kw: {})
     yield kanban_home

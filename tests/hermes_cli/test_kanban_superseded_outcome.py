@@ -136,7 +136,7 @@ def _drive_clean_exit(
     The fake worker pids are dead for the WHOLE drive, claim included, and
     never resolve against the host's process table: the re-claim's
     prior-worker probe reads every earlier spawn's pid, and on a host that
-    recycles pids fast (ci-box: ~3,450/s over pid_max 4,194,304) a fake
+    recycles pids fast (a CI host: ~3,450/s over pid_max 4,194,304) a fake
     ``99xxxx`` pid is often a live process, which refused the second claim.
     """
     import hermes_cli.kanban_db as _kb

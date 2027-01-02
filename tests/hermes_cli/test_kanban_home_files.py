@@ -239,7 +239,7 @@ def test_a_profile_the_first_home_no_longer_has_is_no_pool_profile_of_the_moved_
     got = khf.take(moved, khf.bundle(first))
     assert got["want"] == {} and "profile:alpha" not in got["units"]
     assert kwp.derived_profiles(moved / "profiles", []) == ()
-    assert sorted(p.name for p in there.iterdir()) == [khf.SENT_FILES, khf.MARK, "made-here.log"]
+    assert sorted(p.name for p in there.iterdir()) == sorted([khf.SENT_FILES, khf.MARK, khf.RETIRED, "made-here.log"])
 
 
 def test_a_profile_dropped_and_added_again_is_taken_again_beside_what_the_home_made_there(homes):

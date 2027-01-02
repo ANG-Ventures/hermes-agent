@@ -36,7 +36,7 @@ from typing import List, Optional, Tuple
 
 BROWSERCTL = "/usr/local/bin/browserctl"
 # The installed forwarder, by absolute path: the browsers-client wrapper when present, else the copy
-# /opt/browsers carries (ace-ai has only that one).
+# /opt/browsers carries (one pool host has only that one).
 FORWARDERS = (("/usr/local/bin/browser-lease-forward",),
               ("/usr/bin/python3", "/opt/browsers/lease-cdp-forward.py"))
 CLASSES = ("read", "act")
@@ -226,7 +226,7 @@ def _read_port(proc: subprocess.Popen, tail: List[str], timeout: float,
 
 
 # t_239fe5ae: how long release_lease waits for browserctl's release line after the watcher's stdin EOF. Measured on
-# ace-media, 10 read leases each after one navigate: 10.3-10.6 s nine times and 19.6 s once (browserctl SIGKILLs a
+# a pool host, 10 read leases each after one navigate: 10.3-10.6 s nine times and 19.6 s once (browserctl SIGKILLs a
 # forwarder still holding a CDP connection after 10 s, then the release call). The watcher SIGKILLs browserctl 30 s
 # after its SIGTERM, so no answer can arrive after about 30 s: wait past that.
 RELEASE_WAIT_S = 35.0

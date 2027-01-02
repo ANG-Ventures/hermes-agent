@@ -919,3 +919,98 @@ def test_a_shell_hook_learns_the_childs_pool_host(pool, monkeypatch, tmp_path):
     with delegated_child_context(), dpp.bound(lease):
         assert run() == "ssh|kanbanw@192.0.2.16:22|child"
     assert run() == "|@:|"
+
+
+# ── what the brief needs, and a child that says its host lacks it (t_c524f8b0) ────────────────────────────
+
+
+@pytest.fixture
+def mounts(by_default, monkeypatch, tmp_path):
+    """Two active hosts, ace-ai first; only ci-box has the mount. ``asked`` holds the hosts each ask was given."""
+    import hermes_cli.kanban_db as kb
+    import hermes_cli.kanban_db_dispatch as kbd
+    import hermes_cli.kanban_host_capabilities as khc
+
+    hosts = [_HOST, types.SimpleNamespace(**{**vars(_HOST), "name": "ci-box", "ssh_host": "192.0.2.17"})]
+    asked = []
+
+    def _admit(cid, offered, cancelled=None, skip=()):
+        asked.append([h.name for h in offered])
+        return offered[0], f"rid-{cid}"
+
+    (tmp_path / "fleet").mkdir()
+    (tmp_path / "fleet" / "host-capabilities.json").write_text(json.dumps({
+        "schema": 1,
+        "capabilities": {"files": {"what": "a mount", "sniff": [r"(?<![\w:/.-])/mnt/files(?![\w-])"], "soft": False},
+                         "docker": {"what": "docker", "sniff": [r"\bdocker run\b"], "soft": False}},
+        "hosts": {"ace-ai": {"capabilities": []}, "ci-box": {"capabilities": ["files", "docker"]}}}))
+    # Without a verified skill index the layer only warns, for cards too: stand in for the generator's output.
+    monkeypatch.setattr(khc, "effective_mode", lambda mode, cmap: mode)
+    monkeypatch.setattr(kb, "kanban_home", lambda: tmp_path)
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"capabilities": "enforce"}})
+    monkeypatch.setattr(dpp, "_pool_hosts", lambda: hosts)
+    monkeypatch.setattr(dpp, "_admit", _admit)
+    return types.SimpleNamespace(hosts=hosts, asked=asked)
+
+
+@pytest.mark.parametrize("task, offered", [
+    ({"goal": "read /mnt/files/a.md"}, ["ci-box"]),
+    ({"goal": "g", "context": "Shared files: /mnt/files/"}, ["ci-box"]),
+    ({"goal": "g\nrequires: docker"}, ["ci-box"]),
+    ({"goal": "why does docker run fail?"}, ["ace-ai", "ci-box"]),  # prose does not narrow
+    ({"goal": "explain /mnt/files\nrequires: none"}, ["ace-ai", "ci-box"]),
+    ({"goal": "g"}, ["ace-ai", "ci-box"]),
+])
+@pytest.mark.usefixtures("fleet_home")
+def test_a_child_is_offered_only_hosts_that_have_what_its_brief_needs(mounts, task, offered):
+    import agent.subagents.spawn as dt
+
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-cap", parent=parent, behavior=_child_that_reports({}))
+    dt._attach_placement(child, task)
+    assert dt._run_single_child(0, task["goal"], child, parent)["status"] == "completed"
+    assert mounts.asked == [offered]
+
+
+def test_a_brief_no_host_can_serve_fails_at_once_and_names_what_is_missing(mounts):
+    mounts.hosts.pop()
+    began = time.monotonic()
+    lease, note, outcome = dpp.acquire("sa-1", None, brief="read /mnt/files/a.md")
+    assert lease is None and outcome.host == dpp.NOT_STARTED and time.monotonic() - began < 5
+    assert "no active pool host has files" in note and mounts.asked == []
+
+
+@pytest.mark.parametrize("answer, status", [
+    ("Blocked on **ace-ai**: `/mnt` does not exist, so the brief is not readable.", "failed"),
+    ("**BLOCKED on ace-ai:** no docker", "failed"),
+    ("BLOCKED on tests only. The text is pushed.", "completed"),
+    ("Blocked on ace-ai-2, which is not this host.", "completed"),
+    ("Done. Earlier I was blocked on ace-ai.", "completed"),
+])
+@pytest.mark.usefixtures("fleet_home", "by_default")
+def test_an_answer_that_the_host_blocked_the_task_is_a_failure(answer, status):
+    import agent.subagents.spawn as dt
+
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-blk", parent=parent, behavior=lambda *_a, **_k: {
+        "final_response": answer, "completed": True, "api_calls": 1, "messages": []})
+    dt._attach_placement(child, {"goal": "g"})
+    entry = dt._run_single_child(0, "g", child, parent)
+    assert entry["status"] == status and entry["summary"] == answer
+    assert ("error" in entry) == (status == "failed")
+
+
+@pytest.mark.usefixtures("fleet_home", "by_default")
+def test_a_host_block_is_not_sent_back_for_schema_correction():
+    """The correction's JSON would replace the words that say the host blocked the task (Prism 98351dc35972)."""
+    import agent.subagents.spawn as dt
+
+    answers = iter(["Blocked on ace-ai: no mount", '{"blocked": true}'])
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-sch", parent=parent, behavior=lambda *_a, **_k: {
+        "final_response": next(answers), "completed": True, "api_calls": 1, "messages": []})
+    child._delegate_output_schema = {"type": "object"}
+    dt._attach_placement(child, {"goal": "g"})
+    entry = dt._run_single_child(0, "g", child, parent)
+    assert entry["status"] == "failed" and entry["failure_reason"] == "host_blocked"
+    assert "no mount" in entry["error"] and next(answers) == '{"blocked": true}'

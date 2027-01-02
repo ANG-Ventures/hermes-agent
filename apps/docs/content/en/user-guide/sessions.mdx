@@ -1349,6 +1349,11 @@ because you may have turned it off after the file was written: a local session s
 with `--yolo` asks for approval again until you send `/yolo`, or until the gateway
 restarts and reads the session's route from a `state.db` that still has it.
 
+A `/yolo` that you turned off while `state.db` could not be read is only in this file
+until `state.db` answers. It therefore wins over a `/yolo` that is on in `state.db`,
+also after a restart, unless `state.db` has recorded that it replaced this version of
+the file.
+
 This is **expected** and does **not** mean your CLI sessions are missing.
 `hermes sessions list`, `/resume`, and the dashboard all read `state.db`,
 which holds **every** session (CLI, TUI, and gateway). The `/save` snapshots

@@ -1,7 +1,7 @@
 # QUIET LANE (t_44dcc531): this file lives under tests/e2e so it runs in the e2e job (3 files at a
 # time, its own runner), not on the shared unit slices. On a 4-CPU slice beside 7 busy workers the
 # strict gate (only the loop thread's own run-queue wait subtracted) read 11-20 gaps over budget in
-# 3/3 runs with the fix in place, against 0 in 3/3 runs alone: there it measures ci-box's scheduler,
+# 3/3 runs with the fix in place, against 0 in 3/3 runs alone: there it measures a CI host's scheduler,
 # not the loop. The known-bad tree still fails it in the e2e lane.
 """The event loop must not stall on per-inbound-message synchronous work.
 

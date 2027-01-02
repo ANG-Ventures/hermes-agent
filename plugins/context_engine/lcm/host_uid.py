@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Unpack, 
 
 from agent.context_compressor import _TOOL_RESULT_SUMMARIZERS, _is_demotable_text
 from agent.replay_cleanup import _INTERRUPTED_NOTICES
-from session_rules.recovery import DANGLING_NOTICES
+from session_rules.recovery import DANGLING_NOTICES, is_projected_orphan
 
 from .config import REPLAY_IDENTITY_MODES as MODES
 from .ingest_protection import _is_hermes_persisted_output_marker, protect_message_for_ingest
@@ -39,8 +39,8 @@ if TYPE_CHECKING:
     from .engine import LCMEngine
 
 __all__ = ["MODES", "HostUidMixin", "Known", "RowMap", "Seen", "bind", "extend_chain", "first_time", "has_merged_ids",
-           "has_unbound_rows", "known", "new_rows", "proven_pairs", "record_emitted", "same_ids", "stored_ids", "uids_of",
-           "unbound_sessions"]
+           "has_unbound_rows", "is_projected_orphan", "known", "new_rows", "proven_pairs", "record_emitted", "same_ids",
+           "stored_ids", "uids_of", "unbound_sessions"]
 
 logger = logging.getLogger(__name__)
 
@@ -547,8 +547,35 @@ class HostUidMixin:
     ) -> int:
         """The ingest cursor of a resume: by id when the ids decide it (``known``), else by the text of ``compared``."""
         if known is None:
-            return self._reconcile_ingest_cursor_from_store(compared)
+            rows = self._rows_to_compare(messages, compared)
+            cursor = self._reconcile_ingest_cursor_from_store([compared[idx] for idx in rows])
+            return rows[cursor - 1] + 1 if cursor else 0
         return self._first_unknown_row(messages, replay_messages, known)
+
+    def _rows_to_compare(
+        self: LCMEngine, messages: List[Dict[str, Any]], compared: List[Dict[str, Any]], start: int = 0
+    ) -> List[int]:
+        """Indexes of the live rows whose texts are compared with the stored ones: each row before ``start``, and from
+        there on all but the results the host made up on load. The store has none of those, so one in the middle would
+        end a match. Engines before t_fd42e3ac stored them: one with such a copy is compared like any other row."""
+        made_up = [idx for idx in range(start, len(messages)) if is_projected_orphan(messages[idx])]
+        left_out = self._orphans_without_a_copy({idx: compared[idx] for idx in made_up}, len(messages)) if made_up else ()
+        return [idx for idx in range(len(messages)) if idx not in left_out]
+
+    def _orphans_without_a_copy(self: LCMEngine, orphans: Mapping[int, Dict[str, Any]], count: int) -> set[int]:
+        """Which of these made-up results have no stored copy among the rows that ``count`` live rows are compared with."""
+        calls = {msg.get("tool_call_id") for msg in orphans.values()}
+        copies = Counter(self._message_replay_identity(row, stored_row=True)
+                         for row in self._store.get_session_tail(self._session_id, limit=max(count * 4, 256))
+                         if row["role"] == "tool" and row["tool_call_id"] in calls)
+        left_out = set()
+        for idx, msg in orphans.items():
+            identity = self._message_replay_identity(msg)
+            if copies[identity]:
+                copies[identity] -= 1
+            else:
+                left_out.add(idx)
+        return left_out
 
     def _first_unknown_row(
         self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]],
@@ -717,7 +744,8 @@ class HostUidMixin:
         chosen = _copy_of_each({at: same for at, msg in enumerate(messages) if (own := uids[id(msg)])
                                 and uses[own[0]] == 1 and (same := copies.get(_own_and_merged(own)))}, frontier)
         by_id = {id(messages[at]): place for at, place in chosen.items()}
-        rest = {id(msg): uids[id(msg)] for msg in messages if id(msg) not in by_id and not self._is_emitted_row(msg)}
+        rest = {id(msg): uids[id(msg)] for msg in messages
+                if id(msg) not in by_id and not self._is_emitted_row(msg) and not is_projected_orphan(msg)}
         unknown_may_be_old = (
             bool(rest) and has_unbound_rows(self._store, self._session_id)
             and self._may_hold_unbound_rows([by_id.get(id(msg)) for msg in messages]))

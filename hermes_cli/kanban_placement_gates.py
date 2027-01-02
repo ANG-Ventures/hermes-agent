@@ -68,7 +68,7 @@ def i1_violation_sql() -> str:
     """The I-1 predicate (spec §3.1), generated from the frozen vocabulary.
 
     "Local" is ``reason != 'pool'``: the placement record names the
-    dispatcher's own host by its claimer id (``mac-studio-m3u``), never the pin
+    dispatcher's own host by its claimer id (``<hostname>``), never the pin
     word ``studio``, so the query keys on the route, not on a host string."""
     codes = ", ".join(_quote(c) for c in sorted(_pr.TAKE_REFUSALS))
     code = ("CASE WHEN instr(json_extract(e.payload,'$.take_refusal'),' (') > 0 "
