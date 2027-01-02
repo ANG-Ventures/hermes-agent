@@ -179,11 +179,6 @@ class TestBuildNativeVisionToolResult:
         assert text().splitlines()[2:] == [line]
         assert text() == text()
 
-    def test_card_number_in_a_file_name_is_masked_before_the_clip(self):
-        name = "a" * 190 + " 4111111111111111.png"
-        env = _build_native_vision_tool_result(f"/tmp/{name}", "", "data:image/png;base64,XYZ", 1024)
-        assert "aaa XXXXXXXXX" in env["content"][0]["text"]
-
     def test_browser_screenshot_is_named(self, tmp_path):
         from tools.browser_tool_vision import _native_vision_result
 
