@@ -1,7 +1,6 @@
 """Release-log rows for card events the owner-wake drops: out of date, held too long, or never a wake for the card's
-chat (:func:`note_declined`, :func:`drop_card`); and for those the notifier
-dropped, once the owner-wake had its pass. The row itself is ``gateway.kanban_wake_freshness``'s. Nothing here changes
-what is delivered or dropped."""
+chat (:func:`note_declined`, :func:`drop_card`); and for those the notifier dropped, once the owner-wake had its pass.
+The row itself is ``gateway.kanban_wake_freshness``'s. Nothing here changes what is delivered or dropped."""
 from __future__ import annotations
 
 import asyncio
