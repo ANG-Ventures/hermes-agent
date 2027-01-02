@@ -197,7 +197,7 @@ CREATE INDEX IF NOT EXISTS idx_pr_verdicts_task ON pr_verdicts(task_id, id);
 CREATE TABLE IF NOT EXISTS decisions (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id     TEXT NOT NULL,
-    kind        TEXT NOT NULL,      -- finding | finding_scope | round_cap | model_route | ruling | waiver
+    kind        TEXT NOT NULL,      -- finding | finding_scope | round_cap | model_route | ruling | waiver | override
     subject     TEXT NOT NULL,
     value       TEXT NOT NULL,
     target      TEXT,               -- the sha for 'fixed', the card id for 'deferred'

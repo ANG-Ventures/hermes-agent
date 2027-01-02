@@ -1045,6 +1045,10 @@ def _fill(c, scope, states, copy, local, apply):
         with _noting(c):
             _send_backs(c, tid, status, copy)
         _note_cycle(c, tid, had if had and _end(had) == _end(ended) else ended)
+        with _noting(c):
+            for said, at in c.execute("SELECT payload,created_at FROM task_events WHERE task_id=? AND +kind='operator_override'",
+                                      (tid,)).fetchall():
+                decisions.record_override(c, tid, said, at, proof='rebuilt')
         holds = []
         for comment in c.execute('SELECT * FROM task_comments WHERE task_id=? ORDER BY id', (tid,)).fetchall():
             yield
