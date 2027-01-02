@@ -97,6 +97,26 @@ def test_a_fact_that_is_all_of_the_saved_text_is_only_pointed_at_also_when_anoth
     assert hs.live("old") == [three] and out["old_save"]["id"] == WHOLE
 
 
+@pytest.mark.parametrize("named", ["text", "fact id"])
+@pytest.mark.parametrize("stored, hidden", [("2027-01-01T00:00:00", ["2027-01-02T00:00:00+00:00"]), ("2027-01-01T00:00:00+00:00", ["2027-01-02T00:00:00"]),
+                                            ("2027-01-01T00:00:00+00:00", [""]), ("2027-01-01T00:00:00+00:00", ["2027-01-02T00:00:00+00:00", ""]),
+                                            ("no time", ["2027-01-02T00:00:00+00:00"])])
+def test_times_of_the_store_that_cannot_be_compared_hide_nothing_at_once(stores, make, named, stored, hidden):
+    """Whether the hidden facts were live beside this one is then in doubt: it is pointed at, and the correction is stored."""
+    _, hs, _ = stores
+    _save(hs, "old", OLD, *(f"it has {n} disks" for n in range(len(hidden))), text="what was typed")
+    fact, *others = hs.facts
+    p = make("hindsight", supersedes_retires=True, hindsight_curate=True)
+    for other, when in zip(others, hidden):
+        assert _call(p, "memory_forget", memory_id=f"fact:{other}")["forgotten"] == 1
+        hs.facts[other]["invalidated_at"] = when
+    hs.written["old"] = stored
+    out = p.remember(NEW, supersedes=OLD if named == "text" else f"fact:{fact}")
+    assert hs.live("old") == [OLD] and out["old_save"] == {"id": WHOLE, "memory": OLD} and "retired" not in out
+    (new,) = set(hs.docs) - {"old"}
+    assert hs.live(new) == [MARKED]
+
+
 @pytest.mark.parametrize("named", ["text", "fact id", "whole id"])
 def test_a_correction_copies_no_secret_out_of_the_memory_it_names(stores, make, named):
     _, hs, home = stores

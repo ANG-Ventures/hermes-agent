@@ -905,8 +905,11 @@ class HindsightClient(_DirectRestMem0Client):
         stored = (self._request("GET", self._doc_path(doc), missing_ok=True) or {}) if others else {}
         if not stored.get("updated_at") or " ".join(str(stored.get("original_text") or "").split()) == text:
             return True
-        last = datetime.fromisoformat(stored["updated_at"])
-        return not any(f.get("invalidated_at") and datetime.fromisoformat(f["invalidated_at"]) > last for f in others)
+        try:   # the two times come from two routes: one may lack its offset, or be no time at all
+            last = datetime.fromisoformat(stored["updated_at"])
+            return max(datetime.fromisoformat(f.get("invalidated_at") or "") for f in others) <= last
+        except (TypeError, ValueError):
+            return True
 
     def find_superseded(self, text: str) -> Tuple[List[dict], str]:
         """([the live fact to retire], "") when ``text`` names exactly one of this agent, else ([], why). It names one fact
