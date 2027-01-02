@@ -2,6 +2,10 @@
 
 The dispatcher sets ``HERMES_TURN_AUTHOR`` on the recipient's one-shot subprocess only. A cached
 gateway agent sees several authors over its lifetime, so the author is read per turn, never per agent.
+
+Which chat messages a turn came from (memory provenance) is computed from a list of validated contributions, one per
+text the turn holds (``gateway.inbound_record.chat_message``), never from a delivery record (``Sent``, an inbound record,
+a row's message id). An unknown contribution makes the whole turn name none until it is removed (``joined_messages``).
 """
 
 from __future__ import annotations
@@ -156,36 +160,42 @@ def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
     agent._turn_words = [*(vars(agent).get("_turn_words") or [(None, opener)]), *corrections]
 
 
-def _message_ids(message: dict[str, Any]) -> list[str]:
+def message_ids(message: dict[str, Any]) -> list[str]:
     return message.get("message_ids") or [message["message_id"]]
 
 
-def _with_ids(message: dict[str, Any], ids: list[str]) -> dict[str, Any]:
-    named = {key: value for key, value in message.items() if key != "message_ids"}
-    return {**named, "message_ids": ids} if len(ids) > 1 else named
+def with_message_ids(message: dict[str, Any], ids: list[str]) -> dict[str, Any]:
+    """*message* with *ids*, the opener's first."""
+    named = {**message, "message_id": ids[0], "message_ids": ids}
+    return named if len(ids) > 1 else {key: value for key, value in named.items() if key != "message_ids"}
+
+
+def joined_messages(contributions: Any) -> Optional[dict[str, Any]]:
+    """The chat message, or messages, that *contributions* (``gateway.inbound_record.chat_message`` of each text) are
+    together, the first one's ids leading. None without any, when one names none, or when they stand in two chats."""
+    said = list(contributions)
+    if not said or not all(said) or len({(one["platform"], one["chat_id"]) for one in said}) > 1:
+        return None
+    return with_message_ids(said[0], list(dict.fromkeys(i for one in said for i in message_ids(one))))
+
+
+def contributions(parts: Any) -> tuple:
+    """The chat message of each of *parts* (``SteerPart``), None for one that names none. A notice is nobody's message
+    and contributes nothing."""
+    return tuple(part.message for part in parts if part.senders != NOTICE)
 
 
 def join_turn_messages(agent: Any, parts: Any) -> None:
-    """*agent*'s turn took *parts* (``SteerPart``) in: the chat messages they came in join the turn's own
-    (``gateway.inbound_record.turn_message``), in order. The turn names none once a part is no chat message, or stands in
-    another chat. A notice is nobody's message and changes nothing."""
-    turn = vars(agent).get("_turn_message")
-    for part in parts:
-        if part.senders == NOTICE:
-            continue
-        said = part.message
-        if not turn or not said or any(turn[key] != said[key] for key in ("platform", "chat_id")):
-            turn = None
-            break
-        turn = _with_ids(turn, list(dict.fromkeys([*_message_ids(turn), *_message_ids(said)])))
-    agent._turn_message = turn
+    """*agent*'s turn took *parts* (``SteerPart``) in. ``_turn_messages`` holds ``(part, its chat message)`` each behind the
+    opener's ``(None, message)``, which the gateway sets per turn; elsewhere there is none."""
+    if (held := vars(agent).get("_turn_messages")) is not None:
+        held += [(part, *contributions([part])) for part in parts if contributions([part])]
 
 
 def drop_turn_messages(agent: Any, parts: Any) -> None:
-    """*parts* leave the turn unread (``take_back_undispatched_steers``): each opens, or joins, a later one."""
-    if turn := vars(agent).get("_turn_message"):
-        gone = {i for part in parts if part.message for i in _message_ids(part.message)} - {turn["message_id"]}
-        agent._turn_message = _with_ids(turn, [i for i in _message_ids(turn) if i not in gone])
+    """*parts* leave the turn unread (``take_back_undispatched_steers``): it names what it did without them."""
+    if (held := vars(agent).get("_turn_messages")) is not None:
+        held[:] = [one for one in held if not any(one[0] is part for part in parts)]
 
 
 def _messages(parts: Any, text: str) -> list:

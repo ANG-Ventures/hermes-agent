@@ -11,16 +11,17 @@ import pytest
 
 from agent.agent_runtime_helpers import note_steer_injected
 from agent.interrupt_control import take_back_undispatched_steers
+from agent.turn_author import joined_messages
 from agent.voice_turn_route import spoken_steer_row
 from fabric.connector.core import encode_frame, event_to_wire
 from gateway import session_queue_batch
 from gateway.config import Platform
 from gateway.fork_ext.restart_followups import event_fields, event_kwargs
-from gateway.inbound_record import KEY, Sent, mark_edited, mark_merged, one_message, turn_message
+from gateway.inbound_record import KEY, mark_edited, mark_merged, one_message, turn_message
 from gateway.platforms.base import MessageEvent
 from gateway.relay.ws_transport import _event_from_wire
 from gateway.run import GatewayRunner
-from gateway.run_busy import steer_with_provenance
+from gateway.run_busy import leftover_steer_display_metadata, steer_with_provenance
 from gateway.session import SessionSource
 from gateway.session_context import _SESSION_TURN_EVENT
 from gateway.session_envelope import _snapshot_native, restore_native
@@ -134,6 +135,27 @@ async def test_steers_nobody_read_are_a_turn_with_their_own_messages(documents, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("record", [{}, {KEY: {"message_id": "502"}}])   # Discord's steer has none, Telegram's has one
+async def test_a_connectors_batch_nobody_read_is_a_turn_that_names_none(documents, stores, record):
+    """The connector sends the first message's id and does not say it joined others: no id says what the text is."""
+    batch = _dana("no, the shed\nthe red one", "502")
+    batch._one_message, batch.metadata = False, record
+    await documents("steer", batch, opener=_dana("the NAS is in the garage", "501"), **ON)
+    assert _source_keys(stores[1]) == [_named("501"), {}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("one_message, named", [(True, _named("502")), (False, {})])
+async def test_an_unread_steer_that_runs_without_an_event_names_what_it_did(documents, stores, monkeypatch, one_message, named):
+    """It is not queued: the turn's own result hands it on, and its row has the record's id."""
+    monkeypatch.setattr(GatewayRunner, "_insert_leftover_steer", lambda *_a, **_k: False)
+    steer = _dana("no, the shed", "502")
+    steer._one_message, steer.metadata = one_message, {KEY: {"message_id": "502"}}
+    await documents("steer", steer, opener=_dana("the NAS is in the garage", "501"), **ON)
+    assert _source_keys(stores[1]) == [_named("501"), named]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("answer, writer, named", [
     ("accepted", _dana("no, the shed", "502"), _named("501", "502")), ("accepted", None, {}),
     ("no answer", _dana("no, the shed", "502"), {})])
@@ -157,7 +179,7 @@ async def test_a_turn_codex_took_a_correction_into(documents, stores, monkeypatc
 def _steered(*events, internal=False):
     """``(agent, messages)``: a turn that ``NAMED`` opened, with *events* steered in and put behind its tool result."""
     agent, messages = _agent(), []
-    agent._turn_message = NAMED
+    agent._turn_messages = [(None, NAMED)]
     for event in events:
         assert steer_with_provenance(agent, agent.steer, "no, the shed", internal=internal, event=event)
     text = agent._drain_pending_steer()
@@ -166,34 +188,97 @@ def _steered(*events, internal=False):
     return agent, messages
 
 
+def _names(agent):
+    return joined_messages(said for _part, said in agent._turn_messages)
+
+
 STEERED = ["1588222964715753493", "1588222964715753494"]
 
 
 def test_a_steer_the_model_reads_joins_the_turns_messages():
     agent, _ = _steered(*map(_discord, STEERED))
-    assert agent._turn_message == {**NAMED, "message_ids": [DISCORD, *STEERED]}
+    assert _names(agent) == {**NAMED, "message_ids": [DISCORD, *STEERED]}
 
 
-def test_an_unread_steer_of_before_a_restart_joins_by_what_it_is_made_of():
+def _unread(*events):
+    """The turn that *events* become when they were steered in and nobody read them."""
+    agent, source = _agent(), _discord().source
+    for event in events:
+        assert steer_with_provenance(agent, agent.steer, "no, the shed", internal=False, event=event)
+    meta = leftover_steer_display_metadata(agent, text := agent._drain_pending_steer())
+    runner = object.__new__(GatewayRunner)
+    runner._pinned_channel_inputs = lambda _key, prompt, source, internal: (prompt, source)
+    runner._session_state = lambda _key: SimpleNamespace(turn=SimpleNamespace(running_event=lambda: None))
+    return [GatewayRunner._leftover_steer_event(text, meta, source, None), runner._carry_over_event("k", source, text, meta)]
+
+
+def _same(event, _monkeypatch):
+    return event
+
+
+def _from_spool(event, _monkeypatch):
+    return _spooled(event)
+
+
+def _from_row(event, monkeypatch):
+    return restore_native(_stored(event, monkeypatch))
+
+
+@pytest.mark.parametrize("kept", [_same, _from_spool, _from_row])
+def test_an_unread_steer_keeps_what_was_known_of_its_message(monkeypatch, kept):
+    batch, other_chat = _discord(STEERED[0], _one_message=False), _discord(STEERED[1])
+    other_chat.source.chat_id = "700"
+    for events, named in (([_discord(STEERED[0])], {**NAMED, "message_id": STEERED[0]}),
+                          (map(_discord, STEERED), {**NAMED, "message_id": STEERED[0], "message_ids": STEERED}),
+                          ([batch], None), ([_discord(STEERED[1]), batch], None), ([None], None),
+                          ([_discord(STEERED[0]), other_chat], None)):
+        event, carried_over = _unread(*events)
+        assert _turn(kept(event, monkeypatch), None) == named
+        # A row keeps no more of a carried-over steer than that it cannot tell.
+        assert _turn(kept(carried_over, monkeypatch), None) == (None if kept is _from_row else named)
+
+
+def test_an_unread_steer_joined_with_a_message_keeps_what_was_known():
+    batch = _discord(STEERED[0], _one_message=False)
+    for steer, named in ((_discord(STEERED[0]), {**NAMED, "message_ids": [DISCORD, STEERED[0]]}), (batch, None)):
+        for unread in _unread(steer):
+            assert _turn(_joined(unread), DISCORD) == named
+
+
+def test_an_unread_steer_of_before_a_restart_joins_the_next_turn():
     """It comes back from the restart's spool without a message id of its own, and is steered into the next turn."""
-    agent, _ = _steered(_spooled(_discord(None, _made_of=(Sent(STEERED[0]),))), _discord(STEERED[1]))
-    assert agent._turn_message == {**NAMED, "message_ids": [DISCORD, *STEERED]}
+    for unread in _unread(_discord(STEERED[0])):
+        assert _names(_steered(_spooled(unread), _discord(STEERED[1]))[0]) == {**NAMED, "message_ids": [DISCORD, *STEERED]}
 
 
-def test_a_steer_taken_back_unread_leaves_the_turns_messages():
-    agent, messages = _steered(_discord(STEERED[0]))
-    assert take_back_undispatched_steers(agent, messages) == 1 and agent._turn_message == NAMED
+def test_a_follow_up_an_earlier_build_spooled_names_none():
+    """It does not say whether a steer became it, and of which messages."""
+    fields, _ = event_fields(_discord(STEERED[0]))
+    del fields["_contributions"]
+    assert _turn(MessageEvent(text="words", source=_discord().source, **event_kwargs(fields)), STEERED[0]) is None
+
+
+@pytest.mark.parametrize("events", [
+    ["said"], [None], ["batch"], ["other chat"], ["said", None], ["the opener again"]])
+def test_steers_taken_back_unread_leave_the_turn_as_it_was(events):
+    """Whatever they were: the model never got them."""
+    other = _discord(STEERED[1])
+    other.source.chat_id = "700"
+    steers = {"said": _discord(STEERED[0]), "batch": _discord(STEERED[0], _one_message=False), "other chat": other,
+              "the opener again": _discord(), None: None}
+    agent, messages = _steered(*(steers[event] for event in events))
+    assert take_back_undispatched_steers(agent, messages) == 1 and _names(agent) == NAMED
 
 
 def test_a_steer_from_another_chat_ends_the_turns_messages():
     other = _discord(STEERED[0])
     other.source.chat_id = "700"
     for events in ([other], [other, _discord(STEERED[1])], [None]):   # None: words without a message
-        assert _steered(*events)[0]._turn_message is None
+        assert _names(_steered(*events)[0]) is None
 
 
 def test_a_notice_that_arrives_mid_turn_leaves_the_turns_message():
-    assert _steered(_discord(None, internal=True), internal=True)[0]._turn_message == NAMED
+    assert _names(_steered(_discord(None, internal=True), internal=True)[0]) == NAMED
 
 
 @pytest.mark.asyncio

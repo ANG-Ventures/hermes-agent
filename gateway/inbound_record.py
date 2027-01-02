@@ -22,6 +22,8 @@ A Discord message that opens a turn carries one too (``event_record``, t_dd6ceb0
 mention, and its ``transcript`` is of every clip of his own, never of one on the message he replied to. One steered into a
 running turn does not (``steer_record``).
 A message that comes through a connector carries the record its adapter made there (``fabric.connector.core.contract``).
+
+None of this says which chat message a memory came from: that is ``chat_message``, by the rule in ``agent.turn_author``.
 """
 
 from __future__ import annotations
@@ -46,7 +48,9 @@ from typing import Any, Callable, Iterable, Iterator, NamedTuple, TypeVar
 from agent.interrupt_control import current_steer_senders, steer_senders
 from agent.memory_manager import group_capture_off
 from agent.redact_cards import cut_like, hidden_across, said_words
-from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
+from agent.turn_author import (
+    NOTICE, UNKNOWN, UNKNOWN_SENDER, contributions, joined_messages, joined_names, joint_senders, message_ids,
+    sender_names, with_message_ids)
 from gateway import wake_digest, written
 from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
@@ -664,6 +668,8 @@ def mark_merged(target: Any, *others: Any) -> None:
             getattr(e, "message_id", None), *(getattr(e, "_constituent_message_ids", None) or ()), *getattr(e, "merged_message_ids", ()))]
         target.merged_message_ids = tuple(dict.fromkeys(str(mid) for mid in ids if mid is not None))
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
+        if any(e._contributions is not None for e in (target, *others)):   # a steer nobody read is among them
+            target._contributions = tuple([chat_message(e, e.message_id) for e in (target, *others)])
         target._made_of = _sent_together(target, others)   # before ``_said`` is the batch's
         target.inbound_merged, target._said_apart = True, False
         target._maybe_answered = any(getattr(e, "_maybe_answered", False) for e in (target, *others))
@@ -816,8 +822,27 @@ def chat_message(event: Any, message_id: Any) -> dict[str, Any] | None:
     """The chat message *event* is, ``{"platform", "chat_id", "message_id"}``, for memory provenance only. A batch adds
     ``message_ids``: *message_id*, the one its row carries, then the others in the order of its text. Without *message_id*
     (unread steers that became a turn) the first of them leads. None when it is no message of a chat, or when it cannot be
-    told which (``as_sent``)."""
-    if event.internal or not as_sent(event):
+    told which (``as_sent``). What unread steers became is what each was when it was steered (``_contributions``)."""
+    if event.internal or not event._one_message:
+        return None
+    if event._contributions is None:
+        return _message_itself(event, message_id)
+    said = joined_messages(event._contributions)
+    if said is None or message_id is None:
+        return said
+    ids, opener = message_ids(said), str(message_id)
+    return with_message_ids(said, list(dict.fromkeys([opener, *ids]))) if opener in ids else None
+
+
+def row_tells(event: Any) -> bool:
+    """Whether *event*, read again from a stored row, which keeps no ``_contributions``, is the same ``chat_message``."""
+    return as_sent(event) and (event._contributions is None
+                               or chat_message(event, event.message_id) == _message_itself(event, event.message_id))
+
+
+def _message_itself(event: Any, message_id: Any) -> dict[str, Any] | None:
+    """``chat_message`` of an event that came as it is."""
+    if not as_sent(event):
         return None
     made_of = [one.message_id for one in sent(event)]
     opener = made_of[0] if message_id is None else str(message_id)
@@ -912,11 +937,16 @@ def leftover_source(meta: Any, source: Any) -> Any:
     return replace_source(source, shared_session=True, shared_unproven=True)
 
 
+def leftover_contributions(meta: Any) -> tuple:
+    """``MessageEvent._contributions`` of what a turn leaves over: one that names none unless *meta* says which."""
+    return getattr(meta, "contributions", None) or (None,)
+
+
 def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
     """The ``MessageEvent`` fields that say of which messages the turn an unread steer becomes is made, and who wrote it:
     none of the latter (it is *source*'s own user's) in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an unknown sender's, and
     notices alone are nobody's (``NOTICE``)."""
-    made_of = {"_made_of": getattr(meta, "made_of", None) or None}
+    made_of = {"_made_of": getattr(meta, "made_of", None) or None, "_contributions": leftover_contributions(meta)}
     if not shared_chat(source):
         return made_of
     words = getattr(meta, "words", None) or ()
@@ -1138,6 +1168,7 @@ class SteerMetadata(dict):
     words: Any = None
     shared: bool = False
     made_of: tuple = ()    # the messages it is made of (``Sent``); empty when one was steered with no event
+    contributions: tuple = ()    # ``agent.turn_author.contributions`` of its parts; empty when nobody kept them
     wakes: tuple = ()
 
 
@@ -1175,7 +1206,7 @@ def leftover_message_id(meta: Any) -> str | None:
     return str(rec["message_id"])
 
 
-def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, shared: bool = False) -> dict:
+def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, shared: bool = False, parts: Any = ()) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only
     when it is exactly one entry, that entry is the whole drained text and it has a record; a row built from
@@ -1184,7 +1215,7 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
-    out.words, out.shared, out.wakes = words, shared, steered_wakes(entries)
+    out.words, out.shared, out.wakes, out.contributions = words, shared, steered_wakes(entries), contributions(parts)
     made_of = [e[6] if len(e) > 6 else () for e in entries]
     out.made_of = tuple(one for its in made_of for one in its) if all(made_of) else ()
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]

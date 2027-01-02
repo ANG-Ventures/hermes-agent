@@ -299,6 +299,9 @@ class MessageEvent:
     # False: from a stored row or a connector's frame that does not say its text is as its platform message, or messages
     # (``_made_of``), said it, or its text was replaced by ``/queue edit`` (``inbound_record.one_message``, ``as_sent``).
     _one_message: bool = field(default=True, kw_only=True, repr=False, compare=False)
+    # ``inbound_record.chat_message`` of each unread steer this event's text joins, None for one that names none
+    # (``leftover_contributions``). None: no steer became this event, which is then asked itself.
+    _contributions: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(senders, text)`` of each unread steer this event's text joins (``inbound_record.leftover_writers``).
     _parts: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # Whether the gateway put a ``[Name]`` in front of the text its turn runs with; None before that step.

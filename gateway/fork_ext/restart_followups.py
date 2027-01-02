@@ -324,6 +324,8 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
         elif name == "media_urls" and isinstance(value, list):
             value = [spooled_file(path) for path in value]
         kwargs[name] = value
+    if fields and "_contributions" not in fields:   # an earlier build's: it does not say whether a steer became it
+        kwargs["_one_message"] = False
     return kwargs
 
 

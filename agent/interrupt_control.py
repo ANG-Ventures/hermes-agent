@@ -970,15 +970,16 @@ class InterruptControlMixin:
                     with _ic_lock(self, "_pending_steer_lock"):
                         _steer_fates(self)[ticket] = _UNCONFIRMED
             # The turn names no message while nobody knows whether Codex took this one: it may end before the answer is
-            # read here (then *asking* is gone). A refused one costs the citation too.
-            named, asking = vars(self).get("_turn_message"), {}
-            self._turn_message = asking
+            # read here (then *turn* is gone). A refused one costs the citation too.
+            part = SteerPart(ticket, cleaned, voice, *current_steer_senders())
+            turn, unsure = vars(self).get("_turn_messages"), part._replace(senders=None, message=None)
+            join_turn_messages(self, [unsure])
             try:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
-                    if vars(self).get("_turn_message") is asking:
-                        self._turn_message = named
-                        join_turn_messages(self, [SteerPart(ticket, cleaned, voice, *current_steer_senders())])
+                    if vars(self).get("_turn_messages") is turn:
+                        drop_turn_messages(self, [unsure])
+                        join_turn_messages(self, [part])
                     _note_input_joined(self)
                     if current_steer_senders()[2]:
                         _join_shared_words(self)

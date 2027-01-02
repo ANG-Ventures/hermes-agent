@@ -294,7 +294,7 @@ def _native_notes(event):
     the input's, and the inbound record of a relay delivery: unlike an adapter's own message, every one of those runs
     from its row."""
     places = {path: place for place, path in enumerate(event.media_urls)}
-    notes = {'one_message': bool(inbound_record.as_sent(event)), 'delivery_id': event.delivery_id,
+    notes = {'one_message': bool(inbound_record.row_tells(event)), 'delivery_id': event.delivery_id,
              'sent': [[*one[:-1], [places[path] for path in one.files if path in places]] for one in (inbound_record.sent(event) if event._made_of else ())]}
     if event.source.delivered_via_upstream_relay:
         notes[inbound_record.KEY] = (event.metadata or {}).get(inbound_record.KEY)

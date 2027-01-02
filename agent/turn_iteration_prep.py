@@ -21,7 +21,7 @@ from agent import execution
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import (
     interrupt_issuer, interrupted_during_api_call_reason, redirect_row_display_metadata, steer_senders, SteerPart)
-from agent.turn_author import join_turn_messages, note_corrections
+from agent.turn_author import contributions, join_turn_messages, joined_messages, note_corrections
 from agent.turn_context import drop_stale_api_content
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
@@ -580,7 +580,8 @@ def apply_retry_restarts(
                 _words = vars(agent).get("_redirect_last_drain_words") or ()
                 _shared = vars(agent).get("_redirect_last_drain_shared", False)
                 _record = redirect_row_display_metadata(agent, _unapplied).get("inbound_record")
-                with steer_senders(None, tuple(_words), _shared, _record):
+                _message = joined_messages(contributions(vars(agent).get("_redirect_last_drain_parts") or ()))
+                with steer_senders(None, tuple(_words), _shared, _record, _message):
                     agent.steer(_unapplied, **({"voice": _voice} if _voice else {}))
             return _verdict("break")
         # Cancelled request produced no valid assistant item: reuse the same logical
