@@ -6,6 +6,12 @@ from tests.gateway.test_kanban_boomerang_rows import entry
 from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
 
 
+def _held_card(tid, *event_ids):
+    """A held card as ``kanban_owner_wake._queue_row`` writes it."""
+    return {"board": "default", "task_id": tid, "home_sid": "", "title": "", "items": [
+        {"event_id": event_id, "kind": "blocked", "trigger": "needs_input"} for event_id in event_ids]}
+
+
 def test_outcomes_without_mirror(request):
     board = request.getfixturevalue("rig")
     state = bw.BoomerangWakeState()
@@ -164,7 +170,7 @@ def test_checkpoint_import(request, caplog):
     switch(board.home, owed_wakes="off")
     legacy = owner.runner_state(board.runner())
     legacy.cursors["default"] = 42
-    legacy.pending[board.tid] = {"items": [{"event_id": 42}]}
+    legacy.pending[board.tid] = _held_card(board.tid, 42)
     legacy.write_owner_wake_state(10)
     assert bw.BoomerangWakeState().bump_retry(board.tid) == 1
     switch(board.home, owed_wakes="on")
@@ -275,14 +281,14 @@ def test_control_uses_the_conversation_it_checked(request, monkeypatch):
         ids[name] = conversations.upsert(route.origin, profile="default", session_key=route.session_key,
                                          session_id=route.session_id)
     assert conversations.merge(board.cid, ids["survivor"])
-    took_in = conversations.took_in
+    successor = conversations.successor
 
     def then_merge(*args, **kwargs):
-        answer = took_in(*args, **kwargs)
+        answer = successor(*args, **kwargs)
         assert answer and conversations.merge(ids["survivor"], ids["third"])
         return answer
 
-    monkeypatch.setattr(conversations, "took_in", then_merge)
+    monkeypatch.setattr(conversations, "successor", then_merge)
     _control_to(board, "member")
     assert conversations.get(ids["survivor"]).conversation_id == ids["third"]
     assert [event.source.user_id for event in board.adapter.handled] == ["survivor"]
@@ -516,7 +522,7 @@ def test_an_unreadable_checkpoint_keeps_every_pending_wake(request):
     board = request.getfixturevalue("rig")
     state = owner.runner_state(board.runner())
     state.prepare_checkpoint("default")
-    state.cursors["default"], state.pending[board.tid] = 42, {"items": [{"event_id": 42}]}
+    state.cursors["default"], state.pending[board.tid] = 42, _held_card(board.tid, 42)
     state.write_owner_wake_state(10)
     bad = {"rows": True, "cursors": {"default": 99}, "pending": {}, "last_wake": {"task": "invalid"}}
     kanban_wakes.local_owner_checkpoint("default", json.dumps(bad))
@@ -538,7 +544,7 @@ def test_an_empty_list_in_the_checkpoint_does_not_read_as_nothing_held(request, 
     from hermes_cli import kanban_wakes
 
     board = request.getfixturevalue("rig")
-    held = {board.tid: {"items": [{"event_id": 42}]}}
+    held = {board.tid: _held_card(board.tid, 42)}
     if file:
         state = owner.runner_state(board.runner())
         state.prepare_checkpoint("default")
@@ -563,7 +569,7 @@ def test_wakes_only_in_a_partly_unreadable_checkpoint_survive_a_missing_file(req
 
     board = request.getfixturevalue("rig")
     saved = {"rows": True, "cursors": {"default": 50}, "reached": {"default": 60}, bad: {"x": "invalid"},
-             "pending": {board.tid: {"items": [{"event_id": 50}]}}}
+             "pending": {board.tid: _held_card(board.tid, 50)}}
     kanban_wakes.local_owner_checkpoint("default", json.dumps(saved))
     for floor in (1, 2):
         state = owner.runner_state(board.runner())
@@ -575,6 +581,111 @@ def test_wakes_only_in_a_partly_unreadable_checkpoint_survive_a_missing_file(req
         state.write_owner_wake_state(11)
     assert caplog.text.count("owner checkpoint partly unreadable") == 1
     assert json.loads(kanban_wakes.local_owner_checkpoint("default", None)[1])["pending"] == saved["pending"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"last_wake": {"x": "invalid"}}, {"comment_floor": {"default": None}}, {"owed": {"default|41": "x"}, "reached": {"default": 60}},
+    {"cursors": {"default": "x"}}, {"pending": []}], ids=lambda bad: next(iter(bad)))
+@pytest.mark.parametrize("copy", ["none", "newer", "older"])
+def test_a_state_file_with_one_unreadable_part_keeps_the_others(request, caplog, bad, copy):
+    """It raised out of ``runner_state``, so no owner wake went out until someone repaired the file. An *older* board
+    copy is one that a gateway with the switch off has written the file after."""
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    here, there = ({tid: _held_card(tid, 42)} for tid in (board.tid, "t_copy"))
+    path = owner.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved = {"rows": copy == "newer", "cursors": {"default": 42}, "pending": here, **bad}
+    path.write_text(json.dumps(saved))
+    if copy != "none":
+        kanban_wakes.local_owner_checkpoint("default", json.dumps({"rows": True, "cursors": {"default": 30}, "pending": there}))
+    state = owner.runner_state(board.runner())
+    assert f"cannot read ['{next(iter(bad))}']" in caplog.text
+    kept = ({} if "cursors" in bad else {"default": 42}, {} if "pending" in bad else here)
+    assert (state.cursors, state.pending) == kept
+    state.prepare_checkpoint("default")
+    # The copy also replaces an off gateway's file when that one lost what it held, or how far it had read.
+    from_copy = copy == "newer" or copy == "older" and bad.keys() & {"cursors", "pending", "comment_floor"}
+    assert (state.cursors, state.pending) == (({"default": 30}, there) if from_copy else kept)
+    state.cursors["default"] = 70
+    state.write_owner_wake_state(11)
+    caplog.clear()
+    again = owner.runner_state(board.runner())
+    assert (again.cursors, again.pending, caplog.text) == ({"default": 70}, state.pending, "")
+
+
+def test_an_unreadable_file_and_copy_give_what_either_can_say(request):
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    held = {board.tid: _held_card(board.tid, 42)}
+    path = owner.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"rows": True, "cursors": {"default": "x"}, "pending": held}))
+    kanban_wakes.local_owner_checkpoint("default", json.dumps({"rows": True, "cursors": {"default": 42}, "pending": []}))
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    assert (state.cursors, state.pending) == ({"default": 42}, held)
+
+
+_ITEMS = {n: _held_card("t_held", n) for n in (20, 41, 50)}
+
+
+@pytest.mark.parametrize("file, saved, expected", [
+    # Prism c103ab8998de: the copy's position is past a wake (42) that only its unreadable part held.
+    ({"cursors": {"default": 30}, "pending": {"t_f": _ITEMS[20]}, "comment_floor": {"default": None}},
+     {"cursors": {"default": 60}, "pending": []}, ({"default": 30}, {"t_f": _ITEMS[20]})),
+    # The other way round: the file is the newer one, and the copy's held wakes do not replace its own.
+    ({"cursors": {"default": 42}, "pending": {"t_f": _ITEMS[41]}, "comment_floor": {"default": None}},
+     {"cursors": {"default": "x"}, "pending": {"t_c": _ITEMS[20]}},
+     ({"default": 42}, {"t_f": _ITEMS[41], "t_c": _ITEMS[20]})),
+    # Prism 56d7ddc71eae: ``reached`` is past a wake (50) that was queued and not delivered.
+    (None, {"cursors": {"default": 40}, "reached": {"default": 60}, "owed": {"default|41": 1}, "pending": []},
+     ({"default": 40}, {})),
+    # Prism 0eea5dcf42b8: a key of ``owed`` is read only when its board has a cursor.
+    (None, {"cursors": {"default": 50}, "owed": {"default|abc": 1}, "pending": {"t_c": _ITEMS[50]}},
+     ({"default": 50}, {"t_c": _ITEMS[50]})),
+    ({"cursors": {"default": 50}, "owed": {"default|abc": 1}, "pending": {"t_f": _ITEMS[50]}}, None,
+     ({"default": 50}, {"t_f": _ITEMS[50]})),
+    ({"cursors": {"default": 50}, "owed": {"default|41": float("inf")}, "pending": {"t_f": _ITEMS[50]}}, None,
+     ({"default": 50}, {"t_f": _ITEMS[50]})),
+    ({"cursors": {"default": 40}, "reached": {"default": 60}, "owed": {"default|41": 1}, "pending": []}, None,
+     ({"default": 40}, {})),
+    # Prism 61e48912b743: both hold the card, each with an event (20, 41) that the other does not have.
+    ({"cursors": {"default": 42}, "pending": {"t_held": _held_card("t_held", 30, 41)}, "comment_floor": {"default": None}},
+     {"cursors": {"default": "x"}, "pending": {"t_held": _held_card("t_held", 20, 30)}},
+     ({"default": 42}, {"t_held": _held_card("t_held", 20, 30, 41)})),
+    # Prism 56d7ddc71eae: a card or an event that is none costs itself only, and the copy's are taken with the rest.
+    ({"cursors": {"default": 50}, "pending": {"t_f": _ITEMS[50], "t_bad": None}}, None,
+     ({"default": 50}, {"t_f": _ITEMS[50]})),
+    (None, {"cursors": {"default": 40}, "reached": {"default": 60}, "owed": {"default|41": 1},
+            "pending": {"t_c": {**_ITEMS[50], "items": [None, {"event_id": 41}, *_ITEMS[50]["items"]]}, "t_bad": {"items": []}}},
+     ({"default": 40}, {"t_c": _ITEMS[50]})),
+    ({"cursors": {"default": 50}, "pending": {"t_f": _ITEMS[50], "t_bad": None}},
+     {"cursors": {"default": 42}, "pending": {"t_bad": _ITEMS[41]}}, ({"default": 42}, {"t_bad": _ITEMS[41]})),
+], ids=["copy-lost-pending", "copy-lost-cursors", "reached-past-pending", "copy-owed-key", "file-owed-key",
+        "file-owed-infinity", "file-reached-past-pending", "card-in-both", "file-bad-card", "copy-bad-events",
+        "file-bad-card-from-copy"])
+def test_a_partly_unreadable_state_never_skips_a_held_wake(request, file, saved, expected):
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    path = owner.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if file:
+        path.write_text(json.dumps(file))
+    if saved:
+        kanban_wakes.local_owner_checkpoint("default", json.dumps({"rows": True, **saved}))
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    assert (state.cursors, state.pending) == expected
 
 
 def _named_board(slug):
@@ -899,7 +1010,7 @@ def test_a_stale_file_does_not_replace_the_owner_checkpoint(request, monkeypatch
     switch(board.home, owed_wakes="on")
     state = owner.runner_state(board.runner())
     state.prepare_checkpoint("default")
-    state.cursors["default"], state.pending["held"] = 50, {"items": [{"event_id": 50}]}
+    state.cursors["default"], state.pending["held"] = 50, _held_card("held", 50)
 
     def full(*args):
         raise OSError("no space")
@@ -1033,7 +1144,7 @@ def test_a_failed_read_does_not_let_a_stale_file_replace_the_checkpoint(request,
     state.prepare_checkpoint("default")
     state.cursors["default"] = 42
     state.write_owner_wake_state(10)
-    state.cursors["default"], state.pending["held"] = 50, {"items": [{"event_id": 50}]}
+    state.cursors["default"], state.pending["held"] = 50, _held_card("held", 50)
 
     def full(*args):
         raise OSError("no space")

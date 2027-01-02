@@ -1,10 +1,12 @@
 """The owner-wake scan when the board is on another computer: how its home reads a board row by row
 (:class:`_RowByRow`), and how a gateway asks that home instead of reading the copy left here (:func:`_scan_boards`).
-Also how a gateway takes over the board's copy of the scan state (:func:`restore_checkpoint`).
+Also how a gateway takes over its own state file (:func:`restore_file`) and the board's copy of the scan state
+(:func:`restore_checkpoint`).
 Split from ``gateway.kanban_owner_wake`` (its size); what it needs from there is imported where it is used, because
 that module imports this one."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -246,20 +248,89 @@ def home_scan(state: dict, now: float) -> dict:
             "record": RECORD, "owed_wakes": record_switch.mode("owed_wakes")}
 
 
+# What loses a wake when it is gone: the held wakes, and the positions that say what was read.
+_HELD = frozenset({"cursors", "pending", "comment_floor"})
+
+
+def _whole_cards(pending: dict) -> dict:
+    """*pending* without the cards and events that lack what a tick reads of each: one such card would end the tick
+    for every other card."""
+    whole = {}
+    for key, card in pending.items():
+        if (isinstance(card, dict) and isinstance(card.get("items"), list)
+                and all(isinstance(card.get(name), str) for name in ("board", "task_id"))):
+            items = [i for i in card["items"] if isinstance(i, dict) and isinstance(i.get("event_id"), int)
+                     and all(isinstance(i.get(name), str) for name in ("kind", "trigger"))]
+            if items or not card["items"]:
+                whole[key] = {**card, "items": items}
+    return whole
+
+
+def _both_held(under: dict, over: dict) -> dict:
+    """The held cards of two copies. Of a card in both, the events of both; *over* counts for an event in both."""
+    held = {**under, **over}
+    for key in under.keys() & over.keys():
+        items = {i["event_id"]: i for card in (under[key], over[key]) for i in card["items"]}
+        held[key] = {**over[key], "items": [items[event_id] for event_id in sorted(items)]}
+    return held
+
+
+def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
+    """The parts of *saved* that can be read, and the names of the others. ``pending`` can be in both: the cards that
+    can be read are kept, and it is named for the others."""
+    # An empty list would read as "nothing held" and replace the held wakes without an error.
+    bad = {part for part in ("cursors", "reached", "owed", "pending") if not isinstance(saved.get(part, {}), dict)}
+    for part in saved.keys() - bad:
+        try:
+            copy.copy(state)._restore({part: saved[part]})
+            if part == "owed":      # ``owed_ids`` reads the keys, and only of a board that has a cursor
+                [int(key.partition("|")[2]) for key in saved[part]]
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            bad.add(part)
+    good = {part: value for part, value in saved.items() if part not in bad}
+    if isinstance(good.get("pending"), dict):
+        whole = _whole_cards(good["pending"])
+        if whole != good["pending"]:
+            good["pending"] = whole
+            bad.add("pending")
+    if bad and (bad & {"owed", "pending"} or not {"owed", "pending"} <= good.keys()):
+        good.pop("reached", None)   # it is past the rows in ``owed`` and ``pending``, which would be lost without them
+    return good, bad
+
+
+def restore_file(state: WakeState, saved: Any) -> None:
+    """Take over the state file. A part that cannot be read costs that part, not every owner wake until someone repairs
+    the file. When it is one that holds wakes or positions (``_HELD``), the file does not count as read, so the
+    board's copy is taken before it (:func:`restore_checkpoint`)."""
+    if not isinstance(saved, dict):
+        return
+    good, bad = _readable(state, saved)
+    state._restore(good)
+    if bad:
+        logger.warning("owner-wake state %s: cannot read %s; kept the rest, %d held cards",
+                       state.path, sorted(bad), len(state.pending))
+        if bad & _HELD:
+            state._persisted = None
+
+
 def restore_checkpoint(state: WakeState, saved: dict) -> None:
     """Take over *saved*, the board's copy of the scan state. Raises, with *state* as it was, when a part cannot be read
     and there is a state file: the file's older position reads those events again. Without a file nothing else has the
-    held wakes and the position, so those are kept."""
-    # An empty list would read as "nothing held" and replace the held wakes without an error.
-    lists = [part for part in ("cursors", "reached", "owed", "pending") if not isinstance(saved.get(part, {}), dict)]
-    # Not ``reached``: it is past the rows in ``owed``, which would be lost without them.
-    held = {part: saved[part] for part in ("cursors", "pending") if part in saved and part not in lists}
-    try:
-        if lists:
-            raise ValueError(f"owner checkpoint: not a map: {lists}")
-        state._restore(saved)
-    except (ValueError, TypeError, AttributeError):
-        if state._persisted is not None:
-            raise
-        state._restore(held)
-        logger.warning("owner checkpoint partly unreadable, no state file: kept %d held cards", len(state.pending))
+    other parts, so those are taken, and *state* keeps what it has of the unreadable ones. The held wakes and the
+    position belong together: when *saved* lacks one of them, the older position of the two counts and what either
+    holds is kept. A wake can then come twice, and none is lost."""
+    good, bad = _readable(state, saved)
+    if bad and state._persisted is not None:
+        raise ValueError(f"owner checkpoint: cannot read {sorted(bad)}")
+    mine = json.loads(state._serialize())
+    if bad & {"cursors", "pending"}:
+        good.pop("reached", None)
+        places = (mine["cursors"], good.get("cursors", {}))
+        good["cursors"] = {slug: min(int(p[slug]) for p in places if slug in p) for slug in {**places[0], **places[1]}}
+        held = (good.get("pending", {}), mine["pending"])
+        good["pending"] = _both_held(*(held if mine["cursors"] else held[::-1]))
+    # Not its ``owed`` and ``reached``: they belong to its own position.
+    state._restore({**{part: mine[part] for part in bad - {"owed", "reached"} if part in mine}, **good})
+    if bad:
+        logger.warning("owner checkpoint partly unreadable (%s), no usable state file: kept %d held cards",
+                       sorted(bad), len(state.pending))
