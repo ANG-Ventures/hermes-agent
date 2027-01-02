@@ -421,7 +421,7 @@ def test_a_correction_that_landed_without_an_answer_is_erased_under_either_id(ch
                         lambda self, text: find(self, text) if linked or len(saves) < n + 1 else ([], NOT_FOUND))
     rc, steps, out = _probe_chain(hs, capsys)
     assert rc == 1 and f"FAIL correction {n}" in out and steps[-1] == "PASS" and set(hs.docs) == {"real"}
-    assert ("Supersedes:" in saves[-1]["content"]) is not linked
+    assert ("Supersedes:" in saves[-1]["content"], "Corrects:" in saves[-1]["content"]) == (not linked, linked)
 
 
 @pytest.mark.parametrize("linked", [True, False])
