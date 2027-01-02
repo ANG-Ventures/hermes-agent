@@ -3086,8 +3086,7 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
             )
         except (kb.NoWorkerFlagSet, kb.FlagshipAssigneeRefused, kb.UnknownAssigneeRefused,
                 kb.StudioPinRefused) as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
+            return _err(str(exc))
     reclaimed = bool(receipt.get("reclaimed"))
     if not ok and receipt.get("hold_error"):
         print(
