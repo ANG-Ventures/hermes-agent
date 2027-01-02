@@ -42,7 +42,7 @@ NO_WORDS = frozenset({
     "reply_to_author_name", "auto_skill", "channel_prompt", "timestamp", "_goal_round", "edit_revision", "wake_kind",
     "deferred_reply_text", "_senders", "_reply_route", "_turn_origin", "_turn_client", "_webhook_delivery_platforms",
     "_webhook_pre_upgrade_key", "_loop_session_id", "_claimed_owner", "_stop_revoked_confirm_keys", "invoke_timing",
-    "_goal_reply", "metadata", "prompt_response",
+    "_goal_reply", "metadata", "prompt_response", "_contributions",
 })
 #: What a turn's text, its title and its quote are called once they left their event or their request.
 TURN_WORDS = frozenset({

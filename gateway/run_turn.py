@@ -2204,8 +2204,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             next_channel_prompt = turn_ctx.channel_prompt
             next_source = inbound_record.leftover_source(_leftover_steer_meta(result, pending), next_source)
             with self._follow_up_turn_event(next_source, session_key, source, None, pending) as (_hook_adapter, _turn_event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                # No text to prepare: the claim is for the turn's processing hooks.
-                _turn_event._contributions = inbound_record.leftover_contributions(_leftover_steer_meta(result, pending))
+                _turn_event._contributions = inbound_record.leftover_contributions(_leftover_steer_meta(result, pending))  # the claim is for the hooks
             # A leftover /steer that becomes this turn keeps its platform message id on the row (t_b8fbfc54).
             next_inbound_id = inbound_record.leftover_message_id(_leftover_steer_meta(result, pending))
 
