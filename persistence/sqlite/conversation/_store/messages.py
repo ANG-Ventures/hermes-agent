@@ -1461,7 +1461,7 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
         return False
     if holder._read_one(_DISPLAY_INDEX_MISSING_SQL, (session_id,)) is None:
         return True
-    if getattr(holder, "read_only", False) or holder._pinned_read_conn() is not None:  # a pinned read would not see it
+    if getattr(holder, "read_only", False):
         return False
 
     def _do(conn):
@@ -1469,6 +1469,7 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
         if missing is None:
             return True
         _reconcile_display_orders(holder, conn, session_id)
+        holder._snapshot_pins.outdated = True  # this thread's open read transaction does not see the slots
         return True
 
     return bool(holder._execute_write(_do))

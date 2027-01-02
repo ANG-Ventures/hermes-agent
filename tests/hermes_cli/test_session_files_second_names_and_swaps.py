@@ -443,18 +443,29 @@ def test_an_export_on_its_own_reader_reads_once_however_often_another_session_is
     assert [message.content for message in exported["one"]] == mac.ALL and exported["busy"] == ()
 
 
+def _display_texts(store) -> list[str]:
+    return [message.content for message in store.maintenance.export_session("one", include_compacted=True).messages]
+
+
 @pytest.mark.parametrize("reader", ["pooled", "its own"])
 def test_an_export_in_one_read_transaction_holds_the_rows_that_have_no_display_slot_yet(reader, home, monkeypatch):
     """An older release's rows get their slots on the first display read; one written beside the open read
-    transaction is not seen in it, and the export held no message at all."""
+    transaction is not seen in it, so the export reads again. It holds what it holds of rows that had their slots."""
     with closing(sqlite3.connect(home / "state.db")) as conn:
-        conn.execute("UPDATE messages SET display_order = NULL, display_identity = NULL")
+        conn.executemany("INSERT INTO messages (session_id, role, content, timestamp, message_uid, tool_call_id, active, "
+                         "compacted) VALUES ('one', ?, ?, 9.0, ?, ?, ?, ?)",
+                         [("tool", "the full output", "t", "call", 0, 1), ("tool", "short", "t", "call", 1, 0),
+                          ("user", "last", "u", None, 1, 0)])
         conn.commit()
     store, _door_ = _opened(home)
+    assert store.messages.ensure_display_index("one")
+    slotted = _display_texts(store)
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("UPDATE messages SET display_order = NULL, display_identity = NULL WHERE role = 'user'")
+        conn.commit()
     if reader == "its own":
         monkeypatch.setattr(store.maintenance._store.holder(), "_checkout_read_conn", lambda: None)
-    exported = store.maintenance.export_session("one", include_compacted=True)
-    assert [message.content for message in exported.messages] == ["before the heat"]
+    assert _display_texts(store) == slotted == ["before the heat", "the full output", "last"]
 
 
 def test_the_command_exports_a_prepared_home_while_a_turn_lands_every_20th_of_a_second(command_home, tmp_path, capsys):

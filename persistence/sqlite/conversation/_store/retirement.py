@@ -268,15 +268,18 @@ def exported_together(holder, read):
     """``read()``, an export's reads and its ``refuse_in_files``: on a store prepared for session files they see ONE
     generation, in one read transaction, so a fold that commits between them cannot pass rows from before it and a turn
     of any session meanwhile costs nothing. Only where none can be held (``_own_reader``) is each read its own: then it
-    reads again after any write landed meanwhile, and refuses (``changed``) when that never ends. Any other store has
-    nothing to fold, and no long read transaction is held there. Queued usage is written before the transaction begins."""
+    reads again after any write landed meanwhile, and refuses (``changed``) when that never ends. It also reads again
+    when the read itself gave rows of an older release their display slots (``_ensure_display_order``), which the open
+    transaction does not see. Any other store has nothing to fold, and no long read transaction is held there. Queued
+    usage is written before the transaction begins."""
     holder.flush_for_read()
     if not _has_file_state(holder):
         return read()
     for _ in range(_EXPORT_TRIES):
+        holder._snapshot_pins.outdated = False
         with _one_generation(holder) as consistent:
             exported = read()
-            if consistent():
+            if consistent() and not holder._snapshot_pins.outdated:
                 return exported
     raise SessionFileRefused("changed", (
         f"the export stopped: in {_EXPORT_TRIES} tries the session store could not be read in one transaction (it is not "
