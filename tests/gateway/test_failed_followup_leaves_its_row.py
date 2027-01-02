@@ -7,7 +7,7 @@ import time
 import pytest
 
 import gateway.run_turn_setup_guard as setup_guard
-from agent.turn_failure_copy import PARTIAL_FAILED_TURN_NOTICE
+from agent.turn_failure_copy import FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE
 from gateway.config import GatewayConfig
 from gateway.platforms.base import MessageEvent
 from gateway.run_turn_persistence import FOLLOWUP_ROW_WAIT_S
@@ -26,10 +26,12 @@ REFUSAL = RuntimeError("refused")
 
 
 def _turn(tmp_path, monkeypatch, texts, *, fails, began=False, error=CONTENTION, look=None,
-          locked=False):
+          locked=False, unresolved=False, opener_id=True):
     """The turn *texts[0]* opens, with the others queued behind it; the one that reads *fails* ends in *error*, before
     its agent was made or (*began*) after that wrote its row. *look* replaces the error reply's look for a row.
-    *locked*: another writer holds the database from the error until the reply is there. Returns the ``(role, text,
+    *locked*: another writer holds the database from the error until the reply is there. *unresolved*: the error is
+    raised where the turn's model and credentials are resolved, which makes it a failed result. *opener_id* false: the
+    opening message has no platform id, as a wake has none. Returns the ``(role, text,
     platform id)`` of each row the model reads next, the reply, and how long it took from the error."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
@@ -55,10 +57,18 @@ def _turn(tmp_path, monkeypatch, texts, *, fails, began=False, error=CONTENTION,
     adapter = HookRecordingAdapter()
     runner = _make_runner(adapter)
     runner.session_store, runner._async_session_store = store, AsyncSessionStore(store)
+    runner._session_db = db     # as in the gateway: the store's own handle
+
+    async def emit(*_args, **_kwargs):
+        return None
+    runner.hooks.emit = emit
     runner._take_steer_before_eviction = runner._queue_steer_after_eviction = lambda *_a, **_k: None
     runner._evict_cached_agent = lambda *_a, **_k: None
     opener, *queued = (MessageEvent(text=text, source=source, message_id=f"id-{text}") for text in texts)
-    adapter._pending_messages[key] = queued[0]
+    if not opener_id:
+        opener.message_id = None
+    if queued:
+        adapter._pending_messages[key] = queued[0]
     runner._session_state(key).conversation.queued_events.extend(queued[1:])
     runner._background_tasks = set()
     build = runner._run_agent_build_turn_context
@@ -72,7 +82,11 @@ def _turn(tmp_path, monkeypatch, texts, *, fails, began=False, error=CONTENTION,
                 lock.execute("BEGIN IMMEDIATE")
             if look:
                 monkeypatch.setattr(store, "has_input_owner", look)
-            if not began:
+            if unresolved:
+                def resolve(**_kwargs):
+                    raise error
+                runner._resolve_session_agent_runtime = resolve
+            elif not began:
                 raise error
         return build(*args, **kwargs)
     runner._run_agent_build_turn_context = built
@@ -101,8 +115,8 @@ def _answered(text):
     return [("user", text, f"id-{text}"), ("assistant", f"re: {text}", None)]
 
 
-def _failed(text):
-    return [("user", text, f"id-{text}"), ("assistant", PARTIAL_FAILED_TURN_NOTICE, None)]
+def _failed(text, notice=PARTIAL_FAILED_TURN_NOTICE):
+    return [("user", text, f"id-{text}"), ("assistant", notice, None)]
 
 
 @pytest.mark.parametrize("began", [False, True], ids=["before it began", "after its row was written"])
@@ -137,3 +151,24 @@ def test_a_refused_follow_up_takes_out_itself_and_not_the_turn_before_it(tmp_pat
 def test_an_opening_message_that_fails_is_recorded_as_before(tmp_path, monkeypatch):
     rows, *_ = _turn(tmp_path, monkeypatch, ["one", "two"], fails="one")
     assert rows == _failed("one")
+
+
+@pytest.mark.parametrize("texts", [["one"], ["one", "two"], ["one", "two", "three"]],
+                         ids=["the opening message", "one queued", "two queued"])
+def test_a_turn_whose_provider_cannot_be_resolved_is_one_row(tmp_path, monkeypatch, caplog, texts):
+    """Nothing ran and no agent was made, so nobody but the gateway can write the message (t_ad308aa4)."""
+    rows, reply, _took = _turn(tmp_path, monkeypatch, texts, fails=texts[-1], unresolved=True,
+                               error=RuntimeError("no credentials"))
+    spoken = [row for row in rows if row[0] != "session_meta"]
+    assert spoken == [row for text in texts[:-1] for row in _answered(text)] + _failed(texts[-1], FAILED_TURN_NOTICE)
+    assert FAILED_TURN_NOTICE in reply
+    assert not [record for record in caplog.records if record.levelname == "ERROR"], "the turn ends as a failed result"
+    warned = [record.getMessage() for record in caplog.records
+              if record.name == "gateway.run" and record.levelname == "WARNING" and "resolution failed" in record.getMessage()]
+    assert len(warned) == 1
+
+
+def test_an_answered_wake_is_not_written_again_for_the_follow_up_behind_it(tmp_path, monkeypatch):
+    """A wake has no platform id to be found by: writing "the turn's message" for the follow-up would repeat it."""
+    rows, *_ = _turn(tmp_path, monkeypatch, ["one", "two"], fails="two", unresolved=True, opener_id=False)
+    assert [row for row in rows if row[0] != "session_meta"] == _answered("one") + _failed("two", FAILED_TURN_NOTICE)

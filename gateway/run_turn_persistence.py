@@ -53,19 +53,25 @@ logger = logging.getLogger("gateway.run")
 FOLLOWUP_ROW_WAIT_S = 1.0
 
 
+def name_failed_followup(event: Any, prepared: Any) -> None:
+    """The event of the turn around the queued follow-up *event* names the follow-up that failed: that one, or one
+    that ran inside it."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    around = _SESSION_TURN_EVENT.get()
+    if around is not None:
+        around.failed_followup = getattr(event, "failed_followup", None) or (event, prepared)
+
+
 @contextmanager
 def named_if_it_fails(event: Any, prepared: Any) -> Iterator[str]:
     """Around the run of the queued follow-up *event*, which runs inside the turn it waited behind: yields its mark
     for the row its agent writes. An error that leaves it gets the error reply of the turn around it, whose event then
     names the follow-up the error began in (``_hmwa_record_failed_followup``)."""
-    from gateway.session_context import _SESSION_TURN_EVENT
-    around = _SESSION_TURN_EVENT.get()
     prepared.persistence_owner = uuid.uuid4().hex
     try:
         yield prepared.persistence_owner
     except Exception:
-        if around is not None:
-            around.failed_followup = getattr(event, "failed_followup", None) or (event, prepared)
+        name_failed_followup(event, prepared)
         raise
 
 
@@ -828,7 +834,12 @@ class GatewayTurnPersistenceMixin:
                 # An unanswered voice-note row (a drain cut its turn mid-STT) is not this message's
                 # turn: the replay that fails here still writes its own row, so it is not replayed again.
                 from gateway.auto_resume import UNANSWERED_VOICE_NOTE_KEY
-                if event.message_id and await store.has_platform_message_id(
+                followup = getattr(event, "failed_followup", None) if agent_result.get("never_began") else None
+                if followup is not None:
+                    # The result is of a queued follow-up no agent was made for; *event*'s own turn ran and has its row.
+                    await store.append_input(sid, await self._hmwa_masked_user_entry(*followup, ts),
+                                             unless=followup[1].persistence_owner)
+                elif event.message_id and await store.has_platform_message_id(
                         sid, str(event.message_id), unless_flag=UNANSWERED_VOICE_NOTE_KEY):
                     logger.info(
                         "Skipping duplicate user turn (message_id=%s) in session %s",
