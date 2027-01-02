@@ -283,12 +283,13 @@ def check_release(author, body, *, unproven=False):
                 'and put the reason on the next line. To set a hold, begin its reason with another word than `release`.')
 
 
-def check_merge_hold(task_id, author, body):
+def check_merge_hold(task_id, author, body, notes=None):
     """Refuse an operator's ``merge-hold:`` comment that names no end a script can check, on a card with no PR an operator
     reads anyway (hermes-home ``scripts/lib/land_hold_comment.py`` decides, rc 4 and its one line; its off switch is
     there). It runs as a process of its own: it reads GitHub and the lander's code, which a gateway must not keep loaded
     from the day it started. No checker, or one that fails, refuses nothing: the lander applies the same rule to the
-    comment when it reads the PR."""
+    comment when it reads the PR. What it prints about a comment it accepts (the hold holds no open PR yet) goes into the
+    list ``notes``, for the writer."""
     from hermes_cli.kanban_close_on_guard import _fleet_root, comment_can_hold
 
     checker = _fleet_root() / 'scripts' / 'lib' / 'land_hold_comment.py'
@@ -307,6 +308,8 @@ def check_merge_hold(task_id, author, body):
     if r.returncode or r.stderr.strip():
         logging.getLogger(__name__).warning('merge-hold comment on %s: rc %s %s', task_id, r.returncode,
                                             r.stderr.strip()[-300:])
+    if r.returncode == 0 and r.stdout.strip() and notes is not None:
+        notes.append(r.stdout.strip())
 
 
 def land_held_note(task_id, comment_id, author, body):

@@ -1048,6 +1048,8 @@ if 'crash' in body:
 if 'until:' not in body:
     print('refused: names no end')
     raise SystemExit(4)
+if 'later' in body:
+    print('HOLDS NO OPEN PR YET: ' + sys.argv[3])
 """
 
 
@@ -1072,6 +1074,23 @@ def test_a_hold_the_fleet_rule_refuses_is_not_posted(home, checker):
         kb.add_comment(c, tid, 'apollo', 'merge-hold: second. until: x/y#7 is merged')
         assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == [
             'second. until: x/y#7 is merged']
+
+
+def test_the_writer_is_told_what_the_fleet_rule_says_about_an_accepted_hold(home, checker, monkeypatch, capsys):
+    import json
+
+    from tools import kanban_tools as kt
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    monkeypatch.setattr(kt, '_persisted_identity', lambda: 'default')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+    for body, said in ('merge-hold: later. until: x/y#7 is merged', [f'HOLDS NO OPEN PR YET: {tid}']), \
+            ('merge-hold: until: x/y#7 is merged', []):
+        assert prs._cli('comment', tid, body, '--author', 'apollo') == 0
+        assert capsys.readouterr().out.splitlines()[1:] == said
+        assert json.loads(kt._handle_comment({'task_id': tid, 'body': body})).get('hold_note', '').splitlines() == said
+    with kb.connect_closing() as c:
+        assert len(kb.list_comments(c, tid)) == 4
 
 
 def test_the_fleet_rule_is_asked_only_about_a_comment_that_can_hold(home, checker):

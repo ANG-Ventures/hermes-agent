@@ -3550,6 +3550,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     run_id, session_ref = safe_comment_provenance(args.task_id)
+    notes: list[str] = []
     with kb.connect_closing() as conn:
         if run_id is None:
             # Human review lane: the session holding ``claim --review`` on this
@@ -3558,7 +3559,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
         try:
             cid = kb.SqliteRecordStore(conn).add_comment(
                 args.task_id, author, body, run_id=run_id, session_ref=session_ref, claimed_author=claimed,
-                if_latest_release=getattr(args, "if_latest_release", None),
+                if_latest_release=getattr(args, "if_latest_release", None), hold_notes=notes,
             )
         except ReleaseSuperseded as exc:
             return _err(f"kanban: comment not posted (--if-latest-release): {exc}", 3)
@@ -3571,7 +3572,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             return _err(f"kanban: comment not posted: {exc}", 2)
         receipt = poster_receipt(conn, args.task_id, author)
     print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "")
-          + land_held_note(args.task_id, cid, author, body) + chat_comment_note())
+          + "".join(f"\n{note}" for note in notes) + land_held_note(args.task_id, cid, author, body) + chat_comment_note())
     return 0
 
 
