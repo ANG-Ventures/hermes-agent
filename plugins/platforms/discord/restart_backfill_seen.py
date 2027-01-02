@@ -411,6 +411,17 @@ class SeenChatsState:
                     self._joined[mid], new = turn, True
         return new
 
+    def split_from_restored(self, restored: Callable[[int], bool]) -> bool:
+        """A turn restored from the gateway's files holds the messages its file names, and ``restored`` says so of each.
+        One that an earlier process joined to it after the file was written is not in it: it runs by itself. True when
+        there was one: the caller writes that to disk before the turn's row can exist."""
+        with self._lock:
+            left = [mid for mid, turn in self._joined.items()
+                    if mid not in self._taken and restored(turn) and not restored(mid)]
+            for mid in left:
+                del self._joined[mid]
+        return bool(left)
+
     def joined_into(self, message_ids: Iterable[Any]) -> list[int]:
         """The unfinished messages that were joined into the turns of these."""
         ids = {_as_id(mid) for mid in message_ids} - {0}

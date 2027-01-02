@@ -1315,16 +1315,125 @@ async def test_messages_joined_in_a_stored_turn_are_not_run_beside_it(home):
     for message in (first, second):
         await adapter._heard_message(message)
     inbound_record.mark_merged(turn, joined)
-    await adapter.note_joined(turn)  # stored: only the first one's id is in the file
+    await adapter.note_joined(turn)
     state = _restarted(adapter)
     _client(adapter, [chat])
-    adapter.mark_platform_message_held(str(first.id))
+    for message in (first, second):  # the file names both (``drain_notice.note_has``)
+        adapter.mark_platform_message_held(str(message.id))
 
     await adapter._backfill_missed_messages()
     assert _texts(adapter)[2:] == []
 
     adapter.note_inbound_settled(SimpleNamespace(message_id=str(first.id)))
     assert state.unfinished_of([second.id]) == [], "finished with the turn it is in"
+
+
+@pytest.mark.parametrize("first", ["the sweep", "the restored turn"])
+@pytest.mark.parametrize("joins", ["after the write", "during the write"])
+@pytest.mark.asyncio
+async def test_a_photo_that_joined_a_stored_prompt_and_is_not_in_its_file_runs_by_itself(home, monkeypatch, joins, first):
+    """An edited prompt is on disk, a photo joins it in the queue, and the gateway is killed before the turn's row. The
+    start ran the prompt without the photo, and the photo counted as finished with it. ``during the write``: the
+    photo came while the file was written, and the second write, which has it, failed."""
+    from gateway import queue_mgmt
+    from gateway.config import GatewayConfig, Platform
+    from gateway.fork_ext import restart_followups
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.platforms.event import MessageType, ProcessingOutcome
+    from tests.gateway.test_queue_held_spool_roundtrip import KEY, _runner
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987190)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    source = adapter.build_source(chat_id=str(chat.id), chat_type="group", user_id=str(PERSON.id),
+                                  guild_id=str(chat.guild.id))
+
+    def process():
+        runner, _ = _runner()
+        runner.adapters, runner.config = {Platform.DISCORD: adapter}, GatewayConfig()
+        runner._session_key_for_source, runner._is_session_running = (lambda source: KEY), (lambda key: True)
+        adapter._held_platform_message_ids = set()
+        return runner
+    said, photo = chat.say(_id(60), "as first typed"), chat.say(_id(50), "the photo")
+    for message in (said, photo):
+        await adapter._heard_message(message)
+    prompt = MessageEvent(text=said.content, message_id=str(said.id), raw_message=said, source=source)
+    picture = MessageEvent(text="", message_type=MessageType.PHOTO, message_id=str(photo.id), raw_message=photo,
+                           source=source, media_urls=["/p.jpg"], media_types=["image/jpeg"])
+    adapter._pending_messages[KEY] = prompt
+    write, written = restart_followups.spool_followup, []
+
+    def photo_joins_then_the_disk_is_full(**call):
+        if written:
+            return None
+        written.append(write(**call))
+        merge_pending_message_event(adapter._pending_messages, KEY, picture)
+        return written[0]
+    runner = process()
+    queue_mgmt._retype(prompt, "as edited", None)
+    with monkeypatch.context() as patched:
+        if joins == "during the write":
+            patched.setattr(queue_mgmt, "spool_followup", photo_joins_then_the_disk_is_full)
+        await queue_mgmt.save_queue(runner, KEY, adapter)
+    if joins == "after the write":
+        merge_pending_message_event(adapter._pending_messages, KEY, picture)
+    await adapter.on_processing_start(adapter._pending_messages.pop(KEY))  # killed here, before the turn's row
+
+    runner = process()
+    _restarted(adapter)
+    _client(adapter, [chat])
+    adapter._dispatched.clear()
+    await runner._load_restart_followups()
+    [again] = runner._restore_queue
+    assert (again.text, again.media_urls) == ("as edited", []), "the file is without the photo"
+
+    async def restored_turn():
+        await adapter.on_processing_start(again)
+        append_row(db, session_id, role="user", content=again.text, platform_message_id=str(said.id))
+        await adapter.on_processing_complete(again, ProcessingOutcome.SUCCESS)
+    if first == "the sweep":
+        await adapter._backfill_missed_messages()
+        await restored_turn()
+    else:
+        await restored_turn()
+        await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["the photo"]
+    adapter._held_platform_message_ids = set()
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=0.0)  # killed: as the disk has it
+    adapter._dispatched.clear()
+    await adapter._backfill_missed_messages()
+    assert _texts(adapter) == ["the photo"], "no row of its own yet: the next start runs it, and not the prompt"
+
+
+@pytest.mark.asyncio
+async def test_what_joins_a_restored_prompt_in_this_process_stays_with_it(home):
+    """It is in the turn that runs here, so nothing takes it out again: a kill after the turn's row ran it twice."""
+    from gateway import inbound_record
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987191)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    stored, later = chat.say(_id(60), "restored"), chat.say(_id(20), "typed now")
+    adapter.mark_platform_message_held(str(stored.id))
+    await adapter._heard_message(later)
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (stored, later))
+    inbound_record.mark_merged(turn, joined)
+    await adapter.on_processing_start(turn)
+    await adapter.note_joined(turn)
+    append_row(db, session_id, role="user", content="both", platform_message_id=str(stored.id))
+    adapter._held_platform_message_ids = set()
+    _restarted(adapter)
+    _client(adapter, [chat])
+    adapter._dispatched.clear()
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == []
 
 
 @pytest.mark.asyncio

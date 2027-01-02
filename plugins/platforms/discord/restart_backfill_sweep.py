@@ -167,6 +167,12 @@ def event_ids(state: Any, event: Any) -> list[Any]:
     return ids + state.joined_into(ids)
 
 
+async def split_from_restored(adapter: Any) -> None:
+    """Before the sweep looks and before a turn's row can exist: ``SeenChatsState.split_from_restored``."""
+    if adapter._restart_recovery.split_from_restored(adapter.platform_message_is_held):
+        await asyncio.to_thread(adapter._restart_recovery.flush)
+
+
 def turn_row_id(event: Any) -> Any:
     """The message id by which the transcript row of ``event``'s turn is found. A turn joined behind an unread steer has
     none of its own: the row names the steer's messages in its text, and the first of them stands for the turn."""
@@ -252,7 +258,7 @@ async def _recover_unfinished(sweep: _Sweep, channel: Any, mid: int, msg: Any = 
     turn = sweep.state.turn_of(mid)
     if turn and (sweep.adapter.platform_message_is_held(turn) or in_durable_queue(sweep.adapter, turn)):
         sweep.skipped_held += 1
-        return True  # its turn was stored over the restart and runs from there, with this message in it
+        return True  # its turn was stored over the restart with this message in it (``split_from_restored``)
     answered, present = already_taken(sweep.adapter, None, str(mid))
     if answered and not present and turn:
         answered, present = already_taken(sweep.adapter, None, str(turn))  # it ran inside that turn
@@ -538,6 +544,7 @@ async def run(adapter: Any, *, now: float) -> None:
         sweep = _Sweep(adapter)
         state = sweep.state
         losses = state.connection_losses
+        await split_from_restored(adapter)
         sweep.generation, sweep.floor, chats = state.open_chats()
         floor = sweep.floor
         sweep.oldest, sweep.stale = snowflake_at(now - RUN_WITHIN_S), snowflake_at(now - UNFINISHED_WITHIN_S)
