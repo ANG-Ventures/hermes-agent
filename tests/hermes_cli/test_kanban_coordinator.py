@@ -20,6 +20,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agent import execution
 from hermes_cli import kanban_coordinator as kco
@@ -870,7 +871,9 @@ def test_a_board_with_a_linear_checkpoint_is_writable_on_the_new_home(hosts, tmp
     Path(os.environ["FAKE_SSH_HOSTS"], "enrolled").write_text(str(home))
     (home / "kanban").mkdir(exist_ok=True)
     (home / "kanban" / "operator-token").write_text("synthetic-token")
-    (tmp_path / "b" / "config.yaml").write_bytes((home / "config.yaml").read_bytes())
+    config = yaml.safe_load((home / "config.yaml").read_text())
+    config.setdefault("kanban", {})["home_backup_check"] = "true"
+    (tmp_path / "b" / "config.yaml").write_text(yaml.safe_dump(config))
     kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
     b = hosts("b")
     with kbc.connect_closing() as conn:
@@ -1880,6 +1883,7 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
 
 
 @needs_rsync
+@pytest.mark.slow_test(180, reason="four whole moves, each step a `hermes` process of its own; 59 to 95 s measured on a pool host at load 310")
 def test_the_board_comes_back_only_with_a_route_for_the_home_it_leaves(hosts):
     a = hosts("a")
     task = _card_with_file()

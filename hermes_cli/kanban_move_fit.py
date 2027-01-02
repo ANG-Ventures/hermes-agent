@@ -107,8 +107,9 @@ def fit(root: Path, token: str = "") -> dict:
     ones answer it (``pool_short``: under :data:`POOL_SHARE` of them do), and why its dispatcher would place nothing
     on the pool (``pool_off``: the operator's switch, or a refused pool; ``guest_off``: what stops it only on a home the
     board moved to, which this computer is not yet when it is asked), why its backup does not count
-    (``backup_fault``), what copies its database files page by page (``page_copies``), and the attachment rows a move from
-    here would leave without their file (``not_carried``)."""
+    (``backup_fault``), what copies its database files page by page (``page_copies``, asked of the new home
+    only: with ``token``), and the attachment rows a move from here would leave without their file (``not_carried``,
+    asked of the old one)."""
     from hermes_cli import kanban_coordinator as kco
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_home_files
@@ -159,8 +160,8 @@ def fit(root: Path, token: str = "") -> dict:
     elif len(answered) < POOL_SHARE * len(active):
         short = (f"{len(answered)} of {len(active)} active pool hosts answer the worker key from there, fewer than "
                  f"{POOL_SHARE:.0%} (no answer: {', '.join(silent)})")
-    return {"backup_fault": _backup_fault(root, kanban_cfg), "page_copies": page_copies(root),
-            "not_carried": not_carried(root, kco.board_dbs(root)),
+    return {"backup_fault": _backup_fault(root, kanban_cfg), "page_copies": page_copies(root) if token else [],
+            "not_carried": {} if token else not_carried(root, kco.board_dbs(root)),
             "host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
             "commit": runtime_commit(), "pool_hosts": len(others), "pool_hosts_active": len(active),
             "pool_hosts_answered": len(answered), "pool_hosts_silent": silent, "pool_short": short,

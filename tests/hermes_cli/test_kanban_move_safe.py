@@ -140,7 +140,7 @@ def test_a_new_home_without_a_working_backup_is_refused(hosts):
     assert kco.read_pointer(a).state == kco.HERE
     (a / "config.yaml").write_text("")                          # the home that gives the board away needs none
     (b / "config.yaml").write_text("kanban:\n  home_backup_check: test -d kanban\n")        # run in that home
-    fitness.refuse_unfit(fitness.fit(a), kco.End("b", REMOTE_CMD).call("fit"))
+    fitness.refuse_unfit(fitness.fit(a), kco.End("b", REMOTE_CMD).call("fit", "--token", "tok"))
 
 
 def test_a_page_copy_of_the_old_file_is_named_and_stops_the_way_back(hosts, tmp_path, monkeypatch):
@@ -157,7 +157,7 @@ def test_a_page_copy_of_the_old_file_is_named_and_stops_the_way_back(hosts, tmp_
             told = kco.point(a, state=kco.AWAY, home=socket.gethostname(), ssh="b", remote_cmd=REMOTE_CMD, epoch=1, token="tok")
             assert len(told["still_copied"]) == 1 and told["still_copied"][0].endswith(f"(pid {copy.pid}): {a / 'kanban.db'}")
             with pytest.raises(kco.MoveRefused, match=f"pid {copy.pid}.*stop it, and start it again with a fresh copy"):
-                fitness.refuse_unfit({"host": "b", "commit": fitness.fit(a)["commit"], "pool_hosts": 0}, fitness.fit(a), socket.gethostname())
+                fitness.refuse_unfit({"host": "b", "commit": fitness.fit(a)["commit"], "pool_hosts": 0}, fitness.fit(a, "back"), socket.gethostname())
         finally:
             copy.communicate(b"\n", timeout=30)
     assert fitness.page_copies(a) == []
