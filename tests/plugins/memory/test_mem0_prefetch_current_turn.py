@@ -11,6 +11,7 @@ waited on. ``prefetch_on_current_turn: false`` restores the previous-message loo
 import itertools
 import json
 import logging
+import socket
 import threading
 import time
 import urllib.error
@@ -21,7 +22,7 @@ import pytest
 import plugins.memory.mem0 as mem0_mod
 from agent.memory_context import build_memory_context_block
 from agent.memory_manager import MemoryManager
-from plugins.memory.mem0 import Mem0MemoryProvider, gbrain_recall, turn_search
+from plugins.memory.mem0 import Mem0MemoryProvider, gbrain_recall, hindsight_backend, turn_search
 
 
 def _provider(monkeypatch, tmp_path, **cfg):
@@ -1205,3 +1206,85 @@ def test_a_refused_search_the_turn_did_not_take_is_not_followed(monkeypatch, tmp
     _, block, finish = _late_turn(monkeypatch, tmp_path, c, before=refuse, asks="which printer is in the garage",
                                   waited=False, prefetch_late_join=True)
     assert block == "" and finish() == [] and c.calls == []
+
+
+# ---- a turn that has ended gives its late-join slot back (Prism 5c8a8a506820) ------------------------
+def _silent_store(request, *, accepts=True):
+    """A store on loopback that never answers. Returns (its url, accept: wait for the next connection)."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(16 if accepts else 0)
+    held = [server]
+
+    def accept(timeout=10):
+        server.settimeout(timeout)
+        held.append(server.accept()[0])
+
+    def connect():
+        held.append(socket.socket())
+        held[-1].setblocking(False)
+        held[-1].connect_ex(server.getsockname())
+    if not accepts:
+        for _ in range(4):   # its queue is full: the next connect gets no reply
+            connect()
+    request.addfinalizer(lambda: [s.close() for s in held])
+    return f"http://127.0.0.1:{server.getsockname()[1]}", accept
+
+
+def _late_only(p, delivered):
+    """A turn whose own search was never sent, so it only has the late one. Returns the turn's end."""
+    handle, ended = turn_search._TurnSearch(p, "s", "where is the backup schedule for the nas", 1.5, status="busy"), threading.Event()
+    handle.asked = True
+    handle.on_late(lambda text: delivered.append(text) or True, ended)
+    return ended
+
+
+def test_four_ended_turns_on_a_silent_store_leave_room_for_a_fifth(monkeypatch, tmp_path, request, caplog):
+    url, accept = _silent_store(request)
+    monkeypatch.setattr(turn_search, "_LATE_JOINS", threading.BoundedSemaphore(4))
+    p = _provider(monkeypatch, tmp_path, prefetch_late_join=True)
+    monkeypatch.setattr(p, "_get_client", lambda: mem0_mod._DirectRestMem0Client(url, "k", "apollo", "ace"))
+    caplog.set_level(logging.INFO, logger="plugins.memory.mem0")
+    delivered = []
+    turns = [_late_only(p, delivered) for _ in range(4)]
+    for _ in turns:
+        accept()   # all four searches are at the store
+    for ended in turns:
+        ended.set()
+    assert turn_search._LATE_JOINS.acquire(timeout=2)
+    turn_search._LATE_JOINS.release()
+    fifth = _late_only(p, delivered)
+    accept(timeout=2)
+    fifth.set()
+    assert all(turn_search._LATE_JOINS.acquire(timeout=10) for _ in range(4))   # every search has stopped
+    assert delivered == [] and "outcome=busy" not in caplog.text
+
+
+@pytest.mark.platforms("linux")   # how a full accept queue looks to the next connect differs per OS
+def test_an_ended_turn_frees_its_slot_while_the_store_does_not_even_accept(monkeypatch, tmp_path, request):
+    url, _ = _silent_store(request, accepts=False)
+    monkeypatch.setattr(turn_search, "_LATE_JOINS", threading.BoundedSemaphore(1))
+    p = _provider(monkeypatch, tmp_path, prefetch_late_join=True)
+    asked = threading.Event()
+    client = mem0_mod._DirectRestMem0Client(url, "k", "apollo", "ace")
+    monkeypatch.setattr(p, "_get_client", lambda: asked.set() or client)
+    ended = _late_only(p, [])
+    assert asked.wait(10)
+    ended.set()
+    assert turn_search._LATE_JOINS.acquire(timeout=3)
+
+
+def test_a_late_search_stopped_by_its_turn_says_nothing_about_hindsight(monkeypatch, tmp_path, request):
+    """recall_backend hindsight: no failure for its breaker, and mem0 is not asked in its place."""
+    url, accept = _silent_store(request)
+    monkeypatch.setattr(turn_search, "_LATE_JOINS", threading.BoundedSemaphore(1))
+    p = _provider(monkeypatch, tmp_path, prefetch_late_join=True)
+    mem0 = _LateStore()
+    recall = hindsight_backend.RecallClient({"hindsight_host": url}, user_id="ace", agent_id="apollo",
+                                            mem0_client=lambda: mem0, turn_wait_s=30)
+    monkeypatch.setattr(p, "_get_recall_client", lambda: recall)
+    ended = _late_only(p, [])
+    accept()
+    ended.set()
+    assert turn_search._LATE_JOINS.acquire(timeout=2)
+    assert recall._breaker._consecutive_failures == 0 and mem0.calls == []
