@@ -1064,12 +1064,12 @@ def _without_merged_continuation_marker(content: Any) -> Any:
 
 def shown_without_replay_frame(message: Any, shown: dict[str, Any]) -> dict[str, Any]:
     """*shown* (a display projection of *message*) without the model-only text in front of what was sent:
-    the replay frame of a re-statement, or a continuation marker merged into the row.
-
-    The re-statement is the same message as the request it repeats (its uid, or a carrier's absorbed uid),
-    so the display reads fold the two into one row; this is what that row shows."""
+    the replay frame of a re-statement, or a continuation marker merged into the row. A re-statement and its
+    request are one message (by uid), so the display reads fold them into one row; this is what that row shows."""
+    from session_rules import origin, retry
     if restates_inflight_request(message):
-        shown["content"] = _without_replay_frame(shown.get("content"))
+        shown["content"] = (retry.without_replay_frame(shown.get("content"), message) if origin.switched_on()
+                            else _without_replay_frame(shown.get("content")))
     if message.get("role") == "user":
         shown["content"] = _without_merged_continuation_marker(shown.get("content"))
     return shown

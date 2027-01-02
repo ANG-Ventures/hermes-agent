@@ -179,7 +179,8 @@ def plan_user_turn_rewind(
     """Every read and check :meth:`rewind_user_turn` makes before its write, with no write: the
     gateway ``/retry`` commits the planned rewind inside its re-send's admission transaction
     (``rewind_in_transaction`` with the plan's pins), so a refused re-send leaves it unapplied."""
-    from session_rules.turns import history_before_user_originated_turn, retryable_user_text, split_user_originated_turn, user_originated_turn_view
+    from session_rules.retry import recovery_note
+    from session_rules.turns import ORIGIN, history_before_user_originated_turn, retryable_user_text, split_user_originated_turn, user_originated_turn_view
     from session_rules.turns import _is_ephemeral_scaffolding
 
     expected_active_ids = get_active_message_ids(holder, session_id)
@@ -214,6 +215,13 @@ def plan_user_turn_rewind(
     # Retry re-sends the stored bytes: ``"".join`` of the text parts, never the "\n"-joined display
     # flattening (wire bytes == stored bytes; ``"ab"`` must not come back as ``"a\nb"``).
     live_text = retryable_user_text(live_view.get("content")) if require_retryable else None
+    if require_retryable and (note := recovery_note(target, stored)) is not None:
+        before, target = note
+        prefix, durable_prefix = [*prefix, *before], [*durable_prefix, *before]
+        # It keeps its kind and writer: whoever sends it again must not call it the person's.
+        live_view = {**history_before_user_originated_turn([target], 0, requests=True)[1],
+                     **{key: target[key] for key in ("display_kind", ORIGIN) if key in target}}
+        live_text = retryable_user_text(live_view.get("content"))
     target_row_id = target.get("_row_id")
     if not isinstance(target_row_id, int):
         raise RuntimeError("rewind target has no durable row identity")

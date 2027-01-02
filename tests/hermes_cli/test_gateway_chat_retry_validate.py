@@ -50,6 +50,8 @@ RESUMED = '[System note: Your previous turn was interrupted mid-run. The interru
     (_with_task_list('ship X', 'human'), 'human', ['ship X']),
     ({'role': 'user', 'content': RESUMED, 'origin': 'continuation', 'display_kind': 'auto_continue'},
      'continuation', [RESUMED]),
+    ({'role': 'user', 'content': 'card t_1 is done', 'origin': 'wake', 'display_kind': 'internal_notification'},
+     'wake', {'off': [], 'shadow': [], 'on': ['card t_1 is done']}),  # as a gateway stores its wake
 ])
 async def test_retry_refuses_an_unresendable_turn_before_rewinding(
         tmp_path, monkeypatch, mode, content, writer, submitted):
@@ -84,15 +86,18 @@ async def test_retry_refuses_an_unresendable_turn_before_rewinding(
         view = SimpleNamespace(client=_Bridge(connection), session_id=ref.session_id,
                                mutations=PreparedMutations(), submit=AsyncMock(), generation=0)
         active = lambda: len(transcript_rows(db, ref.session_id))
+        if isinstance(submitted, dict):
+            submitted = submitted[mode]
         if submitted is None:
             with pytest.raises(GatewayClientError, match=r'^/retry: retry does not support media'):
                 await run_command(view, '/retry', '')
             assert active() == 2 and not view.submit.called
         else:
             await run_command(view, '/retry', '')
-            assert active() == 0
+            assert active() == (0 if submitted else 2)
             assert [call.args[0] for call in view.submit.await_args_list] == submitted
             # What the gateway stamps on the text this client now sends.
-            assert client_origin(authority.sessions[ref.session_id].host_prompts, submitted[0]) == writer
+            for text in submitted:
+                assert client_origin(authority.sessions[ref.session_id].host_prompts, text) == writer
     finally:
         store.close_all_db_handles()

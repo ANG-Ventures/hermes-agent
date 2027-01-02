@@ -37,7 +37,7 @@ def carrier_session(tmp_path):
     db = open_persistence(profile_scope(home=server._launch_home()))
     installed_ids: list[str] = []
 
-    def install(history: list[dict]):
+    def install(history: list[dict], *, resumed: bool = False):
         sid = f"carrier-sid-{len(installed_ids)}"
         session_key = f"carrier-session-{len(installed_ids)}"
         installed_ids.append(sid)
@@ -49,7 +49,7 @@ def carrier_session(tmp_path):
                 {"role": message["role"], "content": message.get("content"),
                  **{key: message[key] for key in ("origin", "display_kind", "display_metadata") if key in message}},
             )
-        durable = conversation(db, session_key)
+        durable = conversation(db, session_key, ConversationRequest(repair_alternation=resumed))
         agent = SimpleNamespace(
             _session_messages=list(durable),
             _last_flushed_db_idx=len(durable),
@@ -153,6 +153,40 @@ def test_a_task_list_joined_to_the_ask_is_not_sent_again(carrier_session, origin
     replace_context_note(row, "ship X", "ship X\n\nthe task list", "the task list")
     sid, _key, _session = install([row, {"role": "assistant", "content": "failed"}])
     assert _dispatch(sid, name)["result"]["message"] == "ship X"
+
+
+@pytest.mark.parametrize("name", ["retry", "undo"])
+@pytest.mark.parametrize("lead", ["    ", "\n", "\t"])
+def test_a_task_list_joined_to_an_indented_ask(carrier_session, origin_switch, name, lead):
+    """A reload strips the ask, so its layout has to be measured again. Switched off the list is still sent."""
+    from agent.session_persistence import replace_context_note
+
+    _db, install = carrier_session
+    row = {"role": "user", "content": f"{lead}ship X", "origin": "human"}
+    replace_context_note(row, row["content"], f"{lead}ship X\n\nthe task list", "the task list")
+    sid, _key, session = install([row, {"role": "assistant", "content": "failed"}])
+    assert _dispatch(sid, name)["result"]["message"] == (
+        "ship X" if origin_switch == "on" else "ship X\n\nthe task list")
+    assert session["history"] == []
+
+
+def test_retry_sends_the_recovery_note_without_the_prompt_saved_before_it(carrier_session, origin_switch):
+    """The note repeats the prompt. The prompt stays, as the crash left it. Switched off both are still sent."""
+    from tui_gateway.server import _auto_continue_note, _write_submit_user_row
+
+    db, install = carrier_session
+    note = {"role": "user", "content": _auto_continue_note("ship X"), "origin": "continuation",
+            "display_kind": "auto_continue"}
+    sid, key, session = install([
+        {"role": "user", "content": "old ask", "origin": "human"}, {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "ship X", "origin": "human"}, note, {"role": "assistant", "content": "failed"}],
+        resumed=True)
+    sent, on = _dispatch(sid, "retry")["result"]["message"], origin_switch == "on"
+    assert sent == (note["content"] if on else f"ship X\n\n{note['content']}")
+    left = ["old ask", "old answer", *(["ship X"] if on else [])]
+    assert [m["content"] for m in session["history"]] == [r["content"] for r in transcript_rows(db, key)] == left
+    session.pop("_notif_turn_claim", None)
+    assert _write_submit_user_row(session, sent, None).get("origin") == ("continuation" if on else None)
 
 
 def _batch_row(ask):

@@ -9,7 +9,7 @@ import sys
 import time
 from typing import Any, Callable, MutableMapping, Optional
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY, steer_origin_names
-from session_rules.origin import reading
+from session_rules.origin import layout_as_loaded, reading
 from session_rules.retry import as_opener
 from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
 from session_rules.tool_call_uids import tool_call_uid_map
@@ -1846,7 +1846,7 @@ def _restore_optional_columns(row, msg, include_summary_markers):
         if value := row[col]:
             msg[col] = value
     if (metadata := row["display_metadata"]) and (decoded := _decode_display_metadata(metadata)) is not None:
-        msg["display_metadata"] = decoded
+        msg["display_metadata"] = layout_as_loaded(decoded, msg["content"], row["content"])
         lift_data_use(msg)
     if include_summary_markers and row["_compressed_summary"]:
         msg["_compressed_summary"] = True

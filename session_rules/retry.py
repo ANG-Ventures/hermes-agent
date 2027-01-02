@@ -4,18 +4,20 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
-from session_rules import origin
-from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS
+from session_rules import origin, turns
+from session_rules.display_kinds import AUTO_CONTINUE_DISPLAY_KIND, MACHINERY_DISPLAY_KINDS
 from session_rules.turns import (
-    ABSORBED_MESSAGE_UIDS, _opens_with_replay_frame, _without_replay_frame, message_uid_or_none, opened_turn,
-    restates_inflight_request, uid_list, user_originated_turn_view,
+    ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, ORIGIN, _SUMMARY_END_MARKER, _opens_with_replay_frame,
+    _without_replay_frame, carrier_restates_inflight_request, is_compaction_summary_message, message_uid_or_none,
+    opened_turn, restates_inflight_request, uid_list, user_originated_turn_view,
 )
 
 Row = dict[str, Any]
 
-# ``display_metadata`` key beside ``turns.INFLIGHT_TASK_RESTATEMENT``, on a request stored as parts: how many frames the
-# compressor put in front of it, one per re-statement. A part behind them that reads the same is the person's.
-RESTATEMENT_FRAMES = "compaction_restatement_frames"
+# ``display_metadata`` key beside ``turns.INFLIGHT_TASK_RESTATEMENT``, on a request stored as parts: how many of the
+# frames in front of it were sent by the person. Each re-statement puts one more before them, so the others are the
+# compressor's. It never changes, so code that does not know it cannot make it wrong.
+OWN_FRAMES = "compaction_own_frames"
 
 
 def as_opener(row: Row) -> Row:
@@ -27,17 +29,61 @@ def as_opener(row: Row) -> Row:
     return {key: value for key, value in row.items() if key != "display_kind"}
 
 
+def _frames_in_front(content: Any) -> int:
+    count = 0
+    while _opens_with_replay_frame(content):
+        content, count = _without_replay_frame(content), count + 1
+    return count
+
+
+def own_frames(row: Mapping[str, Any]) -> int | None:
+    """How many of the frames in front of the request *row* the person sent, or None when nothing tells: a request
+    restated before ``OWN_FRAMES`` was written, and one stored before rows had an origin."""
+    metadata, found = row.get("display_metadata") or {}, _frames_in_front(row.get("content"))
+    if metadata.get(INFLIGHT_TASK_RESTATEMENT) is True:
+        own = metadata.get(OWN_FRAMES)
+        return own if type(own) is int and 0 <= own < found else None
+    return found if not found or origin.known_origin(row.get(ORIGIN)) else None
+
+
 def without_replay_frame(content: Any, row: Row) -> Any:
-    """*content*, which a client's /retry sends of the stored *row*, without the compressor's words to the model in front
-    of a restated request: a request stored as parts (one with an image) gets them again at each restatement, and the
-    row counts them, so the same words behind them stay: the person sent those. A row stored before the count existed
-    loses every one in front. As stored unless ``records.message_origin`` is on."""
-    if origin.switched_on() and restates_inflight_request(row):
-        frames = (row.get("display_metadata") or {}).get(RESTATEMENT_FRAMES)
-        while frames != 0 and _opens_with_replay_frame(content):
-            content = _without_replay_frame(content)
-            frames = frames - 1 if type(frames) is int else None
+    """*content*, the request in the stored *row*, without the compressor's words to the model in front of a restated
+    one. The same words behind them stay: the person sent those. Text gets them once however often it is restated; a
+    request stored as parts (one with an image) gets them again each time, and loses every one in front when
+    ``own_frames`` cannot tell. As stored unless ``records.message_origin`` is on."""
+    if not origin.switched_on() or not restates_inflight_request(row):
+        return content
+    restated = (row.get("display_metadata") or {}).get(INFLIGHT_TASK_RESTATEMENT) is True
+    if not restated and not is_compaction_summary_message(row) and own_frames(row) is not None:
+        return content
+    frames = 1 if isinstance(content, str) else _frames_in_front(content) - ((own_frames(row) or 0) if restated else 0)
+    for _ in range(frames):
+        content = _without_replay_frame(content)
     return content
+
+
+def request_to_restate(row: Row) -> Any:
+    """The content of the request *row*, for the compressor to state again: behind its summary, when it is joined to one,
+    and without the frame of the last time."""
+    _, marker, behind = turns._content_text_for_contains(row.get("content")).rpartition(_SUMMARY_END_MARKER)
+    # The flag too: a summary stored before rows had an origin is not read as one once its layout names a writer.
+    flagged = bool(row.get(turns.COMPRESSED_SUMMARY_METADATA_KEY)) and _opens_with_replay_frame(behind)
+    if marker and (flagged or carrier_restates_inflight_request(row)):
+        return _without_replay_frame(behind)
+    return without_replay_frame(row.get("content"), row)
+
+
+def recovery_note(target: Row, rows: Sequence[Row]) -> tuple[list[Row], Row] | None:
+    """``(rows before it, the note)`` when *target* is a prompt and the note a crash recovery resumed it with, which a
+    reload joined: the note repeats the prompt, so a retry sends the note alone and leaves the prompt where it is.
+    *rows* are the stored ones, by ``_row_id``. None unless ``records.message_origin`` is on."""
+    if not origin.switched_on():
+        return None
+    ids = {target.get("_row_id"), *(target.get("_absorbed_row_ids") or ())}
+    joined = [row for row in rows if row.get("role") == "user" and row.get("_row_id") in ids]
+    if len(joined) < 2 or joined[-1].get("display_kind") != AUTO_CONTINUE_DISPLAY_KIND:
+        return None
+    return joined[:-1], joined[-1]
 
 
 def _is_notice(row: Mapping[str, Any]) -> bool:
@@ -75,7 +121,8 @@ def plan_retry(history: Sequence[Row], rows: Sequence[Row]) -> tuple[list[Row], 
     model may have acted on it. A notice inside an unfinished answer stays alone: what follows answers both.
 
     The repair joins a notice and a typed message that stand side by side into one user row. Such a target is
-    returned as its stored rows again, or the notice would be sent once more as the person's own words."""
+    returned as its stored rows again, or the notice would be sent once more as the person's own words; so is, with
+    ``records.message_origin`` on, a prompt joined to its crash-recovery note, which repeats it."""
     index, at = _last_typed(history, rows)
     if index is None:
         return None
@@ -84,7 +131,8 @@ def plan_retry(history: Sequence[Row], rows: Sequence[Row]) -> tuple[list[Row], 
     target = history[index]
     uids = _uids(target)
     joined = [i for i, row in enumerate(rows) if message_uid_or_none(row) in uids]
-    if user_originated_turn_view(target, requests=True) is None or any(_is_notice(rows[i]) for i in joined):
+    recovered = origin.switched_on() and len(joined) > 1 and rows[at].get("display_kind") == AUTO_CONTINUE_DISPLAY_KIND
+    if recovered or user_originated_turn_view(target, requests=True) is None or any(_is_notice(rows[i]) for i in joined):
         history = [*history[:index], *(rows[i] for i in joined if i < at), rows[at]]
         index = len(history) - 1
     kept: list[Row] = []

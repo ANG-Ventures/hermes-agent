@@ -192,7 +192,7 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
 
     const replay = Number(replayed?.rewound_count ?? 0) > 0
     const receipt = replay ? replayed : await deriveAndRewind(out, turnsBack, intent, deriveOnly)
-    const cut = replay ? (pendingRewindCuts.get(sessionId) ?? turnsBack) : turnsBack
+    const cut = pendingRewindCuts.get(sessionId) ?? turnsBack
     pendingRewindCuts.delete(sessionId)
 
     if (!receipt) {
@@ -238,8 +238,15 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
     const nothing = intent === 'retry' ? copy().retryNothing : copy().undoNothing
     // The resume snapshot carries every row's durable id and primes the CAS revision/generation the
     // rewind mutation presents, as Ink's mutateCanonical does.
-    const snapshot = await requestGateway<{ messages?: SnapshotRow[] }>('session.resume', { session_id: sessionId })
-    const target = userTurnFromEnd(Array.isArray(snapshot?.messages) ? snapshot.messages : [], turnsBack)
+    const snapshot = await requestGateway<{ messages?: SnapshotRow[]; retry_target?: null | SnapshotRow }>(
+      'session.resume',
+      { session_id: sessionId, ...(intent === 'retry' ? { display_projection: true } : {}) }
+    )
+
+    // The owner's own reading of the request /retry sends again wins over these rows, as in Ink: it knows a wake's,
+    // a crash recovery's, and one a compaction joined to its summary. Only sent while `records.message_origin` is on.
+    const shown = userTurnFromEnd(Array.isArray(snapshot?.messages) ? snapshot.messages : [], turnsBack)
+    const target = intent === 'retry' && snapshot?.retry_target !== undefined ? snapshot.retry_target : shown
 
     if (!target) {
       return void render(nothing)
@@ -261,8 +268,9 @@ export function sessionCommandHandlers<C extends { arg: string }>(env: SessionCo
       return { deferred: true, derivedRowId: target.row_id as number, target_message: { content: target.content } }
     }
 
-    // A derived target: retained by operation alone, so a repeat after a lost reply re-sends it.
-    pendingRewindCuts.set(sessionId, turnsBack)
+    // A derived target: retained by operation alone, so a repeat after a lost reply re-sends it. A request nobody typed
+    // has no bubble: counting bubbles back would take an older exchange off the screen.
+    pendingRewindCuts.set(sessionId, target.row_id === shown?.row_id ? turnsBack : 0)
 
     const receipt = await requestGateway<RewindReceipt>('session.rewind', {
       session_id: sessionId,

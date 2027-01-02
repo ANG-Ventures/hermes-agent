@@ -65,7 +65,8 @@ from agent.custom_entry_pool import live_entry_name
 from agent.redact import redact_derived_text, redact_sensitive_text, redact_signing_material
 from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
-from session_rules.origin import human_answer, reader, stamp as stamp_origin
+from session_rules.origin import human_answer, reader, stamp as stamp_origin, switched_on
+from session_rules.retry import request_to_restate
 from session_rules.turns import carry_summary_into_replay_sidecars, drop_stale_api_content
 from persistence.core.errors import PersistenceError
 from persistence.workers.vocabulary import PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY, PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY
@@ -1385,14 +1386,13 @@ def _restated_request_text(content: Any) -> str:
     return text
 
 
-def _request_text_as_typed(content: Any) -> str:
-    """The request a user turn carries, byte for byte: what follows the last in-flight replay frame and the
-    newline that ends it. A re-statement repeats it verbatim, so the one transcript row showing it (#131104)
-    keeps the user's indentation and trailing text."""
-    text = _content_text_for_contains(content)
-    if _INFLIGHT_TASK_REPLAY_HEADER in text:
-        text = text.rsplit(_INFLIGHT_TASK_REPLAY_HEADER, 1)[1].removeprefix("\n")
-    return text
+def _request_text_as_typed(row: dict[str, Any]) -> str:
+    """The request in *row*, byte for byte, without an earlier replay frame: its one transcript row (#131104) keeps the
+    user's spacing. Unless ``records.message_origin`` is on, text in front of a frame the user quoted is lost."""
+    if switched_on():
+        return _content_text_for_contains(request_to_restate(row))
+    _, frame, text = _content_text_for_contains(row.get("content")).rpartition(_INFLIGHT_TASK_REPLAY_HEADER)
+    return text.removeprefix("\n") if frame else text
 
 
 def _authored_request_text(content: Any) -> str:
@@ -4795,9 +4795,9 @@ Write only the summary body. Do not include any preamble or prefix."""
             return compressed
 
         # Keep any reply pointer: the restated task still needs its disambiguation.
-        if not _restated_request_text(inflight.get("content")):
+        task_text = _request_text_as_typed(inflight)
+        if not task_text.strip():
             return compressed
-        task_text = _request_text_as_typed(inflight.get("content"))
         frame = _INFLIGHT_TASK_REPLAY_HEADER + "\n"
 
         if not self.quiet_mode:

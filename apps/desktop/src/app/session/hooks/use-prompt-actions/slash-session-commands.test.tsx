@@ -238,6 +238,70 @@ describe('/retry on a canonical session', () => {
     expect(callsOf(requestGateway, 'slash.exec')).toEqual([])
   })
 
+  // `records.message_origin` on: the owner names the request, here the note a crash recovery resumed a turn with.
+  const RECOVERED = {
+    ...SNAPSHOT,
+    messages: [
+      { role: 'user', content: 'old ask', row_id: 11 },
+      { role: 'assistant', content: 'old answer', row_id: 12 },
+      { role: 'user', content: 'note: ship X', display_kind: 'auto_continue', row_id: 13 },
+      { role: 'assistant', content: 'failed', row_id: 14 }
+    ]
+  }
+
+  const recovered = (snapshot: object, target: number, content: string) =>
+    gateway(method => {
+      if (method === 'session.resume') {
+        return snapshot
+      }
+
+      if (method === 'session.rewind') {
+        return { rewound_count: 15 - target, target_message: { id: target, content } }
+      }
+    })
+
+  it('sends the request the owner names, and keeps the exchange before it on screen', async () => {
+    const requestGateway = recovered(
+      { ...RECOVERED, retry_target: { role: 'user', content: 'note: ship X', row_id: 13 } },
+      13,
+      'note: ship X'
+    )
+
+    const handle = await mountWith(requestGateway, boundMessages(['old ask', 'old answer']))
+    await handle.submitText('/retry')
+
+    expect(callsOf(requestGateway, 'session.resume')[0]).toEqual({
+      session_id: RUNTIME_SESSION_ID,
+      display_projection: true
+    })
+    expect(callsOf(requestGateway, 'session.rewind')).toEqual([
+      { session_id: RUNTIME_SESSION_ID, target_message_id: 13, derived_target: true }
+    ])
+    expect(callsOf(requestGateway, 'prompt.submit')).toEqual([expect.objectContaining({ text: 'note: ship X' })])
+    expect(renderedText(handle)).toContain('old answer')
+  })
+
+  it('sends nothing when the owner names no request', async () => {
+    const requestGateway = recovered({ ...RECOVERED, retry_target: null }, 11, 'old ask')
+    const handle = await mount(requestGateway)
+    await handle.submitText('/retry')
+
+    expect(callsOf(requestGateway, 'session.rewind')).toEqual([])
+    expect(renderedText(handle)).toContain(copy.retryNothing)
+  })
+
+  it('picks the row itself when the owner names none (the switch is off), and /undo always does', async () => {
+    const off = recovered(RECOVERED, 11, 'old ask')
+    await (await mount(off)).submitText('/retry')
+    expect(callsOf(off, 'session.rewind')[0]).toMatchObject({ target_message_id: 11 })
+    cleanup()
+
+    const undo = recovered({ ...RECOVERED, retry_target: { role: 'user', content: 'x', row_id: 13 } }, 11, 'old ask')
+    await (await mount(undo)).submitText('/undo')
+    expect(callsOf(undo, 'session.rewind')[0]).toMatchObject({ target_message_id: 11 })
+    expect(callsOf(undo, 'session.resume')[0]).toEqual({ session_id: RUNTIME_SESSION_ID })
+  })
+
   it('refuses a media turn before archiving anything', async () => {
     const requestGateway = gateway(method =>
       method === 'session.resume'

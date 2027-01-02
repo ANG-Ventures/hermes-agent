@@ -763,6 +763,8 @@ def _cmd_retry(rid, params, session, name, arg):
         if err:
             return err
         content = cc.retryable_user_text(rewound[1].get("content"))
+        if rewound[1].get("display_kind"):  # a crash-recovery note cut out of the row that held it and the prompt
+            retried = rewound[1]
         _note_retried_prompt(session, retried, content)  # ty: ignore[unresolved-reference]  # server globals
     _tui_model_friction("retry", session)
     return _ok(rid, {"type": "send", "message": content})

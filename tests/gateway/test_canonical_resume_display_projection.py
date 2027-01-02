@@ -231,9 +231,32 @@ async def test_a_retry_of_a_request_restated_before_its_lines_were_counted_leave
                turns.COMPRESSED_SUMMARY_METADATA_KEY: True}
     compressor = ContextCompressor(model='fake-model', config_context_length=100_000, quiet_mode=True)
     again = compressor._reappend_inflight_user_task([summary, ANSWER], row)[-1]
-    assert again['content'] == [frame, *row['content']] and retry.RESTATEMENT_FRAMES not in again['display_metadata']
+    assert again['content'] == [frame, *row['content']] and retry.OWN_FRAMES not in again['display_metadata']
     target, sent, _kept = await _retried(tmp_path, monkeypatch, 'on', again, ANSWER)
     assert target == sent == asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('times', [0, 1, 3])
+async def test_a_retry_keeps_the_compressors_line_a_person_pasted_into_a_text(tmp_path, monkeypatch, mode, times):
+    """With the switch off the compressor cuts it out of the request, and a retry sends what is stored."""
+    from agent.context_compressor import ContextCompressor
+    from session_rules import origin, turns
+    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: mode)
+    line = turns._INFLIGHT_TASK_REPLAY_HEADER
+    asked = f'{line}\nwhat does this line mean?'
+    compressor = ContextCompressor(model='fake-model', config_context_length=100_000, quiet_mode=True)
+    summary = {'role': 'user', 'content': f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}',
+               turns.COMPRESSED_SUMMARY_METADATA_KEY: True}
+    row = {'role': 'user', 'content': asked, 'origin': 'human'}
+    for _ in range(times):
+        row = compressor._reappend_inflight_user_task([dict(summary), ANSWER], row)[-1]
+    target, sent, _kept = await _retried(tmp_path, monkeypatch, mode, row, ANSWER)
+    if mode == 'on':
+        assert target == sent == asked
+    else:
+        assert target == 'absent' and sent == row['content'] == asked
 
 
 @pytest.mark.parametrize('later', [

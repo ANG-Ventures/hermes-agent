@@ -46,13 +46,14 @@ def _user_turns(snapshot, requests=False):
     """Human-authored live user rows (``row_id`` = durable ``messages.id``), oldest first: no display-only
     kind other than a typed /steer, never a compaction handoff carrier, never a row a compression
     archived (shown in the snapshot's history, not a turn to rewind to). *requests* (/retry): also a
-    row a wake or a continuation opened a turn with."""
+    row a wake or a continuation opened a turn with, which a gateway stores with its display kind."""
     from session_rules.turns import user_originated_turn_view
     from session_rules.origin import reader_batch
+    from session_rules.retry import as_opener
     from session_rules.display_kinds import AUTO_CONTINUE_DISPLAY_KIND
     kinds = (None, "", "steer", *((AUTO_CONTINUE_DISPLAY_KIND,) if requests else ()))
     with reader_batch():
-        return [row for row in snapshot.get("messages", [])
+        return [row for row in (map(as_opener, snapshot.get("messages", [])) if requests else snapshot.get("messages", []))
                 if type(row.get("row_id")) is int and row.get("display_kind") in kinds
                 and not row.get("archived") and user_originated_turn_view(row, requests) is not None]
 

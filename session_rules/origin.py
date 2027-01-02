@@ -233,6 +233,23 @@ def parts_of(msg: Any) -> Optional[list[Part]]:
     return out if end == len(content) else None
 
 
+def layout_as_loaded(metadata: dict, content: Any, stored: Any) -> dict:
+    """The ``display_metadata`` of a row whose *stored* text was loaded as *content*: a load strips it at both ends, so the
+    layout is measured again, or it would not fit any more. As stored unless ``records.message_origin`` is on."""
+    if ORIGIN_SPANS not in metadata or content == stored or not switched_on():
+        return metadata
+    parts = parts_of({"content": stored, "display_metadata": metadata}) or []
+    while parts and not parts[0].text.strip():
+        parts.pop(0)
+    while parts and not parts[-1].text.strip():
+        parts.pop()
+    if not parts:
+        return metadata
+    parts[0] = parts[0]._replace(text=parts[0].text.lstrip())
+    parts[-1] = parts[-1]._replace(text=parts[-1].text.rstrip())
+    return {**metadata, ORIGIN_SPANS: span_list(parts)} if join_parts(parts) == content else metadata
+
+
 def _picked(parts: list[Part], keep: Callable[[Part], bool]) -> tuple[Part, ...]:
     """The parts of a text that *keep* takes: neighbours keep the line feeds between them, others get a blank line
     (text the host wrote around a part brings its own line feeds, which are not added to it)."""

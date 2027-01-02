@@ -846,8 +846,11 @@ class CLISessionMixin:
         # physical carrier split so archived original + retained scaffold commit atomically.
         if self._session_db is not None and self.session_id:
             try:
-                truncated = self._session_db.rewind_user_turn(
-                    self.session_id, -1, warm_history=warm_history, require_retryable=True).prefix
+                outcome = self._session_db.rewind_user_turn(
+                    self.session_id, -1, warm_history=warm_history, require_retryable=True)
+                truncated = outcome.prefix
+                if outcome.live_view.get("display_kind"):  # a crash-recovery note, without the prompt joined to it
+                    last_message = outcome.live_text
             except Exception as exc:
                 print(t("cli.session.retry_rewind_failed", error=exc))
                 return None
