@@ -1143,17 +1143,13 @@ class GatewayTurnPersistenceMixin:
             if prepared.message_text is not None and session_entry is not None:
                 # A turn on a pool computer wrote this input when it was sent, under the mark its event names.
                 _placed = getattr(event, "placed_input_owner", None)
-                _owned = await self.async_session_store.has_input_owner(
-                    *((session_entry.session_id, _placed) if _placed
-                      else (prepared.persistence_session_id, prepared.persistence_owner)))
-                if not _owned:
-                    await self.async_session_store.append_to_transcript(
-                        session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),
-                    )
+                await self.async_session_store.append_input(
+                    session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),
+                    unless=_placed or prepared.persistence_owner, taken_back=False)
                 # Tool effects are unknown after an exception.
                 await self._hmwa_close_failed_turn(session_entry.session_id, PARTIAL_FAILED_TURN_NOTICE)
         except Exception:
-            logger.debug("Failed to persist inbound user message after agent exception", exc_info=True)
+            logger.warning("Failed to persist inbound user message after agent exception", exc_info=True)
         # Never expose raw exception types/messages to end users (info-leakage risk).
         _hint_key = self._STATUS_HINTS.get(status_code)
         status_hint = t(_hint_key) if _hint_key and status_code != 401 else ""
