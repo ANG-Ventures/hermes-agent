@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -70,6 +71,8 @@ def test_with_no_pool_files_a_local_start_is_held_too(home, monkeypatch, line):
 def test_the_hostname_of_this_machine_is_this_machine_also_when_it_is_a_registered_host(home, monkeypatch):
     monkeypatch.setattr("socket.gethostname", lambda: "ace-media")
     assert kno.refuses("not-on: ace-media", None) and not kno.refuses("not-on: ace-media", "ci-box")
+    assert kno.refuses("not-on: studio", "ace-media"), "a pool start on this machine is a start on it"
+    assert kno.limit({"body": "not-on: studio"}, SimpleNamespace(hosts=HOSTS)).drops("ace-media")
 
 
 @pytest.mark.parametrize("line, goes_to", [("", "studio"), ("not-on: studio", "pool"), (f"not-on: studio, {', '.join(HOSTS)}", None)])
@@ -106,6 +109,20 @@ def test_a_review_run_keeps_off_the_host_too(home, monkeypatch, resumed, line, g
         res, spawned = review_rig._tick(conn, review_rig._plan())
     assert spawned == ([(tid, goes_to)] if goes_to else []), res.placement_waits
     assert goes_to or res.placement_waits[tid].startswith(kno.REFUSED), res.placement_waits
+
+
+def test_a_review_held_off_its_origin_takes_no_slot_from_a_ready_card(home, monkeypatch):
+    """Prism 4ed53d53a087: the ready card left the only slot to the review, which was then refused, every tick."""
+    monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
+    with kb.connect_closing() as conn:
+        review, ready = _card(conn, "x\nnot-on: ci-box", priority=90), _card(conn, "y")
+        review_rig._set(conn, review, status="review", origin_host="ci-box", workspace_path="/w/r")
+        plan = review_rig._plan()
+        plan.continuation_states = {("ci-box", "/w/r"): "nonempty"}
+        started = []
+        res = kbd.dispatch_once(conn, spawn_fn=lambda task, *a, **k: started.append(task.id) or review_rig.GONE_PID,
+                                max_spawn=1, spillover=plan, reconcile_orphans=False)
+    assert started == [ready] and res.placement_waits[review].startswith(kno.REFUSED), res.placement_waits
 
 
 def test_admit_does_not_start_the_card_on_a_host_the_line_names(home):

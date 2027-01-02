@@ -194,6 +194,10 @@ def test_a_push_git_would_send_elsewhere_is_not_made(clone, tmp_path):
     assert not git(other, "branch", "--list", "wt/t_1") and not git(origin, "branch", "--list", "wt/t_1")
     git(ws, "config", "--unset", f"url.{other}.insteadOf")
     git(ws, "config", f"url.{other}.pushInsteadOf", str(origin))
+    git(ws, "config", "remote.kanban-handover.url", str(origin))
+    git(ws, "config", "remote.kanban-handover.pushurl", str(other))      # git would push there as well (83a8ec91a36d)
+    assert not probe()[0] and not git(other, "branch", "--list", "wt/t_1")
+    git(ws, "config", "--remove-section", "remote.kanban-handover")
     assert probe()[0] and git(origin, "branch", "--list", "wt/t_1") and not git(other, "branch", "--list", "wt/t_1")
 
 

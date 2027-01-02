@@ -5361,7 +5361,7 @@ def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         _skills = []
     _skills = tuple(s for s in _skills if isinstance(s, str))
     _targets = _manifest_targets(_skills, assignee) if _skills else {}
-    left_out = [line] if (line := _kno.limit(row, plan.hosts)) else []
+    left_out = [line] if (line := _kno.limit(row, plan)) else []
     req = getattr(row, "requirements", None)
     if req is not None:
         from hermes_cli import kanban_worker_pool as pool
@@ -7598,8 +7598,9 @@ def _dispatch_once_locked(
             if _rrow["id"] in _review_pause_pins:
                 _rwhy = _kno.start_wait(_rrow, _review_pause_pins[_rrow["id"]], _pause_cache)
             elif _klh.origin_bound(conn, _rrow, spillover, _caps, _pause_cache):
-                _rwhy = _kno.start_wait(_rrow, _rrow["origin_host"], _pause_cache)
-                _rwhy = _rwhy if _kno.refuses(_attrs.own_body(_rrow), None) or _klh.local_wait(_pause_cache) else None
+                _rwhy = _kph.destination_wait(_rrow["origin_host"], _pause_cache)
+                _rwhy = _kno.refuses(_attrs.own_body(_rrow), _rrow["origin_host"]) or (
+                    _rwhy if _rwhy is not None and _klh.local_wait(_pause_cache) is not None else None)
             else:
                 _rwhy = _klh.local_wait(_pause_cache)
                 if _rwhy is None:

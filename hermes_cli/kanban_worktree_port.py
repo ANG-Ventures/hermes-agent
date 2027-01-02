@@ -1737,6 +1737,7 @@ NOT_ON_BRANCH = "HEAD is not on origin's card branch or trunk, so the next clone
 #: that only another remote of the clone holds (Prism a67a328572f8).
 _PUBLISH = ("{ u=@URL@; [ \"$(git ls-remote --get-url \"$u\")\" = \"$u\" ] || { echo git rewrites its url; exit 1; }; "
             "git ls-remote \"$u\" \"refs/heads/*\" | grep -q \"^$h\" || { echo no branch there is at this commit; exit 1; }; "
+            "git config --get-regexp \"^remote[.]kanban-handover[.]\" && exit 1; "   # its push urls would be added to ours
             "git -c remote.kanban-handover.url=\"$u\" -c remote.kanban-handover.pushurl=\"$u\" "
             "push -q --no-verify kanban-handover \"$h:refs/heads/\"@REF@; }")
 

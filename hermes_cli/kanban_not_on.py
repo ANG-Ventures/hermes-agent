@@ -55,7 +55,8 @@ def _names(said: NotOn, host: Optional[str]) -> bool:
     """Whether the line names ``host``; the dispatcher's own (None) goes by ``studio`` and by its hostname, which a
     registry may list as a host of its own (Prism d8e42cddb129)."""
     from hermes_cli.kanban_worker_pool import _studio_words
-    return bool({host.lower()} & {*said.hosts} if host else _studio_words() & {*said.hosts})
+    own = _studio_words()       # also when the pool lists this machine by its hostname (Prism ae52ad01aeee)
+    return bool((own if host is None or host.lower() in own else {host.lower()}) & {*said.hosts})
 
 
 def leaves_out(body: Optional[str], host: Optional[str]) -> bool:
@@ -111,16 +112,18 @@ def hold(row: Any, route: tuple[str, Optional[str]], caps_out: Optional[dict] = 
     return ("wait", why) if why else route
 
 
-def limit(row: Any, pool_hosts: Iterable[str]) -> Optional[Limit]:
-    """The pool hosts the line leaves; None when it leaves out none of them."""
-    said, pool = read(own_body(row)), tuple(pool_hosts)
-    left = pool if said is None else tuple(h for h in pool if h.lower() not in said.hosts)
+def limit(row: Any, plan: Any) -> Optional[Limit]:
+    """The pool hosts of ``plan`` the line leaves; None when it leaves out none of them."""
+    if (said := read(own_body(row))) is None:
+        return None
+    pool = tuple(plan.hosts)
+    left = tuple(h for h in pool if not _names(said, h))
     return None if len(left) == len(pool) else Limit(left, lambda _host: "the card's `not-on:` line")
 
 
 def named(row: Any, route: str, plan: Any, only: Optional[Sequence[str]], refusal: str) -> str:
     """The pool's ``refusal`` of a card, with the hosts its line left out when the pool could choose (``portable``)."""
-    left = limit(row, plan.hosts) if route == "portable" else None
+    left = limit(row, plan) if route == "portable" else None
     if left is None:
         return refusal
     out = ", ".join(h for h in plan.hosts if left.drops(h))
