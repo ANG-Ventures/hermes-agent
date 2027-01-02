@@ -3,8 +3,11 @@
 ``only`` has a record for a pause and for the route, fallback and delivery of a job, and none for these fields: an
 edit of one would sit in the tracked file, uncommitted, until the next deploy replaces it. So the save refuses it. A
 jobs.json git does not track (a profile's own store, any install without a repository) has no pull request to point
-to and keeps taking edits, and so does a job made through the tool, whose definition is a record.
+to and keeps taking edits, and so does a job made through the tool, whose definition is a record. The json switch
+(``HERMES_CRON_RUNTIME_STATE=json``) changes none of this, but it folds the records into jobs.json: there the jobs of
+the file git holds are the tracked ones.
 """
+import json
 import os
 from pathlib import Path
 from typing import Any, Callable, Collection, Optional
@@ -23,16 +26,19 @@ class TrackedEditRefused(ValueError):
     """A direct edit of a field that changes by pull request; nothing was written."""
 
 
-def _tracked_as(jobs_file: Path) -> Optional[str]:
-    """The path git tracks *jobs_file* under, from the top of its repository. None: it is not tracked."""
+def _git(path: Path, *args: str) -> Any:
     from hermes_cli._subprocess_compat import bounded_probe_run, noninteractive_git_env
 
+    return bounded_probe_run(
+        ["git", "-C", str(path.parent), *args], timeout=_GIT_TIMEOUT_S,
+        env={**noninteractive_git_env(os.environ), "LC_ALL": "C"}, raise_on_spawn_failure=True)
+
+
+def _tracked_as(jobs_file: Path) -> Optional[str]:
+    """The path git tracks *jobs_file* under, from the top of its repository. None: it is not tracked."""
     path = jobs_file.resolve()
     try:
-        found = bounded_probe_run(
-            ["git", "-C", str(path.parent), "ls-files", "--full-name", "--error-unmatch", "--", path.name],
-            timeout=_GIT_TIMEOUT_S, env={**noninteractive_git_env(os.environ), "LC_ALL": "C"},
-            raise_on_spawn_failure=True)
+        found = _git(path, "ls-files", "--full-name", "--error-unmatch", "--", path.name)
     except FileNotFoundError:  # no git on this computer
         return None
     if found is not None and found.returncode == 0:
@@ -42,6 +48,21 @@ def _tracked_as(jobs_file: Path) -> Optional[str]:
     why = "git did not answer in time" if found is None else found.stderr.strip()
     raise TrackedEditRefused(f"Cannot tell whether git tracks {path} ({why}), so its job definitions cannot be "
                              "edited here. Nothing was changed; try again")
+
+
+def _ids_in_git(jobs_file: Path) -> set[str]:
+    """The jobs of the version of the tracked *jobs_file* that git holds."""
+    path = jobs_file.resolve()
+    found = _git(path, "show", f":./{path.name}")
+    try:
+        data = json.loads(found.stdout.removeprefix("\ufeff")) if found is not None and found.returncode == 0 else None
+    except ValueError:
+        data = None
+    jobs = data.get("jobs") if isinstance(data, dict) else data
+    if not isinstance(jobs, list):
+        raise TrackedEditRefused(f"Cannot read the jobs git holds for {path}, so its job definitions cannot be edited "
+                                 "here. Nothing was changed; try again")
+    return {str(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")}
 
 
 def _cron_slots(expr: Any) -> Any:
@@ -112,13 +133,16 @@ def meaning(job: dict[str, Any], field: str) -> Any:
 def pull_request_ids() -> set[str]:
     """The jobs whose ``TRACKED_FIELDS`` a save refuses to edit: with ``only``, those in a jobs.json git tracks, or may
     track when it cannot say. The caller holds the jobs lock."""
-    from cron.jobs import _current_cron_store, _peek_jobs_unlocked, _record_mode
+    from cron.jobs import _current_cron_store, _peek_jobs_unlocked
 
-    if _record_mode() != "only":
+    if _rs.overrides_mode() != "only":
         return set()
+    jobs_file = _current_cron_store().jobs_file
     try:
-        if _tracked_as(_current_cron_store().jobs_file) is None:
+        if _tracked_as(jobs_file) is None:
             return set()
+        if not _rs.enabled():
+            return _ids_in_git(jobs_file)
     except (TrackedEditRefused, OSError):
         pass
     return {str(j["id"]) for j in _peek_jobs_unlocked() or [] if isinstance(j, dict) and j.get("id")}
@@ -190,3 +214,15 @@ def refuse_tracked_edits(jobs_file: Path, before: list[Any], after: list[Any], r
         f"Not changed: {what}. Git tracks this definition, and the next deploy would undo a direct edit. Change it in "
         f"{tracked} on a branch of that repository and open a pull request. Pause, resume, model, fallback and "
         "delivery can still be changed here.")
+
+
+def refuse_json_mode_edit(before: dict[str, Any], after: dict[str, Any]) -> None:
+    """``refuse_tracked_edits`` for one job under the json switch, where a save keeps no records to compare with."""
+    from cron.jobs import _current_cron_store
+
+    if _rs.overrides_mode() != "only" or _rs.enabled():
+        return
+    jid = str(before.get("id"))
+    resumed = {jid} if after.get("enabled", True) and not before.get("enabled", True) else set()
+    if _edited_fields(before, after, bool(resumed)) and jid in pull_request_ids():
+        refuse_tracked_edits(_current_cron_store().jobs_file, [before], [after], resumed)

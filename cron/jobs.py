@@ -52,7 +52,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron.tracked_definitions import drop_unchanged_fields, pull_request_ids, refuse_tracked_edits
+from cron.tracked_definitions import drop_unchanged_fields, pull_request_ids, refuse_json_mode_edit, refuse_tracked_edits
 from cron import extra_fire, jobs_error_text, jobs_lock_holder, occurrence_store, quota_hold, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
@@ -6269,6 +6269,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         _reject_terminal_activation(job, updated, job_id)
         if updated.get("enabled", True) and _CRON_WRITE_GUARD_FIELDS.intersection(updates):
             _run_cron_write_guard(updated, "update")
+        refuse_json_mode_edit(job, updated)
         jobs[i] = updated
         save_jobs(jobs)
         _journal_toggled(job.get("enabled", True), updated)

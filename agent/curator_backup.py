@@ -82,10 +82,11 @@ def _backup_cron_jobs_into(dest: Path) -> dict[str, Any]:
     src = get_hermes_home() / "cron" / "jobs.json"
     info: dict[str, Any] = {"backed_up": False, "jobs_count": 0}
     try:
-        from cron.jobs import _record_mode, load_jobs
-        effective = json.dumps({"jobs": load_jobs()}, ensure_ascii=False, indent=2) if _record_mode() == "only" else None
+        from cron import jobs as cron_jobs
+        only = cron_jobs._rs.overrides_mode() == "only"
+        effective = json.dumps({"jobs": cron_jobs.load_jobs()}, ensure_ascii=False, indent=2) if only else None
     except Exception as e:
-        logger.warning("Failed to read the cron jobs for the curator backup: %s", e)
+        logger.warning("Failed to read the cron jobs for the curator backup: %s", e, exc_info=True)
         return {**info, "reason": f"read error: {e}"}
     if effective is None and not src.exists():
         return {**info, "reason": "no cron/jobs.json present"}

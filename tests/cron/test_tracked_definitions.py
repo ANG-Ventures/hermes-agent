@@ -455,11 +455,31 @@ def test_a_skill_rename_in_the_other_modes_changes_the_file(tracked, monkeypatch
     assert _stored(tracked)["skills"] == ["new"] and not report.get("needs_pull_request")
 
 
-def test_a_skill_rename_after_the_json_switch_changes_the_file(tracked, monkeypatch):
-    tracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=["old"], skill="old")]}))
+def test_the_json_switch_does_not_open_a_tracked_job(tracked, monkeypatch):
+    """The switch folds the job made through the tool into the tracked file; git does not hold it, so it stays live."""
+    _both_use(tracked, "old")
     monkeypatch.setenv(rs.ENV_MODE, "json")  # with overrides still set to only
+    assert {j["id"] for j in cj.load_jobs()} >= {FILE, LOCAL} and LOCAL in tracked.read_text()
     report = cj.rewrite_skill_refs(consolidated={"old": "new"})
-    assert _stored(tracked)["skills"] == ["new"] and not report["needs_pull_request"]
+    assert [e["job_id"] for e in report["needs_pull_request"]] == [FILE] and _skills(FILE, LOCAL) == [["old"], ["new"]]
+    for field in EDITS:
+        job = cj.get_job(FILE)
+        with pytest.raises(tracked_definitions.TrackedEditRefused, match=field):
+            cj.update_job(FILE, _edit(field))
+        assert cj.get_job(FILE) == job
+        assert cj.update_job(LOCAL, _edit(field))
+    assert cj.pause_job(FILE)["enabled"] is False and cj.resume_job(FILE)["enabled"] is True
+    assert cj.update_job(FILE, {"deliver": "origin"})["deliver"] == "origin"
+    assert cj.rearm_oneshot(ONCE, "2099-01-01T00:00:00+00:00")["enabled"] is True
+
+
+def test_an_import_under_the_json_switch_does_not_edit_a_tracked_job(tracked, monkeypatch):
+    from cron.job_definition import import_job_definitions
+
+    monkeypatch.setenv(rs.ENV_MODE, "json")
+    with pytest.raises(tracked_definitions.TrackedEditRefused):
+        import_job_definitions({FILE: {**cj.get_job(FILE), "prompt": "shipped"}}, paused_reason="imported")
+    assert cj.get_job(FILE)["prompt"] != "shipped"
 
 
 def test_the_curator_says_which_jobs_need_a_pull_request(tracked, monkeypatch):
