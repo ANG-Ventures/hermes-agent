@@ -22,6 +22,7 @@ and the Studio start line held them overnight.
 The dashboard's create and body edit run the check too, with no override.
 ``kanban edit --body`` runs the same check, same override, but only on an edit that ADDS the pin: a card whose old
 body is already refused keeps editing (t_5ef4be2f).
+A card no worker runs takes any reason, so giving it to a worker asks again (:func:`check_assign`, t_f450885e).
 
 Switch: ``kanban.studio_pin_guard`` in config.yaml, read on every create (default True; non-bool ->
 default).
@@ -29,6 +30,7 @@ default).
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 from typing import Optional
 
 from hermes_cli.kanban_studio_capability import placement_requirements
@@ -56,6 +58,10 @@ STUDIO_ONLY_STEPS = (
     ("keychain", re.compile(r"\bkeychain\b", re.IGNORECASE)),
 )
 _PROSE_PIN_RE = re.compile(r"\bmust[ \t]+run[ \t]+on[ \t]+the[ \t]+(?:mac[ \t-]+)?studio\b", re.IGNORECASE)
+
+
+class StudioPinRefused(RuntimeError):
+    """A card pinned to the Studio for its human was given to a worker with no reason that counts for a worker."""
 
 
 def enabled() -> bool:
@@ -119,21 +125,47 @@ def verdict(body: Optional[str], *, requirements=None) -> Optional[str]:
     return None
 
 
+def _no_worker_runs(card) -> bool:
+    from hermes_cli import kanban_db as kb
+    assignee = getattr(card, "assignee", None) or ""
+    return bool(getattr(card, "no_worker", False) or assignee in kb.OPERATOR_PROFILES
+                or kb.is_human_reviewer(assignee))
+
+
 def accepted_override(reason: Optional[str], card) -> str:
     """The ``--studio-pin-ok`` reason when it counts for ``card`` (a task, or create's args), else ``""``: then the
     refusal stands. A card no worker runs takes any reason; an unassigned one is a worker card that has no lane yet."""
-    from hermes_cli import kanban_db as kb
     reason = (reason or "").strip()
-    assignee = getattr(card, "assignee", None) or ""
-    if (getattr(card, "no_worker", False) or assignee in kb.OPERATOR_PROFILES
-            or kb.is_human_reviewer(assignee)):
+    if _no_worker_runs(card):
         return reason
     prefix, why = reason[:len(OVERRIDE_PREFIX)], reason[len(OVERRIDE_PREFIX):]
     return reason if prefix.lower() == OVERRIDE_PREFIX and len(why.split()) >= 3 else ""
 
 
+def check_assign(conn, task_id: str, profile: Optional[str]) -> None:
+    """Raise :class:`StudioPinRefused` when ``profile`` is a worker, no worker holds the card yet, and its Studio pin
+    has no recorded reason that counts for a worker. A move from one worker to another is not judged again."""
+    from hermes_cli import kanban_db as kb
+    target = SimpleNamespace(assignee=profile)
+    if not profile or _no_worker_runs(target):
+        return
+    card = kb.get_task(conn, task_id)
+    if card is None or (card.assignee and not _no_worker_runs(card)):
+        return
+    try:
+        why = refusal(card.body, requirements=placement_requirements(conn, task_id))
+    except RecordsUnreadable:
+        why = refusal(card.body)
+    if why and not any(accepted_override((e.payload or {}).get("reason"), target)
+                       for e in kb.list_events(conn, task_id) if e.kind == OVERRIDE_EVENT):
+        raise StudioPinRefused(
+            f"cannot assign {task_id} to {profile}: {why} On this card, write either one with `hermes kanban edit "
+            f"{task_id} --body-file <file>` (the override: the same body and {OVERRIDE_FLAG}), then assign again.")
+
+
 def edit_preflight(body, override, read_old, read_view) -> tuple[Optional[str], bool]:
-    """Return the refusal or whether to record an override. Read only for body edits.
+    """Return the refusal or whether to record an override (:func:`record_override` writes none for a body with no
+    pin). Read only for body edits.
     ``read_view``: ``kanban_records.placement_edit_view``."""
     from hermes_cli.kanban_records import RecordsUnreadable
 
@@ -147,7 +179,7 @@ def edit_preflight(body, override, read_old, read_view) -> tuple[Optional[str], 
         reason = edit_refusal(rows, body, old.body, by_hand)
     except RecordsUnreadable:
         return "attrs_unreadable", False
-    if reason and override:
+    if override:
         return None, True
     return reason, False
 

@@ -7887,25 +7887,27 @@ def is_worker_assignee(assignee: Optional[str]) -> bool:
     return bool(value) and not is_human_reviewer(value)
 
 
-def _no_worker_refusal(
-    conn: sqlite3.Connection, task_id: str, profile: Optional[str],
-) -> Optional[str]:
-    """One-line refusal when ``profile`` is a worker and the card is flagged."""
+def _check_worker_target(
+    conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, worker_ok: bool, sends_back: bool,
+) -> bool:
+    """Refuse a worker ``profile`` for a card kept from workers; True when ``worker_ok`` lifts its ``no_worker`` flag."""
     if not is_worker_assignee(profile):
-        return None
-    row = conn.execute(
-        "SELECT no_worker FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    if row is None or not row["no_worker"]:
-        return None
-    return (
-        f"refused: {task_id} is no-worker (dispatch: operator-only); "
-        f"assigning worker {profile!r} needs --worker-ok on the same call "
-        "(clears the flag)"
-    )
+        return False
+    row = conn.execute("SELECT no_worker FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    flagged = row is not None and bool(row["no_worker"])
+    if flagged and not worker_ok:
+        raise NoWorkerFlagSet(
+            f"refused: {task_id} is no-worker (dispatch: operator-only); "
+            f"assigning worker {profile!r} needs --worker-ok on the same call "
+            "(clears the flag)"
+        )
+    if not sends_back:    # a send-back returns the card to the worker that had it
+        _check_studio_pin(conn, task_id, profile)
+    return flagged
 
 
 from hermes_cli.model_policy import FlagshipAssigneeRefused
+from hermes_cli.kanban_studio_browser_pin import StudioPinRefused, check_assign as _check_studio_pin
 
 
 def authorize_flagship(
@@ -8238,15 +8240,12 @@ def assign_task(
     ``worker_ok=True`` does, and it clears the flag (``no_worker_cleared``).
     """
     profile = dispatchable_assignee(profile)
-    refusal = _no_worker_refusal(conn, task_id, profile)
-    if refusal and not worker_ok:
-        raise NoWorkerFlagSet(refusal)
-    clear_no_worker = bool(refusal)
+    changes_reason = str(request_changes_reason or "").strip()
+    sends_back = bool(changes_reason)
+    clear_no_worker = _check_worker_target(conn, task_id, profile, worker_ok=worker_ok, sends_back=sends_back)
     # ``operator`` (the CLI's verified author) is the actor; authority is
     # judged in here before any write or reclaim (fast refusal; the
     # authoritative judge runs again on the locked row below).
-    changes_reason = str(request_changes_reason or "").strip()
-    sends_back = bool(changes_reason)
     _assignee_flagship_reason(
         conn, task_id, profile, flagship_override_reason, operator,
         releases_dispatch=clear_no_worker, sends_back=sends_back,
@@ -12108,20 +12107,19 @@ def reassign_task(
     an irreversible effect that already fired must not take its own receipt
     down with it.
 
-    The ``no_worker`` and unknown-assignee refusals are checked BEFORE the
+    The ``no_worker``, Studio-pin and unknown-assignee refusals are checked BEFORE the
     reclaim, so a refused reassign never signals a live worker.
     """
-    refusal = _no_worker_refusal(conn, task_id, dispatchable_assignee(profile))
-    if refusal and not worker_ok:
-        raise NoWorkerFlagSet(refusal)
+    sends_back = bool(str(request_changes_reason or "").strip())
+    lifts_flag = _check_worker_target(
+        conn, task_id, dispatchable_assignee(profile), worker_ok=worker_ok, sends_back=sends_back)
     # Flagship assignee gate BEFORE the reclaim, for the same reason: a refused
     # reassign must never signal a live worker (t_9e7ba884). ``--worker-ok``
     # clearing no_worker is judged here exactly as assign_task judges it
     # (Prism 5df499a16242).
     _assignee_flagship_reason(
         conn, task_id, _canonical_assignee(profile), flagship_override_reason, operator,
-        releases_dispatch=bool(refusal),
-        sends_back=bool(str(request_changes_reason or "").strip()),
+        releases_dispatch=lifts_flag, sends_back=sends_back,
     )
     if reclaim_first:
         # Safe to call even if nothing to reclaim.
