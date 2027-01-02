@@ -383,7 +383,7 @@ def _unused_slot(
         return None
     if marked_at is not None and extra_fire.slot_came_by(job, marked_at):
         if extra_fire.moved_back(job, attempt) and 0 <= (now - marked_at).total_seconds() <= _max_age_s():
-            extra_fire.settle_late(job, now.isoformat())
+            extra_fire.settle(job, now.isoformat())
         else:
             extra_fire.settle(job, marked_at.isoformat())
     return job.get("next_run_at")

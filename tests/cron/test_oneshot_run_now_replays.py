@@ -314,7 +314,7 @@ def test_a_slot_that_came_due_during_a_drained_run_now_is_late_or_missed(home, c
     at("14:00:30")
     _reboot(monkeypatch)
     due = jobs.get_due_jobs()
-    assert [job[jobs.LATE_FIRE_KEY] for job in due] == ([5 * 3600] if catch_up is None else [])
+    assert [job[jobs.LATE_FIRE_KEY] for job in due] == ([5 * 3600 + 30] if catch_up is None else [])
     assert len(jobs.drain_missed_oneshot_notices()) == (catch_up is False)
 
 

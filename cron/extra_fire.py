@@ -14,8 +14,6 @@ from typing import Any, Optional
 from cron import skew_cuts
 
 RESTORE_KEY = "manual_run_restore_at"  # trigger_job's overwritten next_run_at
-AHEAD_KEY = "manual_run_ahead"  # the queued run-now of a one-shot was asked for before its slot was due
-MOVED_KEY = "slot_moved_from"  # ``settle_late``: {"to": where a boot put the slot, "due": its own time}
 _CLAIM_KEY = "extra_slot"
 # What a one-shot's claim took, for the boot that finds its run lost: the slot it used up (None: an extra fire) and the
 # run-now it started. The ledger row of the run is older than the claim, so its times can tell neither.
@@ -43,11 +41,12 @@ def restore_target(job: dict[str, Any]) -> Optional[str]:
     return job.get(RESTORE_KEY) if queued(job) else job.get("next_run_at")
 
 
-def ahead_marker(job: dict[str, Any], now: datetime) -> dict[str, Any]:
-    """What ``trigger_job`` writes down for ``_older_than_slot``: a slot can be moved later, its request cannot tell."""
-    if (job.get("schedule") or {}).get("kind") != "once":
-        return {}
-    return {AHEAD_KEY: _future_slot(restore_target(job), now) is not None}
+def own_time(job: dict[str, Any]) -> Optional[datetime]:
+    """The time a one-shot was set for. ``settle`` and a boot move its slot past that, never its schedule."""
+    from cron import jobs_time
+
+    run_at = (job.get("schedule") or {}).get("run_at")
+    return jobs_time.oneshot_instant(run_at, jobs_time.zone_for_job(job)) if run_at else None
 
 
 def _future_slot(value: Any, now: datetime) -> Optional[str]:
@@ -224,7 +223,7 @@ def left_slot(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     if not slot_unused(job, attempt):
         return False
     if attempt.get("claim") and not slot_unused(job, {**attempt, "claim": {}}):
-        settle_late(job, _hermes_now().isoformat())
+        settle(job, _hermes_now().isoformat())
     return True
 
 
@@ -236,18 +235,13 @@ def moved_back(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     return claimed is not None and slot is not None and not _instant_before(claimed, slot)
 
 
-def settle_late(job: dict[str, Any], now: str) -> None:
-    """``settle`` a one-shot's slot at a boot. Due now, it also runs for a job that does not catch up, and the run
-    still says how late it is (``due_since``)."""
-    was = restore_target(job)
-    settle(job, now)
-    job[MOVED_KEY] = {"to": restore_target(job), "due": due_since(job, was) or was}
+def waits_since(job: dict[str, Any]) -> Optional[datetime]:
+    """Since when the due slot of a one-shot waits, also where a boot moved it (``settle``): its own time. None when a
+    run ended after that: then the slot is where that run left it."""
+    from cron.jobs import _instant_before, _parse_aware
 
-
-def due_since(job: dict[str, Any], slot: Any) -> Optional[str]:
-    """The time *slot* was due before ``settle_late`` moved it; None for any other slot."""
-    moved = job.get(MOVED_KEY)
-    return moved["due"] if isinstance(moved, dict) and _same_instant(moved.get("to"), slot) else None
+    due, last_run = own_time(job), _parse_aware(job.get("last_run_at"))
+    return due if due is not None and (last_run is None or _instant_before(last_run, due)) else None
 
 
 def asked_since(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
@@ -264,12 +258,12 @@ def asked_since(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
 
 def _older_than_slot(job: dict[str, Any], now: datetime) -> bool:
     """The queued run-now was asked for over its grace ago, ahead of a slot that is due by now. A dispatch hold in
-    between made it late, but the slot is due too, and that runs with the job's own prompt. The request says that it was
-    ahead (``ahead_marker``): a boot or the end of a run can have moved the slot past one asked for after it."""
-    from cron.jobs import ONESHOT_GRACE_SECONDS, _elapsed_seconds, _parse_aware
+    between made it late, but the slot is due too, and that runs with the job's own prompt. Ahead of the job's own time:
+    a boot or the end of a run can have moved the slot past a request that came after it."""
+    from cron.jobs import ONESHOT_GRACE_SECONDS, _elapsed_seconds, _instant_before, _parse_aware
 
-    asked = _parse_aware(job["manual_run_at"])
-    return (bool(job.get(AHEAD_KEY)) and asked is not None and slot_came_by(job, now)
+    asked, due = _parse_aware(job["manual_run_at"]), own_time(job)
+    return (asked is not None and due is not None and _instant_before(asked, due) and slot_came_by(job, now)
             and _elapsed_seconds(now, asked) > ONESHOT_GRACE_SECONDS)
 
 
@@ -389,7 +383,7 @@ def drop_expired(job: dict[str, Any], now: datetime) -> bool:
     return True
 
 
-_MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt", AHEAD_KEY)
+_MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt")
 
 
 def drop_markers(job: dict[str, Any]) -> None:

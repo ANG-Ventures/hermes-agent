@@ -6385,8 +6385,7 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
             f"Cannot run: job '{name}' is {job.get('state')} (terminal). "
             f"Create a new occurrence with 'hermes cron resume {name} "
             "--run-now' or '--at <ISO-8601>'.")
-    now = _hermes_now()
-    manual_run_at = now.isoformat()
+    manual_run_at = _hermes_now().isoformat()
     return update_job(job["id"], {
         "enabled": True,
         "state": "scheduled",
@@ -6396,7 +6395,7 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
         # Run-now intent, so cron expression/TZ repair guards don't treat it as stale state; the
         # overwritten slot comes back at claim time (an extra fire, cron/extra_fire.py).
         "manual_run_at": manual_run_at, extra_fire.RESTORE_KEY: extra_fire.restore_target(job),
-        "manual_run_prompt": (extra_prompt or None), **extra_fire.ahead_marker(job, now),
+        "manual_run_prompt": (extra_prompt or None),
         **({SKIP_MISSED_ON_RESUME: None} if job.get(SKIP_MISSED_ON_RESUME) else {}),
     })
 
@@ -6773,7 +6772,6 @@ def _record_run_outcome(
     job.pop("manual_run_restore_at", None)
     # The transient manual-run context is single-fire: the run that just completed consumed it.
     job.pop("manual_run_prompt", None)
-    job.pop(extra_fire.AHEAD_KEY, None)
     delivery_failed = isinstance(delivery_error, str) and bool(delivery_error.strip())
     # rc 76 is the house DEFERRED exit (hermes-home scripts/lib/cron_exit_contract.py DEFERRED_RC:
     # host in its other OS / outside its window). The job did not run, so it is neither a failure nor a
@@ -7918,8 +7916,8 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     from cron.missed_runs import _book_missed, job_catches_up
 
     overdue_s = late_s = _elapsed_seconds(d.scan.now, d.next_run_dt)
-    if due := _parse_aware(extra_fire.due_since(d.job, d.next_run)):  # a boot moved the slot; its run is late all the same
-        late_s = _elapsed_seconds(d.scan.now, due)
+    if not manual_run and (due := extra_fire.waits_since(d.job)):  # a boot can have moved the slot; its run is late all the same
+        late_s = max(overdue_s, _elapsed_seconds(d.scan.now, due))
     if overdue_s <= ONESHOT_GRACE_SECONDS:
         if late_s > ONESHOT_GRACE_SECONDS:
             d.job[LATE_FIRE_KEY] = int(late_s)
