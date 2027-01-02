@@ -10,6 +10,7 @@ from typing import overload, Any, List, Mapping, MutableMapping, Optional, TypeV
 
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY  # noqa: F401  (re-exported)
 from session_rules.origin import JOIN, ORIGIN_SPANS, join_parts, known_origin, reader, span_list, wire_parts
+from session_rules.retry import RESTATEMENT_FRAMES
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, INFLIGHT_TASK_RESTATEMENT, MERGED_DURABLE_ROWS, MERGED_TURN_PREFIX, MERGED_TURN_SPANS, MESSAGE_UID,
     ORIGIN, RETIRED_DURABLE_ROWS, TOOL_CALL_UID, TOOL_CALL_UIDS, TURN_TOKEN, TYPED_ASK, UNNAMED_DURABLE_ROWS, WITHHELD_PROMPT,
@@ -310,8 +311,15 @@ def without_persistence_fields(msg: Mapping[str, Any]) -> Mapping[str, Any]:
 # transcripts show it once, unframed; a human pasting the header text carries no flag.
 
 
-def mark_inflight_restatement(msg: MutableMapping[str, Any]) -> None:
+def mark_inflight_restatement(msg: MutableMapping[str, Any], request: Optional[Mapping[str, Any]] = None) -> None:
+    """*msg* restates *request*. One stored as parts has a frame more than *request* had, which ``RESTATEMENT_FRAMES``
+    counts; not when *request* is itself a re-statement without a count (stored before the count existed)."""
     _set_display_metadata_key(msg, INFLIGHT_TASK_RESTATEMENT, True)
+    if request is not None and isinstance(msg.get("content"), list):
+        metadata = request.get("display_metadata") or {}
+        before = metadata.get(RESTATEMENT_FRAMES, None if metadata.get(INFLIGHT_TASK_RESTATEMENT) else 0)
+        if type(before) is int:
+            _set_display_metadata_key(msg, RESTATEMENT_FRAMES, before + 1)
 
 
 # Set by the compressor on a tool row whose body it replaced with a head/tail excerpt because the model had not
@@ -330,12 +338,14 @@ def is_unread_excerpt(msg: Mapping[str, Any]) -> bool:
 
 
 def scaffolding_replay_fields(msg: Mapping[str, Any]) -> dict:
-    """The compaction-provenance fields replay keeps (summary flag, restatement flag), else ``{}``. A proactive
-    prune re-persists the replayed view, so a dropped flag would get the row stamped on the next replay."""
+    """The compaction-provenance fields replay keeps (summary flag, restatement flag and its frame count), else ``{}``.
+    A proactive prune re-persists the replayed view, so a dropped flag would get the row stamped on the next replay."""
     metadata = msg.get("display_metadata")
     fields: dict = {"_compressed_summary": True} if msg.get("_compressed_summary") else {}
     if isinstance(metadata, dict) and metadata.get(INFLIGHT_TASK_RESTATEMENT):
         fields["display_metadata"] = {INFLIGHT_TASK_RESTATEMENT: True}
+        if type(frames := metadata.get(RESTATEMENT_FRAMES)) is int:
+            fields["display_metadata"][RESTATEMENT_FRAMES] = frames
     return fields
 
 

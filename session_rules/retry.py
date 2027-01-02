@@ -1,12 +1,43 @@
-"""What ``/retry`` must not take away with the answer it replaces: notices that arrived on their own. Pure."""
+"""What ``/retry`` sends again, and what it must not take away with the answer it replaces: notices that arrived on
+their own. Pure."""
 from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+from session_rules import origin
 from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS
-from session_rules.turns import ABSORBED_MESSAGE_UIDS, message_uid_or_none, uid_list, user_originated_turn_view
+from session_rules.turns import (
+    ABSORBED_MESSAGE_UIDS, _opens_with_replay_frame, _without_replay_frame, message_uid_or_none, opened_turn,
+    restates_inflight_request, uid_list, user_originated_turn_view,
+)
 
 Row = dict[str, Any]
+
+# ``display_metadata`` key beside ``turns.INFLIGHT_TASK_RESTATEMENT``, on a request stored as parts: how many frames the
+# compressor put in front of it, one per re-statement. A part behind them that reads the same is the person's.
+RESTATEMENT_FRAMES = "compaction_restatement_frames"
+
+
+def as_opener(row: Row) -> Row:
+    """*row* as a client's /retry reads it: without its display kind when it opened a turn (``opened_turn``). The kind of
+    a gateway's wake says that nobody typed it, not that it asks nothing. The chat's own /retry does not read rows so:
+    it leaves a notice where it is (``plan_retry``)."""
+    if not row.get("display_kind") or not opened_turn(row):
+        return row
+    return {key: value for key, value in row.items() if key != "display_kind"}
+
+
+def without_replay_frame(content: Any, row: Row) -> Any:
+    """*content*, which a client's /retry sends of the stored *row*, without the compressor's words to the model in front
+    of a restated request: a request stored as parts (one with an image) gets them again at each restatement, and the
+    row counts them, so the same words behind them stay: the person sent those. A row stored before the count existed
+    loses every one in front. As stored unless ``records.message_origin`` is on."""
+    if origin.switched_on() and restates_inflight_request(row):
+        frames = (row.get("display_metadata") or {}).get(RESTATEMENT_FRAMES)
+        while frames != 0 and _opens_with_replay_frame(content):
+            content = _without_replay_frame(content)
+            frames = frames - 1 if type(frames) is int else None
+    return content
 
 
 def _is_notice(row: Mapping[str, Any]) -> bool:

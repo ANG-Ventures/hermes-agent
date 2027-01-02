@@ -103,7 +103,11 @@ def enter(argv: list[str], env: dict[str, str]) -> bool:
 def _python(root: Path, commit: str) -> str:
     """This process's interpreter by the real directory of its venv as the link stands now: the deploy that moved HEAD
     moves it too, and a later move must not reach the child (#1647, #1662). Refused when its packages are not
-    ``commit``'s: another install's selection, or a venv built from another ``uv.lock``."""
+    ``commit``'s: another install's selection, or a venv built from another ``uv.lock``.
+
+    Only a process that inherited ``HERMES_CHECKOUT_VENV`` from a service is told the checkout's own ``venv``. A ``hermes
+    kanban admit`` in a detached job or an ``execute_code`` call is told PM's recorded environment, so that ``venv`` is
+    accepted as well when its builder's note says it is ``commit``'s (t_0b9e6377). Without the note it may predate PM."""
     from pm.environments import committed_venv
 
     if sys.prefix == sys.base_prefix:
@@ -111,12 +115,12 @@ def _python(root: Path, commit: str) -> str:
     named = Path(sys.executable)
     venv = named.parent.parent.resolve()
     selected = committed_venv(root)
-    if selected is not None and selected.resolve() != venv:
-        raise NoFolder(f"this install's packages are in {selected}, not in the running venv")
     try:
         built_from = (venv / ".uv-lock-blob").read_text(encoding="utf-8-sig").strip()
     except OSError:
         built_from = ""      # only the fleet's venv builder leaves this note
+    if selected is not None and selected.resolve() != venv and not (built_from and (root / "venv").resolve() == venv):
+        raise NoFolder(f"this install's packages are in {selected}, not in the running venv")
     if built_from and built_from != _lock_blob(root, commit):
         raise NoFolder(f"{venv.name} was not built from this commit's uv.lock")
     return str(venv / named.parent.name / named.name)

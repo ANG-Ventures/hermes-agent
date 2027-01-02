@@ -163,6 +163,15 @@ class MessageWritesMixin(MessageBase):
             self._write_guards(scope, session_id, turn_lease_holder=turn_lease_holder, ttl=turn_lease_ttl_seconds)
             return MessageId(insert_rows(self._ns(scope), self._created(scope, session_id), [message], keep_reasoning=True)[0].id)
 
+    def append_unless_input_owner(self, session_id: SessionId, message: NewMessage, owner: str, *,
+                                  taken_back: bool = False) -> Optional[MessageId]:
+        from .lineage import continued_sessions
+
+        if any(self._backend.messages.has_gateway_input_owner(sid, owner, taken_back=taken_back)
+               for sid in continued_sessions(self._backend, self._backend.scope, session_id)):
+            return None
+        return self.append(session_id, message)
+
     def append_outside_turn(self, session_id: SessionId, role: str, content: str) -> Optional[MessageId]:
         from ..authority.coordination import conversation_key
 

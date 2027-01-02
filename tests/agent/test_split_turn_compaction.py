@@ -23,6 +23,7 @@ from agent.context_compressor import (
     _authored_request_text,
     _estimate_msg_budget_tokens,
 )
+from session_rules import origin
 
 
 _ACTIVE_REQUEST = "Inspect every shard and preserve the active request exactly."
@@ -339,13 +340,16 @@ def test_reply_pointer_does_not_count_toward_the_request_size(gateway_kwargs: di
     assert actionable.count(_ACTIVE_REQUEST) == 1
 
 
-def test_restated_reply_keeps_splitting_on_later_compactions() -> None:
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_restated_reply_keeps_splitting_on_later_compactions(monkeypatch, mode) -> None:
     """After the first split the request is restated behind the replay header; later passes
     must keep splitting and restate it once.
 
     ``protect_first_n=3`` (the default) keeps the restated row standalone, so the second
-    pass anchors on it instead of on the summary carrier.
+    pass anchors on it instead of on the summary carrier. The third finds it joined to that carrier,
+    whose summary is larger than the ceiling (``records.message_origin`` on reads the row as the request).
     """
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
     compressor = _make_compressor(protect_first_n=3)
     compressor.tail_token_budget = 1_000
     messages = _oversized_active_turn(_gateway_reply(_ACTIVE_REQUEST), 30)
@@ -355,6 +359,7 @@ def test_restated_reply_keeps_splitting_on_later_compactions() -> None:
         # One cycle adds 30 tool groups (60 rows); a refused split reclaims only a handful.
         assert len(messages) - len(compressed) >= 30, f"cycle {cycle}: split refused"
         _assert_tool_pairs_are_complete(compressed)
+        assert _ACTIVE_REQUEST in _actionable_user_text(compressed)
         messages = list(compressed)
         for index in range(30):
             messages.extend(_tool_group(100 * (cycle + 1) + index))

@@ -43,6 +43,7 @@ from tools.kanban_tools_schemas import (
 logger = logging.getLogger(__name__)
 klh = Module("hermes_cli.kanban_linear_holds")
 _kbn = Module("hermes_cli.kanban_db_notify")
+_krstate = Module("hermes_cli.kanban_records_pr_state")
 
 
 def _current_session_id() -> Optional[str]:
@@ -1532,10 +1533,7 @@ def _handle_comment(args: dict, **kw) -> str:
     # caller args: comments are injected into future workers' system prompts, so an
     # args["author"] override could forge a directive from ``hermes-system``.
     # Cross-task commenting stays unrestricted — it is the handoff channel between tasks.
-    # Comments are injected into the next worker's system prompt by ``build_worker_context`` as
-    # ``**{author}** (timestamp): {body}`` — accepting an ``args["author"]`` override let a worker forge a
-    # comment from an authoritative-looking name like ``hermes-system`` and poison the future-worker context
-    # with what reads as a system directive. See #19713.
+    # (``build_worker_context`` renders them as ``**{author}** (timestamp): {body}``. See #19713.)
     author = _persisted_identity()
     # ``run_id`` / ``session_ref`` follow the same rule: ``safe_comment_provenance``
     # (env + session contextvar), so a model cannot attribute its write to a
@@ -1543,9 +1541,12 @@ def _handle_comment(args: dict, **kw) -> str:
     run_id, session_ref = safe_comment_provenance(str(tid))
     with _board(args.get("board"), verb="comment", card_ids=(tid,)) as (kb, conn):
         store = kb.SqliteRecordStore(conn)
+        notes: list[str] = []
         cid = store.add_comment(
-            tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref)
-        return _ok(task_id=tid, comment_id=cid)
+            tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref, hold_notes=notes)
+    held = "" if run_id else _krstate.land_held_note(tid, cid, author, str(body)).strip()
+    return _ok(task_id=tid, comment_id=cid, **({"held_still": held} if held else {}),
+               **({"hold_note": "\n".join(notes)} if notes else {}))
 
 
 def _store_attachment(board, tid, filename, data, content_type, **extra: Any) -> str:

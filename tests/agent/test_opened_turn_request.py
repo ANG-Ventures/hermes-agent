@@ -152,6 +152,69 @@ def test_a_request_in_a_summary_row_is_still_the_request(switch, mode, by):
     assert turns._strip_context_summary_handoff_message(carrier)["content"] == WAKE
 
 
+def _carrier(by, text=WAKE):
+    head = f"{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}"
+    return {"role": "user", "content": f"{head}\n\n{text}", turns.COMPRESSED_SUMMARY_METADATA_KEY: True,
+            "display_metadata": {"origin_spans": [["summary", None, len(head)], [by, None, len(text)]]}}
+
+
+DONE, NEWER = {"role": "assistant", "content": "done"}, "now check the logs"
+
+
+@pytest.mark.parametrize("by", ["human", "wake", "continuation"])
+@pytest.mark.parametrize("joined", [True, False])
+@pytest.mark.parametrize("before, kept, placed", [
+    (0, [0, 1], 2),  # the older turn survived whole: the newer request follows it
+    (0, [0], 1),  # never joined in front of the older request
+    (1, [0, 1, 3, 4], 3),  # behind the older turn, before the newer one's own tool round
+])
+def test_a_kept_older_request_does_not_stand_for_a_newer_one(by, joined, before, kept, placed):
+    """No engine here drops the newest request and keeps an older one; the shared step must not hide it if one does."""
+    chat = [_carrier(by) if joined else _row(WAKE, by), dict(DONE), _row(NEWER, "human"), *_tool_group(1)]
+    compressed = [*[dict(SUMMARY)] * before, *(copy.deepcopy(chat[i]) for i in kept)]
+    assert _ensure_compressed_has_user_turn(chat, compressed) == "inserted"
+    assert [m["content"] for m in compressed].index(NEWER) == placed
+    assert _ensure_compressed_has_user_turn(chat, compressed) == "already_present"
+
+
+@pytest.mark.parametrize("chat, kept", [
+    ([_row(OLD, "human"), DONE, _row(NEWER, "human"), DONE], [0, 1]),  # answered: nothing is owed
+    ([_row(OLD, "human"), DONE, _row(NEWER, "human")], [0, 2]),
+    ([_row(OLD, "human"), _row("exited", None, display_kind="process_complete")], [0]),  # a typed notice is no request
+    ([_row(OLD, "human"), DONE, _row(OLD, "human")], [0, 1]),  # the same words: nothing says which one was kept
+])
+def test_a_kept_request_is_enough_when_no_newer_one_is_lost(chat, kept):
+    compressed = [dict(SUMMARY), *(copy.deepcopy(chat[i]) for i in kept)]
+    assert _ensure_compressed_has_user_turn(chat, compressed) == "already_present"
+    assert len(compressed) == len(kept) + 1
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_switched_off_any_kept_request_is_enough(switch, mode):
+    switch(mode)
+    chat = [_row(WAKE, "wake"), dict(DONE), _row(NEWER, "human")]
+    assert _ensure_compressed_has_user_turn(chat, compressed := copy.deepcopy(chat[:2])) == "already_present"
+    assert compressed == chat[:2]
+
+
+@pytest.mark.parametrize("by", ["human", "wake", "continuation"])
+@pytest.mark.parametrize("summary_words", [10, 1500])
+def test_a_summary_joined_to_the_request_is_not_part_of_it(by, summary_words):
+    """Its size does not pin the turn, and the next compaction restates the request without it."""
+    head = f"{turns.SUMMARY_PREFIX}\n{'oldwork ' * summary_words}\n\n{turns._SUMMARY_END_MARKER}"
+    rows = [{"role": "system", "content": "system"}, {
+        "role": "user", "content": f"{head}\n\n{WAKE}", turns.COMPRESSED_SUMMARY_METADATA_KEY: True,
+        "display_metadata": {"origin_spans": [["summary", None, len(head)], [by, None, len(WAKE)]]}}]
+    rows += [row for index in range(30) for row in _tool_group(index)]
+    compressor = _make_compressor()
+    compressor.tail_token_budget = 1_000
+    compressor._generate_summary = lambda *_args, **_kwargs: f"{turns.SUMMARY_PREFIX}\nnew work"
+    compressed = compressor.compress(rows, current_tokens=90_000, force=True)
+    assert len(rows) - len(compressed) >= 30
+    assert _actionable_user_text(compressed).count(WAKE) == 1
+    assert not any("oldwork" in str(m["content"]) for m in compressed)
+
+
 def test_a_nudge_in_a_summary_row_is_still_no_request():
     head, nudge = f"{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}", turns._CODEX_ACK_CONTINUATION_NUDGE
     assert not turns.opened_turn({

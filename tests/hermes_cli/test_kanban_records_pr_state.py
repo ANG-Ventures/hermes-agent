@@ -1,7 +1,9 @@
 """D1 A4: the actual records verbs, comment writes and multi-board reads."""
 import json
 import os
+import shlex
 import sqlite3
+import subprocess
 import time
 from contextlib import closing
 from types import SimpleNamespace
@@ -1046,6 +1048,8 @@ if 'crash' in body:
 if 'until:' not in body:
     print('refused: names no end')
     raise SystemExit(4)
+if 'later' in body:
+    print('HOLDS NO OPEN PR YET: ' + sys.argv[3])
 """
 
 
@@ -1070,6 +1074,23 @@ def test_a_hold_the_fleet_rule_refuses_is_not_posted(home, checker):
         kb.add_comment(c, tid, 'apollo', 'merge-hold: second. until: x/y#7 is merged')
         assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == [
             'second. until: x/y#7 is merged']
+
+
+def test_the_writer_is_told_what_the_fleet_rule_says_about_an_accepted_hold(home, checker, monkeypatch, capsys):
+    import json
+
+    from tools import kanban_tools as kt
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    monkeypatch.setattr(kt, '_persisted_identity', lambda: 'default')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+    for body, said in ('merge-hold: later. until: x/y#7 is merged', [f'HOLDS NO OPEN PR YET: {tid}']), \
+            ('merge-hold: until: x/y#7 is merged', []):
+        assert prs._cli('comment', tid, body, '--author', 'apollo') == 0
+        assert capsys.readouterr().out.splitlines()[1:] == said
+        assert json.loads(kt._handle_comment({'task_id': tid, 'body': body})).get('hold_note', '').splitlines() == said
+    with kb.connect_closing() as c:
+        assert len(kb.list_comments(c, tid)) == 4
 
 
 def test_the_fleet_rule_is_asked_only_about_a_comment_that_can_hold(home, checker):
@@ -1673,3 +1694,63 @@ def test_a_named_boards_worker_declares_and_ends_a_wait(home, monkeypatch):
             assert not _live(default) and not _links(c)
         assert prs._cli('--board', 'other', 'records', 'lands-after', PR, f'{REPO}#7') != 0
         assert not _live(default)
+
+
+READER = """import sqlite3, sys
+a = sys.argv
+body = sqlite3.connect(__file__.replace('scripts/lib/land_held.py', 'kanban.db')).execute('SELECT body FROM task_comments WHERE id=?', (a[5],)).fetchone()[0]
+if 'crash' in body:
+    raise SystemExit('no board')
+if 'free' not in body:
+    print('HELD STILL: x/y 7 by the merge-hold on ' + a[3] + '; release with: cmd')
+"""
+LAND = 'Note: y 7 at abcdef12: LAND on green CI'
+
+
+@pytest.fixture
+def land_reader(home):
+    """hermes-home's land_held.py, as the comment verb meets it: a program under the fleet root."""
+    from hermes_cli.kanban_close_on_guard import _fleet_root
+    path = _fleet_root() / 'scripts' / 'lib' / 'land_held.py'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(READER)
+
+
+def test_the_comment_command_says_when_a_landed_pr_is_still_held(home, land_reader, monkeypatch, capsys):
+    from hermes_cli.kanban_records_pr_state import land_held_note
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+
+    def said(body, author='apollo'):
+        assert prs._cli('comment', tid, body, '--author', author) == 0
+        return capsys.readouterr().out.splitlines()
+    assert said(LAND)[1:] == [f'HELD STILL: x/y 7 by the merge-hold on {tid}; release with: cmd']
+    assert said('y 7 at abcdef12, whole diff read. LAND.')[1:] == said(LAND)[1:]
+    assert len(said(LAND + ' free')) == len(said('It is LANDED')) == 1
+    line, = said(LAND + ' crash')[1:]
+    assert line.startswith('HOLD NOT CHECKED (rc 1 no board)')
+    by_hand = shlex.split(line.split('run by hand: ')[1])
+    assert by_hand[2:5] == ['note', '--card', tid] and subprocess.run(by_hand, capture_output=True, text=True).stderr == 'no board\n'
+
+    def slow(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, 60)
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, 'run', slow)
+        note = land_held_note(tid, 1, 'apollo', LAND)
+    assert 'HOLD NOT CHECKED (no answer in 60 s)' in note and note.endswith(f'note --card {tid} --comment 1')
+    # a sandbox board below the fleet root: the reader there would answer from the fleet's board
+    monkeypatch.setattr(kb, 'kanban_home', lambda: home / 'scratch')
+    assert land_held_note(tid, 1, 'apollo', LAND) == ''
+
+
+def test_the_comment_tool_says_it_too_and_a_worker_is_told_nothing(home, land_reader, monkeypatch):
+    import json
+
+    from tools import kanban_tools as kt
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+    monkeypatch.setattr(kt, '_persisted_identity', lambda: 'default')
+    assert json.loads(kt._handle_comment({'task_id': tid, 'body': LAND}))['held_still'].startswith('HELD STILL: x/y 7')
+    monkeypatch.setattr(kt, '_persisted_identity', lambda: 'daedalus')
+    assert 'held_still' not in json.loads(kt._handle_comment({'task_id': tid, 'body': LAND}))

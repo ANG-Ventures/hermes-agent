@@ -2407,8 +2407,8 @@ CompressedUserTurnOutcome = Literal[
     "inserted", "merged", "already_present", "nothing_in_flight", "placeholder_appended"]
 
 
-def _insert_real_user_anchor(messages: list, anchor: dict) -> CompressedUserTurnOutcome:
-    """Insert the latest human turn without breaking role alternation."""
+def _insert_real_user_anchor(messages: list, anchor: dict, after: int = 0) -> CompressedUserTurnOutcome:
+    """Insert the latest human turn without breaking role alternation, behind the first *after* rows."""
     from agent.context_compressor import _DB_PERSISTED_MARKER, ContextCompressor
 
     def _role(msg: Any) -> Optional[str]:
@@ -2422,16 +2422,14 @@ def _insert_real_user_anchor(messages: list, anchor: dict) -> CompressedUserTurn
     # Preferred anchor: the summary boundary — first assistant message not preceded
     # by a user turn. Left neighbour is then non-user, right is an assistant.
     for index, message in enumerate(messages):
-        if _role(message) == "assistant" and (index == 0 or _role(messages[index - 1]) != "user"):
+        if index >= after and _role(message) == "assistant" and (index == 0 or _role(messages[index - 1]) != "user"):
             return _place(index)
     # Every assistant is user-preceded (or there are none). Appending is safe whenever the transcript does not already
     # end with a user turn. Never merge into a summary either: its prefix must stay at message start for summary
     # detection; repair_message_sequence merges adjacent user turns summary-first.
-    if (
-        not messages
-        or _role(messages[-1]) != "user"
-        or ContextCompressor._is_context_summary_content(_message_text(messages[-1]))
-    ):
+    # Nor into an older request (*after* ends on it), which would then read as the newer one.
+    if len(messages) == after or _role(messages[-1]) != "user" or (
+            ContextCompressor._is_context_summary_content(_message_text(messages[-1]))):
         return _place(len(messages))
     # Trailing user-role scaffolding (e.g. the todo snapshot): merge instead
     # of inserting a consecutive same-role message (#55677 strict templates).
@@ -2442,7 +2440,9 @@ def _insert_real_user_anchor(messages: list, anchor: dict) -> CompressedUserTurn
 
 def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) -> CompressedUserTurnOutcome:
     """Preserve human intent, not merely a synthetic user-role placeholder."""
-    if any(_is_turn_request(message) for message in compressed) or _compressed_has_busy_steer(compressed):
+    from agent import conversation_compression_reply_anchor as reply_anchor
+    after = reply_anchor._outdated_requests_end(original_messages, compressed)
+    if (not after and any(_is_turn_request(m) for m in compressed)) or _compressed_has_busy_steer(compressed):
         return "already_present"
     # Post-commit contract (#98450, mirrors _sync_micro_compact_to_db): archive_and_compact just durably
     # wrote every dict in `compressed` as the new active set, but compress() returned marker-swept COPIES
@@ -2451,23 +2451,22 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
     # walk treats the whole compacted transcript as unpersisted and re-INSERTs it — the live set doubles on
     # every compaction (~58K → ~512K tokens in production).
     from agent.context_compressor import ContextCompressor, _fresh_compaction_message_copy
-    if any(ContextCompressor._has_merged_inflight_replay(message) for message in compressed):
+    if not after and any(ContextCompressor._has_merged_inflight_replay(message) for message in compressed):
         # The in-flight request was restated onto the summary carrier (#100818); an anchor would duplicate it.
         return "already_present"
     # One reversed scan over BOTH kinds (#100053), a real ``role=user`` turn or a steer marker inside a ``role=tool``
     # result: scanning steer then user would let an older consumed steer outrank a newer real request and replay it.
-    from agent.conversation_compression_reply_anchor import _continuation_marker_outcome, _ended_on_a_finished_reply
     for message in reversed(original_messages):
         if _is_turn_request(message):
-            if is_compaction_summary_message(message) and _ended_on_a_finished_reply(original_messages):
+            if is_compaction_summary_message(message) and reply_anchor._ended_on_a_finished_reply(original_messages):
                 break  # a summary restated this request and it was answered since: not put back
-            return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message))
+            return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message), after)
         if not isinstance(message, dict) or message.get("role") != "tool":
             continue
         steer_text = _extract_steer_text_from_message(message)
         if steer_text:
-            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text, "origin": "steer"})
-    outcome = _continuation_marker_outcome(original_messages, compressed)
+            return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text, "origin": "steer"}, after)
+    outcome = reply_anchor._continuation_marker_outcome(original_messages, compressed)
     if outcome == "placeholder_appended":
         stamp_origin(compressed[-1], "continuation")
     return outcome

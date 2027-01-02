@@ -15,6 +15,7 @@ from persistence.authority.runtime import (
 )
 from persistence.core.errors import AuthorityRefusal
 from session_rules.legacy_local import bindings_agree
+from session_rules.retry import as_opener, without_replay_frame
 from session_rules.turns import typed_prompt_content
 
 from .._schema import TITLE_SOURCE_DERIVED, TITLE_SOURCE_USER, next_title_in_lineage
@@ -241,7 +242,8 @@ def _rewind(holder, conn, session_id, payload):
     # content/tool_calls, no internal display_identity BLOB / display_order).
     target = _row_to_message_dict(holder, target, warn_context='rewind receipt', summary_flag=True)
     # /retry, /undo: the typed ask, not the placeholder nor a task list joined to it
-    target['content'] = typed_prompt_content((live or target).get('content'), target)
+    stored = target.copy()
+    target['content'] = without_replay_frame(typed_prompt_content((live or target).get('content'), target), stored)
     conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
     return {session_id, physical}, {'rewound_count': len(ids), 'rewound_ids': ids, 'target_message': target,
         'new_head_id': head, 'replacement_message_id': replacement}
@@ -311,7 +313,7 @@ def _request_view(holder, conn, session_id, message_id):
     row = conn.execute('SELECT * FROM messages WHERE id=? AND session_id=? AND active=1',
                        (message_id, session_id)).fetchone()
     message = row and _row_to_message_dict(holder, row, warn_context='rewind target', summary_flag=True)
-    return split_user_originated_turn(message, requests=True) if message else (None, None)
+    return split_user_originated_turn(as_opener(message), requests=True) if message else (None, None)
 
 
 def _import(holder, conn, session_id, payload, *, owner, memberships):

@@ -482,6 +482,11 @@ def _read(msg: dict, mode: str | None) -> Authorship | None:
     return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
 
 
+def switched_on() -> bool:
+    """Whether readers here go by the stored origin: for a rule about several rows, which no one row's facts answer."""
+    return (_batch_mode.get() or (_mode("message_origin") if _mode else "off")) == "on"
+
+
 def _points_back(text: Any) -> bool:
     """Whether *text* is only a gateway's resume note: the request its turn works on is the one the restart cut."""
     text = text.strip() if isinstance(text, str) else ""

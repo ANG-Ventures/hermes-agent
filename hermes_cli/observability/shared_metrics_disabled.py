@@ -179,11 +179,12 @@ def _toolset_transitions(old: dict, new: dict) -> Iterable[tuple[str, str, str]]
     if scope(old) == scope(new):
         return
     from tools.toolsets import _configurable_keys, _get_platform_tools
+    from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW
 
     platforms = {"cli"}
     for config in (old, new):
         if isinstance(config.get("platform_toolsets"), dict):
-            platforms |= {str(p) for p in config["platform_toolsets"]}
+            platforms |= {str(p) for p in config["platform_toolsets"] if p != DEFAULT_PLATFORM_ROW}
     shipped = _configurable_keys()
     for platform in sorted(platforms):
         default = _get_platform_tools({}, platform, include_default_mcp_servers=False) & shipped
