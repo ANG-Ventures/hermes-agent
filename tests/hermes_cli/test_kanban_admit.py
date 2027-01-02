@@ -1179,6 +1179,13 @@ def _site_triggers():
         _worktree_pinned(m, ctx)
         return "studio", "twin", "worktree_pin \\(ace-ai: no pool plan this tick"
 
+    def not_on_line(m, ctx):
+        # t_669cf653: the card's own line leaves out the one host a tick with no pool plan starts on.
+        with kb.connect_closing() as conn:
+            conn.executemany("UPDATE tasks SET body='x\nnot-on: studio' WHERE id=?", [(tid,) for tid in ctx["tids"]])
+        ctx["plan"] = None
+        return "studio", "twin", "not_on_host \\(studio: left out by the card's `not-on:` line"
+
     def claim(m, ctx):
         m.setattr(kb, "claim_task", lambda conn, task_id, **k: None)
         return "studio", "twin", "did not spawn"
@@ -1407,6 +1414,7 @@ def _site_triggers():
         "continue: _bg_wait is not None": carry_pending,
         "continue: _held is not None": foreign_scratch_kept,
         "route: _pinned_route": worktree_pinned,
+        "route: _kno.hold": not_on_line,
         "continue: claimed is None": claim,
         "fail: except _kph.PauseHeld (try: _kb.gated_claim)": claim_pause,
         "fail: except RuntimeError (try: _kb.gated_claim)": claim_linear,

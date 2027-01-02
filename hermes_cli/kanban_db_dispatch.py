@@ -7556,11 +7556,9 @@ def _dispatch_once_locked(
     # applied both on a planned tick (re-applying is a no-op); this pass covers the no-plan branch, the continuation
     # origin route and the pause hold's resume pins. A card whose repo cannot be resolved has no pin row to read.
     for r in ready_rows:
-        _rt = row_route.get(r["id"], ("local", None))
-        _held = _kno.hold(r, _pinned_route(r, _rt, _wt_pin_hosts(r, board), _worktree_ports.get(r["id"]), _caps_out,
-                                           planned=spillover is not None))
-        if _held != _rt:
-            row_route[r["id"]] = _held
+        row_route[r["id"]] = _pinned_route(r, row_route.get(r["id"], ("local", None)), _wt_pin_hosts(r, board),
+                                           _worktree_ports.get(r["id"]), _caps_out, planned=spillover is not None)
+        row_route[r["id"]] = _kno.hold(r, row_route[r["id"]])
     if _mode == "on" and _unreadable:
         ready_rows = _originals  # publish the wait, never an unclassified start
     # Publish before pressure-gated spawn budgets can hide hot-host demand.
