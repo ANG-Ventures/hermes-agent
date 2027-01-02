@@ -259,7 +259,8 @@ def _whole_cards(pending: dict) -> dict:
     for key, card in pending.items():
         if (isinstance(card, dict) and isinstance(card.get("items"), list)
                 and all(isinstance(card.get(name), str) for name in ("board", "task_id"))):
-            items = [i for i in card["items"] if isinstance(i, dict) and isinstance(i.get("event_id"), int)
+            # ``type``: JSON ``true`` is an ``int`` too, and the same dictionary key as event 1 (:func:`_both_held`).
+            items = [i for i in card["items"] if isinstance(i, dict) and type(i.get("event_id")) is int
                      and all(isinstance(i.get(name), str) for name in ("kind", "trigger"))]
             if items or not card["items"]:
                 whole[key] = {**card, "items": items}
@@ -279,7 +280,8 @@ def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
     """The parts of *saved* that can be read, and the names of the others. ``pending`` can be in both: the cards that
     can be read are kept, and it is named for the others."""
     # An empty list would read as "nothing held" and replace the held wakes without an error.
-    bad = {part for part in ("cursors", "reached", "owed", "pending") if not isinstance(saved.get(part, {}), dict)}
+    bad = {part for part in ("cursors", "reached", "owed", "pending", "comment_floor")
+           if not isinstance(saved.get(part, {}), dict)}
     for part in saved.keys() - bad:
         try:
             copy.copy(state)._restore({part: saved[part]})
@@ -298,6 +300,13 @@ def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
     return good, bad
 
 
+def _floor_from_position(state: WakeState) -> None:
+    """For a ``comment_floor`` that cannot be read: no comment after the board's position, or after a row still owed,
+    is history. Without a floor the scan would take the newest event for it and skip the comments not read yet."""
+    for slug, position in json.loads(state._serialize())["cursors"].items():
+        state.comment_floor[slug] = min(position, state.comment_floor.get(slug, position))
+
+
 def restore_file(state: WakeState, saved: Any) -> None:
     """Take over the state file. A part that cannot be read costs that part, not every owner wake until someone repairs
     the file. When it is one that holds wakes or positions (``_HELD``), the file does not count as read, so the
@@ -306,6 +315,8 @@ def restore_file(state: WakeState, saved: Any) -> None:
         return
     good, bad = _readable(state, saved)
     state._restore(good)
+    if "comment_floor" in bad:
+        _floor_from_position(state)
     if bad:
         logger.warning("owner-wake state %s: cannot read %s; kept the rest, %d held cards",
                        state.path, sorted(bad), len(state.pending))
@@ -331,6 +342,8 @@ def restore_checkpoint(state: WakeState, saved: dict) -> None:
         good["pending"] = _both_held(*(held if mine["cursors"] else held[::-1]))
     # Not its ``owed`` and ``reached``: they belong to its own position.
     state._restore({**{part: mine[part] for part in bad - {"owed", "reached"} if part in mine}, **good})
+    if "comment_floor" in bad:
+        _floor_from_position(state)
     if bad:
         logger.warning("owner checkpoint partly unreadable (%s), no usable state file: kept %d held cards",
                        sorted(bad), len(state.pending))

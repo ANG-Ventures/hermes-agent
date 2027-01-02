@@ -668,9 +668,14 @@ _ITEMS = {n: _held_card("t_held", n) for n in (20, 41, 50)}
      ({"default": 40}, {"t_c": _ITEMS[50]})),
     ({"cursors": {"default": 50}, "pending": {"t_f": _ITEMS[50], "t_bad": None}},
      {"cursors": {"default": 42}, "pending": {"t_bad": _ITEMS[41]}}, ({"default": 42}, {"t_bad": _ITEMS[41]})),
+    # The same finding: True and 1 are one dictionary key, so the file's event replaced the copy's event 1.
+    ({"cursors": {"default": 42}, "comment_floor": {"default": None}, "pending": {"t_held": {
+        **_held_card("t_held", 30), "items": [{"event_id": True, "kind": "bad", "trigger": "bad"}, *_held_card("t_held", 30)["items"]]}}},
+     {"cursors": {"default": 42}, "pending": {"t_held": _held_card("t_held", 1), "t_bad": None}},
+     ({"default": 42}, {"t_held": _held_card("t_held", 1, 30)})),
 ], ids=["copy-lost-pending", "copy-lost-cursors", "reached-past-pending", "copy-owed-key", "file-owed-key",
         "file-owed-infinity", "file-reached-past-pending", "card-in-both", "file-bad-card", "copy-bad-events",
-        "file-bad-card-from-copy"])
+        "file-bad-card-from-copy", "event-id-true"])
 def test_a_partly_unreadable_state_never_skips_a_held_wake(request, file, saved, expected):
     import json
     from gateway import kanban_owner_wake as owner
