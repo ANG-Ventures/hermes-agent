@@ -192,13 +192,13 @@ def _reap(proc: subprocess.Popen) -> None:
 
 
 @pytest.mark.asyncio
-async def test_whatsapp_disconnect_releases_the_bridge_it_stopped(monkeypatch):
+async def test_whatsapp_disconnect_releases_the_bridge_it_stopped(monkeypatch, tmp_path):
     released = []
     monkeypatch.setattr(process_identity, "release_process_groups", lambda pgids: released.append(list(pgids)))
     bridge = _sleeper()
     from tests.gateway.test_whatsapp_connect import _make_adapter
 
-    adapter = _make_adapter()
+    adapter = _make_adapter(tmp_path)
     adapter._bridge_process, adapter._poll_task = bridge, None
     adapter._running, adapter._session_lock_identity = True, None
     try:
