@@ -348,6 +348,64 @@ def test_a_resumed_old_import_keeps_a_named_boards_spent_retries(request):
     assert bw.BoomerangWakeState().retries(tid) == 1
 
 
+def test_a_resumed_import_lists_a_board_whose_counter_only_its_checkpoint_has(request):
+    """``default`` came back from a board copy, which carries no import mark, and the mirror is gone: the archive
+    names the board by a closed claim, and nothing but the board's own checkpoint has the counter."""
+    board = request.getfixturevalue("rig")
+    tid = _named_board("ops")
+    state = bw.BoomerangWakeState()
+    claim = _claim_on(board, "ops", tid, row="crash_first_occurrence")
+    assert state.claim(claim["key"], claim)
+    state.update_claim(claim["key"], state="terminal", outcome="retry")
+    assert bw.BoomerangWakeState().retries(tid) == 1
+    board.sql("DELETE FROM boomerang_imports")
+    board.sql("DELETE FROM wake_checkpoints")
+    state.path.unlink()
+    for _ in range(2):   # the import, and a start after it
+        assert bw.BoomerangWakeState().retries(tid) == 1
+
+
+def test_a_failed_claim_on_a_named_board_spends_no_retry(request):
+    """An older counter of the card is on ``default``: what a claim spends is still written with the claim."""
+    import pytest
+    import sqlite3
+    from tests.hermes_cli.kanban_records_board import switch
+    from hermes_cli import kanban_db_connect as db
+
+    board = request.getfixturevalue("rig")
+    tid = _named_board("ops")
+
+    def on_ops(sql):
+        with db.connect_closing(board="ops") as conn:
+            conn.execute(sql)
+            conn.commit()
+
+    def spent():
+        state = bw.BoomerangWakeState()
+        return state.retries(tid), state.restart_spent(tid)
+
+    def claim_fails_then_lands(claim, before, after):
+        for event in ("INSERT", "UPDATE"):
+            on_ops(f"CREATE TRIGGER no_{event} BEFORE {event} ON owed_wakes BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        with pytest.raises(sqlite3.Error, match="refused"):
+            bw.BoomerangWakeState().claim(claim["key"], dict(claim))
+        assert spent() == before
+        for event in ("INSERT", "UPDATE"):
+            on_ops(f"DROP TRIGGER no_{event}")
+        assert bw.BoomerangWakeState().claim(claim["key"], dict(claim))
+        assert spent() == after
+
+    switch(board.home, owed_wakes="off")
+    assert bw.BoomerangWakeState().bump_restart_retry(tid) == 1   # its claim was pruned
+    switch(board.home, owed_wakes="on")
+    assert spent() == (0, 1)
+    first = _claim_on(board, "ops", tid, row="crash_first_occurrence")
+    claim_fails_then_lands(first, (0, 1), (1, 1))
+    again = dict(first, restart_redispatch=True, _replaces=first["delegation_id"], delegation_id="second")
+    claim_fails_then_lands(again, (1, 1), (1, 2))
+    assert bw.BoomerangWakeState().reset_counters(tid) and spent() == (0, 0)
+
+
 def _retire_report(board, slug, tid, did="kept"):
     """An undelivered report whose card is then deleted."""
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
