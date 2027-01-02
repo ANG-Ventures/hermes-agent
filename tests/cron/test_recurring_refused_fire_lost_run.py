@@ -41,10 +41,10 @@ def _fires(clock, jid, minutes):  # health: allow F811 -- pytest fixtures
 @LANES
 @pytest.mark.parametrize("scheduled", [False, True], ids=["run-now lost", "slot's run lost"])
 def test_a_queued_run_now_outlives_the_lost_run(home, clock, at, monkeypatch, mode, lane, scheduled):  # health: allow F811 -- pytest fixtures
-    at("08:44:00")
+    at("08:44:00" if scheduled else "08:45:10")
     jid = _recurring(home, mode, lane)
-    at("08:45:00")
     if scheduled:
+        at("08:45:00")
         assert _dispatch() == [jid]
         jobs.advance_next_runs([jid])
     _start(jid, manual=not scheduled)
