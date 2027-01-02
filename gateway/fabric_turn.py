@@ -157,7 +157,7 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
         again = [kept for kept in before if _part_ids(kept) <= _part_ids(entry)] if entry is not None else []
         if entry is not None:   # where it was sent before stays known: its row is there, and it may not have begun
             entry = {**entry, **{name: kept[name] for kept in again if kept["owner"] == entry["owner"]
-                                 for name in ("to", "went") if name in kept}}
+                                 for name in ("to", "at") if name in kept}}
         if entry is not None and again:
             _rewrite(path, [entry if kept is again[0] else kept for kept in before if kept is again[0] or kept not in again])
         elif entry is not None:
@@ -185,21 +185,23 @@ def _hold_or_go_on(home: Path, session_id: str, own: Optional[dict], host: str) 
         return [own] if own is not None else []
 
 
-def _went(deliveries: list[dict]) -> list[str]:
-    """The names of what a computer was sent with *deliveries* (``_loaded``). A file that could not be sent was not."""
-    return [part["id"] for delivery in deliveries for part in delivery.get("parts") or (delivery,)
-            if not part.get("not_given")]
+def _sent_now(held: list[dict], out: list[dict], host: str) -> dict[str, str]:
+    """Where each part of the messages *held* was sent, now that *host* was sent *out* (``_loaded``). A file that could
+    not be sent was not. What was sent to another computer before (``at``) stays so, also when *host* got it again
+    beside something new: it was told not to do that part."""
+    now = {part["id"]: host for delivery in out for part in delivery.get("parts") or (delivery,) if not part.get("not_given")}
+    return {**now, **{name: at for entry in held for name, at in entry.get("at", {}).items() if at != host}}
 
 
-def _note_sent(home: Path, session_id: str, held: list[dict], out: list[dict], host: str) -> None:
+def _note_sent(home: Path, session_id: str, held: list[dict], sent: dict[str, str], host: str) -> None:
     """The entries *held* were sent to *host*: each says so on disk (``to``), whichever computer it was queued for or
-    sent to before, and which of its parts were (``went``: those in *out*, the deliveries as they were sent). By that a
-    later turn knows what of them it must not send to another computer (``_not_sent_elsewhere``). Blocking."""
-    owners, went = {entry["owner"] for entry in held}, set(_went(out))
+    sent to before, and where each of its parts was (``at``, of *sent*: ``_sent_now``). By that a later turn knows what
+    of them it must not send to another computer (``_not_sent_elsewhere``). Blocking."""
+    owners = {entry["owner"] for entry in held}
     with _waiting_lock:
         before = waiting(home, session_id)
-        after = [{**entry, "to": host, "went": sorted(went & _part_ids(entry))} if entry["owner"] in owners else entry
-                 for entry in before]
+        after = [{**entry, "to": host, "at": {name: sent[name] for name in sorted(_part_ids(entry)) if name in sent}}
+                 if entry["owner"] in owners else entry for entry in before]
         if after != before:
             _rewrite(_waiting_file(home, session_id), after)
 
@@ -231,15 +233,14 @@ def sent_where(home: Path, session_id: str) -> dict[str, str]:
 
 def _sent_to(home: Path, session_id: str, entries: list[dict]) -> dict[str, str]:
     """Where the parts of messages were sent: ``WHERE_DIR``, and the waiting lines of *entries* (``_note_sent``; one of
-    before ``went`` was sent whole), which say it also when that file could not be written. Blocking."""
-    return {**{name: entry["to"] for entry in entries if entry.get("to") for name in entry.get("went", _part_ids(entry))},
-            **sent_where(home, session_id)}
+    before ``at`` was sent whole), which say it also when that file could not be written. Blocking."""
+    lines = [entry.get("at", dict.fromkeys(_part_ids(entry), entry["to"])) for entry in entries if entry.get("to")]
+    return {**{name: at for line in lines for name, at in line.items()}, **sent_where(home, session_id)}
 
 
-def _note_where(home: Path, session_id: str, deliveries: list[dict], host: str) -> None:
-    """*deliveries* (``_loaded``) were sent to *host*. Blocking. Raises nothing: the turn is out, and its rows are still
-    to be written."""
-    names = dict.fromkeys(_went(deliveries), host)
+def _note_where(home: Path, session_id: str, names: dict[str, str]) -> None:
+    """*names* (``_sent_now``) were sent. Blocking. Raises nothing: the turn is out, and its rows are still to be
+    written."""
     path = _where_file(home, session_id)
     try:
         with _waiting_lock:
@@ -799,11 +800,11 @@ def _write_held(store: Any, session_id: str, held: list, written_now: Any) -> li
 
 
 def _told_once(store: Any, session_id: str, wrote: list) -> None:
-    """The messages *wrote* did not run now, and their rows were written. One that other rows tell all of (it was joined
-    with others when it was sent) is taken out of the conversation again: a chat that runs here later would read it as
+    """The messages *wrote* did not run now, and their rows were written. A row other rows tell all of (also of what was
+    left out of the turn; it was joined with others when it was sent) is taken out of the conversation again: a chat that runs here later would read it as
     asked twice. After its write, as that puts the rows in which wait for the database. Blocking."""
     from gateway.session_transcript import TranscriptReadError
-    unsure = {entry["owner"]: _part_ids(entry) for entry in wrote}
+    unsure = {entry["owner"]: set(entry["row"]["display_metadata"].get(ROW_PARTS) or [entry["owner"]]) for entry in wrote}
     if unsure:
         told: set[str] = set()
         try:
@@ -845,26 +846,34 @@ def _end_writes_row(home: Path, session_id: str, own: Optional[dict], recorded: 
         logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
 
 
-def _not_sent_elsewhere(home: Path, session_id: str, held: list[dict], host: str) -> tuple[list[dict], list[dict]]:
-    """*held* without what was sent to another computer than *host*, and the entries of which a message is left out.
+def _not_sent_elsewhere(home: Path, session_id: str, held: list[dict], host: str) -> tuple[list[dict], list[dict], list[dict]]:
+    """*held* without what was sent to another computer than *host*, the entries of which a message is left out, and
+    what *host* is to be sent (``_loaded``).
     Whether one ran is known on the computer it was sent to (``began``) and nowhere else, so *host* could run it a
     second time, also when the platform delivers it again now. Where one was sent is in files (``_sent_to``) and in no
     database: a look there can fail. One that was sent to *host* stays: it may not have begun there, and is left out if
     it did. Messages that were joined into one turn are looked at one by one; one that has a new part runs, and says
-    which part is not (``left_to_run``, as the computer itself does it). A new file that cannot be sent now either is
-    no reason to send the rest again. Blocking."""
+    which part is not (``left_to_run``, as the computer itself does it). A new file that cannot be sent now either, or
+    finds no room beside the others, is no reason to send the rest again. Blocking."""
     from fabric.session.deliveries import left_to_run
-    left, gone = [], []
-    for entry in held:
-        its = _deliveries(entry)
-        elsewhere = {name: at for name, at in _sent_to(home, session_id, [entry]).items() if at != host}
-        run = [one for one in left_to_run(its, elsewhere)[0] if elsewhere.keys().isdisjoint(_part_ids({"deliveries": [one]}))
-               or not elsewhere.keys() >= set(_went(_loaded([{"deliveries": [one]}])))]
-        if len(run) < len(its):
-            gone.append({**entry, "to": next(elsewhere[name] for name in sorted(_part_ids(entry)) if name in elsewhere)})
-        if run:
-            left.append({**entry, "deliveries": run})
-    return left, gone
+    elsewhere = {name: at for name, at in _sent_to(home, session_id, held).items() if at != host}
+    nothing_new: set[str] = set()
+    while True:
+        left, gone = [], []
+        for entry in held:
+            its, known = _deliveries(entry), {name: elsewhere[name] for name in sorted(_part_ids(entry)) if name in elsewhere}
+            run = [one for one in left_to_run(its, known)[0] if one["id"] not in nothing_new]
+            sent = {one["id"] for one in run}       # one named twice in the turn is in it once, and is not left out
+            if any(one["id"] not in sent and _part_ids({"deliveries": [one]}) & known.keys() for one in its):
+                gone.append({**entry, "to": next(iter(known.values()))})
+            if run:
+                left.append({**entry, "deliveries": run, "at": known})
+        out = _loaded(left)
+        idle = {one["id"] for one in out if _part_ids({"deliveries": [one]}) & elsewhere.keys()
+                and _sent_now([], [one], host).keys() <= elsewhere.keys()}
+        if not idle:
+            return left, gone, out
+        nothing_new |= idle
 
 
 def _tell_dropped(store: Any, home: Path, session_id: str, dropped: list[dict], held: list[dict], host: str) -> None:
@@ -1011,8 +1020,9 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         if not (held or dropped):
             return
         try:
-            _note_where(home, session_id, out, str(pinned))     # before ``_note_sent``, which can raise
-            _note_sent(home, session_id, held, out, str(pinned))
+            names = _sent_now(held, out, str(pinned))
+            _note_where(home, session_id, names)    # before ``_note_sent``, which can raise
+            _note_sent(home, session_id, held, names, str(pinned))
             _tell_dropped(store, home, session_id, dropped, held, str(pinned))      # first: they are the older rows
             wrote[:] = _write_held(store, session_id, held, let_go.written)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
@@ -1055,10 +1065,9 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             if own is not None:
                 message = own["message"] or own["row"]["content"]
             held[:] = await asyncio.to_thread(_hold_or_go_on, home, session_id, own, pinned)
-            held[:], dropped[:] = await asyncio.to_thread(_not_sent_elsewhere, home, session_id, held, str(pinned))
+            held[:], dropped[:], out[:] = await asyncio.to_thread(_not_sent_elsewhere, home, session_id, held, str(pinned))
             if not held and own is not None:
                 return await asyncio.to_thread(_none_to_send, runner, store, home, session_id, own, dropped, str(pinned), recorded)
-            out[:] = await asyncio.to_thread(_loaded, held)
             has_history = has_history and await asyncio.to_thread(_has_earlier, store, session_id, held)
             recorded["user_row_written"] = not held
             came_from = ""

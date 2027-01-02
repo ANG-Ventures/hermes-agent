@@ -369,6 +369,94 @@ def test_a_file_that_was_not_sent_with_a_message_that_still_waits_is_no_sent_one
     chat(tmp_path, monkeypatch, steps)
 
 
+def test_a_message_named_twice_in_one_turn_is_sent_once(tmp_path, monkeypatch):
+    """Prism b28ca994f560: the second one was taken for one sent elsewhere, and the turn never went out."""
+    async def steps(rig, _store, _key, _session_id, turn):
+        waiting = joined(turn, "a ticket", "a ticket")
+        assert [one["message"] for one in (await sent_to(rig, waiting))["deliveries"]] == ["a ticket"]
+        waiting.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("noted", [True, False], ids=["by the file of the session", "by its waiting line"])
+def test_what_goes_with_a_new_file_stays_known_as_sent_before(tmp_path, monkeypatch, noted):
+    """Prism df6953a4f2ea: the text that went to host-c with its file counted as sent there first, and went out again with
+    no word of host-b."""
+    note = tmp_path / "order.txt"
+    note.write_text("one ticket")
+    at_most = fabric_turn.MEDIA_MAX_BYTES
+
+    def with_file(turn):
+        return turn(f"read {note}", [], persist={"sent": (Sent("m1", words="read it", files=(str(note),)),)})
+
+    async def steps(rig, store, key, session_id, turn):
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", 1)
+        await ran_on_host_b(rig, store, key, session_id, with_file(turn))
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", at_most)
+        for _ in range(2):
+            following = with_file(turn)
+            [delivery] = (await sent_to(rig, following, host="host-c"))["deliveries"]
+            assert len(delivery["media"]) == 1 and delivery["message"].count("Do not do again what it asks") == 1
+            await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id)[0].get("to") == "host-c")
+            following.cancel()
+            await asyncio.gather(following, return_exceptions=True)
+            rig.conns["host-c"].sent.clear()
+            assert sorted(fabric_turn.sent_where(tmp_path, session_id).values()) == ["host-b", "host-c"]
+            if not noted:
+                break
+        if not noted:
+            fabric_turn._where_file(tmp_path, session_id).unlink()
+            following = with_file(turn)
+            [delivery] = (await sent_to(rig, following, host="host-c"))["deliveries"]
+            assert "Do not do again what it asks" in delivery["message"]
+            following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_file_that_finds_no_room_in_the_turn_sends_nothing_again(tmp_path, monkeypatch):
+    """Prism d9390afe7642: it was looked at alone, where it has room; in the turn it had none, and the old text went out."""
+    for name in ("one", "two"):
+        (tmp_path / name).write_text("6bytes")
+
+    def entry(session_id, name, message_id):
+        path = str(tmp_path / name)
+        return fabric_turn._entry(session_id, f"read {path}", message_id, {
+            "sent": (Sent(message_id, words="read it", files=(path,)),)})
+
+    def with_file(turn):
+        path = str(tmp_path / "one")
+        return turn(f"read {path}", [], persist={"sent": (Sent("m1", words="read it", files=(path,)),)})
+
+    async def steps(rig, store, key, session_id, turn):
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", 1)
+        await ran_on_host_b(rig, store, key, session_id, with_file(turn))
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", 10)
+        new = entry(session_id, "two", "m2")
+        fabric_turn.hold(tmp_path, session_id, new)
+        following = with_file(turn)
+        sent = (await sent_to(rig, following, host="host-c"))["deliveries"]
+        assert [one["id"] for one in sent] == [new["deliveries"][0]["id"]] and len(sent[0]["media"]) == 1
+        await async_wait_until(lambda: len(owed(tmp_path, session_id)) == 1)
+        following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_row_that_alone_tells_of_a_dropped_message_stays(tmp_path, monkeypatch):
+    """Prism c8186d5c0891 (second text): what was left to send of the turn had run before and has a row; the row of the
+    whole turn was taken out with it."""
+    async def steps(rig, store, key, session_id, turn):
+        await ran_on_host_b(rig, store, key, session_id, joined(turn, "a coffee"))
+        host_pin.set_session_pin(store, key, "host-b")
+        [[ticket]] = [fabric_turn._parts(session_id, Sent("m a ticket", words="a ticket"))]
+        fabric_turn._note_where(tmp_path, session_id, {ticket["id"]: "host-c"})
+        both = joined(turn, "a ticket", "a coffee")
+        sent = (await sent_to(rig, both, count=2))["deliveries"]
+        assert [one["message"] for one in sent] == ["a coffee"]
+        await answered(rig, both, reply="", result={"already_ran": True, "left_out": [sent[0]["id"]]}, count=2)
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["a coffee", "a ticket\n\na coffee"]
+    chat(tmp_path, monkeypatch, steps)
+
+
 def leaves(rig, store, key, word="left"):
     """`/host clear`; the computer the chat is on answers *word* when it is asked to leave."""
     host_pin.clear(store, key)
@@ -409,7 +497,7 @@ def test_where_a_message_was_sent_keeps_the_newest_and_a_damaged_file_holds_no_t
     monkeypatch.setattr(fabric_turn, "WHERE_KEPT", 3)
 
     def note(host, *names):
-        fabric_turn._note_where(tmp_path, SID, [{"id": name, "message": ""} for name in names], host)
+        fabric_turn._note_where(tmp_path, SID, dict.fromkeys(names, host))
     note("host-b", "1", "2", "3")
     note("host-c", "1", "4")
     assert fabric_turn.sent_where(tmp_path, SID) == {"3": "host-b", "1": "host-c", "4": "host-c"}
