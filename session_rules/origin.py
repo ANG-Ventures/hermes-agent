@@ -25,7 +25,7 @@ import logging
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Mapping, MutableMapping, NamedTuple, Optional, Sequence
 
 from session_rules import turns
@@ -35,7 +35,7 @@ ORIGINS = (
     "human",         # a person typed or said it
     "steer",         # a person, during a running turn
     "client",        # sent by an API client as history; authorship unproven
-    "wake",          # internal event that started a turn
+    "wake",          # internal event that started a turn (or, typed ``gateway_notice``, was handed to a running one)
     "cron",          # a cron job: its prompt, or its delivered report
     "continuation",  # nudge, goal loop, verification or length continuation
     "branch_task",   # instruction given to a branch or child run
@@ -48,6 +48,8 @@ HUMAN = frozenset({"human", "steer"})
 # stamp does not say whether such a row opens a task (a client also sends handoffs back, a cron report is ``cron`` too),
 # so every reader answers for it as for a row without a stamp.
 REQUESTS = frozenset({"client", "branch_task", "cron"})
+# A row nobody typed can open a turn: the turn works on it, but no reader that names an author takes it for a person's.
+OPENERS = frozenset({"wake", "continuation"})
 _A_PERSONS = HUMAN | {"client"}
 _MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/fork_ext/bridge_envelope.py``)
 
@@ -448,6 +450,26 @@ def _read(msg: dict, mode: str | None) -> Authorship | None:
     return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
 
 
+def as_request(msg: dict[str, Any], facts: Authorship) -> Authorship:
+    """*facts* for a reader that asks what a turn works on, not who wrote it: the row a wake or a continuation opened a
+    turn with reads as a person's would, all of it but a summary. Any other row keeps *facts*.
+
+    Both stamps are also on rows that join a running turn, and those are no request: a gateway notice has its display
+    kind, a nudge one of the wordings or flags ``turns.is_mid_turn_nudge`` knows."""
+    if facts.human or facts.kinds.isdisjoint(OPENERS) or msg.get("display_kind") == turns.GATEWAY_NOTICE_DISPLAY_KIND:
+        return facts
+    parts = parts_of(msg) or ()
+    if "wake" not in facts.kinds:
+        texts = [part.text for part in parts if part.origin == "continuation"] or [facts.content]
+        if all(turns.is_mid_turn_nudge({**msg, "content": text}) for text in texts):
+            return facts
+    asked = _picked(list(parts), lambda part: part.origin != "summary")
+    content = join_parts(asked) if parts else facts.content
+    if turns._is_blank_user_turn({"role": "user", "content": content}):
+        return facts
+    return replace(facts, human=True, content=content, parts=asked)
+
+
 def record_rest(view: dict[str, Any], facts: Authorship) -> dict[str, Any]:
     """*view* is a row that lost its summary: say who wrote what is left, and drop the layout of the whole."""
     origins = {part.origin for part in facts.parts}
@@ -477,12 +499,13 @@ def human_count(messages, name) -> int:
 
 
 @reader_batch()
-def user_indices(messages: list[dict[str, Any]], retry: bool = False) -> list[int]:
-    """Indices of the user-originated turns, which undo and rewind count by. *retry*: up to the one /retry sends again.
+def user_indices(messages: list[dict[str, Any]], retry: bool = False, requests: bool = False) -> list[int]:
+    """Indices of the user-originated turns, which undo and rewind count by. *requests*: also those a wake or a
+    continuation opened (``as_request``), which /retry counts by. *retry*: these, up to the one /retry sends again.
     An imported background review's prompt is not that one: with the switch off it still counts as a turn, but sent
     again it would lose the stamp that hides it."""
     with reading(messages):
-        found = [i for i, m in enumerate(messages) if turns.user_originated_turn_view(m) is not None]
+        found = [i for i, m in enumerate(messages) if turns.user_originated_turn_view(m, requests or retry) is not None]
     while retry and found and origin_of(row := messages[found[-1]]) == "review" and not is_human(row):
         found.pop()
     return found

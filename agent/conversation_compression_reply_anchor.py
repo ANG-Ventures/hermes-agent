@@ -39,7 +39,7 @@ def _latest_reply_region(
     """Bounds ``[start, end)`` in ``compressed`` where surviving rows of the latest reply may sit.
     ``kept_head`` rows at the front are the engine's verbatim-kept head (``_kept_head_len``): they precede
     the reply, so neither the reply nor its followers are looked for there."""
-    from agent.conversation_compression import _is_real_user_message, _message_text
+    from agent.conversation_compression import _is_turn_request, _message_text
 
     followers = original_messages[span_end + 1:]
     summary_floor = 0
@@ -60,20 +60,21 @@ def _latest_reply_region(
         region_end > summary_floor
         and isinstance(compressed[region_end - 1], dict)
         and compressed[region_end - 1].get("role") == "user"
-        and not _is_real_user_message(compressed[region_end - 1])
+        and not _is_turn_request(compressed[region_end - 1])
     ):
         region_end -= 1
     # Without a real user follower, keep a trailing real user row as a boundary unless the row right before it
     # has positive evidence of being the latest reply's closer (matching durable row id, or a unique closer
     # text not seen in earlier turns) and the trailing row is not an earlier prompt.
-    if tail_end == len(compressed) and region_end > summary_floor and _is_real_user_message(compressed[region_end - 1]):
-        if any(_is_real_user_message(f) for f in followers):
+    if tail_end == len(compressed) and region_end > summary_floor and _is_turn_request(compressed[region_end - 1]):
+        if any(_is_turn_request(f) for f in followers):
             region_end -= 1
         elif region_end - 2 >= summary_floor:
             prev, closer = compressed[region_end - 2], original_messages[span_end]
             from session_rules.origin import human_answer
+            from session_rules.turns import opened_turn
             prompts = [o for o in original_messages[:span_start]
-                       if isinstance(o, dict) and human_answer(o, "anchor", o.get("role") == "user")]
+                       if isinstance(o, dict) and (human_answer(o, "anchor", o.get("role") == "user") or opened_turn(o))]
             is_prompt = any(_same_visible_content(compressed[region_end - 1], o, _message_text(o).strip()) for o in prompts)
             closer_rid, closer_text = _durable_row_id(closer), _message_text(closer).strip()
             unique_closer = not any(
@@ -269,7 +270,7 @@ def _ensure_compressed_keeps_last_assistant_reply(
     Returns the list of exact dicts placed into ``compressed`` (the caller names them as carried rows at commit),
     or ``None`` when nothing was reinserted.
     """
-    from agent.conversation_compression import _is_real_user_message, _message_text
+    from agent.conversation_compression import _is_turn_request, _message_text
 
     span_end = -1
     for i in range(len(original_messages) - 1, -1, -1):
@@ -285,7 +286,7 @@ def _ensure_compressed_keeps_last_assistant_reply(
         return None
 
     span_start = _reply_turn_start_candidates(
-        original_messages, span_end, is_compaction_summary_message, is_real_user=_is_real_user_message,
+        original_messages, span_end, is_compaction_summary_message, is_real_user=_is_turn_request,
     )[0]
     reused_ids = _reused_tool_call_ids(original_messages)
     region_start, region_end = _latest_reply_region(
@@ -344,6 +345,25 @@ def _is_todo_snapshot_row(message: Any) -> bool:
     return facts.choose(message, "todo", old, old and not facts.human) if facts else old
 
 
+def _ended_on_a_finished_reply(messages: list) -> bool:
+    """Whether the newest row is a finished assistant reply (text, no pending tool calls): no request is owed an
+    answer. Saved todo state a previous compaction put after the reply asks for nothing."""
+    from agent.conversation_compression import _message_text
+    from session_rules.turns import is_compaction_summary_message
+
+    for message in reversed(messages):
+        if _is_todo_snapshot_row(message):
+            continue
+        if (
+            not isinstance(message, dict) or message.get("role") != "assistant"
+            or message.get("tool_calls") or is_compaction_summary_message(message)
+        ):
+            return False
+        if _message_text(message).strip():
+            return True
+    return False
+
+
 def _continuation_marker_outcome(
     original_messages: list, compressed: list,
 ) -> Literal["nothing_in_flight", "placeholder_appended"]:
@@ -357,21 +377,10 @@ def _continuation_marker_outcome(
     then what the human typed) and sits in the transcript as a message nobody sent, so none is added.
     """
     from agent.context_compressor import COMPRESSION_CONTINUATION_USER_CONTENT
-    from agent.conversation_compression import _message_text
     from agent.message_metadata import append_message
-    from session_rules.turns import is_compaction_summary_message
 
-    for message in reversed(original_messages):
-        if _is_todo_snapshot_row(message):
-            # Saved todo state a previous compaction put after the reply: it asks for nothing.
-            continue
-        if (
-            not isinstance(message, dict) or message.get("role") != "assistant"
-            or message.get("tool_calls") or is_compaction_summary_message(message)
-        ):
-            break
-        if _message_text(message).strip():
-            return "nothing_in_flight"
+    if _ended_on_a_finished_reply(original_messages):
+        return "nothing_in_flight"
     append_message(compressed, {"role": "user", "content": COMPRESSION_CONTINUATION_USER_CONTENT})
     return "placeholder_appended"
 
@@ -482,7 +491,7 @@ def _reply_insertion_index(
     real followers; when none locates the slot and a reused-id round survives in
     ``compressed``, the placement is unknown and ``None`` is returned (skip).
     """
-    from agent.conversation_compression import _is_real_user_message, _message_text
+    from agent.conversation_compression import _is_turn_request, _message_text
 
     followers = [f for f in followers if isinstance(f, dict)]
     ambiguous = False
@@ -536,9 +545,9 @@ def _reply_insertion_index(
         return None
     if (
         followers
-        and any(_is_real_user_message(f) for f in followers)
+        and any(_is_turn_request(f) for f in followers)
         and len(compressed) > min_pos
-        and _is_real_user_message(compressed[-1])
+        and _is_turn_request(compressed[-1])
     ):
         return len(compressed) - 1
     return len(compressed)

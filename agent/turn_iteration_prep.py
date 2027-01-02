@@ -44,7 +44,7 @@ def _anchors_current_turn(messages: Any, idx: Any, user_message: Any, turn_uid: 
         return True
     from session_rules.turns import user_originated_turn_view
 
-    view = user_originated_turn_view(msg)
+    view = user_originated_turn_view(msg, requests=True)
     return view is not None and view.get("content") == user_message
 
 ITERATION_BUDGET_WARNING_TEMPLATE = (
