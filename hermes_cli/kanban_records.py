@@ -367,11 +367,13 @@ def newest_event(conn: sqlite3.Connection) -> Optional[int]:
 def _raw_payload(text: Any) -> dict:
     """A raw writer's payload for a journal line, which holds only an object: anything else goes in as its text, so that
     the event keeps its line."""
+    if text is None:
+        return {}
     try:
-        payload = json.loads(text or "{}")
+        payload = json.loads(text)
     except (ValueError, RecursionError):
         payload = text
-    return payload if isinstance(payload, dict) else {} if payload is None else {"unreadable_payload": str(text)}
+    return payload if isinstance(payload, dict) else {"unreadable_payload": str(text)}
 
 
 def _lines_taken(conn: sqlite3.Connection) -> dict[str, dict]:

@@ -1171,7 +1171,8 @@ def _recovered_events(conn, snapshot):
         "SELECT kind, payload FROM task_events WHERE kind IN ('mechanical_wake', 'x', 'y') ORDER BY id")]
 
 
-@pytest.mark.parametrize("bad", ["{not json", "[1]", "[" * 100_000], ids=["torn", "a list", "deep"])
+@pytest.mark.parametrize("bad", ["{not json", "[1]", "[" * 100_000, "", "null"],
+                         ids=["torn", "a list", "deep", "empty", "null"])
 def test_a_raw_payload_that_is_no_object_keeps_its_line_and_the_next_events(conn, tmp_path, bad):
     """Prism c1c8d54a3441: the one event stopped the scan, and every raw event behind it was lost too."""
     tid = kb.create_task(conn, title="live")
@@ -1180,6 +1181,21 @@ def test_a_raw_payload_that_is_no_object_keeps_its_line_and_the_next_events(conn
         conn.execute("INSERT INTO task_events(task_id, kind, payload, created_at) VALUES(?, 'x', ?, 7)", (tid, bad))
         _raw_event(conn, tid)
     assert _recovered_events(conn, snapshot) == [("x", {"unreadable_payload": bad}), ("mechanical_wake", {})]
+
+
+def test_an_unreadable_raw_placement_does_not_replace_the_runs_placeholder(conn, tmp_path):
+    """Prism c8ef3f837472: the placeholder's host was overwritten, and the raw event had no row of its own."""
+    tid = kb.create_task(conn, title="live")
+    add = "INSERT INTO task_events(task_id, run_id, kind, payload, created_at) VALUES(?, 77, 'placement', ?, 7)"
+    placeholder = '{"reason": "unrecorded", "host": "worker-a"}'
+    with kb.write_txn(conn):
+        conn.execute(add, (tid, placeholder))
+    snapshot = _snapshot(conn, tmp_path)
+    with kb.write_txn(conn):
+        conn.execute(add, (tid, "{not json"))
+    _recover(conn, snapshot)
+    rows = conn.execute("SELECT payload FROM task_events WHERE kind = 'placement' ORDER BY id").fetchall()
+    assert [json.loads(r[0]) for r in rows] == [json.loads(placeholder), {"unreadable_payload": "{not json"}]
 
 
 @pytest.mark.parametrize("held", [lambda conn: contextlib.nullcontext(), records.journal_at_commit])
