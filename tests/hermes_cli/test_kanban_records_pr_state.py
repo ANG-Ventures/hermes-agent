@@ -1,7 +1,9 @@
 """D1 A4: the actual records verbs, comment writes and multi-board reads."""
 import json
 import os
+import shlex
 import sqlite3
+import subprocess
 import time
 from contextlib import closing
 from types import SimpleNamespace
@@ -1705,9 +1707,19 @@ def test_the_comment_command_says_when_a_landed_pr_is_still_held(home, land_read
         assert prs._cli('comment', tid, body, '--author', author) == 0
         return capsys.readouterr().out.splitlines()
     assert said(LAND)[1:] == [f'HELD STILL: x/y 7 by the merge-hold on {tid}; release with: cmd']
-    assert len(said(LAND + ' free')) == len(said('I will LAND it')) == 1
+    assert said('y 7 at abcdef12, whole diff read. LAND.')[1:] == said(LAND)[1:]
+    assert len(said(LAND + ' free')) == len(said('It is LANDED')) == 1
     line, = said(LAND + ' crash')[1:]
     assert line.startswith('HOLD NOT CHECKED (rc 1 no board)')
+    by_hand = shlex.split(line.split('run by hand: ')[1])
+    assert by_hand[2:5] == ['note', '--card', tid] and subprocess.run(by_hand, capture_output=True, text=True).stderr == 'no board\n'
+
+    def slow(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, 60)
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, 'run', slow)
+        note = land_held_note(tid, 1, 'apollo', LAND)
+    assert 'HOLD NOT CHECKED (no answer in 60 s)' in note and note.endswith(f'note --card {tid} --comment 1')
     # a sandbox board below the fleet root: the reader there would answer from the fleet's board
     monkeypatch.setattr(kb, 'kanban_home', lambda: home / 'scratch')
     assert land_held_note(tid, 1, 'apollo', LAND) == ''
