@@ -92,3 +92,12 @@ def test_the_lookup_creates_nothing_in_a_fresh_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     assert command_wrapper.wrapper_prefix("command", "true") == []
     assert not list(home.iterdir())
+
+
+def test_a_managed_wrapper_applies_without_a_profile_setting(tmp_path, monkeypatch, wrapper):
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / "config.yaml").write_text(json.dumps({"terminal": {"command_wrapper": ["${BOX_PATH}"]}}))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setenv("BOX_PATH", str(wrapper[0]))
+    assert command_wrapper.wrapper_prefix("command", "true") == [str(wrapper[0]), "command", "true"]
