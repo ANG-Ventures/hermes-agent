@@ -23,10 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Collection, Iterable, Iterator, Mapping, Optional
 
-try:
-    import fcntl
-except ImportError:  # not POSIX: two holders at once are kept apart by their port alone
-    fcntl = None  # type: ignore[assignment]
+from pm.filesystem import lock_fd, unlock_fd
 
 logger = logging.getLogger(__name__)
 
@@ -199,11 +196,13 @@ class Buffer:
         """The notes file, for one reader or writer at a time: a holder that starts while another still runs has the
         same file, and each would write over the other's notes."""
         with os.fdopen(os.open(str(self._aside), os.O_CREAT | os.O_RDWR, 0o600), "r+b") as notes:
-            if fcntl is not None:
-                fcntl.flock(notes, fcntl.LOCK_EX)  # until it is closed
-            yield notes
-            notes.flush()
-            os.fsync(notes.fileno())
+            lock_fd(notes.fileno(), wait=True)
+            try:
+                yield notes
+                notes.flush()
+                os.fsync(notes.fileno())
+            finally:
+                unlock_fd(notes.fileno())
 
     def _take_aside(self) -> None:
         """Put the notes an earlier holder wrote aside in the file, and blank theirs in place, to its full length. A

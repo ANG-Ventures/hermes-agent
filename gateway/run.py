@@ -6015,6 +6015,9 @@ class GatewayRunner(
         if path is not None:
             from gateway.drain_notice import stored_again
             stored_again(self, pending_event, path)
+            if (origin := getattr(pending_event, "source", None)) is not None:
+                from gateway.platforms.helpers import note_inbound_stored
+                note_inbound_stored(self._delivery_adapter_for(origin), pending_event)
             logger.warning(
                 "PHASE=restart_followup_spooled session=%s action=%s chars=%d: "
                 "pending follow-up preserved; it replays on the next boot",

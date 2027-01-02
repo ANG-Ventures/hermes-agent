@@ -43,6 +43,7 @@ from gateway.relay.holder_switch import discord_holder
 from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound, start_relay_command
 from gateway.relay.media import RelayMediaClient, document_name
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
+from gateway.session_ingress_live_turn import let_go
 from datetime import UTC
 
 logger = logging.getLogger(__name__)
@@ -909,6 +910,19 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
         if getattr(runner, 'session_authority', None) is not None:
             return start_relay_command(self, event, dedupe_key)
         await self.handle_message(event)
+
+    async def note_command_starts(self, event: Any) -> bool:
+        """A typed command is about to act: a holder forgets it first, so a gateway killed now does not run it again."""
+        await let_go(event)
+        return True
+
+    def note_inbound_settled(self, event: Any) -> None:
+        """The gateway is done with *event* and no transcript row will say so, or has stored it for the next process."""
+        task = asyncio.get_running_loop().create_task(let_go(event))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    note_inbound_stored = note_inbound_settled
 
     _SEEN_INBOUND_MAX = 512
 
