@@ -331,6 +331,12 @@ def test_search_shows_the_opener_and_the_turns_other_messages():
     assert source_message.metadata({**NAMED, "message_ids": [DISCORD, "5777b7ead1344c0f"]}) == {}   # one is no message
 
 
+def test_a_list_of_the_opener_alone_is_a_turn_of_one_message():
+    assert source_message.metadata({**NAMED, "message_ids": [DISCORD]}) == SAID
+    row = {"metadata": {**SAID, "source_message_ids": DISCORD}}
+    assert source_message.field(row, {"show_source_message": True}) == {"captured_from": NAMED}
+
+
 def test_only_search_shows_the_message_and_only_when_switched_on(stores, make):
     _, hs, _ = stores
     _fact(hs, "said", "The NAS is blue.", **SAID)

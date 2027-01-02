@@ -23,10 +23,10 @@ def _named(message: Any) -> dict[str, str]:
     return dict(zip(_KEYS, (platform, chat_id, message_id))) if shape and chat_id and shape.fullmatch(message_id) else {}
 
 
-def _others(message: dict[str, str], ids: Any) -> list[str]:
-    """*ids* but for *message*'s own, [] unless each has the shape of its platform's."""
+def _others(message: dict[str, str], ids: Any) -> Optional[list[str]]:
+    """*ids* but for *message*'s own, None unless each has the shape of its platform's."""
     others = [i for i in ids if i != message.get("message_id")]
-    return others if message and all(_SHAPE[message["platform"]].fullmatch(i) for i in others) else []
+    return others if message and all(_SHAPE[message["platform"]].fullmatch(i) for i in others) else None
 
 
 def metadata(turn: Optional[dict[str, Any]]) -> dict[str, str]:
@@ -34,9 +34,9 @@ def metadata(turn: Optional[dict[str, Any]]) -> dict[str, str]:
     turn of several messages adds ``source_message_ids``: all of them, the opener first, with a space between (the store
     keeps text alone, and no id holds one)."""
     message, ids = _named(turn or {}), (turn or {}).get("message_ids") or ()
-    if ids and not _others(message, ids):
+    if (others := _others(message, ids)) is None:
         return {}   # one of them is no message there
-    return {**{f"source_{key}": value for key, value in message.items()}, **({"source_message_ids": " ".join(ids)} if ids else {})}
+    return {**{f"source_{key}": value for key, value in message.items()}, **({"source_message_ids": " ".join(ids)} if others else {})}
 
 
 def added(provenance: Optional[dict[str, Any]], turn: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
