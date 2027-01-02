@@ -1451,6 +1451,27 @@ def test_the_same_yolo_off_again_in_the_outage_is_newer_than_the_finished_file(o
     assert _after(open_store, store, key, recover).yolo is False
 
 
+@pytest.mark.parametrize("recovered", [False, True])
+def test_an_outage_save_leaves_only_routes_beside_the_readme(open_store, unread, recovered):
+    """The fleet's strict reader of the file (hermes-home's ``mirror_routes``) takes ``_README`` out and refuses the whole
+    file for any other value that is no route. The file stays as the outage left it after state.db is back."""
+    store, key, _, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})
+    store.set_session_yolo(key, False)
+    store.flush()
+    if recovered:
+        recover()
+        for _ in range(2):
+            store.get_or_create_session(_source("2"))
+            store.flush()
+            store.close_all_db_handles()
+            store = open_store()
+            _routes(store)
+    assert "saved_at" in _file(store).read_text()  # this is the outage's version of the file
+    saved = json.loads(_file(store).read_text())
+    assert saved.pop("_README") and key in saved
+    assert [name for name, row in saved.items() if not (isinstance(row, dict) and row.get("session_id"))] == []
+
+
 def test_a_yolo_on_after_the_files_off_was_taken_over_stays(open_store, unread):
     """A start with state.db readable takes the off from the file once: the user's next ON is not undone by it."""
     store, key, _, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})
