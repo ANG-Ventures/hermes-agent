@@ -271,9 +271,9 @@ def test_a_sent_record_without_its_tracked_row_proves_no_drain(homes, state):
     assert (moved / khf.ROLES_STATE).read_text(encoding="utf-8") == own
 
 
-@pytest.mark.parametrize("schema,state", [(2, "draining"), (1, "drianing")])
+@pytest.mark.parametrize("schema,state", [(2, "draining"), (1, "drianing"), (1, None), (1, [])])
 def test_tracked_roles_the_pool_refuses_prove_no_drain(homes, schema, state):
-    """Prism b08078e63ed6: the whole file, or the host's row in it."""
+    """Prism b08078e63ed6: the whole file, or the host's row in it. Prism b6a1243c6791: a state that is no word."""
     first, moved, use = homes
     sent = khf.bundle(use(first))
     doc = {"schema": schema, "hosts": {"ace-ai": {"roles": {"kanban-worker": {}}, "state": state}}}

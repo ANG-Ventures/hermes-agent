@@ -328,7 +328,10 @@ def _pool_rows(root: Path, sent: dict) -> dict:
         except ValueError as exc:
             raise ValueError(f"the first home's file is damaged: {str(exc).replace(tmp + os.sep, '')}") from None
     rows = {}           # a host in the state file alone has no tracked row to judge its record by: it proves nothing
+    no_word = getattr(doc, "unknown", {})       # these read as draining, but nobody there ordered a drain
     for host, row in doc["hosts"].items():
+        if host in no_word:
+            continue
         try:
             kwp.parse_roles({**doc, "hosts": {host: row}})
         except kwp.PoolError:
