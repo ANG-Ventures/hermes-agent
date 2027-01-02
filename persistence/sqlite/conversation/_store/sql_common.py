@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import logging
+from typing import Callable, Optional
 
 from persistence.conversation.messages import QUEUED_PROMPT_METADATA_KEY
 from persistence.conversation.search import SenderScope
@@ -26,6 +27,22 @@ _PREVIEW_HEAD_CHARS = 63
 
 
 _PREVIEW_SCAFFOLD_WINDOW = 400
+
+logger = logging.getLogger("hermes_state")
+
+
+def _last_active_in_savepoint(conn, update: Callable[[], object]) -> bool:
+    """*update* the recency inside the caller's txn; a failure rolls back only itself and returns False."""
+    done = True
+    conn.execute("SAVEPOINT last_active")
+    try:
+        update()
+    except Exception as e:  # health: allow BLE001 -- the rows matter more than the list order
+        done = False
+        conn.execute("ROLLBACK TO last_active")
+        logger.warning("Session DB effective_last_active update failed: %s", e)
+    conn.execute("RELEASE last_active")
+    return done
 
 
 def sender_scope_sql(scope: Optional[SenderScope], alias: str = "s") -> tuple[str, list]:

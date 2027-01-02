@@ -70,6 +70,19 @@ CREATE TABLE IF NOT EXISTS pr_authors (
 CREATE INDEX IF NOT EXISTS idx_pr_authors_task ON pr_authors(task_id);
 CREATE INDEX IF NOT EXISTS idx_pr_authors_pr ON pr_authors(repo, number);
 
+-- Whose PR the head branch says it is, worked out when the branch was read. Not a card's row: a PR nobody owns has one.
+CREATE TABLE IF NOT EXISTS pr_branches (
+    repo        TEXT NOT NULL,      -- lower case, as in card_prs
+    number      INTEGER NOT NULL,
+    head_ref    TEXT NOT NULL,
+    cards       TEXT NOT NULL,      -- JSON list of the card ids in the branch name
+    operator    INTEGER NOT NULL,   -- 1: an operator's branch that names no card
+    source      TEXT NOT NULL,      -- completion | supersession | timeout
+    found_for   TEXT,               -- the card that was looked at
+    seen_at     INTEGER NOT NULL,
+    PRIMARY KEY (repo, number)
+);
+
 CREATE TABLE IF NOT EXISTS review_cycles (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id      TEXT NOT NULL,
@@ -548,8 +561,8 @@ def scrub_local(conn: sqlite3.Connection) -> None:
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     conn.execute("PRAGMA secure_delete=ON")  # remove payload bytes from freed pages of the archive too
     for table in ("run_workers", "workspaces", "owed_wakes", "pr_changes", "pr_links", "boomerang_shadow",
-                  "boomerang_imports", "wake_checkpoints", "retired_reports"):
-        if table in tables:   # the pr_* rows belong to a default board; an import never lands as one
+                  "boomerang_imports", "wake_checkpoints", "retired_reports", "pr_branches"):
+        if table in tables:   # pr_changes, pr_links: a default board's; no import lands as one. A branch is read again
             conn.execute(f"DELETE FROM {table}")
     if "pr_holds" in tables:   # a card's hold stays with its card
         conn.execute("DELETE FROM pr_holds WHERE task_id IS NULL")

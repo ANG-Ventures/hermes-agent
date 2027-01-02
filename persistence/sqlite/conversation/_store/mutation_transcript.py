@@ -77,7 +77,7 @@ def restore_in_transaction(holder, conn, session_id, message_ids):
     for row in conn.execute("SELECT * FROM messages WHERE session_id = ? AND active = 1 AND role = 'user' AND id > ?",
                             (session_id, ids[0])).fetchall():
         message = _row_to_message_dict(holder, row, warn_context='restore check', summary_flag=True)
-        if is_compaction_summary_message(message) or user_originated_turn_view(message) is not None:
+        if is_compaction_summary_message(message) or user_originated_turn_view(message, requests=True) is not None:
             return 0
     conn.execute(f"UPDATE messages SET active = 1 WHERE {match}", (session_id, *ids))
     message_count, tool_call_count = _active_transcript_counts(conn, session_id)

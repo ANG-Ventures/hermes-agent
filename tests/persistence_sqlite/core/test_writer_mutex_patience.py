@@ -11,12 +11,15 @@ damage). The cases pin it end to end:
 """
 
 import logging
+import os
 import sqlite3
 import threading
 import time
 
 import pytest
 
+import process_identity
+from persistence.sqlite._state import write as write_module
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence.sqlite._state.write import WriterMutexTimeout
 from storage_errors import is_sqlite_lock_error
@@ -157,3 +160,77 @@ def test_queued_token_delta_survives_a_mutex_refusal(db, monkeypatch, caplog):
     assert db.flush_token_counts(timeout=10.0)
     row = get_session(db, "owned")
     assert (row["input_tokens"], row["output_tokens"]) == (7, 3), "queued token delta was lost"
+
+
+def test_a_refused_heartbeat_logs_nothing_and_does_not_use_up_the_warning_of_a_write_that_costs(db, caplog, monkeypatch):
+    """A refused activity stamp waits for the next one. It was 275 of the 300 warnings of 2027-01-01, and each took
+    the one line per 30 s from a refusal that delayed a turn."""
+    monkeypatch.setattr(write_module, "_owner_logged_at", {})
+    monkeypatch.setattr(db, "_ACTIVITY_WRITE_PATIENCE_S", 0.05)
+    at = time.time() + 10
+    holder, release = _hold_writer_mutex(db, hold_s=5)
+    try:
+        with caplog.at_level(logging.WARNING, logger="hermes_state"):
+            with pytest.raises(WriterMutexTimeout):
+                touch_session_activity(db, "owned", at, description="working")
+            after_heartbeat = [r.getMessage() for r in caplog.records if "writer mutex" in r.getMessage()]
+            with pytest.raises(WriterMutexTimeout):
+                _refresh_shaped_write(db)
+    finally:
+        release.set()
+        holder.join(5)
+    assert after_heartbeat == []
+    assert len([r for r in caplog.records if "writer mutex" in r.getMessage()]) == 1
+    create_session(db, "other", "test")
+    touch_session_activity(db, "other", at, description="next")
+    assert get_session(db, "owned")["last_activity_at"] == at  # kept, and written with the next stamp
+
+
+@pytest.fixture()
+def file_lock_held(db):
+    """Another connection holds state.db's write lock, as another process would."""
+    other = sqlite3.connect(db.db_path, isolation_level=None)
+    db._conn.execute("PRAGMA busy_timeout=10")
+    other.execute("BEGIN IMMEDIATE")
+    yield other
+    other.close()
+
+
+def test_a_heartbeat_refused_by_the_file_lock_logs_nothing_and_is_written_with_the_next(
+        db, file_lock_held, caplog, monkeypatch):
+    monkeypatch.setattr(db, "_ACTIVITY_WRITE_PATIENCE_S", 0.05)
+    at = time.time() + 10
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(sqlite3.OperationalError, match="another Hermes process"):
+            touch_session_activity(db, "owned", at, description="working")
+        assert [r.getMessage() for r in caplog.records if "write lock" in r.getMessage()] == []
+        with pytest.raises(sqlite3.OperationalError, match="another Hermes process"):
+            _refresh_shaped_write(db)
+    assert len([r for r in caplog.records if "write lock unavailable" in r.getMessage()]) == 1
+    file_lock_held.execute("ROLLBACK")
+    create_session(db, "other", "test")
+    touch_session_activity(db, "other", at, description="next")
+    assert get_session(db, "owned")["last_activity_at"] == at
+
+
+@pytest.mark.parametrize("unit", ["", "deleg_0a1b2c3d"])
+def test_both_writer_warnings_name_the_process_and_its_delegation_unit(db, file_lock_held, caplog, monkeypatch, unit):
+    """The gateway and its delegation units write one agent.log."""
+    monkeypatch.setattr(write_module, "_owner_logged_at", {})
+    monkeypatch.setattr(process_identity, "_DELEGATION_ID", "")
+    process_identity.name_delegation_unit(unit)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(sqlite3.OperationalError):
+            _refresh_shaped_write(db)
+        file_lock_held.execute("ROLLBACK")
+        holder, release = _hold_writer_mutex(db, hold_s=5)
+        try:
+            with pytest.raises(WriterMutexTimeout):
+                _refresh_shaped_write(db)
+        finally:
+            release.set()
+            holder.join(5)
+    lines = [r.getMessage() for r in caplog.records if "unavailable" in r.getMessage()]
+    assert len(lines) == 2, lines
+    who = f"pid {os.getpid()}, {unit})" if unit else f"pid {os.getpid()})"
+    assert all(who in line for line in lines), lines

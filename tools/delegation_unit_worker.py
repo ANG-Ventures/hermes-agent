@@ -33,6 +33,7 @@ import psutil
 from agent.execution import enter_process_from_env
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
 from agent.subagents.redaction import redact_child_result, stored_error
+from process_identity import name_delegation_unit
 from tools.delegation_store import spill
 from hermes_cli.env_loader import launch_environ
 
@@ -427,6 +428,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     body, record = read_unit(task_id)
     steps.done("read_card")
     delegation_id, attempt_id = body["delegation_id"], body["attempt_id"]
+    name_delegation_unit(delegation_id)
     home = Path(body.get("profile_home") or os.environ.get("HERMES_HOME") or "")
     if record is None:
         _log(f"{delegation_id} attempt {attempt_id} is not current: superseded, nothing to run")

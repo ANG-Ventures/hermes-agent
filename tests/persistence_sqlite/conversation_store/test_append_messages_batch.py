@@ -137,7 +137,7 @@ class TestAppendMessagesBatch:
         """A failure mid-batch leaves ZERO rows and untouched counters."""
         real_insert = messages_store._insert_message_rows
 
-        def failing_insert(holder, conn, session_id, messages):
+        def failing_insert(holder, conn, session_id, messages, **kwargs):
             real_conn_execute = conn.execute
             calls = {"n": 0}
 

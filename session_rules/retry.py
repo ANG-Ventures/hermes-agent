@@ -27,12 +27,12 @@ def _last_typed(history: Sequence[Row], rows: Sequence[Row]) -> tuple[int | None
     """``(index in history, index in rows)`` of the last typed message. Read from the stored rows: in the repaired
     replay a notice joined in front of it can make the whole row read as machinery."""
     for at in range(len(rows) - 1, -1, -1):
-        if (uid := message_uid_or_none(rows[at])) and user_originated_turn_view(rows[at]) is not None:
+        if (uid := message_uid_or_none(rows[at])) and user_originated_turn_view(rows[at], requests=True) is not None:
             index = next((i for i, row in enumerate(history) if uid in _uids(row)), None)
             if index is not None:
                 return index, at
     return next((i for i in range(len(history) - 1, -1, -1)
-                 if user_originated_turn_view(history[i]) is not None), None), None
+                 if user_originated_turn_view(history[i], requests=True) is not None), None), None
 
 
 def plan_retry(history: Sequence[Row], rows: Sequence[Row]) -> tuple[list[Row], int, list[Row]] | None:
@@ -53,7 +53,7 @@ def plan_retry(history: Sequence[Row], rows: Sequence[Row]) -> tuple[list[Row], 
     target = history[index]
     uids = _uids(target)
     joined = [i for i, row in enumerate(rows) if message_uid_or_none(row) in uids]
-    if user_originated_turn_view(target) is None or any(_is_notice(rows[i]) for i in joined):
+    if user_originated_turn_view(target, requests=True) is None or any(_is_notice(rows[i]) for i in joined):
         history = [*history[:index], *(rows[i] for i in joined if i < at), rows[at]]
         index = len(history) - 1
     kept: list[Row] = []

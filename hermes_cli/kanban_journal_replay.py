@@ -351,7 +351,7 @@ def replay_into(
             payload = _event_payload(kind, payload)
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
             run_id = record.get("run_id")
-            if kind in ("placement", "allocation") and run_id is not None:
+            if kind in ("placement", "allocation") and run_id is not None and "unreadable_payload" not in payload:
                 # One placement row per run, as ``_write_placement`` keeps it (t_4b313c15, Prism 12234d70b060):
                 # a full record replaces an ``unrecorded`` placeholder in place, any other prior record stands,
                 # and a run with no row gets one. A (task, kind, second) dedup would keep the placeholder or

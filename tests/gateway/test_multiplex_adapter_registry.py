@@ -531,7 +531,7 @@ class TestSecondaryStartupFailureRecovery:
 
     @pytest.mark.asyncio
     async def test_retryable_initial_failure_schedules_reconnect(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         runner = _secondary_recovery_runner()
         failed = _SecondaryRecoveryAdapter()
@@ -562,7 +562,7 @@ class TestSecondaryStartupFailureRecovery:
         monkeypatch.setattr(runner, "_connect_adapter_with_timeout", reconnect_ok)
 
         connected = await runner._start_one_profile_adapters(
-            "reviewer", "/tmp/reviewer", {}
+            "reviewer", tmp_path / "reviewer", {}
         )
 
         assert connected == 0
@@ -594,13 +594,13 @@ class TestSecondaryStartupFailureRecovery:
         # Reconnect must have re-entered the profile's own runtime scope.
         assert Path("/profiles/reviewer") in scoped_homes
         assert all(
-            path in (Path("/tmp/reviewer"), Path("/profiles/reviewer"))
+            path in (tmp_path / "reviewer", Path("/profiles/reviewer"))
             for path in scoped_homes
         )
 
     @pytest.mark.asyncio
     async def test_raising_initial_connect_schedules_reconnect(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         runner = _secondary_recovery_runner()
         failed = _SecondaryRecoveryAdapter()
@@ -623,7 +623,7 @@ class TestSecondaryStartupFailureRecovery:
         monkeypatch.setattr(runner, "_connect_adapter_with_timeout", reconnect_ok)
 
         connected = await runner._start_one_profile_adapters(
-            "reviewer", "/tmp/reviewer", {}
+            "reviewer", tmp_path / "reviewer", {}
         )
 
         assert connected == 0
@@ -649,7 +649,7 @@ class TestSecondaryStartupFailureRecovery:
 
     @pytest.mark.asyncio
     async def test_non_retryable_initial_failure_does_not_schedule(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         runner = _secondary_recovery_runner()
         failed = _SecondaryRecoveryAdapter(retryable=False)
@@ -666,7 +666,7 @@ class TestSecondaryStartupFailureRecovery:
         )
 
         connected = await runner._start_one_profile_adapters(
-            "reviewer", "/tmp/reviewer", {}
+            "reviewer", tmp_path / "reviewer", {}
         )
 
         assert connected == 0
@@ -676,7 +676,7 @@ class TestSecondaryStartupFailureRecovery:
 
     @pytest.mark.asyncio
     async def test_token_lock_initial_failure_parks_fatal_not_retried(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         """Salvage of #83183 claim 2: a secondary whose token is held by a live
         foreign gateway (``{scope}_lock``, emitted retryable by
@@ -705,7 +705,7 @@ class TestSecondaryStartupFailureRecovery:
         )
 
         connected = await runner._start_one_profile_adapters(
-            "reviewer", "/tmp/reviewer", {}
+            "reviewer", tmp_path / "reviewer", {}
         )
 
         assert connected == 0
@@ -780,7 +780,7 @@ class TestSecondaryStartupFailureRecovery:
             await bridge[0]
 
     @pytest.mark.asyncio
-    async def test_handoff_failure_is_logged_not_raised(self, monkeypatch, caplog):
+    async def test_handoff_failure_is_logged_not_raised(self, monkeypatch, caplog, tmp_path):
         """If the scheduler raises at bridge handoff, the parked task must not
         die as an unretrieved-task exception — the failure surfaces in the log."""
         runner = _secondary_recovery_runner()
@@ -806,7 +806,7 @@ class TestSecondaryStartupFailureRecovery:
 
         with caplog.at_level(logging.ERROR, logger="gateway.run"):
             connected = await runner._start_one_profile_adapters(
-                "reviewer", "/tmp/reviewer", {}
+                "reviewer", tmp_path / "reviewer", {}
             )
             bridge = list(runner._background_tasks)
             assert len(bridge) == 1
@@ -832,7 +832,7 @@ class TestSecondaryProfileConfigHandling:
 
 
     @pytest.mark.asyncio
-    async def test_secondary_port_binders_run_in_shared_listener_mode(self, monkeypatch):
+    async def test_secondary_port_binders_run_in_shared_listener_mode(self, monkeypatch, tmp_path):
         """A secondary's inbound-port platforms are NOT refused: they are built without a port and
         served at /p/<profile>/ by the default's listener; api_server/webhook (already mirrored
         there) are skipped, never a second instance."""
@@ -865,7 +865,7 @@ class TestSecondaryProfileConfigHandling:
         monkeypatch.setattr(runner, "_sync_voice_mode_state_to_adapter", lambda *a, **k: None)
         monkeypatch.setattr(runner, "_connect_initial_adapter_with_timeout", AsyncMock(return_value=True))
 
-        connected = await runner._start_one_profile_adapters("reviewer", "/tmp/x", {})
+        connected = await runner._start_one_profile_adapters("reviewer", tmp_path / "reviewer", {})
 
         assert connected == 2
         assert set(created) == {Platform.SMS, Platform.TELEGRAM}  # webhook is a default-listener mirror
@@ -882,7 +882,7 @@ class TestSecondaryProfileConfigHandling:
 
     @pytest.mark.asyncio
     async def test_duplicate_credential_is_persisted_as_profile_fatal(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         runner = _secondary_recovery_runner()
         config = GatewayConfig(
@@ -907,7 +907,7 @@ class TestSecondaryProfileConfigHandling:
         claim = runner._adapter_credential_claim(Platform.DISCORD, adapter)
 
         connected = await runner._start_one_profile_adapters(
-            "reviewer", "/tmp/reviewer", {claim: "default"}
+            "reviewer", tmp_path / "reviewer", {claim: "default"}
         )
 
         assert connected == 0
@@ -928,7 +928,7 @@ class TestSecondaryProfileConfigHandling:
 
     @pytest.mark.asyncio
     async def test_duplicate_listener_is_persisted_without_public_bind_details(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         class _ListenerAdapter(_SecondaryRecoveryAdapter):
             _sidecar_bind = "127.0.0.1"
@@ -955,7 +955,7 @@ class TestSecondaryProfileConfigHandling:
         claim = runner._adapter_listener_claim(platform, adapter)
 
         connected = await runner._start_one_profile_adapters(
-            "reviewer", "/tmp/reviewer", {claim: "default"}
+            "reviewer", tmp_path / "reviewer", {claim: "default"}
         )
 
         assert connected == 0
@@ -1070,7 +1070,7 @@ class TestSecondaryProfileConfigHandling:
 
     @pytest.mark.asyncio
     async def test_secondary_distinct_photon_credentials_distinct_ports_connect(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         """Multiplexing remains supported when Photon sidecars cannot collide."""
         from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -1120,7 +1120,7 @@ class TestSecondaryProfileConfigHandling:
         )
 
         connected = await runner._start_one_profile_adapters(
-            "reviewer", "/tmp/x", claimed
+            "reviewer", tmp_path / "reviewer", claimed
         )
 
         assert connected == 1
@@ -1130,7 +1130,7 @@ class TestSecondaryProfileConfigHandling:
 
     @pytest.mark.asyncio
     async def test_failed_photon_connect_releases_listener_for_later_profile(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         """A failed sidecar must not reserve an endpoint it never owned."""
         from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -1177,8 +1177,8 @@ class TestSecondaryProfileConfigHandling:
             runner, "_make_adapter_auth_check", lambda p, **kwargs: None
         )
 
-        first = await runner._start_one_profile_adapters("broken", "/tmp/x", claimed)
-        second = await runner._start_one_profile_adapters("later", "/tmp/y", claimed)
+        first = await runner._start_one_profile_adapters("broken", tmp_path / "broken", claimed)
+        second = await runner._start_one_profile_adapters("later", tmp_path / "later", claimed)
 
         assert first == 0
         assert failed.disconnected is True
@@ -1251,7 +1251,7 @@ class TestSecondaryProfileHookRegistration:
 
     @pytest.mark.asyncio
     async def test_registers_shell_hooks_and_webhooks_for_secondary_profile(
-        self, monkeypatch
+        self, monkeypatch, tmp_path
     ):
         runner = _secondary_recovery_runner()
         config = GatewayConfig(multiplex_profiles=True, platforms={})
@@ -1279,7 +1279,7 @@ class TestSecondaryProfileHookRegistration:
             lambda cfg: seen.append(("webhook", cfg)) or [],
         )
 
-        await runner._start_one_profile_adapters("second", "/tmp/second", {})
+        await runner._start_one_profile_adapters("second", tmp_path / "second", {})
 
         assert ("shell", profile_cfg) in seen
         assert ("webhook", profile_cfg) in seen

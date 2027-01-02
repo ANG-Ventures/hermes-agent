@@ -722,17 +722,12 @@ def _write_held(store: Any, session_id: str, held: list, written_now: Any) -> li
     whose row this call wrote. *written_now* is told whose row is there (``_LetGo.written``), and of no other: when a
     write fails, it and the ones after it keep waiting, as the waiting file is their only copy here. Blocking, and one
     call on one thread: a stop of the turn that waits for it does not end it half-way."""
-    from gateway.session_transcript import TranscriptReadError
     rows, new = set(), []
     try:
         for entry in held:
-            try:    # a row from before a kill that came between the row and the release below, or one the end
-                # of its turn took out of the conversation (refused, too long): delivered again, it stays out
-                written = store.has_input_owner(session_id, entry["owner"], taken_back=True)
-            except TranscriptReadError:
-                written = False
-            if not written:
-                store.append_to_transcript(session_id, entry["row"])
+            # There already: a row from before a kill that came between the row and the release below, or one the end
+            # of its turn took out of the conversation (refused, too long). Delivered again, it stays out.
+            if store.append_input(session_id, entry["row"], unless=entry["owner"]):
                 new.append(entry)
             rows.add(entry["owner"])
     finally:

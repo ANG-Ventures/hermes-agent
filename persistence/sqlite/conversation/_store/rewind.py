@@ -46,9 +46,9 @@ class RewindOutcome:
     rewound_ids: tuple[int, ...] = ()  # the rows deactivated, what a redo restores by id
 
 
-def _user_indices(messages: list[dict[str, Any]]) -> list[int]:
+def _user_indices(messages: list[dict[str, Any]], requests: bool = False) -> list[int]:
     from session_rules.origin import user_indices
-    return user_indices(messages)
+    return user_indices(messages, requests=requests)
 
 
 def _comparison_content(message: dict[str, Any]) -> Any:
@@ -124,7 +124,8 @@ def rewind_user_turn(
     the in-memory view must have the same user turns and the same live target text as the durable
     transcript, else ``RuntimeError`` and nothing changes; its (richer) prefix is what gets installed.
     ``require_retryable``: the live payload must be losslessly replayable as text (``ValueError`` from
-    :func:`retryable_user_text` before any write). ``require_composite``: the target must be a compaction
+    :func:`retryable_user_text` before any write), and turns a wake or a continuation opened are counted too: /retry
+    sends such a turn again, /undo passes over it. ``require_composite``: the target must be a compaction
     carrier. ``adopt_row_ids`` (TUI): copy durable ``_row_id`` identities onto the installed warm prefix so
     clients can address follow-ups by row; the CLI leaves its history shape alone. Out-of-range /
     wrong-shape targets raise :class:`RewindTargetUnavailableError`."""
@@ -188,25 +189,26 @@ def plan_user_turn_rewind(
     # that same repaired projection or the warm history is a turn short of the transcript forever
     # (#115493); the merged turn keeps the first row's identity, so the rewind starts at that row.
     durable = get_messages_as_conversation(holder, session_id, include_row_ids=True, repair_alternation=True)
-    durable_user = _user_indices(durable)
+    durable_user = _user_indices(durable, require_retryable)
     if user_ordinal < 0:
         user_ordinal = max(len(durable_user) + user_ordinal, 0)
     if user_ordinal >= len(durable_user):
         raise RewindTargetUnavailableError("target user message is no longer in session history")
     target_index = durable_user[user_ordinal]
     target = durable[target_index]
-    durable_prefix, live_view = history_before_user_originated_turn(durable, target_index)
-    scaffold, _ = split_user_originated_turn(target)
+    durable_prefix, live_view = history_before_user_originated_turn(durable, target_index, require_retryable)
+    scaffold, _ = split_user_originated_turn(target, require_retryable)
     if require_composite and scaffold is None:
         raise RewindTargetUnavailableError("target user message is not a compaction carrier")
 
     prefix = durable_prefix
     if warm_history is not None:
         warm = [m for m in warm_history if not _is_ephemeral_scaffolding(m)]
-        warm_user = _user_indices(warm)
+        warm_user = _user_indices(warm, require_retryable)
         if len(warm_user) != len(durable_user):
             raise RuntimeError(_HISTORY_CHANGED)
-        prefix, warm_live_view = history_before_user_originated_turn(warm, warm_user[user_ordinal])
+        prefix, warm_live_view = history_before_user_originated_turn(
+            warm, warm_user[user_ordinal], require_retryable)
         if _comparison_content(live_view) != _comparison_content(warm_live_view):
             raise RuntimeError(_HISTORY_CHANGED)
     # Retry re-sends the stored bytes: ``"".join`` of the text parts, never the "\n"-joined display
@@ -216,9 +218,9 @@ def plan_user_turn_rewind(
     if not isinstance(target_row_id, int):
         raise RuntimeError("rewind target has no durable row identity")
     # The in-txn payload pin compares against the STORED row, which for a merged turn holds only the
-    # first ask, never the merged text the live views carry.
+    # first ask, never the merged text the live views carry. That first row can be a wake nobody answered.
     stored_view = next(
-        (user_originated_turn_view(m) for m in stored if m.get("_row_id") == target_row_id), None)
+        (user_originated_turn_view(m, requests=True) for m in stored if m.get("_row_id") == target_row_id), None)
     if stored_view is None:
         raise RuntimeError(_HISTORY_CHANGED)
     return RewindPlan(
