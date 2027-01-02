@@ -111,6 +111,9 @@ async def test_resume_names_the_request_a_retry_sends_again(tmp_path, monkeypatc
         assert 'retry_target' not in result
         return
     assert result['retry_target'] == {'row_id': ids[2], 'content': asked}
+    omitted = (await native.dispatch({'id': 3, 'method': 'session.resume',
+                                      'params': {**params, 'omit_messages': True}}))['result']
+    assert 'retry_target' not in omitted
     rewound = (await native.dispatch({'id': 2, 'method': 'session.mutate', 'params': {
         'session_id': result['session_id'], 'request_id': 'r', 'expected_revision': result['revision'],
         'expected_generation': result['execution_generation'], 'operation': 'rewind',
