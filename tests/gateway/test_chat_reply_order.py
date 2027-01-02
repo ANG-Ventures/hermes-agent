@@ -23,8 +23,8 @@ class HeldAdapter(Adapter):
     """``hold(text)`` keeps the send of *text* open until ``release(text)``. ``one_at_a_time``: a chat's
     sends share a lock, as Telegram's do."""
 
-    def __init__(self, one_at_a_time=False):
-        super().__init__()
+    def __init__(self, one_at_a_time=False, platform=Platform.TELEGRAM):
+        super().__init__(platform)
         self.gates, self.entered, self.failures, self.locks = {}, {}, {}, {}
         self.one_at_a_time = one_at_a_time
         self.unwinding = None  # a gate the cancelled send waits on before it ends
@@ -67,12 +67,12 @@ async def _chat(monkeypatch, *, mark=True, adapter=None):
     from gateway.session_authority import initialize_session_authority
     from gateway.session_results import execution_result
 
-    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    adapter = adapter or HeldAdapter()
+    monkeypatch.setenv(f'{adapter.platform.name}_ALLOWED_USERS', 'fixture-user')
     runner = GatewayRunner(GatewayConfig())
     monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
-    adapter = adapter or HeldAdapter()
     adapter.gateway_runner = runner  # as GatewayRunner._create_adapter binds every adapter
-    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner.adapters = {adapter.platform: adapter}
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
     runner._wire_adapter_handlers(adapter)
     turns, ran = {}, []

@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -353,6 +354,40 @@ def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
     from hermes_cli.kanban_lock_time import before_commit
 
     (before_commit if when == _LAST else on_commit)(conn, line)
+
+
+def newest_event(conn: sqlite3.Connection) -> Optional[int]:
+    """Its id; None when the file has no table of events."""
+    try:
+        return conn.execute("SELECT coalesce(max(id), 0) FROM task_events").fetchone()[0]
+    except sqlite3.OperationalError:
+        return None
+
+
+def line_raw_events(conn: sqlite3.Connection) -> None:
+    """Give each event of this transaction that ``_append_event`` did not write (a trigger, raw SQL) its journal line.
+    Without one the event is lost in a recovery, and as a snapshot's newest event it hides where the snapshot ends."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+
+    before = kbc._POST_COMMIT[id(conn)][3]
+    if before is None:
+        return
+    try:
+        rows = conn.execute("SELECT id, task_id, run_id, kind, payload, created_at FROM task_events "
+                            "WHERE id > ? AND line_id IS NULL ORDER BY id", (before,)).fetchall()
+    except sqlite3.OperationalError:
+        return      # a board from before the column
+    now = _AT_COMMIT.set(None)      # this is the end of the transaction: nothing takes a line that waits for it
+    try:
+        for event_id, task_id, run_id, kind, payload, second in rows:
+            line_id = "ln_" + secrets.token_hex(8)
+            conn.execute("UPDATE task_events SET line_id=? WHERE id=?", (line_id, event_id))
+            wall = time.time()
+            ts = max(second, min(wall, second + 0.999))      # replay takes the event's second from it
+            kb._journal_append(conn, task_id, kind, json.loads(payload or "{}"), run_id=run_id, line_id=line_id, ts=ts,
+                               wall=wall)
+    finally:
+        _AT_COMMIT.reset(now)
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")

@@ -25,6 +25,8 @@ from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, to
 from agent.cache_bounds import publish_lru
 from agent.agent_init_session import agent_interface
 from agent.gateway_notice import insert_gateway_notice
+from agent.interrupt_control import drained_steer_parts, notify_steer_drained, requeue_drained_steer
+from agent.turn_author import join_turn_messages
 from agent.voice_turn_route import spoken_steer_row
 from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
 from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforcing
@@ -3699,7 +3701,6 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     messages.insert(at, spoken_steer_row(agent, steer_text))  # the user's words stay next to the tool result
     note_steer_injected(agent, steer_text)
     _ra().logger.info("Delivered /steer to agent after tool batch (%d chars) as new user message", len(steer_text))
-    from agent.interrupt_control import notify_steer_drained
     notify_steer_drained(agent, steer_text, "after_tools")
 
 
@@ -3757,7 +3758,7 @@ def note_steer_injected(agent, text) -> None:
     exits first (an interrupt right after the tool batch) leaves it unsettled: a ``missed_steer``.
     Agents without an inject sink keep the immediate delivery note.
     """
-    agent._turn_message = None   # the turn is no longer one message's (``gateway.inbound_record.turn_message``)
+    join_turn_messages(agent, drained_steer_parts(agent, text))
     sink = getattr(agent, "_steer_inject_sink", None)
     if not callable(sink):
         note_steer_delivered(agent, text)
@@ -3786,8 +3787,6 @@ def requeue_pending_steer(agent, text) -> None:
     (``_steer_requeue_sink``) performs the put-back itself, under its lock,
     so the batch keeps its acceptance identity.
     """
-    from agent.interrupt_control import requeue_drained_steer
-
     def _put_back() -> None:
         requeue_drained_steer(agent, text)  # restores the tickets of the parts it drained
 

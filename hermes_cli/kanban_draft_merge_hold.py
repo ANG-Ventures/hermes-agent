@@ -45,7 +45,7 @@ MERGE_HOLD = "merge_hold"
 KEEP_DRAFT = "keep_draft"
 KINDS = (MERGE_HOLD, KEEP_DRAFT)
 
-HoldFn = Callable[[str, int, str, str], None]          # (repo, number, why, by); raises on failure
+HoldFn = Callable[[str, int, str, str], Optional[str]]  # (repo, number, why, by) -> until_cut(); raises on failure
 ReadyFn = Callable[[str, int], Optional[int]]          # ace_gate.py ready rc, None = not run
 
 # Stable causes that lead every pr_hold_set failure (and so the recorded ``hold: failed: ...`` text).
@@ -58,7 +58,11 @@ CAUSE_LABEL_MISSING = "held, label missing"
 class HeldLabelMissing(RuntimeError):
     """The ledger row is written and ``held()`` reads it back, but the ``hold`` label step failed. The ledger is
     what the readers gate on, so the PR IS held; recorded as such (not "failed") so event and ledger agree. The PR
-    still stays draft and goes to the human: the label half of the operator's hold is missing."""
+    still stays draft and goes to the human: the label half of the operator's hold is missing. ``cut``: until_cut()."""
+
+    def __init__(self, message: str, cut: Optional[str] = None):
+        super().__init__(message)
+        self.cut = cut
 
 
 UNTIL = re.compile(r"(?i)\buntil:[ \t]*(\S[^\n]*)")
@@ -170,9 +174,27 @@ def pr_hold_refusal(repo: str, number: int, why: str) -> Optional[str]:
         return None
 
 
-def pr_hold_set(repo: str, number: int, why: str, by: str) -> None:
+def until_cut(mod, repo: str, number: int, why: str, by: str) -> Optional[str]:
+    """What pr_hold left out of the reason's ``until:`` when it wrote this hold, as text for the handback, or None.
+
+    hermes-home#23948: an operator's read beside another PR's merge is dropped and the hold ends on the merge alone."""
+    asked, sets = UNTIL.search(why), getattr(mod, "open_sets", None)
+    if not asked or not sets:
+        return None
+    try:
+        written = [r.get("until") for r in sets(repo, number) if (r.get("by"), r.get("why")) == (by, why)][-1:]
+    except Exception:  # health: allow BLE001 -- the hold is set; only this line of the handback is lost
+        _log.warning("draft merge hold: %s#%s written until not read", repo, number, exc_info=True)
+        return None
+    text = asked.group(1).strip()
+    if not written or not written[0] or written[0] == text:
+        return None
+    return f'it ends when "{written[0]}"; the rest of your "until: {text}" was dropped'
+
+
+def pr_hold_set(repo: str, number: int, why: str, by: str) -> Optional[str]:
     """Set the hold through the board root's ``pr_hold.write("set", ...)``, then read it back. Raises unless the
-    readers' own ``held()`` now returns THIS hold.
+    readers' own ``held()`` now returns THIS hold. -> :func:`until_cut`.
 
     Refuses before any write when the ledger ``pr_hold`` resolves for its readers is not the board root's (a
     kernel off the board host, or a linked-worktree root): a hold in a ledger nobody reads, followed by a ready
@@ -199,11 +221,12 @@ def pr_hold_set(repo: str, number: int, why: str, by: str) -> None:
         except Exception:  # noqa: BLE001 -- unreadable: report the write failure as is
             got = None
         if ours(got):
-            raise HeldLabelMissing(f"{CAUSE_LABEL_MISSING}: {exc}") from exc
+            raise HeldLabelMissing(f"{CAUSE_LABEL_MISSING}: {exc}", until_cut(mod, repo, int(number), why, by)) from exc
         raise
     got = mod.held(repo, int(number))
     if not ours(got):
         raise RuntimeError(f"{CAUSE_READ_BACK}: held() = {str(got)[:120]!r}")
+    return until_cut(mod, repo, int(number), why, by)
 
 
 def _default_hold() -> Optional[HoldFn]:
@@ -219,7 +242,7 @@ def _default_refusal() -> Optional[Callable[[str, int, str], Optional[str]]]:
 
 def apply(keys: Iterable[str], *, why: str, by: str, hold: Optional[HoldFn] = None,
           ready: Optional[ReadyFn] = None) -> dict:
-    """Hold then flip each ``"o/r#n"`` key. -> ``{key: {"hold", "ready", "ok", "at"}}``; never raises.
+    """Hold then flip each ``"o/r#n"`` key. -> ``{key: {"hold", "ready", "ok", "at", "until_cut"}}``; never raises.
 
     The hold is written first and the flip runs only after it succeeded: a ready PR with no hold is exactly what
     the derived approver merges. ``ok`` = held AND ready (CI and Prism will run)."""
@@ -238,10 +261,14 @@ def apply(keys: Iterable[str], *, why: str, by: str, hold: Optional[HoldFn] = No
         try:
             if hold is None:
                 raise RuntimeError("no pr_hold writer")
-            hold(repo, int(num), why, by)
+            cut = hold(repo, int(num), why, by)
             entry["hold"] = "set"
+            if cut:
+                entry["until_cut"] = cut
         except HeldLabelMissing as exc:   # ledger-held, label absent: say so; no flip, the human takes it
             entry["hold"] = str(exc)[:200]
+            if exc.cut:
+                entry["until_cut"] = exc.cut
             _log.warning("draft merge hold: %s %s", key, exc)
             continue
         except Exception as exc:  # noqa: BLE001 -- recorded; the PR stays draft
@@ -274,6 +301,8 @@ def note(result: dict) -> list:
                          f"still DRAFT, needs the operator")
         else:
             lines.append(f"{key}: merge hold NOT set ({e.get('hold')}); left DRAFT, needs the operator")
+        if e.get("until_cut"):
+            lines[-1] += f"; {e['until_cut']}"
     return lines
 
 

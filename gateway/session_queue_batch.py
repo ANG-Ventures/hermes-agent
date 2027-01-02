@@ -158,7 +158,8 @@ def compile_claim(claim, batch):
         if any('api_text' in r['payload'].get('cli_turn_v1', {}) for r in prompts):
             payload.setdefault('cli_turn_v1', {})['api_text'] = _join(batch, api=True)
         if native := payload.get('native_text_v1'):
-            native.pop('one_message', None)  # the turn holds every row's message
+            if not all(r['payload']['native_text_v1'].get('one_message') for r in prompts):
+                native.pop('one_message', None)  # a row that does not say its text is as it was sent
             native['sent'] = [one for r in prompts for one in _sent(r['payload'])]
             if KEY in native and len(prompts) > 1:   # as ``inbound_record.mark_merged``
                 native[KEY]['merged'] = True

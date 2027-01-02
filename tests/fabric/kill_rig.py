@@ -10,7 +10,7 @@ directory of its own:
 
 ``--then batch`` (Prism 6bbdd43a4b42) is three gateway processes: the first is killed between the send of A and
 A's row, so A still waits; the second sends B with it (the batch [A, B]) and is killed after both rows are
-written and before they are released from the waiting file; to the third the platform delivers B again. The
+written, and B began, before they are released from the waiting file; to the third the platform delivers B again. The
 count is of B.
 
 ``--then voice`` (Prism 9a590d41b3f1) is ``redeliver`` for a voice note with no caption, by the gateway's two paths to
@@ -24,6 +24,9 @@ the second step is then a new gateway process with the same message id.
 ``--slow-record-ms N`` holds the first gateway's write of the sent message's row (``fabric_turn._write_held``) for
 N ms, as a transcript whose disk or lock is slow does: the kill then lands between the send and the row, the
 window in which the message still waits on disk and the restart sends it again with B.
+
+``--slow-begin-ms N`` holds the session process for N ms between the arrival of a turn and its begin, as a pull of a long
+conversation does: the kill then lands after the row and before the begin, and only the restart can have A run.
 
 Real: ``fabric_turn.run_off_host``, ``SessionHosts`` and its connection (a pipe to a child process in place of
 ssh), ``SessionHost`` with its link, lease client, holder link and ``arrive``, the gateway's session store.
@@ -62,6 +65,7 @@ A, B = "message A: the code word is BANANA", "message B: and the other one is CH
 C = "message C: and the last one is DAMSON"
 VOICE = "voice note: the code word is ELDER"
 TOOL = "KILL_RIG_TOOL_CALL"   # set by ``--tool`` for the processes of a run
+SLOW_BEGIN = "KILL_RIG_SLOW_BEGIN_MS"   # by ``--slow-begin-ms``
 
 
 def _grant(session_id):
@@ -202,11 +206,19 @@ def host(root: Path) -> None:
     far.lease._post = lambda path, body: {"v": 1, "coordinator_epoch": 1, "answers": [
         {"session_id": held["session_id"], "result": "renewed", "grant": held} for held in body.get("grants") or ()]}
     far._central = lambda name, _session_id: [] if name == "tails" else None
+    begin = far.turn
+
+    def slow(message):
+        time.sleep(float(os.environ.get(SLOW_BEGIN) or 0) / 1000)   # health: allow HX013 -- the delay is the fault the rig injects
+        begin(message)
+    far.turn = slow
 
     def run(user_message, conversation_history):
         from session_rules.turns import repair_message_sequence
         request = [dict(row) for row in conversation_history] + [{"role": "user", "content": user_message}]
         repair_message_sequence(None, request)
+        # The real agent's hook, where it fires: the request is built and goes out next.
+        far.fence.before_model_call(session_id=next(iter(far.fence.agents)))
         held = os.open(root / "tools.jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         os.write(held, (json.dumps({"boot": start["boot"], "text": user_message, "asked": request[-1]["content"],
                                     "said": [row["content"] for row in request if row["role"] == "user"]})
@@ -342,9 +354,11 @@ if __name__ == "__main__":
         parser.add_argument("--max-delay-ms", type=float, default=150.0)
         parser.add_argument("--workers", type=int, default=4)
         parser.add_argument("--slow-record-ms", type=float, default=0.0)
+        parser.add_argument("--slow-begin-ms", type=float, default=0.0)
         parser.add_argument("--kill", choices=("gateway", "host"), default="gateway")
         parser.add_argument("--tool", action="store_true")
         args = parser.parse_args(sys.argv[2:])
         if args.tool:
             os.environ[TOOL] = "1"
+        os.environ[SLOW_BEGIN] = str(args.slow_begin_ms)
         drive(args.root, args.runs, args.then, args.max_delay_ms, args.workers, args.slow_record_ms, args.kill)

@@ -16,6 +16,7 @@ from persistence.authority.coordination import (
     RecordedOwner,
     RetryCandidate,
     RetryDue,
+    SessionObligation,
     flood_not_before,
     is_flood_error,
 )
@@ -63,6 +64,27 @@ def test_owners_and_failed_rows_are_read_by_exact_stamp(backend, scope_a, clock)
     assert coord.list_runtime_retry_candidates("telegram", profile="bot", owner=ME) == (RetryCandidate(obligation_id="o-mine", updated_at=NOW, last_error="x" * 500, attempts=0),)
     assert coord.list_runtime_retry_candidates("telegram", owner=ME) == ()
     assert coord.list_runtime_retry_candidates("telegram", profile="bot", owner=OwnerStamp(pid=22, started_at=None)) == ()
+
+
+def test_a_sessions_obligations_are_read_in_every_state_oldest_first(backend, scope_a, clock):
+    coord = backend.open(scope_a).coordination
+
+    def reply(oid, session_key="sk"):
+        coord.record_delivery_obligation(obligation_id=oid, session_key=session_key, platform="telegram", chat_id="42",
+                                         thread_id=None, content=oid, owner=OLD)
+        clock[0] += 1
+    for oid in ("o-gone", "o-done", "o-owed"):
+        reply(oid)
+    reply("o-other", "sk-other")
+    coord.mark_obligation_delivered(obligation_id="o-done")
+    coord.mark_obligation_failed(obligation_id="o-gone", error="no", error_kind="not_found", retry_after=3.0)
+    # CONTRACT: every state counts, another conversation's rows do not; the owner stamp and typed error are the stored ones.
+    rows = coord.list_session_obligations(session_key="sk")
+    assert [(row.obligation_id, row.state) for row in rows] == [("o-gone", "failed"), ("o-done", "delivered"), ("o-owed", "pending")]
+    assert rows[0] == SessionObligation(
+        obligation_id="o-gone", platform="telegram", state="failed", owner=RecordedOwner(11, 111), attempts=0, created_at=NOW,
+        updated_at=NOW + 4, last_error="no", error_kind="not_found", retry_after=3.0)
+    assert coord.list_session_obligations(session_key="sk-none") == ()
 
 
 DEAD_CHANNEL = "Unknown Channel 1566981483095261244 (deleted; cached 404 10003)"

@@ -386,6 +386,95 @@ def test_a_resumed_import_lists_a_board_whose_open_claim_only_its_rows_have(requ
         assert still["key"] in fresh.claims() and set(fresh.handbacks()) == {"report"}
 
 
+def test_a_report_settled_in_the_files_stays_settled_when_the_import_mark_is_lost(request):
+    """The file without the rows' mark was written with the switch off: it, not the older rows, says what is owed.
+    The report of a deleted card, which only its board has (``lab``), is kept."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        for event, did in ((1, "settled"), (2, "owed")):
+            claim = _claim_on(board, slug, tid, event)
+            assert state.claim(claim["key"], claim)
+            report = dict(claim_key=claim["key"], parts=["turn"], turn="text")
+            state.update_claim(claim["key"], state="terminal", outcome="approve", handback=(f"{slug}-{did}", report))
+    closed = _claim_on(board, "lab", _named_board("lab"))
+    assert state.claim(closed["key"], closed)
+    state.update_claim(closed["key"], state="terminal", outcome="approve")
+    with db.connect_closing(board="lab") as conn:
+        gone = kb.create_task(conn, title="gone", assignee="worker")
+    _retire_report(board, "lab", gone)
+    switch(board.home, owed_wakes="off")
+    files = bw.BoomerangWakeState()
+    assert set(files.handbacks()) == {"default-settled", "default-owed", "ops-settled", "ops-owed", "kept"}
+    files.drop_handback("kept")
+    for slug in ("default", "ops"):
+        files.drop_handback(f"{slug}-settled")
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert set(fresh.handbacks()) == {"default-owed", "ops-owed"} and set(fresh.dead_letters()) == {"kept"}
+
+
+def test_a_report_the_files_never_had_is_kept_when_the_import_mark_is_lost(request):
+    """The mirror was lost and a write with the switch off made a new one: a report or a running helper that it does
+    not name did not end, it is only in the rows. The archive names the board ``ops`` by a closed claim."""
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    running = []
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        claim, still = _claim_on(board, slug, tid, 1, row="crash_first_occurrence"), _claim_on(board, slug, tid, 2)
+        assert state.claim(claim["key"], claim) and state.claim(still["key"], still)
+        report = dict(claim_key=claim["key"], parts=["turn"], turn="undelivered")
+        state.update_claim(claim["key"], state="terminal", outcome="retry", handback=(slug, report))
+        running.append(still["key"])
+    closed = _claim_on(board, "ops", tid, 3)
+    assert state.claim(closed["key"], closed)
+    state.update_claim(closed["key"], state="terminal", outcome="retry")
+    state.path.unlink()
+    switch(board.home, owed_wakes="off")
+    assert bw.BoomerangWakeState().bump_retry("t_other") == 1
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert set(fresh.handbacks()) == {"default", "ops"} and set(running) <= set(fresh.claims())
+        assert (fresh.retries("t_other"), fresh.retries(board.tid), fresh.retries(tid)) == (1, 1, 1)
+
+
+def test_a_restarted_helpers_report_is_kept_when_the_files_have_only_its_predecessor(request):
+    """The archive keeps the helper that a restart cut; its successor's report is only in the rows."""
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    switch(board.home, owed_wakes="off")   # a row has one key: only the files name a successor
+    state = bw.BoomerangWakeState()
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        cut = _claim_on(board, slug, tid)
+        successor = dict(cut, key=cut["key"] + "#restart1", delegation_id=f"{slug}-second")
+        assert state.claim(cut["key"], cut) and state.claim(successor["key"], successor)
+        state.update_claim(cut["key"], state="terminal", outcome="redispatched_after_restart",
+                           redispatched_as=successor["key"])
+    switch(board.home, owed_wakes="on")
+    state = bw.BoomerangWakeState()
+    for key in list(state.claims()):
+        report = dict(claim_key=key, parts=["turn"], turn="undelivered")
+        state.update_claim(key, state="terminal", outcome="retry", handback=(key.split("|")[0], report))
+    assert set(state.handbacks()) == {"default", "ops"}
+    state.path.unlink()
+    switch(board.home, owed_wakes="off")
+    bw.BoomerangWakeState().bump_retry("t_other")
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        assert set(bw.BoomerangWakeState().handbacks()) == {"default", "ops"}
+
+
 def test_a_failed_claim_on_a_named_board_spends_no_retry(request):
     """An older counter of the card is on ``default``: what a claim spends is still written with the claim."""
     import pytest

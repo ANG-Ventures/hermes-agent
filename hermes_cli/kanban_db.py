@@ -10188,7 +10188,7 @@ def _append_event(
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, line_id, provisional[0]),
             )
             _kwaits.on_event(conn, task_id, kind, payload, event_id=provisional[0], run_id=run_id, landing=_status_after)
-            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999), line_id=line_id)
+            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(wall := time.time(), provisional[2] + 0.999), line_id=line_id, wall=wall)
             return
     now = time.time()
     event = conn.execute(
@@ -10273,6 +10273,7 @@ def _end_run(
         # whoever booked it: a pinned run is booked in-process, not by alloc_client (t_b160accf)
         _fp = _kh.run_footprint_target(conn, task_id, run_id)
         on_commit(conn, lambda: _kh.release_run_reservation(conn, task_id, run_id, _rid, _via, _fp))
+    _krp.record_authors(conn, run_id)
     return run_id
 
 
@@ -10419,6 +10420,7 @@ def _synthesize_ended_run(
     )
     run_id = int(cur.lastrowid or 0)
     _stamp_no_worker_class(conn, run_id, synthetic=True)
+    _krp.record_authors(conn, run_id)
     return run_id
 
 
@@ -13616,9 +13618,7 @@ def complete_task(
             other = get_task(conn, sup_card)
             return _open_pr.card_supersession(
                 uncovered, card=sup_card, card_status=other.status if other else None,
-                card_prs=[pr for run in list_runs(conn, sup_card)
-                          for pr in _open_pr.authored_pr_refs(run.metadata)],
-                query_fn=_closed_query)
+                card_prs=_open_pr.own_work(conn, sup_card), query_fn=_closed_query)
     try:
         _open_pr.enforce_not_closed_unmerged(
             task_id, result, summary, metadata=metadata,

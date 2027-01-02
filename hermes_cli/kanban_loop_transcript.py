@@ -9,7 +9,8 @@ dispatcher fetches what is owed (:func:`bring_home`), in processes of their own,
 - :func:`fetch`, on the board's host as the run's profile, connects to the pool host and imports what it gets with the
   stub's own importer, which leaves a session that is here already as it is. So a fetch can be made twice. It writes
   :data:`CAME` on the run itself, which ends it: the dispatcher that started it may be gone by then
-  (``hermes kanban dispatch`` makes one tick);
+  (``hermes kanban dispatch`` makes one tick). It is told the run and reads the rest itself: the dispatcher's process
+  outlives deploys, and its code from before one starts the fetch of the code after it;
 - :func:`main`, on the pool host, packs the store and the run's turns as the loop would have. It only reads them.
 
 Each start is a :data:`TRIED` on the run, so every dispatcher knows when the next one is due: later each time, until the
@@ -49,23 +50,16 @@ def _start(conn: sqlite3.Connection, board: str, event: Any) -> subprocess.Popen
     """Start :func:`fetch` for the run of an :data:`OWED` ``event``."""
     from hermes_cli import kanban_db as kb
     from hermes_cli._startup_fast import project_root_str
-    from hermes_cli.kanban_loop_host import commit_on, pool_host_named
-    from hermes_cli.kanban_loop_stub import boot_remote, host_ssh_argv
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
-    owed = event.payload
-    host, commit = pool_host_named(owed["host"]), commit_on(owed["host"])
-    if host is None or commit is None:
-        raise ValueError(f"{owed['host']} is in no pool")
     run = kb.get_run(conn, event.run_id)
     profile = normalize_profile_name(run.profile if run and run.profile else "default")
-    remote = boot_remote(commit, entry=__name__, before=f"export HERMES_KANBAN_TASK={event.task_id}; ")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_", "KANBAN_"))}
     env.update(HERMES_HOME=resolve_profile_env(profile), HERMES_PROFILE=profile, PYTHONPATH=project_root_str())
     # Its own session and no pipe of this process: a one-tick dispatcher ends before it, and nobody waits for it.
     return subprocess.Popen(
-        [sys.executable, "-P", "-m", __name__, board, event.task_id, str(event.run_id), owed["host"],
-         owed["transcript"], *host_ssh_argv(host, remote)], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL, start_new_session=True)  # detached-spawn: ok — its own alarm ends it
+        [sys.executable, "-P", "-m", __name__, board, event.task_id, str(event.run_id)], env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True)  # detached-spawn: ok — its own alarm ends it
 
 
 def _due(conn: sqlite3.Connection, run_id: int) -> bool:
@@ -90,34 +84,41 @@ def bring_home(conn: sqlite3.Connection, start: Callable[..., subprocess.Popen] 
         add_run_event(board, event.task_id, run_id, TRIED)
         try:
             _running.append(start(conn, board, event))
-        except (OSError, ValueError) as exc:        # no ssh, no such host any more, or a profile that was removed
+        except (OSError, ValueError) as exc:        # no process, or a profile that was removed
             add_run_event(board, event.task_id, run_id, TRIED, why=f"{type(exc).__name__}: {exc}"[:300])
 
 
-def _take(host: str, store: str, ssh: list[str]) -> str:
-    """Read ``store`` of the pool ``host``, and the turns beside it, over the connection ``ssh`` and import them into this
-    process's profile: the word for :data:`CAME`. Raises unless every session and every turn of it is here now."""
-    from hermes_cli.kanban_loop_stub import import_transcript, import_turns
-    got = subprocess.run(ssh, input=json.dumps({"store": store}).encode() + b"\n", stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, timeout=SSH_SECONDS)
+def _take(task_id: str, owed: dict) -> str:
+    """Read the store that ``owed`` (the payload of :data:`OWED`) names from its pool host, and the turns beside it, and
+    import them into this process's profile: the word for :data:`CAME`. Raises unless every session and every turn of it
+    is here now."""
+    from hermes_cli.kanban_loop_host import commit_on, pool_host_named
+    from hermes_cli.kanban_loop_stub import boot_remote, host_ssh_argv, import_transcript, import_turns
+    host, commit = pool_host_named(owed["host"]), commit_on(owed["host"])
+    if host is None or commit is None:
+        raise ValueError(f"{owed['host']} is in no pool")
+    remote = boot_remote(commit, entry="hermes_cli.kanban_loop_transcript", before=f"export HERMES_KANBAN_TASK={task_id}; ")
+    got = subprocess.run(host_ssh_argv(host, remote), input=json.dumps({"store": owed["transcript"]}).encode() + b"\n",
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=SSH_SECONDS)
     if got.returncode == NO_STORE:
         return "no store"
     if got.returncode:
         raise OSError(f"the host ended with exit code {got.returncode}: {got.stderr.decode(errors='replace').strip()[-200:]}")
     sent = json.loads(got.stdout.splitlines()[-1])      # the last line: a login shell may print before it
     added, present, total = import_transcript(gzip.decompress(base64.b64decode(sent["packed"], validate=True)))
-    import_turns(sent, host)
+    import_turns(sent, owed["host"])
     if added + present != total:
         raise ValueError(f"{added} added, {present} present, of {total} sessions")
     return "home"
 
 
-def fetch(board: str, task_id: str, run_id: str, host: str, store: str, *ssh: str) -> None:
-    """The board's host: :func:`_take`, and how it went written on the run."""
-    from hermes_cli.kanban_db_graph import add_run_event
+def fetch(board: str, task_id: str, run_id: str, *_older: str) -> None:
+    """The board's host: :func:`_take`, and how it went written on the run. A dispatcher that still runs the code from
+    before 2027-01-02 says more than the run; that is read here too, and not from it."""
+    from hermes_cli.kanban_db_graph import add_run_event, board_run_event
     signal.alarm(FETCH_SECONDS)         # windows-footgun: ok — a board host with pool hosts is POSIX
     try:
-        kind, word = CAME, {"how": _take(host, store, list(ssh))}
+        kind, word = CAME, {"how": _take(task_id, board_run_event(board, int(run_id), OWED))}
     except Exception as exc:  # health: allow BLE001 -- this process has no log: whatever failed is written on the run
         kind, word = TRIED, {"why": f"{type(exc).__name__}: {exc}"[:300]}
     add_run_event(board, task_id, int(run_id), kind, **word)

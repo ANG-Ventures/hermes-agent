@@ -171,6 +171,9 @@ def perform_api_call(
             from tools.delegate_tool_sign_grant import revoke_on_model_drift
 
             revoke_on_model_drift(agent, _call_route["model"])
+        # A ``pre_api_request`` hook can stop the turn. Only the streaming call looks before it sends.
+        if agent._interrupt_requested:
+            raise InterruptedError("Agent interrupted before API call")
         agent._inflight_request_route = _dispatch_route_snapshot(agent, _call_route)
         # Past here the request may reach the provider: no steer row it carries can be handed back.
         # Not before the byte check above: a request it refuses was never sent.
