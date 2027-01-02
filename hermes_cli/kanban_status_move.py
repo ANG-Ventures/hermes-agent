@@ -11,8 +11,9 @@ import sqlite3
 import time
 from typing import Any, Optional
 
-from hermes_cli import kanban_card_state, kanban_db, kanban_db_notify, kanban_event_status
+from hermes_cli import kanban_card_state, kanban_db, kanban_db_notify, kanban_event_status, kanban_studio_browser_pin
 from hermes_cli.kanban_reopen_rows import bring_back_rows
+from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_WORKFLOW
 
 _REVIEW_EXIT_STATUSES = frozenset({"done", "blocked", "archived"})
 _REVIEW_EXIT_REFUSAL = (
@@ -57,6 +58,10 @@ class _StatusRejected(Exception):
     """A status the dashboard may not set via this path; the message is user-facing."""
 
 
+class MoveRefused(Exception):
+    """The card cannot make this move now; the message is user-facing."""
+
+
 _RUNNING_DIRECT_MSG = "Cannot set status to 'running' directly; use the dispatcher/claim path"
 
 
@@ -72,6 +77,14 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
     return _set_status_direct(conn, task_id, s)
 
 
+def _to_review(conn, task_id: str, p) -> bool:
+    ok, _why = kanban_db.request_review(
+        conn, task_id, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True, with_reason=True)
+    if not ok:    # the one refusal that names what to do about it
+        kanban_studio_browser_pin.check_assign(conn, task_id, p.assignee)
+    return ok
+
+
 # Status verb dispatch shared by PATCH /tasks/{id} and POST /tasks/bulk: (conn, task_id,
 # payload) -> ok. ``review`` uses request_review (never a block, so it can't trip unblock-loop
 # detection) and ``done`` pass ``force=True``: a dashboard action is a human override of a live worker claim.
@@ -82,8 +95,7 @@ _STATUS_HANDLERS: dict[str, Any] = {
         conn, tid, reason=getattr(p, "block_reason", None), kind="needs_input"),
     "scheduled": lambda conn, tid, p: kanban_db.schedule_task(
         conn, tid, reason=getattr(p, "block_reason", None), wake_at=p.wake_at),
-    "review": lambda conn, tid, p: kanban_db.request_review(
-        conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
+    "review": _to_review,
     "ready": lambda conn, tid, p: _drag_to(conn, tid, "ready"),
     "todo": lambda conn, tid, p: _drag_to(conn, tid, "todo"),
     "triage": lambda conn, tid, p: _drag_to(conn, tid, "triage")}
@@ -100,7 +112,7 @@ def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
     return handler(conn, task_id, p)
 
 
-def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
+def _open_parent_refusal(conn, task_id: str, s: Optional[str]) -> Optional[str]:
     """complete_task/request_review return bare False for a dependency refusal too;
     for a refused ``done``/``review`` name the open parents instead of the generic text."""
     if s not in ("done", "review"):
@@ -110,6 +122,55 @@ def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
         return None
     detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
     return f"cannot move {task_id} to {s!r}: unsatisfied parent dependencies: {detail}; complete the parents first (done or archived)"
+
+
+def move_conflict(conn, task_id: str, s: Optional[str]) -> str:
+    """Why the card cannot move to ``s``, naming the parent(s) it waits on when that is the reason."""
+    blockers = _parents_blocking_ready(conn, task_id) if s == "ready" else []
+    if blockers:
+        names = ", ".join(f"{p['title']!r} ({p['id']}, status={p['status']})" for p in blockers)
+        return f"Cannot move to 'ready': blocked by parent(s) not done — {names}"
+    return _open_parent_refusal(conn, task_id, s) or f"status transition to {s!r} not valid from current state"
+
+
+def _check_move(conn, task, p) -> None:
+    s = p.status
+    if s == ARCHIVED:
+        try:
+            kanban_db._archive_closed_pr_gate(conn, task.id)
+            kanban_db._refuse_if_waiting(conn, task.id)
+        except ValueError as exc:
+            raise MoveRefused(str(exc)) from exc
+        return
+    if s == "running":
+        raise _StatusRejected(_RUNNING_DIRECT_MSG)
+    if s not in _STATUS_HANDLERS:
+        raise _StatusRejected(f"unknown status: {s}")
+    # The table was measured on a worker's card with no wake time: a person's card closes from todo too. An assign
+    # refuses a running card itself.
+    closes = s == "done" and kanban_db._operator_todo(task.status, p.assignee)
+    barred = (s not in (task.status, "scheduled") and task.status != "running" and not closes
+              and not DEFAULT_WORKFLOW.can_move(task.status, s))
+    waits = s in ("done", "review") or (s == "ready" and task.status not in ("blocked", "scheduled"))
+    if barred or (waits and kanban_db.unsatisfied_parents(conn, task.id)):
+        raise MoveRefused(move_conflict(conn, task.id, s))
+    if s == "done" and task.status not in ("review", "scheduled") and not any(
+            kanban_db._substantive_text(text) for text in (p.result, p.summary, task.result)):
+        raise kanban_db.EmptyCompletionError(task.id)
+
+
+def check_patch(conn, task, p) -> None:
+    """Raise for what a ``PATCH`` asks that can be known to fail before it writes anything. Its parts commit one after
+    another: an assign before the status (a review takes its reviewer itself), so a refusal at the status would leave
+    the new assignee, title and body on the card (t_ccac4ce6)."""
+    if p.title is not None and not p.title.strip():
+        raise ValueError("title cannot be empty")
+    if p.clear_model_override or p.model_override is not None:
+        kanban_db._validate_model_override_args(None if p.clear_model_override else p.model_override, p.provider_override)
+    if not p.clear_reasoning_effort:
+        kanban_db.normalize_reasoning_effort(p.reasoning_effort)
+    if p.assignee is not None and p.status not in (None, "review"):
+        _check_move(conn, task, p)
 
 
 def _parents_blocking_ready(conn: sqlite3.Connection, task_id: str) -> list:

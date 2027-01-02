@@ -107,7 +107,7 @@ def test_specify_and_dashboard_are_edits_too(board):
     attrs.remove_attr(conn, tid, "host")
     assert kb.specify_triage_task(conn, tid, body="host: ci-a\nspecified")
     assert need(conn, tid).host is None
-    api._patch_title_body(conn, tid, api.UpdateTaskBody(body="host: ci-a\nfrom the page"), None)
+    api._patch_title_body(conn, tid, api.UpdateTaskBody(body="host: ci-a\nfrom the page"))
     assert need(conn, tid).host is None
 
 

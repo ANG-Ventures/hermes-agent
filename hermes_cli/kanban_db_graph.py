@@ -111,6 +111,8 @@ def decompose_triage_task(
     ``parents`` (indices into this list), optional workspace overrides.
     Returns child ids in input order, or None when the root is missing / not
     in triage, or has already decomposed. Atomic: malformed entries abort fan-out.
+    A child that pins the Studio raises ``StudioPinRefused``; the caller then parks the
+    root (:func:`block_refused_root`).
     """
     from hermes_cli.kanban_db import (
         _canonical_assignee, _link, _append_event, _insert_comment,
@@ -123,8 +125,10 @@ def decompose_triage_task(
         root_assignee = _canonical_assignee(root_assignee)
     _validate_children_graph(children)
     from hermes_cli.kanban_ruling_citation import validate_fields
+    from hermes_cli.kanban_studio_browser_pin import check_child, worker_or_kept
     for child in children:
         validate_fields(conn, [("title", child["title"]), ("body", child.get("body"))])
+        check_child(conn, task_id, child)
 
     # ONE txn so the fan-out is atomic; helpers that open their own write_txn
     # (create_task, link_tasks, add_comment) must not be called in here.
@@ -261,6 +265,7 @@ def decompose_triage_task(
         # Flip the root: triage -> todo, set assignee to the orchestrator.
         # Also persist the resolved board workspace so the orchestration
         # run lands in the project directory (not a kanban scratch dir).
+        root_assignee, kept = worker_or_kept(conn, task_id, root_assignee)
         sets = ["status = 'todo'"]
         params: list[Any] = []
         if root_assignee is not None:
@@ -277,7 +282,7 @@ def decompose_triage_task(
             _insert_comment(
                 conn, task_id, author.strip(),
                 "Decomposed into " + ", ".join(child_ids)
-                + ". Root will wake when all children complete.",
+                + ". Root will wake when all children complete." + kept,
                 now,
             )
         _append_event(
@@ -288,6 +293,26 @@ def decompose_triage_task(
     if auto_promote:
         recompute_ready(conn)
     return child_ids
+
+
+@_kb._home_session_guarded("decompose")
+def block_refused_root(conn: sqlite3.Connection, task_id: str, why: str, author: str) -> bool:
+    """Block a triage root whose decomposition was refused, with the reason in a comment and in the block.
+    Left in triage, auto-decompose asks the model for the same graph on every tick (t_ccac4ce6)."""
+    reason = (f"Not decomposed: {why} Edit this card and move it back to Triage to decompose it again, "
+              "or unblock it to run it as one card.")
+    with _kb.write_txn(conn):
+        if conn.execute(
+            "UPDATE tasks SET status = 'blocked', block_kind = 'needs_input', block_recurrences = 1 "
+            "WHERE id = ? AND status = 'triage'", (task_id,),
+        ).rowcount != 1:
+            return False
+        _kb._insert_comment(conn, task_id, author, reason, int(time.time()))
+        _kb._append_event(conn, task_id, "blocked", {
+            "reason": reason, "kind": "needs_input", "recurrences": 1, "source_status": "ready"})
+        task = _kb.get_task(conn, task_id)
+    _kb._fire_task_hook("kanban_task_blocked", task, task_id, None, reason=reason)
+    return True
 
 
 #: ``scheduled`` is parked until later and ``triage`` is not agreed work: neither needs its assignee now. A

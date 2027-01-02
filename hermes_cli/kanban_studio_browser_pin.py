@@ -22,7 +22,9 @@ and the Studio start line held them overnight.
 The dashboard's create and body edit run the check too, with no override.
 ``kanban edit --body`` runs the same check, same override, but only on an edit that ADDS the pin: a card whose old
 body is already refused keeps editing (t_5ef4be2f).
-A card no worker runs takes any reason, so giving it to a worker asks again (:func:`check_assign`, t_f450885e).
+A card no worker runs takes any reason, so giving it to a worker asks again (:func:`assign_refusal`, t_f450885e):
+assign, reassign, a send-back, a review handed to a worker, ``edit --worker-ok``, ``kanban.default_assignee`` and the
+triage writers (t_ccac4ce6).
 
 Switch: ``kanban.studio_pin_guard`` in config.yaml, read on every create (default True; non-bool ->
 default).
@@ -30,6 +32,7 @@ default).
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Optional
 
@@ -126,10 +129,11 @@ def verdict(body: Optional[str], *, requirements=None) -> Optional[str]:
 
 
 def _no_worker_runs(card) -> bool:
+    """``default`` and ``aegis`` are not exempt: they are profiles, and the dispatcher starts a worker on them."""
     from hermes_cli import kanban_db as kb
     assignee = getattr(card, "assignee", None) or ""
-    return bool(getattr(card, "no_worker", False) or assignee in kb.OPERATOR_PROFILES
-                or kb.is_human_reviewer(assignee))
+    return bool(getattr(card, "no_worker", False) or kb.is_human_reviewer(assignee)
+                or kb.is_review_hold_assignee(assignee))
 
 
 def accepted_override(reason: Optional[str], card) -> str:
@@ -142,46 +146,111 @@ def accepted_override(reason: Optional[str], card) -> str:
     return reason if prefix.lower() == OVERRIDE_PREFIX and len(why.split()) >= 3 else ""
 
 
-def check_assign(conn, task_id: str, profile: Optional[str]) -> None:
-    """Raise :class:`StudioPinRefused` when ``profile`` is a worker, no worker holds the card yet, and its Studio pin
-    has no recorded reason that counts for a worker. A move from one worker to another is not judged again."""
+def _worker_reason(conn, task_id: str) -> bool:
+    """Whether the card has a recorded override whose reason counts for a worker."""
+    from hermes_cli.kanban_db_graph import events_of_kind
+    return any(accepted_override((e.payload or {}).get("reason"), None)
+               for e in events_of_kind(conn, task_id, OVERRIDE_EVENT))
+
+
+def _after_edit(rows, old_body, body, by_hand=frozenset()):
+    """The placement an edit will leave (``kanban_db_attrs.after_edit``), or None (judge the text) with no rows."""
+    from hermes_cli import kanban_db_attrs as attrs
+    return None if rows is None else attrs.from_attrs(attrs.after_edit(rows, old_body, body, by_hand))
+
+
+def _had_by_worker(card, profile: str) -> bool:
+    """Whether ``profile`` takes the card over from a worker. ``default`` and ``aegis`` took any reason before they
+    counted as workers, so a card they hold is judged when it goes to another one."""
     from hermes_cli import kanban_db as kb
-    target = SimpleNamespace(assignee=profile)
-    if not profile or _no_worker_runs(target):
-        return
+    if not card.assignee or _no_worker_runs(card):
+        return False
+    return card.assignee == profile or card.assignee not in kb.OPERATOR_PROFILES
+
+
+def assign_refusal(conn, task_id: str, profile: Optional[str], body: Optional[str] = None, *,
+                   sends_back: bool = False) -> Optional[str]:
+    """Why ``profile`` may not have the card: it is a worker, no worker holds the card yet, and the Studio pin has no
+    recorded reason that counts for a worker. Else None. ``body``: the text the same write stores. A move from one
+    worker to another is not judged again, unless the card ``sends_back``: then its holder is the reviewer."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_records import placement_edit_view
+    if not profile or _no_worker_runs(SimpleNamespace(assignee=profile)):
+        return None
     card = kb.get_task(conn, task_id)
-    if card is None or (card.assignee and not _no_worker_runs(card)):
-        return
+    if card is None or (not sends_back and _had_by_worker(card, profile)):
+        return None
+    text = card.body if body is None else body
     try:
-        why = refusal(card.body, requirements=placement_requirements(conn, task_id))
+        if body is None:
+            req = placement_requirements(conn, task_id)
+        else:
+            rows, by_hand = placement_edit_view(conn, task_id) or (None, frozenset())
+            req = _after_edit(rows, card.body, body, by_hand)
     except RecordsUnreadable:
-        why = refusal(card.body)
-    if why and not any(accepted_override((e.payload or {}).get("reason"), target)
-                       for e in kb.list_events(conn, task_id) if e.kind == OVERRIDE_EVENT):
-        raise StudioPinRefused(
-            f"cannot assign {task_id} to {profile}: {why} On this card, write either one with `hermes kanban edit "
-            f"{task_id} --body-file <file>` (the override: the same body and {OVERRIDE_FLAG}), then assign again.")
+        req = None
+    why = refusal(text, requirements=req)
+    if not why or _worker_reason(conn, task_id):
+        return None
+    return (f"{why} On this card, write either one with `hermes kanban edit {task_id} --body-file <file>` (the "
+            f"override: the same body and {OVERRIDE_FLAG}).")
 
 
-def edit_preflight(body, override, read_old, read_view) -> tuple[Optional[str], bool]:
-    """Return the refusal or whether to record an override (:func:`record_override` writes none for a body with no
-    pin). Read only for body edits.
-    ``read_view``: ``kanban_records.placement_edit_view``."""
-    from hermes_cli.kanban_records import RecordsUnreadable
+def check_assign(conn, task_id: str, profile: Optional[str], body: Optional[str] = None, *,
+                 sends_back: bool = False) -> None:
+    """Raise :class:`StudioPinRefused` with :func:`assign_refusal`."""
+    if why := assign_refusal(conn, task_id, profile, body, sends_back=sends_back):
+        raise StudioPinRefused(f"cannot assign {task_id} to {profile}: {why} Then assign again.")
 
-    if body is None or not enabled():
-        return None, False
-    old = read_old()
-    if old is None:
-        return None, False
-    try:
-        rows, by_hand = read_view() or (None, frozenset())
-        reason = edit_refusal(rows, body, old.body, by_hand)
-    except RecordsUnreadable:
-        return "attrs_unreadable", False
-    if override:
-        return None, True
-    return reason, False
+
+def review_refusal(conn, task_id: str, reviewer: Optional[str], run_id: Optional[int]) -> Optional[str]:
+    """:func:`assign_refusal` for a card handed to ``reviewer``. The handback of a worker's run (``run_id``) is not
+    judged: a refusal would strand its work. A run that claimed a review may be a person's (``operator_claim``)."""
+    from hermes_cli import kanban_db as kb
+    if run_id is not None and kb._retry_status_for_run(conn, task_id, run_id) != "review":
+        return None
+    return assign_refusal(conn, task_id, reviewer)
+
+
+def worker_or_kept(conn, task_id: str, profile: Optional[str], body: Optional[str] = None) -> tuple[Optional[str], str]:
+    """``(profile, "")``, or ``(None, <a sentence for the card's comment>)`` when the card may not go to ``profile``.
+    For the triage writers: their other changes stand, and the card stays with whoever holds it."""
+    if why := assign_refusal(conn, task_id, profile, body):
+        return None, f" Not assigned to {profile}: {why}"
+    return profile, ""
+
+
+def check_child(conn, root_id: str, child: dict) -> None:
+    """Raise :class:`StudioPinRefused` for a decomposed card that pins the Studio, unless its root has a worker's
+    reason."""
+    if (why := refusal(child.get("body"))) and not _worker_reason(conn, root_id):
+        raise StudioPinRefused(f"child card {child['title']!r}: {why}")
+
+
+def edit_preflight(conn, card, body: Optional[str], reason: Optional[str],
+                   no_worker: Optional[bool] = None) -> tuple[str, Optional[str], bool]:
+    """``(accepted override, refusal, whether to record the override)`` of a CLI edit (:func:`record_override` writes
+    none for a body with no pin). ``no_worker``: what the same edit sets the flag to. Lifting it gives the card to the
+    worker it names, so that is judged like an assign."""
+    from hermes_cli.kanban_records import placement_edit_view
+
+    after = card if card is None or no_worker is None else replace(card, no_worker=no_worker)
+    override = accepted_override(reason, after)
+    if card is None or not enabled():
+        return override, None, False
+    if body is not None:
+        try:
+            rows, by_hand = placement_edit_view(conn, card.id) or (None, frozenset())
+            why = edit_refusal(rows, body, card.body, by_hand)
+        except RecordsUnreadable:
+            return override, "attrs_unreadable", False
+        if override:
+            return override, None, True
+        if why:
+            return override, why, False
+    if card.no_worker and not after.no_worker:
+        return override, assign_refusal(conn, card.id, card.assignee, body), False
+    return override, None, False
 
 
 def check_body(body: Optional[str], old_body: Optional[str] = None) -> None:
@@ -193,13 +262,9 @@ def check_body(body: Optional[str], old_body: Optional[str] = None) -> None:
 
 def edit_refusal(rows, body, old_body, by_hand=frozenset()):
     """Judge the rows the edit will leave (``kanban_db_attrs.after_edit``), or the text when there are none to read."""
-    from hermes_cli import kanban_db_attrs as attrs
-    old = proposed = None
-    if rows is not None:
-        old, proposed = (attrs.from_attrs(attrs.after_edit(rows, old_body, text, by_hand)) for text in (old_body, body))
-    if verdict(old_body, requirements=old) is not None:
+    if verdict(old_body, requirements=_after_edit(rows, old_body, old_body, by_hand)) is not None:
         return None
-    return refusal(body, requirements=proposed)
+    return refusal(body, requirements=_after_edit(rows, old_body, body, by_hand))
 
 
 def refusal(body: Optional[str], *, requirements=None) -> Optional[str]:

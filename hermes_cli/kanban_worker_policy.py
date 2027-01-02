@@ -248,6 +248,30 @@ def dispatchable_assignee(assignee: Optional[str], *, no_worker: bool = False) -
     )
 
 
+def check_worker_target(
+    conn, task_id: str, profile: Optional[str], *, worker_ok: bool, sends_back: bool, body: Optional[str] = None,
+) -> bool:
+    """Refuse a worker ``profile`` for a card kept from workers; True when ``worker_ok`` lifts its ``no_worker`` flag.
+    ``body``: the text the same write stores."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_studio_browser_pin import check_assign
+
+    if not kb.is_worker_assignee(profile):
+        return False
+    card = kb.get_task(conn, task_id)
+    flagged = card is not None and card.no_worker
+    if flagged and not worker_ok:
+        raise kb.NoWorkerFlagSet(
+            f"refused: {task_id} is no-worker (dispatch: operator-only); "
+            f"assigning worker {profile!r} needs --worker-ok on the same call "
+            "(clears the flag)"
+        )
+    # Only the worker that built the handoff gets it back unasked; a send-back may name another one.
+    if not (sends_back and kb._review_handoff_implementer(conn, task_id) == profile):
+        check_assign(conn, task_id, profile, body, sends_back=sends_back)
+    return flagged
+
+
 def body_needs_ruling(body: Optional[str]) -> bool:
     """True when the card body carries an explicit ``NEEDS RULING:`` line."""
     return bool(body) and bool(_NEEDS_RULING_RE.search(body))

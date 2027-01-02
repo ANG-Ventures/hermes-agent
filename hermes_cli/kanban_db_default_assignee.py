@@ -10,11 +10,25 @@ import logging
 import sqlite3
 from typing import TYPE_CHECKING, Optional
 
+from hermes_cli.kanban_studio_browser_pin import assign_refusal
+
 if TYPE_CHECKING:
     from hermes_cli.kanban_db_dispatch import DispatchResult
 
 # The origin module's logger, so existing kanban log filters keep matching.
 _log = logging.getLogger("hermes_cli.kanban_db")
+
+
+_PIN_LOGGED: set[str] = set()    # the card is asked about on every tick
+
+
+def _human_pin(conn: sqlite3.Connection, task_id: str, assignee: str) -> bool:
+    """True when the card is pinned to the Studio for a human and was then unassigned (t_ccac4ce6)."""
+    why = assign_refusal(conn, task_id, assignee)
+    if why and task_id not in _PIN_LOGGED:
+        _PIN_LOGGED.add(task_id)
+        _log.warning("kanban dispatch: %s stays unassigned, not given to %s: %s", task_id, assignee, why)
+    return bool(why)
 
 
 def apply_default_assignee(
@@ -24,13 +38,15 @@ def apply_default_assignee(
 
     Mutating the row keeps board state honest: the task is legitimately owned
     by the default, not "unassigned but secretly routed". ``dry_run`` reports
-    without writing. Returns False when the write failed or a concurrent
-    assign won the row.
+    without writing. Returns False when the write failed, a concurrent
+    assign won the row, or the card's Studio pin is not for a worker.
     """
     if dry_run:
-        return True
+        return not _human_pin(conn, task_id, assignee)
     try:
         with _kb.write_txn(conn):
+            if _human_pin(conn, task_id, assignee):
+                return False
             updated = conn.execute(
                 "UPDATE tasks SET assignee = ? WHERE id = ? "
                 "AND (assignee IS NULL OR assignee = '')",
