@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.session_contract import SessionRef
-from gateway.session_queue_hold import next_queued
+from gateway.session_queue_hold import begin_ledger, next_queued
 from gateway.session_results import claimed_turn, input_facts, run_as_claimed, turn_cause, turn_facts_mode
 from persistence.authority.admissions import AdmissionFacts
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX
@@ -43,6 +43,7 @@ async def test_the_switch_decides_what_a_drained_queue_leaves_behind(tmp_path, m
     db, authority = _authority(tmp_path, monkeypatch)
     interactive(authority.persistence)
     _switch(tmp_path, switch)
+    await begin_ledger(authority.runner)  # as ``initialize_session_authority`` does before the first message
     turn = Turn(monkeypatch)
     turn.release.set()
     with db:
