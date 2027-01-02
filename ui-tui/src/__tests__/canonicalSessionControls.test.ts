@@ -385,3 +385,26 @@ it('a guarded switch re-asks with the effort riding the confirmed re-send', asyn
   ])
   expect(getUiState().info?.model).toBe('pricey')
 })
+
+it('only a bare /yolo toggles', async () => {
+  const { ctx, request, slash } = harness()
+  const params = { key: 'yolo', session_id: 'owner' }
+
+  for (const [command, method, sent] of [
+    ['/yolo', 'config.set', params],
+    ['/yolo on', 'config.set', { ...params, value: '1' }],
+    ['/yolo OFF', 'config.set', { ...params, value: '0' }],
+    ['/yolo status', 'config.get', params]
+  ] as const) {
+    request.mockClear()
+    slash(command)
+    await flush()
+    expect(request.mock.calls.filter(([name]) => name.startsWith('config.'))).toEqual([[method, sent]])
+  }
+
+  request.mockClear()
+  slash('/yolo of')
+  await flush()
+  expect(request.mock.calls.filter(([name]) => name.startsWith('config.'))).toEqual([])
+  expect(ctx.transcript.sys).toHaveBeenLastCalledWith('usage: /yolo [on|off|status]')
+})

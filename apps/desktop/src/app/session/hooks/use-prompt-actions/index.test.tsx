@@ -27,7 +27,8 @@ import {
   $terminalBackend,
   setCurrentUsage,
   setMessages,
-  setSessions
+  setSessions,
+  setYoloActive
 } from '@/store/session'
 import { dropSessionState, publishSessionState } from '@/store/session-states'
 import { $wakeWord, resetWakeWordState } from '@/store/wake-word'
@@ -422,6 +423,33 @@ describe('usePromptActions /title', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+  })
+
+  it('only a bare /yolo toggles', async () => {
+    const requestGateway = vi.fn(async (_method: string, params?: Record<string, unknown>) => ({ value: params?.value }) as never)
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness onReady={h => (handle = h)} refreshSessions={async () => undefined} requestGateway={requestGateway} />
+    )
+
+    for (const active of [false, true]) {
+      for (const [command, value] of [
+        ['/yolo', active ? '0' : '1'],
+        ['/yolo on', '1'],
+        ['/yolo off', '0'],
+        ['/yolo status', null],
+        ['/yolo of', null]
+      ] as const) {
+        setYoloActive(active)
+        requestGateway.mockClear()
+        await handle!.submitText(command)
+        expect(requestGateway.mock.calls.filter(([method]) => method === 'config.set').map(call => call[1]?.value)).toEqual(
+          value === null ? [] : [value]
+        )
+      }
+    }
+
+    setYoloActive(false)
   })
 
   it('renames via the session.title RPC (with the runtime id), updates the sidebar store, and refreshes', async () => {

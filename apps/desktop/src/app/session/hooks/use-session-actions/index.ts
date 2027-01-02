@@ -707,6 +707,7 @@ export function useSessionActions({
     [
       activeSessionIdRef,
       armPendingCreatedSession,
+      copy,
       creatingSessionRef,
       ensureSessionState,
       getRouteToken,
