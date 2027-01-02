@@ -64,7 +64,7 @@ from agent.subagents.registry import (
     child_interrupt_message, get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents,
     set_spawn_paused, steer_subagent,
 )
-from tools.delegate_tool_routing import persist_task_route
+from tools.delegate_tool_routing import keep_refusals, persist_task_route, record_refusals, recovered_task_parent
 from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
@@ -3979,6 +3979,7 @@ def _build_durable_background_spec(
     task_schemas: Optional[list[Optional[dict[str, Any]]]] = None,
     skills: Optional[list[str]] = None,
     routing_cfg: Optional[dict[str, Any]] = None,
+    refused: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """Build the non-secret restart intent for a routable gateway session. Call-level inputs that
     delegate_task applies outside ``task_list`` (top-level ``images`` / ``output_schema`` / ``skills``)
@@ -4029,6 +4030,8 @@ def _build_durable_background_spec(
 
         _mode = _fork.resolve_inherit_mode(
             persisted["inherit_context"], task.get("inherit_mode") if "inherit_mode" in task else inherit_mode)
+        if _mode is not None:
+            persisted["inherit_mode"] = _mode   # also a call-level mode: the record has only the tasks
         # Without inheritance the built child still carries the parent's own prefill_messages; the
         # reconstructed parent has none, so the child's effective prefix is persisted either way.
         _built_prefill = getattr(children[index], "prefill_messages", None) if (
@@ -4048,6 +4051,7 @@ def _build_durable_background_spec(
         if "skills" not in task and skills is not None:
             persisted["skills"] = list(skills)
         persisted_tasks.append(persisted)
+    record_refusals(persisted_tasks, refused or [])
 
     effective_agent = next((c for c in children or () if c is not None), parent_agent)
     effective_provider = creds.get("provider") or getattr(effective_agent, "provider", None)
@@ -4832,8 +4836,9 @@ def _delegate_task_impl(
     routes, _routes_err = _hot_path_routes(task_list, cfg, routing_cfg, _own_route, _inherits, parent_agent)
     if _routes_err:
         return tool_error(_routes_err)
-    if not _recovery_spec:  # a recovered unit is that work's own next run, never a second copy of it
-        routes = refuse_waiting_duplicates(task_list, routes, parent_agent)
+    # A recovered unit is that work's own next run, never a second copy of it.
+    routes = (keep_refusals(task_list, routes) if _recovery_spec
+              else refuse_waiting_duplicates(task_list, routes, parent_agent))
     runnable = [r for r in routes if not r.error]
     if not runnable:
         return tool_error(" ".join(dict.fromkeys(r.error for r in routes)))
@@ -5003,17 +5008,10 @@ def _delegate_task_impl(
             if _recovery_spec and t.get("route_source") in ("explicit-child", "delegation-default"):
                 _task_inherits_route = False
             _route_parent = parent_agent
-            if _recovery_spec and _task_inherits_route and "parent_route" not in t:
-                if not isinstance(recovery_execution.get("fallback_chain"), list):
-                    raise ValueError("boomerang routing-unavailable: legacy record has unresolved parent fallback policy")
-            if _recovery_spec and t.get("parent_route") is not None:
-                from tools.delegate_tool_routing import recover_route_parent
-                task_credential_ref = t.get("credential_ref")
-                if task_credential_ref is None and t.get("route_source") != "live-parent":
-                    task_credential_ref = recovery_execution.get("credential_ref")
-                _route_parent = recover_route_parent(parent_agent, t["parent_route"],
-                    credential_ref=task_credential_ref, delegation_cfg=current_delegation_cfg)
-                _task_inherits_route = True
+            if _recovery_spec:
+                _route_parent, _task_inherits_route = recovered_task_parent(
+                    parent_agent, t, _recovery_spec, inherits=_task_inherits_route, delegation_cfg=current_delegation_cfg,
+                    transcript=_task_transcripts.get(str(i)) if _show_paths else None)
             child = _build_child_preserving_parent_tools(
                 task_index=i,
                 goal=t["goal"],
@@ -5631,6 +5629,7 @@ def _delegate_task_impl(
                 task_schemas=task_schemas,
                 skills=skills,
                 routing_cfg=routing_cfg,
+                refused=refused,
             )
         except Exception as exc:
             logger.error(
