@@ -248,8 +248,9 @@ def home_scan(state: dict, now: float) -> dict:
             "record": RECORD, "owed_wakes": record_switch.mode("owed_wakes")}
 
 
-# What loses a wake when it is gone: the held wakes, and the positions that say what was read.
-_HELD = frozenset({"cursors", "pending", "comment_floor"})
+# What loses a wake when it is gone: the held wakes, and the positions that say what was read. Not ``comment_floor``:
+# it is made again from the position (:func:`_floor_from_position`).
+_HELD = frozenset({"cursors", "pending"})
 
 
 def _whole_cards(pending: dict) -> dict:
@@ -326,12 +327,13 @@ def restore_file(state: WakeState, saved: Any) -> None:
 
 def restore_checkpoint(state: WakeState, saved: dict) -> None:
     """Take over *saved*, the board's copy of the scan state. Raises, with *state* as it was, when a part cannot be read
-    and there is a state file: the file's older position reads those events again. Without a file nothing else has the
-    other parts, so those are taken, and *state* keeps what it has of the unreadable ones. The held wakes and the
-    position belong together: when *saved* lacks one of them, the older position of the two counts and what either
-    holds is kept. A wake can then come twice, and none is lost."""
+    and there is a state file: the file's older position reads those events again. A ``comment_floor`` alone is no
+    reason to: it is made again from the position, and the wakes *saved* holds may be nowhere else. Without a file
+    nothing else has the other parts, so those are taken, and *state* keeps what it has of the unreadable ones. The
+    held wakes and the position belong together: when *saved* lacks one of them, the older position of the two counts
+    and what either holds is kept. A wake can then come twice, and none is lost."""
     good, bad = _readable(state, saved)
-    if bad and state._persisted is not None:
+    if bad - {"comment_floor"} and state._persisted is not None:
         raise ValueError(f"owner checkpoint: cannot read {sorted(bad)}")
     mine = json.loads(state._serialize())
     if bad & {"cursors", "pending"}:
@@ -345,5 +347,5 @@ def restore_checkpoint(state: WakeState, saved: dict) -> None:
     if "comment_floor" in bad:
         _floor_from_position(state)
     if bad:
-        logger.warning("owner checkpoint partly unreadable (%s), no usable state file: kept %d held cards",
+        logger.warning("owner checkpoint partly unreadable (%s): kept %d held cards",
                        sorted(bad), len(state.pending))

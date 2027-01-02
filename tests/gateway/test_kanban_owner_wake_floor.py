@@ -29,8 +29,8 @@ def test_a_damaged_comment_floor_skips_no_unread_comment(env, damaged, floor):  
         saved.update(reached={"default": unread}, owed={f"default|{unread}": 1})
     path = Path(get_hermes_home()) / "gateway" / "c.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    if damaged != "copy":       # with both damaged the copy's older position counts, for the comments too
-        path.write_text(json.dumps({**saved, "cursors": {"default": unread}} if damaged == "both" else saved))
+    if damaged != "copy":       # ``rows``: the file was written with the copy, so the copy counts
+        path.write_text(json.dumps({"rows": True, **saved} if damaged == "both" else saved))
     if damaged in ("copy", "both"):
         kanban_wakes.local_owner_checkpoint("default", json.dumps({"rows": True, **saved}))
     state = ow.WakeState(path)
