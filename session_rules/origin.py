@@ -474,7 +474,9 @@ def as_request(msg: dict[str, Any], facts: Authorship) -> Authorship:
     parts = parts_of(msg) or ()
     if "wake" not in facts.kinds:
         texts = [part.text for part in parts if part.origin == "continuation"] or [facts.content]
-        if all(_points_back(text) or turns.is_mid_turn_nudge({**msg, "content": text}) for text in texts):
+        # The summary flag of a joined row is about the summary in it, not about the part read here.
+        row = {**msg, turns.COMPRESSED_SUMMARY_METADATA_KEY: False} if parts else msg
+        if all(_points_back(text) or turns.is_mid_turn_nudge({**row, "content": text}) for text in texts):
             return facts
     asked = _picked(list(parts), lambda part: part.origin not in HOSTS)
     content = join_parts(asked) if parts else facts.content

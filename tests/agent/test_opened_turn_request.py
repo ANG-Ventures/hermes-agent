@@ -137,6 +137,37 @@ def test_a_restated_wake_stays_the_wakes():
     assert turns.user_originated_turn_view(replay) is None and turns.opened_turn(replay)
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("by", ["human", "wake", "continuation"])
+def test_a_request_in_a_summary_row_is_still_the_request(switch, mode, by):
+    """The compressor joins its summary to the request and flags the whole row as a summary."""
+    switch(mode)
+    head = f"{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}"
+    carrier = {"role": "user", "content": f"{head}\n\n{WAKE}", turns.COMPRESSED_SUMMARY_METADATA_KEY: True,
+               "display_metadata": {"origin_spans": [["summary", None, len(head)], [by, None, len(WAKE)]]}}
+    chat = _chat(carrier)
+    assert origin.user_indices(chat, requests=True) == [0, 2]  # what /retry counts by
+    if mode == "on":  # switched off, no summary row counts as a kept request, a person's neither
+        assert _kept(chat, 3) == ("already_present", [carrier["content"]])
+    assert turns._strip_context_summary_handoff_message(carrier)["content"] == WAKE
+
+
+def test_a_nudge_in_a_summary_row_is_still_no_request():
+    head, nudge = f"{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}", turns._CODEX_ACK_CONTINUATION_NUDGE
+    assert not turns.opened_turn({
+        "role": "user", "content": f"{head}\n\n{nudge}", turns.COMPRESSED_SUMMARY_METADATA_KEY: True,
+        "display_metadata": {"origin_spans": [["summary", None, len(head)], ["continuation", None, len(nudge)]]}})
+
+
+@pytest.mark.parametrize("spans", [[[]], [None], {"a": 1}, "x"])
+def test_a_rewound_row_with_a_broken_layout_names_no_writer(spans):
+    from gateway.written import note_rewound
+
+    prompts = {}
+    note_rewound(prompts, {"target_message": {"content": WAKE, "display_metadata": {"origin_spans": spans}}})
+    assert prompts == {}
+
+
 def test_an_answered_request_is_not_put_back():
     assert ContextCompressor._find_inflight_user_task(_chat(_row(WAKE, "wake"), answered=True)) is None
 

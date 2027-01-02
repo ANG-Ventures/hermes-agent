@@ -155,8 +155,10 @@ def note_rewound(prompts: dict, result: Any) -> None:
     """A rewind hands its client the row it took back, and the client's /retry sends that text again: what a wake or a
     continuation wrote stays theirs. A person's text needs no note."""
     row = (result.get("target_message") if isinstance(result, dict) else None) or {}
+    # The rewind has committed by now, so a stored layout nobody can read names nobody instead of failing it.
     spans = (row.get("display_metadata") or {}).get(ORIGIN_SPANS) or [[row.get("origin")]]
-    writers = {known_origin(span[0]) for span in spans} - HOSTS
+    readable = isinstance(spans, list) and all(isinstance(span, list) and span for span in spans)
+    writers = {known_origin(span[0]) for span in spans} - HOSTS if readable else set()
     if len(writers) == 1 and (writer := writers.pop()) in OPENERS:
         note_host_prompt(prompts, row.get("content"), writer)
 
