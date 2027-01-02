@@ -28,7 +28,7 @@ from persistence.sqlite._schema_ddl import (
 )
 from persistence.sqlite.conversation._store.deleted_rows import drop_rows_set_aside, set_rows_aside
 from persistence.sqlite.conversation._store.sql_common import (
-    _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _placeholders,
+    _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _last_active_in_savepoint, _placeholders,
 )
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import (
@@ -462,22 +462,13 @@ def _append_messages_in_transaction(holder: StoreHolder, conn, session_id, messa
         _new_occurrence_slot(conn, msg["_row_id"])
     _bump_session_counters(conn, session_id, inserted, tool_calls_total, unit=False)
     if recompute_last_active and not _recompute_last_active_best_effort(conn, session_id) and inserted_rows:
-        _bump_effective_last_active_for_message(conn, session_id, max(m["timestamp"] for m in inserted_rows), inserted)
+        newest = max(m["timestamp"] for m in inserted_rows)
+        _last_active_in_savepoint(conn, lambda: _bump_effective_last_active_for_message(conn, session_id, newest, inserted))
     return inserted
 
 
 def _recompute_last_active_best_effort(conn, session_id: str) -> bool:
-    """Denorm recompute inside the caller's txn; a failure rolls back only itself (savepoint) and returns False."""
-    done = True
-    conn.execute("SAVEPOINT recompute_last_active")
-    try:
-        _recompute_effective_last_active_for_session(conn, session_id)
-    except Exception as e:  # health: allow BLE001 -- the rows matter more than the list order
-        done = False
-        conn.execute("ROLLBACK TO recompute_last_active")
-        logger.warning("Session DB effective_last_active recompute failed: %s", e)
-    conn.execute("RELEASE recompute_last_active")
-    return done
+    return _last_active_in_savepoint(conn, lambda: _recompute_effective_last_active_for_session(conn, session_id))
 
 
 _ROW_STATE_KEYS = ("_row_id", DB_ROW_SNAPSHOT, "timestamp")

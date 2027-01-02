@@ -501,6 +501,34 @@ def test_the_detached_worker_never_writes_the_gateways_process_checkpoint(tmp_pa
     assert pr._checkpoint_path() != gateway_checkpoint
 
 
+# ── the shared log: a unit's lines say which unit wrote them ────────────────
+@pytest.mark.parametrize("runtime", ["kanban", "detached"])
+def test_a_unit_process_describes_itself_with_its_delegation_id(tmp_path, monkeypatch, runtime):
+    import process_identity
+    import terminal_backends.process_registry as pr
+    from tools import delegation_unit_worker as unit
+
+    monkeypatch.setattr(process_identity, "_DELEGATION_ID", "")
+    if runtime == "kanban":
+        body = {"delegation_id": "deleg_0a1b2c3d", "attempt_id": "a1", "profile_home": str(tmp_path)}
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_1")
+        monkeypatch.setattr(unit, "enter_process_from_env", lambda _kind: None)
+        monkeypatch.setattr(unit, "read_unit", lambda _task: (body, None))  # superseded: nothing runs
+        monkeypatch.setattr(unit, "complete_card", lambda *_a: True)
+        assert unit.run() == 0
+    else:
+        monkeypatch.setattr(pr, "CHECKPOINT_PATH", pr.CHECKPOINT_PATH)
+        monkeypatch.setattr(dd, "HEARTBEAT_SECONDS", 3600.0)
+        monkeypatch.setattr(dd.signal, "signal", lambda *_a: None)
+        monkeypatch.setattr("hermes_logging.setup_logging", lambda *a, **k: None)
+        monkeypatch.setattr("hermes_cli.mcp_startup._discover_mcp_tools_without_interactive_oauth", lambda: None)
+        monkeypatch.setattr(dd, "build_parent_and_runner", lambda *_a, **_k: 1 / 0)
+        (tmp_path / "spec.json").write_text(json.dumps(
+            {"schema_version": dd.SCHEMA_VERSION, "record": {}, "live_delegation_id": "deleg_0a1b2c3d"}))
+        assert dd._child_main(tmp_path) == 0
+    assert process_identity.describe_this_process() == f"pid {os.getpid()}, deleg_0a1b2c3d"
+
+
 # ── shell hooks: the child is its own process, so it arms them itself ──────
 def test_the_detached_child_arms_the_profiles_shell_hooks_before_building_the_parent(tmp_path, monkeypatch):
     """Red without the _child_main registration: the gateway's per-home plugin manager is not

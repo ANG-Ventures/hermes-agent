@@ -74,3 +74,13 @@ def test_a_failed_recompute_still_moves_the_recency_forward(db, monkeypatch):
     monkeypatch.setattr(message_store, "_recompute_effective_last_active_for_session", fail)
     assert append_messages_batch(db, "s", _rows(200.0, 300.0), recompute_last_active=True) == 2
     assert _recency(db) == 300.0
+
+
+def test_a_message_is_stored_when_the_recompute_and_its_fallback_both_fail(db):
+    """``recompute_last_active=True`` promises that a recency failure never undoes the append."""
+    db._conn.execute(
+        "CREATE TRIGGER refuse_recency BEFORE UPDATE OF effective_last_active ON sessions WHEN OLD.message_count > 0 "
+        "BEGIN SELECT RAISE(ABORT, 'recency refused'); END")
+    assert append_messages_batch(db, "s", _rows(100.0), recompute_last_active=True) == 1
+    assert [row[0] for row in db._read_all("SELECT content FROM messages WHERE session_id = 's'")] == ["m100.0"]
+    assert db._read_one("SELECT message_count FROM sessions WHERE id = 's'")[0] == 1

@@ -1233,7 +1233,7 @@ class StoreHolder:
                         # Say what actually happened, not disk/permission damage. The holder goes to
                         # the log, not the message: classify_persistence_error() buckets by phrase and
                         # a holder's argv (a worktree named fix-corrupt-db) would flip the bucket.
-                        holder = log_write_lock_holders(self.db_path, patience_s)
+                        holder = log_write_lock_holders(self.db_path, patience_s, log_refusal=log_refusal)
                         refused = sqlite3.OperationalError(
                             f"database is locked (another Hermes process held the "
                             f"state.db write lock for over {patience_s:.0f}s — "
