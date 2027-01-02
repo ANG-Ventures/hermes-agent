@@ -261,6 +261,52 @@ def test_guard_refuses_a_workspace_a_plugin_put_ahead_of_the_install(tmp_path, m
     assert f"sys.path entry {workspace.resolve()} is under" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("cwd_is_install", [False, True])
+def test_guard_starts_past_path_entries_import_ignores(tmp_path, monkeypatch, cwd_is_install):
+    """Import skips every ``sys.path`` entry that is not a ``str``; ``Path(b"...")`` raised TypeError here."""
+    monkeypatch.delenv("HERMES_ALLOW_SHADOW_CWD", raising=False)
+    install, lib = tmp_path / "install", tmp_path / "plugin-lib"
+    for folder in (install / "hermes_cli", lib):
+        folder.mkdir(parents=True)
+    monkeypatch.chdir(install if cwd_is_install else lib)
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", install)
+    monkeypatch.setattr(gateway_cli._startup_fast, "START_SYS_PATH0", str(install))
+    monkeypatch.setattr(gateway_cli.sys, "path", [os.fsencode(lib), None, str(install)])
+    gateway_cli._guard_shadow_cwd()  # no TypeError, no SystemExit
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_guard_stops_at_a_symlink_to_the_install(tmp_path, monkeypatch):
+    """The install under another name wins every later import too, so a workspace behind it shadows nothing."""
+    monkeypatch.delenv("HERMES_ALLOW_SHADOW_CWD", raising=False)
+    install, workspace, alias = tmp_path / "install", tmp_path / "workspaces" / "t_abc", tmp_path / "current"
+    for folder in (install / "hermes_cli", workspace):
+        folder.mkdir(parents=True)
+    alias.symlink_to(install, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", install)
+    monkeypatch.setattr(gateway_cli, "_shadow_cwd_forbidden_roots", lambda: [tmp_path / "workspaces"])
+    monkeypatch.setattr(gateway_cli._startup_fast, "START_SYS_PATH0", str(install))
+    monkeypatch.setattr(gateway_cli.sys, "path", [str(alias), str(workspace), str(install)])
+    gateway_cli._guard_shadow_cwd()
+
+
+def test_guard_refuses_a_named_boards_workspace(tmp_path, monkeypatch, capsys):
+    """Only the default board's workspaces were known; a named board keeps its own under ``kanban/boards``."""
+    from hermes_cli import kanban_db
+
+    for name in ("HERMES_ALLOW_SHADOW_CWD", "HERMES_KANBAN_WORKSPACES_ROOT", "HERMES_KANBAN_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    workspace = kanban_db.workspaces_root("side-project") / "t_abc"
+    workspace.mkdir(parents=True)
+    monkeypatch.chdir(workspace)
+    with pytest.raises(SystemExit) as exc:
+        gateway_cli._guard_shadow_cwd()
+    assert exc.value.code == gateway_cli.GATEWAY_SHADOW_CWD_EXIT_CODE
+    assert f"cwd {workspace.resolve()} is under" in capsys.readouterr().out
+
+
 def _write_shadow_package(root: Path, marker: Path) -> None:
     pkg = root / "hermes_cli"
     pkg.mkdir(parents=True)
