@@ -1018,7 +1018,8 @@ def successor(session_id: str, asked: Address, member: set[str], *, profile: str
     if (not chat or (chat.platform, chat.chat_id, chat.thread_id) != (asked.platform, asked.chat_id, asked.thread_id)
             or asked.scope_id not in ("", chat.scope_id)):
         return None
-    own = member & {chat.participant_id, chat.participant_alt_id}
+    # Two Slack workspaces can share a channel id and a user id: without the workspace, equal ids prove nothing.
+    own = (asked.scope_id or asked.platform != "slack") and member & {chat.participant_id, chat.participant_alt_id}
     return chat if own or took_in(chat.conversation_id, session_id, profile=profile) else None
 
 

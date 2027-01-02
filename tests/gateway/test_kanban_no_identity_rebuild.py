@@ -331,6 +331,27 @@ def test_control_follows_the_member_to_their_new_key(request):
     assert board.adapter.handled[0].source.user_id_alt == "asked-alt"
 
 
+def test_control_refuses_the_same_ids_when_the_slack_workspace_is_unknown(request):
+    """Two Slack workspaces can share a channel id and a user id: matching ids do not show whose conversation it is."""
+    import pytest
+    from dataclasses import replace
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    origin = replace(board.entry.origin, platform=Platform.SLACK, user_id="asked", scope_id=None)
+    asked = board.store.get_or_create_session(origin)
+    other = board.store.get_or_create_session(replace(origin, scope_id="T_TWO"))
+    assert other.session_key != asked.session_key
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="asked", user_id_alt="", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(Platform.SLACK, board.adapter, sub, None)
+
+
 def test_control_refuses_a_chat_that_only_resumed_the_session(request):
     """An unrelated merge into the chat that now runs the asked route's session proves nothing about that route."""
     import asyncio
