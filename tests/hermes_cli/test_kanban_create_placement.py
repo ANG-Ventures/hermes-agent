@@ -59,6 +59,16 @@ def test_a_card_that_cannot_place_says_it_waits(kanban_home, pool):
     assert line.startswith("will wait"), line
 
 
+@pytest.mark.parametrize("planned", [True, False])
+def test_a_not_on_line_is_in_the_answer(kanban_home, request, monkeypatch, planned):
+    """With no pool plan the line named the Studio for a card that says ``not-on: studio`` and waits."""
+    request.getfixturevalue("pool") if planned else monkeypatch.setattr(kcp, "_pool_config", lambda: None)
+    with kb.connect_closing() as conn:
+        _tid, line = _line(conn, "private work\nnot-on: studio")
+    assert line.startswith("will run on ace-ai, decided by: its not-on line" if planned else "will wait (not_on_host (studio:"), line
+    assert "not-on: studio)" in line, line
+
+
 def test_a_structural_studio_reason_is_named(kanban_home, pool):
     """An assignee no pool host runs keeps the card on the Studio: the line says which rule."""
     with kb.connect_closing() as conn:

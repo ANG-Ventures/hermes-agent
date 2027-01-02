@@ -29,7 +29,7 @@ from agent.route_reasons import failover_phrase
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_headroom as _khr, kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
-from hermes_cli import kanban_studio_allowlist as _ksallow
+from hermes_cli import kanban_not_on as _kno, kanban_studio_allowlist as _ksallow
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
 from hermes_cli.own_python import module_hermes_argv as _module_hermes_argv
@@ -5361,6 +5361,7 @@ def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         _skills = []
     _skills = tuple(s for s in _skills if isinstance(s, str))
     _targets = _manifest_targets(_skills, assignee) if _skills else {}
+    left_out = [line] if (line := _kno.limit(row, plan)) else []
     req = getattr(row, "requirements", None)
     if req is not None:
         from hermes_cli import kanban_worker_pool as pool
@@ -5373,9 +5374,9 @@ def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
             limits.append(_khl.Limit(tuple(cap_only), _khl._no_capability(_attrs.own_body(row), _skills, caps, req)))
         if wt_port is not None:
             limits.append(_khl.Limit(tuple(wt_port[2]), lambda host: "no mirror of the card's worktree repo"))
-        return limits, _skills, _targets
+        return limits + left_out, _skills, _targets
     return _khl.card_limits(row["body"], _skills, _targets, plan, caps, cap_only, wt_port,
-                            prose=_prose_on(plan, caps)), _skills, _targets
+                            prose=_prose_on(plan, caps)) + left_out, _skills, _targets
 
 
 def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
@@ -5569,7 +5570,8 @@ def _route_row(conn, row, plan, default_assignee: Optional[str] = None, native_c
                             worktree_out=wt_out, board=board, carry_out=carry_out, pause_cache=pause_cache,
                             carry_budget=carry_budget, studio_on=studio_on, wt_hold_out=wt_hold,
                             advisory_out=advisory_out)
-    route = _pinned_route(row, route, _wt_pin_hosts(row, board), wt_out.get(row["id"]), caps_out)
+    route = _kno.hold(row, _pinned_route(row, route, _wt_pin_hosts(row, board), wt_out.get(row["id"]), caps_out),
+                      caps_out, plan.config.hosts or ())
     if route[0] == "local":
         from hermes_cli.kanban_coordinator import guest_home
         guest = guest_home()        # a board moved off the Studio: its new home starts no card on itself
@@ -5625,8 +5627,11 @@ def _route_row(conn, row, plan, default_assignee: Optional[str] = None, native_c
 
 def _studio_deny_unrouted(conn, row, ctx: dict, lane: str, default_assignee: Optional[str] = None) -> Optional[str]:
     """Studio default-deny for a LOCAL start ``_route_row`` never saw (no pool plan; the review lane). ``ctx`` caches
-    this tick's switch, capability map and t_9965b8d5 state, read once and only when the switch is on."""
+    this tick's switch, capability map and t_9965b8d5 state, read once and only when the switch is on. The card's
+    ``not-on:`` line holds such a start too, whatever the switch says."""
     from hermes_cli import kanban_studio_allowlist as _ksa
+    if (left_out := _kno.refuses(_attrs.own_body(row), None)) is not None:
+        return left_out
     if "on" not in ctx:
         kcfg = _root_kanban_cfg()
         ctx["kcfg"] = kcfg
@@ -5746,7 +5751,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
     if held and row["id"] in held:
         return held[row["id"]]
     req, own_body = getattr(row, "requirements", None), _attrs.own_body(row)
-    _origin = _kcont.origin_route(
+    _origin = None if _kno.leaves_port_host(conn, row) else _kcont.origin_route(
         conn, row, plan.config, config=_root_kanban_cfg(),
         states=getattr(plan, "continuation_states", {}), caps=caps,
         dry_run=getattr(plan, "continuation_dry_run", False),
@@ -6648,20 +6653,6 @@ def _route_wait(route: str, arg: Optional[str], local_free: bool, plan) -> Optio
     return None
 
 
-def _i0_counts(reason) -> bool:
-    """Does a portable row's wait reason count toward the I-0 per-board key?
-    Fail closed: every code counts except the per-row holds that are not about
-    capacity (no assignee, the profile's own in-flight cap, a layer-0b
-    capability gap on the chosen host). A cap added on the last-resort spawn,
-    under any code, counts."""
-    from hermes_cli import kanban_placement_reasons as _pr
-    code = _pr.take_refusal_code(reason) or ""
-    return not (code in _I0_EXEMPT or code.startswith("requires:"))
-
-
-_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load", "no_loop_host"})
-
-
 def _portable_goes_remote(local_free: bool, cap_only, plan, browser_joined: bool = False,
                           continuity: bool = False) -> bool:
     """Does a ``portable`` row ask the pool before a local slot? The ONE rule: the spawn loop and the door
@@ -7561,16 +7552,14 @@ def _dispatch_once_locked(
         row_route.update(_unreadable)
         result.placement_waits.update({tid: why for tid, (_, why) in _unreadable.items()})
     _browser_gate(conn, ready_rows, result, row_route, dry_run, default_assignee)
-    # Worktree operator pins (t_fbe8a067), the last writer of row_route before the door and the spawn loop, plan or
-    # no plan: a pin that leaves out the Studio never spawns there. _route_row already applied it on a planned
-    # tick (re-applying is a no-op); this pass covers the no-plan branch, the continuation origin route and the
-    # pause hold's resume pins. A card whose repo cannot be resolved has no pin row to read and routes as before.
+    # Worktree operator pins (t_fbe8a067) and the card's ``not-on:`` line, the last writers of row_route before the door
+    # and the spawn loop, plan or no plan: a pin that leaves out the Studio never spawns there. _route_row already
+    # applied both on a planned tick (re-applying is a no-op); this pass covers the no-plan branch, the continuation
+    # origin route and the pause hold's resume pins. A card whose repo cannot be resolved has no pin row to read.
     for r in ready_rows:
-        _pins = _wt_pin_hosts(r, board)
-        if _pins:
-            _rt = row_route.get(r["id"], ("local", None))
-            row_route[r["id"]] = _pinned_route(r, _rt, _pins, _worktree_ports.get(r["id"]), _caps_out,
-                                               planned=spillover is not None)
+        row_route[r["id"]] = _pinned_route(r, row_route.get(r["id"], ("local", None)), _wt_pin_hosts(r, board),
+                                           _worktree_ports.get(r["id"]), _caps_out, planned=spillover is not None)
+        row_route[r["id"]] = _kno.hold(r, row_route[r["id"]])
     if _mode == "on" and _unreadable:
         ready_rows = _originals  # publish the wait, never an unclassified start
     # Publish before pressure-gated spawn budgets can hide hot-host demand.
@@ -7607,10 +7596,11 @@ def _dispatch_once_locked(
         _kept_reviews = []
         for _rrow in review_rows:
             if _rrow["id"] in _review_pause_pins:
-                _rwhy = _kph.destination_wait(_review_pause_pins[_rrow["id"]], _pause_cache)
+                _rwhy = _kno.start_wait(_rrow, _review_pause_pins[_rrow["id"]], _pause_cache)
             elif _klh.origin_bound(conn, _rrow, spillover, _caps, _pause_cache):
                 _rwhy = _kph.destination_wait(_rrow["origin_host"], _pause_cache)
-                _rwhy = _rwhy if _rwhy is not None and _klh.local_wait(_pause_cache) is not None else None
+                _rwhy = _kno.refuses(_attrs.own_body(_rrow), _rrow["origin_host"]) or (
+                    _rwhy if _rwhy is not None and _klh.local_wait(_pause_cache) is not None else None)
             else:
                 _rwhy = _klh.local_wait(_pause_cache)
                 if _rwhy is None:
@@ -8721,9 +8711,9 @@ def _dispatch_once_locked(
                 if _any_host or not _last_resort_allowed(route, local_free, _cap_only, spillover):
                     _wt_pin = _caps_out.get("wt_pin", {}).get(row["id"])
                     result.placement_waits[row["id"]] = _klh.untaken(conn, row, route, force_host, _start_held, (
-                        _pr.worktree_pin(_wt_pin, _refusal) if _wt_pin else _refusal))
+                        _pr.worktree_pin(_wt_pin, _refusal) if _wt_pin else _kno.named(row, route, spillover, _only, _refusal)))
                     continue
-            _dest_wait = _kph.destination_wait(placed_host.name, _pause_cache) if placed_host is not None else None
+            _dest_wait = _kno.start_wait(row, placed_host.name, _pause_cache) if placed_host is not None else None
             if _dest_wait is not None:                     # belt: the chosen host is re-checked before any start
                 spillover.release(placed_host, _rid)
                 result.placement_waits[row["id"]] = _dest_wait
@@ -8763,7 +8753,7 @@ def _dispatch_once_locked(
             _ct0 = time.monotonic()
             _ckey, _cjob, _clock = _pool_clone_job(
                 row["id"], row["branch_name"], placed_host, _worktree_ports[row["id"]],
-                _kb.workspaces_root(board=board) / row["id"], board=board)
+                _kb.workspaces_root(board=board) / row["id"], board=board, head=_kwt.handover_head(conn, row["id"]))
             _ready = (_kwt.clone_ready(_ckey, _cjob, _clock) if defer_pool_clone
                       else not _kwt.clone_busy(_ckey, _clock))
             result.clone_ms += (time.monotonic() - _ct0) * 1000.0
@@ -8913,7 +8903,7 @@ def _dispatch_once_locked(
                 workspace = _kbw.resolve_workspace(claimed, board=board)
                 _wt_mirror = _kwt.mirror_for(_wt_port, placed_host.name)
                 _ckey, _cjob, _clock = _pool_clone_job(claimed.id, resolved_branch_name, placed_host, _wt_port,
-                                                       workspace, board=board)
+                                                       workspace, board=board, head=_kwt.handover_head(conn, claimed.id))
                 _ct0 = time.monotonic()
                 try:
                     # A finished background clone (gateway tick) is collected; a failed one raises here. A failed
@@ -9103,7 +9093,7 @@ def _dispatch_once_locked(
         if row_route.get(tid, ("local", None))[0] == "portable")
     result.portable_waiting_with_room = sum(
         1 for tid in _portable_room
-        if tid in result.placement_waits and _i0_counts(result.placement_waits[tid]))
+        if tid in result.placement_waits and _pr.i0_counts(result.placement_waits[tid]))
     if not dry_run and result.placement_waits:
         try:
             from hermes_cli.kanban_drained_pin import notify_drained_pins
@@ -9231,7 +9221,7 @@ def _dispatch_once_locked(
                 _review_deny_waits[row['id']] = _deny_wait
                 continue
         _review_why = _ksallow.review_capability(conn, row, _caps or _deny_ctx.get("caps"), _review_origin_host)
-        _dest_wait = (_kph.destination_wait(_review_origin_host.name, _pause_cache) if _review_origin_host is not None
+        _dest_wait = (_kno.start_wait(row, _review_origin_host.name, _pause_cache) if _review_origin_host is not None
                       else _klh.local_wait(_pause_cache))
         if _dest_wait is not None:                         # FWA destination fence, review lane (fe6a1ad69c44)
             result.placement_waits[row['id']] = _dest_wait
@@ -10028,12 +10018,14 @@ def _finalize_background_carry(task_id: str, host, workspace: str, carries: dict
     return {**job.stats, "finalize_s": round(time.monotonic() - t0, 2)}
 
 
-def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: Optional[str] = None) -> tuple:
+def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: Optional[str] = None,
+                    head: Optional[str] = None) -> tuple:
     """``(key, job, lock_path)`` of a ported worktree's clone on ``host`` (t_915b8d2d): push-then-port
     (t_1d2c5939, committed work only the Studio has goes to origin first), then the clone, pinned to the pushed
     tip. The same key before the claim (prefetch) and after it (collect) while the tip is unchanged; the key
     carries the push plan, so a moved tip never collects the old clone (Prism 3e2f8506c8ff). ``lock_path`` is
-    the per-workspace pending marker every dispatcher of the board sees (Prism d4847ef87c43)."""
+    the per-workspace pending marker every dispatcher of the board sees (Prism d4847ef87c43). ``head``
+    (``handover_head``): the clone must contain it, also one that starts at a pushed or carried Studio tip."""
     from hermes_cli import kanban_worktree_port as _kwt
     branch = (branch_name or "").strip() or f"wt/{task_id}"
     mirror = _kwt.mirror_for(wt_port, host.name)
@@ -10046,11 +10038,11 @@ def _pool_clone_job(task_id: str, branch_name, host, wt_port, workspace, board: 
 
     def job() -> None:
         if push is not None:
-            _kwt.push_card_branch(push)
+            _kwt.push_card_branch(push, **({"head": head} if head else {}))
         _kwt.clone_on_host(host, str(workspace), wt_port[0], mirror, branch, **({"sha": tip} if tip else {}),
-                           **({"carry": carry} if carry else {}))
+                           **({"carry": carry} if carry else {}), **({"head": head} if head else {}))
 
-    key = _kwt.clone_key(task_id, host.name, str(workspace), wt_port[0], mirror, branch, push, carry)
+    key = _kwt.clone_key(task_id, host.name, str(workspace), wt_port[0], mirror, branch, push, carry, head)
     return key, job, _kwt.clone_lock_path(_kb.board_dir(board) / "clone-locks", key)
 
 

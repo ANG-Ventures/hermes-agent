@@ -540,6 +540,15 @@ def _hold(home, session_id="child"):
     return dus.transcript_hold(home, "", session_id)
 
 
+def test_the_list_says_when_nothing_will_import_an_ended_units_store(home, unit, capsys):
+    """Under ``home`` no gateway pass comes, so "its import has not begun" promised one."""
+    assert _import_unit("--list") == 0 and "its import has not begun" in capsys.readouterr().out
+    _set_mode(home, "home")
+    assert _import_unit("--list") == 0
+    said = capsys.readouterr().out
+    assert "has not begun" not in said and "nothing imports it" in said and "import-unit <name>" in said
+
+
 def test_a_child_is_not_continued_from_a_part_of_its_transcript(home, unit, monkeypatch):
     assert "Retry in a minute" in _hold(home) and STILL_MOVING in _hold(home) and not _hold(home, "parent-1")
     monkeypatch.setattr(akb, "UNIT_IMPORT_BUDGET_SECONDS", 0.0)

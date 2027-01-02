@@ -397,3 +397,16 @@ def lineage_pins(kanban_cfg: Any) -> str:
         return mode
     note_unknown_switch("kanban.placement.lineage_pins", mode, LINEAGE_PINS_UNKNOWN)
     return LINEAGE_PINS_UNKNOWN
+
+
+def i0_counts(reason) -> bool:
+    """Does a portable row's wait reason count toward the I-0 per-board key?
+    Fail closed: every code counts except the per-row holds that are not about
+    capacity (no assignee, the profile's own in-flight cap, a layer-0b
+    capability gap on the chosen host). A cap added on the last-resort spawn,
+    under any code, counts."""
+    code = take_refusal_code(reason) or ""
+    return not (code in _I0_EXEMPT or code.startswith("requires:"))
+
+
+_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load", "no_loop_host"})

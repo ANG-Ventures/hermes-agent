@@ -140,6 +140,18 @@ class LaneFailureDedupe:
                 "lane_key": key,
             }
 
+    def pass_on(self, d: dict, event_id: int) -> None:
+        """``d`` posts no line for the event (its wake is the delivery): the next card the notice covers carries it."""
+        directive = d["failure_directives"].get(event_id)
+        members = self._covers.get((directive or {}).get("lane_key"), [])
+        at = next((i for i, (owner, covered) in enumerate(members) if owner is d and covered == event_id), None)
+        if at is None:
+            return
+        for heir, covered in members[at + 1:]:
+            if covered not in self.passed_over(heir)[1]:
+                d["failure_directives"][event_id], heir["failure_directives"][covered] = None, directive
+                return
+
     def mark_sent(self, key: Optional[tuple], now: Optional[float] = None) -> None:
         """A lane notice was actually delivered: open the quiet window, and none of the events it covers speaks
         again, however late its batch is retried."""

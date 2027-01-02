@@ -552,8 +552,8 @@ State today (measured): main has the module with the knob default OFF (#2160); n
 on the Studio sets the knob; the default profile's registry holds 18 records that ever ran detached
 (10-20, while the knob was ON on #2170 E2E), all `done`; no other profile has any.
 
-1. P2 adds `delegation.background_runtime` (`in_process` | `kanban`, default `in_process`).
-2. P3 flips the default to `kanban` after the E2E drills.
+1. P2 added `delegation.background_runtime` (`in_process` | `kanban`), at first with the default `in_process`.
+2. P3 made `kanban` the default after the E2E drills (t_3646c28e). It is the default today.
 3. P4 deletes `tools/delegate_detached.py`, its tests, the adoption/fence/stand-down code in
    `async_delegation.py` / `async_delegation_store.py` (`claim_detached_adoptions`,
    `stand_down_detached`, `set_detached_block`, `clear_detached`, `_run_detached_unit`,
@@ -633,7 +633,7 @@ Totals: gone or kanban 20, design 8, N/A 3.
   - *Verify with:* `scripts/run_tests.sh tests/hermes_cli/test_kanban_delegation_runner_board.py`
     -> all pass; CI green on the PR.
 - **P2 - runner, dispatch, delivery, cancel** behind `delegation.background_runtime`
-  (default `in_process`).
+  (default `in_process` in this phase; `kanban` since P3).
   - *Unit:* eligibility table (each §5.1 condition false -> in-process); dispatch writes the
     `kanban` block and `route` with `requested_provider`; runner superseded/cancelled/exception
     paths; `supersede_attempt` makes a stale card's runner exit at step 2 with zero model calls;

@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
+from hermes_cli import kanban_not_on
 from hermes_cli import kanban_placement_reasons as _pr
 from hermes_cli.kanban_lazy import Module
 _kwp = Module("hermes_cli.kanban_worker_pool")
@@ -270,10 +271,11 @@ def task_block(conn, task_id: str, *, now: Optional[float] = None) -> Optional[D
 
 
 def _task_block(conn, task_id: str, now: float) -> Optional[Dict[str, Any]]:
-    row = conn.execute("SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    row = conn.execute("SELECT status, current_run_id, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
         return None
-    status, run_id = row
+    status, run_id, body = row
+    said = kanban_not_on.read(body)
     placed = None
     for r in _running(conn):
         if r["task_id"] == task_id:
@@ -291,12 +293,15 @@ def _task_block(conn, task_id: str, now: float) -> Optional[Dict[str, Any]]:
     return {"task_id": task_id, "status": status, "run_id": run_id, "now": now,
             "running_on": placed,
             "last_placement": None if last is None else dict(_payload(last[0]), at=last[1]),
-            "held": held}
+            "held": held,
+            "not_on": said and said._asdict()}
 
 
 def format_task(blk: Mapping) -> List[str]:
     now = float(blk.get("now") or time.time())
     out = [f"Placement: {blk['task_id']} ({blk.get('status')})"]
+    if blk.get("not_on"):
+        out.append("  " + kanban_not_on.text(kanban_not_on.NotOn(**blk["not_on"])))
     run = blk.get("running_on")
     if run:
         out.append(f"  running on {run.get('host') or _kwp.STUDIO_HOST + ' (local)'} "

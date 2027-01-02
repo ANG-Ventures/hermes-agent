@@ -67,6 +67,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from hermes_cli import kanban_not_on
 from hermes_cli.kanban_db_attrs import own_body
 from hermes_cli.kanban_studio_capability import placement_requirements
 from hermes_cli.kanban_records import RecordsUnreadable
@@ -1168,13 +1169,19 @@ def _redact_url(url: str) -> str:
     return re.sub(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^@/]*@", r"\1", url)
 
 
-def push_card_branch(push: Tuple[str, str, str, str], runner: Callable = subprocess.run) -> None:
+def push_card_branch(push: Tuple[str, str, str, str], runner: Callable = subprocess.run,
+                     head: Optional[str] = None) -> None:
     """Push the card branch to origin before the port (t_1d2c5939): ``--force-with-lease`` pinned to the
     origin sha the routing saw ("" = the branch must not exist on origin), so a branch someone moved since
     is refused, never overwritten. Raises on failure (a spawn failure; the card stays where it is).
     An origin the fleet does not own (an upstream such as NousResearch) is never pushed to:
-    :class:`ForeignOriginPush`, before any push (t_eac2768a)."""
+    :class:`ForeignOriginPush`, before any push (t_eac2768a). Nor is a tip without ``head``, the commit the card's last
+    run was handed over at (Prism 8e42db8d15b1)."""
     repo, branch, expected, source = push
+    if head and runner(["git", "-C", repo, "merge-base", "--is-ancestor", head, source], capture_output=True,
+                       timeout=10, stdin=subprocess.DEVNULL).returncode != 0:
+        raise RuntimeError(f"{branch} in {repo} does not contain {head}, where the card's last run was handed over: "
+                           "merge the two by hand. Nothing was pushed")
     # Push to the fetch URL explicitly: a remote's pushurl may name another repo.
     dest = runner(["git", "-C", repo, "remote", "get-url", "origin"], capture_output=True,
                   text=True, encoding="utf-8", timeout=10, stdin=subprocess.DEVNULL)
@@ -1322,7 +1329,7 @@ def mint_rewrite(workspace_kind: Optional[str], workspace_path: Optional[str], f
 
 def clone_script(workspace: str, slug: str, mirror: str, branch: str, *,
                  url: Optional[str] = None, sha: Optional[str] = None, exact: bool = False,
-                 carried: bool = False) -> str:
+                 carried: bool = False, head: Optional[str] = None) -> str:
     """Remote sh: clone origin into the (empty) workspace, then put HEAD on
     ``branch`` and PROVE it (rc 4 otherwise). The mirror only accelerates the
     clone: ``--dissociate`` copies what was borrowed, so a later mirror prune
@@ -1343,7 +1350,10 @@ def clone_script(workspace: str, slug: str, mirror: str, branch: str, *,
     ``sha`` even when it is behind the branch tip, then PROVE it (rc 5); a reused clone with uncommitted edits
     (rc 7) or commits no remote holds (rc 6) is refused before the reset, nothing reset. ``carried`` (a dirty carry follows,
     t_894be273): an earlier carry's files are undone (:func:`_carry_undo`) before the checkout and fast-forward.
-    The two combine: a reused clone is undone, then put on the exact ``sha``."""
+    The two combine: a reused clone is undone, then put on the exact ``sha``. ``head`` (where the run before a hand-over
+    stopped, Prism f1fe84ee8680): HEAD must CONTAIN it, for origin's branch or trunk may have moved on since. A reused
+    checkout without it is fetched and fast-forwarded, never reset: one with work in the way, an ignored file included,
+    is refused (rc 5). With a ``sha`` the start is that commit, and it is only checked."""
     w, m, b = shlex.quote(workspace), shlex.quote(mirror), shlex.quote(branch)
     if mirror.startswith("~/"):
         # A derived per-host default (t_1d2c5939): the host's own $HOME, whatever user/OS it runs.
@@ -1394,22 +1404,28 @@ def clone_script(workspace: str, slug: str, mirror: str, branch: str, *,
            "[ -z \"$(git status --porcelain)\" ] || exit 7; "
            "[ -z \"$(git rev-list -n 1 HEAD --not --remotes)\" ] || exit 6; git reset -q --hard \"$s\"; fi; "
            "[ \"$(git rev-parse HEAD)\" = \"$s\" ] || exit 5" if sha and exact else "")
+        + (f"; h={shlex.quote(head)}; git merge-base --is-ancestor \"$h\" HEAD 2>/dev/null || "
+           + ("" if sha else f"{{ {{ git fetch -q origin {b} || git fetch -q origin HEAD; }} && "
+              "git merge -q --ff-only --no-overwrite-ignore \"$h\"; } || ") +
+           "{ echo \"the checkout does not contain the handed-over head $h\" >&2; exit 5; }" if head else "")
     )
 
 
 def clone_on_host(host, workspace: str, slug: str, mirror: str, branch: str,
                   runner: Callable = subprocess.run, sha: Optional[str] = None,
-                  carry: Optional[tuple] = None, exact: bool = False) -> None:
+                  carry: Optional[tuple] = None, exact: bool = False, head: Optional[str] = None) -> None:
     """Run :func:`clone_script` on ``host`` (a ``PoolHost``); raise on failure. ``carry`` = the port's
     ``(own tree, HEAD sha, digest)`` (t_894be273): the dirty tree's :func:`carry_payload` rides the SAME ssh call
     on stdin, applied by :func:`carry_script` once the clone is proved at that HEAD. ``exact`` (t_9965b8d5): the
-    clone lands on ``sha`` even behind the branch tip (see :func:`clone_script`)."""
+    clone lands on ``sha`` even behind the branch tip; ``head``: it contains that commit (see :func:`clone_script`)."""
     from hermes_cli.kanban_worker_pool import _ssh_argv
     kw: dict = {"sha": sha}
     if carry:
         kw["carried"] = True
     if exact:
         kw["exact"] = True
+    if head:
+        kw["head"] = head
     script = clone_script(workspace, slug, mirror, branch, **kw)
     io_kw: dict = {"stdin": subprocess.DEVNULL}
     timeout = CLONE_TIMEOUT_S
@@ -1454,11 +1470,12 @@ _prefetch_pool: Optional[ThreadPoolExecutor] = None
 
 
 def clone_key(task_id: str, host_name: str, workspace: str, slug: str, mirror: str, branch: str,
-              push: Optional[tuple] = None, carry: Optional[tuple] = None) -> tuple:
+              push: Optional[tuple] = None, carry: Optional[tuple] = None, head: Optional[str] = None) -> tuple:
     """``push`` = :func:`assess`'s push plan (repo, branch, origin sha, source tip sha) or None. ``carry`` = the
-    dirty own tree to copy in (t_894be273), so a clone made without it is never collected for a carry."""
+    dirty own tree to copy in (t_894be273), so a clone made without it is never collected for a carry. ``head``: the
+    hand-over head the clone must contain, for the same reason."""
     return (task_id, host_name, str(workspace), slug, mirror, branch, tuple(push) if push else None) + (
-        (tuple(carry),) if carry else ())
+        (tuple(carry),) if carry else ()) + ((("head", head),) if head else ())
 
 
 def clone_lock_path(lock_dir: Path, key: tuple) -> Path:
@@ -1715,11 +1732,29 @@ def hard_missing(row, caps, host: str, *, conn=None) -> List[str]:
 NOT_ON_BRANCH = "HEAD is not on origin's card branch or trunk, so the next clone would start without it"
 
 
-def probe_clone(host, path: str, runner: Callable = subprocess.run, within: Optional[str] = None) -> Tuple[bool, str]:
+#: Put ``$h`` on the card branch at @URL@. Git must not rewrite the url (``insteadOf``; an explicit pushurl switches
+#: ``pushInsteadOf`` off: Prism c9f9d7d29af6), and a branch there must be at ``$h`` already, so the push publishes nothing
+#: that only another remote of the clone holds (Prism a67a328572f8).
+_PUBLISH = ("{ u=@URL@; [ \"$(git ls-remote --get-url \"$u\")\" = \"$u\" ] || { echo git rewrites its url; exit 1; }; "
+            "git ls-remote \"$u\" \"refs/heads/*\" | grep -q \"^$h\" || { echo no branch there is at this commit; exit 1; }; "
+            "git config --get-regexp \"^remote[.]kanban-handover[.]\" && exit 1; "   # its push urls would be added to ours
+            "git -c remote.kanban-handover.url=\"$u\" -c remote.kanban-handover.pushurl=\"$u\" "
+            "push -q --no-verify kanban-handover \"$h:refs/heads/\"@REF@; }")
+
+
+def probe_clone(host, path: str, runner: Callable = subprocess.run, within: Optional[str] = None,
+                publish: Optional[str] = None) -> Tuple[bool, str]:
     """``(True, head sha or "" when the path is gone)`` when the clone on ``host`` passes ``_REMOTE_PROOF`` (clean,
-    no stash, every local commit on a remote, HEAD on a remote ref), else ``(False, why)``. Read-only. ``within``
-    (the card branch, for a card that is ported again): HEAD must also be on origin's copy of that branch as this
-    clone last saw it, or on origin's HEAD when it has none, the two places the next clone starts from (Prism 1af6474ce9e7).
+    no stash, every local commit on a remote, HEAD on a remote ref), else ``(False, why)``. Read-only, but for
+    ``publish``. ``within`` (the card branch, for a card that is ported again): HEAD must also be on origin's copy of that
+    branch as this clone last saw it, or on origin's HEAD when it has none, the two places the next clone starts from
+    (Prism 1af6474ce9e7).
+
+    ``publish`` (a repo url): a HEAD that is on neither, because the worker used a branch of its own, is pushed there as
+    the card branch, and the proof holds. It is the one step that needs no person: the clone is proven clean, a branch of
+    that repo is at the commit already, and a plain push makes the branch or moves it forward, nothing else. Refused: the card branch
+    has commits this HEAD lacks. Which of the two goes on is a person's choice, so the card stays held. No hooks run:
+    the push publishes no commit that is not there yet.
 
     The ssh runs under a router reservation on ``host`` (zero footprint, short TTL, released after): the router sees
     every ssh the fleet opens on a host (spawn-site lint). A refusal keeps the card held, named."""
@@ -1728,10 +1763,14 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run, within: Opti
     from hermes_cli.kanban_worker_pool import _ssh_argv
     cmd = "python3 -c " + shlex.quote(_REMOTE_PROOF) + " " + shlex.quote(path)
     if within:
+        refused = f'echo {shlex.quote(NOT_ON_BRANCH)}'
+        if publish:
+            refused = (f'e=$({_PUBLISH.replace("@URL@", shlex.quote(publish)).replace("@REF@", shlex.quote(within))} 2>&1) '
+                       f'&& exit 0; echo {shlex.quote(NOT_ON_BRANCH + ", and it could not be pushed there:")} "$e"')
         cmd = (f'h=$({cmd}) || exit; echo "$h"; [ -n "$h" ] || exit 0; cd {shlex.quote(path)}; '
                f'r=refs/remotes/origin/{shlex.quote(within)}; git rev-parse -q --verify "$r" >/dev/null || '
                'r=refs/remotes/origin/HEAD; git merge-base --is-ancestor HEAD "$r" || '
-               f'{{ echo {shlex.quote(NOT_ON_BRANCH)} >&2; exit 9; }}')
+               f'{{ {refused} >&2; exit 9; }}')
     try:
         grant = alloc_client.admit("kanban", job_id=f"port-probe:{host.name}:{path}", ttl_s=PROBE_LEASE_S,
                                    footprint={"ram_gb": 0.0, "threads": 0.0}, candidates=[host.name])
@@ -1756,8 +1795,9 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run, within: Opti
 
 
 def bind_ends(conn, row, caps, host_name: Optional[str], elsewhere: Callable[[], Any]) -> Tuple[List[str], bool]:
-    """Why the port bind to ``host_name`` ends, as ``(missing, refused)``: :func:`hard_missing`, else whether that host
-    refused this card's worker loop for the commit a stub would run there now and the card was declared a worktree:
+    """Why the port bind to ``host_name`` ends, as ``(missing, refused)``: :func:`hard_missing`, else whether the card's
+    ``not-on:`` line leaves that host out (then whatever ``elsewhere`` says: it may not start there again), or that host
+    refused this card's worker loop for the commit a stub would run there now, and the card was declared a worktree:
     handed back, it is ported again, to a host that has not refused it (Prism dd82f445e06c). A card declared scratch
     keeps its bind then: its hand-over is to the Studio only (:func:`materialize_handover`). So does a card that no
     other host can run the loop of (``elsewhere``, its ``kanban_loop_host.loop_hosts``): it would be ported back to
@@ -1766,22 +1806,25 @@ def bind_ends(conn, row, caps, host_name: Optional[str], elsewhere: Callable[[],
     if not host_name:
         return [], False
     missing = hard_missing(row, caps, host_name, conn=conn)
-    return missing, not missing and host_name.lower() in {h.lower() for h in refused_by(conn, row["id"])} \
-        and declared_workspace(conn, row["id"])[0] == "worktree" and bool(elsewhere())
+    if missing or declared_workspace(conn, row["id"])[0] != "worktree":
+        return missing, False
+    return [], kanban_not_on.leaves_out(own_body(row), host_name) or (
+        host_name.lower() in {h.lower() for h in refused_by(conn, row["id"])} and bool(elsewhere()))
 
 
 def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts, *, dry_run: bool = False,
                       runner: Callable = subprocess.run, refused: bool = False) -> Optional[str]:
-    """Hand a ported card back from ``host_name``, which cannot serve ``missing`` or (``refused``) refused its worker
-    loop. None = handed over (re-pointed, ``worktree_handed_over`` written; simulated under ``dry_run``), else the
+    """Hand a ported card back from ``host_name``, which cannot serve ``missing`` or (``refused``, :func:`bind_ends`) may
+    not run it. None = handed over (re-pointed, ``worktree_handed_over`` written; simulated under ``dry_run``), else the
     wait reason that keeps it held."""
     from hermes_cli import kanban_db as _kb
     tid, old = row["id"], row["workspace_path"]
     port_id, port = _newest_event(conn, tid, PORTED_EVENT)
     # no str.format: a brace in the path, host or a capability must not raise inside the tick (Prism 1ca2affda3f7)
     def held(why: str) -> str:
-        cause = f"{host_name} refused the card's worker loop" if refused and not missing else \
-            f"the card needs {', '.join(missing)}, which {host_name} cannot serve"
+        cause = f"the card needs {', '.join(missing)}, which {host_name} cannot serve" if missing else \
+            f"the card's `not-on:` line leaves {host_name} out" if kanban_not_on.leaves_out(own_body(row), host_name) else \
+            f"{host_name} refused the card's worker loop"
         return (f"{STRANDED_PREFIX}:{host_name} ({old}: {why}; {cause}. Push or drop that clone's work and the next "
                 f"tick hands the card over to a fresh clone)")
     memo = _probe_memo.get((tid, port_id))
@@ -1790,6 +1833,8 @@ def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts,
     host = next((h for h in pool_hosts or () if h.name.lower() == host_name.lower()), None)
     # Handed back after a refusal the card is ported again, from origin's card branch: the clone's head must be there.
     again = {"within": port.get("branch") or f"wt/{tid}"} if refused and not missing else {}
+    if again and not dry_run and _own_destination(url := handover_url(str(port.get("repo")))):
+        again["publish"] = url      # never an upstream we do not own (t_eac2768a)
     ok, got = (False, "port host is not in the worker registry") if host is None else \
         probe_clone(host, old, runner, **again)
     # t_7eb1cbbb: a card declared ``worktree:<repo>`` goes back to that worktree (the spawn puts its branch at the
@@ -1823,6 +1868,18 @@ def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts,
     if kind == "scratch":
         _make_scratch(new)
     return None
+
+
+def handover_head(conn, task_id: str) -> Optional[str]:
+    """The head the last run stopped at, for a worktree card handed back by its port host and not started since: what
+    the next pool clone must contain (Prism f1fe84ee8680). None for every other card."""
+    ev_id, doc = _newest_event(conn, task_id, HANDOVER_EVENT)
+    if ev_id is None or doc.get("kind") != "worktree" or not doc.get("head"):
+        return None
+    from hermes_cli.kanban_db import get_task
+    started, task = _newest_event(conn, task_id, "spawned")[0], get_task(conn, task_id)
+    fresh = task is not None and task.workspace_path == doc.get("path") and (started or 0) < ev_id
+    return doc["head"] if fresh else None
 
 
 def _make_scratch(path: str) -> bool:
