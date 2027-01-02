@@ -584,8 +584,8 @@ def _scope(args):
 def _own(c, scope, args=()):
     from hermes_cli import kanban_db as kb, kanban_open_pr as op
 
-    for run, tid, at, data in c.execute(
-            'SELECT r.id,r.task_id,r.started_at,r.metadata FROM task_runs r JOIN tasks t ON t.id=r.task_id '
+    for run, tid, at, outcome, data in c.execute(
+            'SELECT r.id,r.task_id,r.started_at,r.outcome,r.metadata FROM task_runs r JOIN tasks t ON t.id=r.task_id '
             f'WHERE r.metadata IS NOT NULL AND {scope} ORDER BY r.id', args):
         said = kb._json_dict(data)
         # As the live writer reads a hand-back: a run older than ``own_prs`` names its PR in pr_url, pr_urls or pr, and
@@ -593,7 +593,8 @@ def _own(c, scope, args=()):
         kept = said.get('survivor') if not said.get('superseded_by') else None
         kept = [ref.get('pr') for group in ('refs', 'claims') for ref in kept.get(group) or ()
                 if isinstance(ref, dict) and not ref.get('supersedes')] if isinstance(kept, dict) else []
-        for ref in op.extract_pr_refs(*op.own_pr_slugs(
+        # A run killed after its push: ``handback_pr`` is what the dispatcher found on the card's branch.
+        for ref in op.extract_pr_refs(said.get('handback_pr') if outcome == 'timed_out' else None, *op.own_pr_slugs(
                 {'own_prs': said['own_prs']} if 'own_prs' in said else said, survivor_pr=kept)):
             yield tid, run, at, prs._key(ref.repo, ref.number)
 

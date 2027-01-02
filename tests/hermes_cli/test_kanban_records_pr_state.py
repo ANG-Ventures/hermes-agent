@@ -551,7 +551,7 @@ def test_parent_line_of_a_card_with_several_prs(home, monkeypatch):
 
 @pytest.mark.parametrize('prs_mode', ['shadow', 'on'])
 @pytest.mark.parametrize('mode', ['shadow', 'on'])
-@pytest.mark.parametrize('how', ['opened', 'handback'])
+@pytest.mark.parametrize('how', ['opened', 'handback', 'timeout'])
 @pytest.mark.parametrize('board', ['default', 'other'])
 def test_parent_named_before_the_pr_exists(home, monkeypatch, prs_mode, mode, how, board):
     boards.switch(home, links=mode, prs=prs_mode)
@@ -567,6 +567,9 @@ def test_parent_named_before_the_pr_exists(home, monkeypatch, prs_mode, mode, ho
             if how == 'opened':
                 flag = () if board == 'default' else ('--board', board)
                 assert prs._cli(*flag, 'records', 'pr-opened', REPO, '11', '--head-ref', f'builder/{tid}-x') == 0
+            elif how == 'timeout':
+                with kb.write_txn(c):
+                    prs.krp.record_timeout(c, tid, {'pr': PR}, run)
             else:
                 with kb.write_txn(c):
                     prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
