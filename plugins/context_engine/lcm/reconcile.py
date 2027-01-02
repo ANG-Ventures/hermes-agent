@@ -1013,11 +1013,11 @@ class ReconcileMixin(host_uid.HostUidMixin):
         again), or a failed lookup (which must never read as "stored" or as "new")."""
         if self._config.replay_identity != "uid":
             return None
-        uids = [uid for msg in messages for uid in host_uid.uids_of(msg)]
-        if not uids:
+        rows = [own for msg in messages if (own := host_uid.uids_of(msg))]
+        if not rows:
             return None
         try:
-            known = host_uid.known(self._store, self._session_id, uids)
+            known = host_uid.known_rows(self._store, self._session_id, rows)
             self._emitted_uids.update(uid for uid, hit in known.items() if hit.via == "emitted")
             if not host_uid.has_unbound_rows(self._store, self._session_id):
                 return known
@@ -1038,6 +1038,13 @@ class ReconcileMixin(host_uid.HostUidMixin):
             logger.warning("LCM host id lookup failed, this call compares text: session=%s error=%s: %s",
                            self._session_id, type(exc).__name__, exc)
             return None
+
+    def _known_beside_text(self: LCMEngine, messages: List[Dict[str, Any]]) -> dict[str, host_uid.Known]:
+        """In mode ``uid``, the stored ids of ``messages`` in a call that text decides; none when the lookup fails."""
+        if self._config.replay_identity == "uid":
+            with contextlib.suppress(sqlite3.Error, ValueError):  # ``_known_host_uids`` has logged it
+                return host_uid.known_rows(self._store, self._session_id, map(host_uid.uids_of, messages))
+        return {}
 
     def _rows_the_text_matcher_reads(
         self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], ignored: List[bool],
@@ -1119,7 +1126,8 @@ class ReconcileMixin(host_uid.HostUidMixin):
         reconciled_this_call: bool,
     ) -> list[int]:
         """Indexes of the rows to store. Today's answer is every row from ``start``. The ids answer for each row that
-        has one; ``uid`` uses their answer, ``shadow`` uses today's and logs each difference. ``ignored`` marks the
+        has one; ``uid`` uses their answer, ``shadow`` uses today's and logs each difference. When text decides a
+        ``uid`` call, a row whose ids are all stored is still not stored again. ``ignored`` marks the
         rows this ingest drops, also those only their stored copy shows to match an ignore pattern. A result the host
         made up on load is never stored."""
         todays = [idx for idx in range(start, len(messages)) if not host_uid.is_projected_orphan(messages[idx])]
@@ -1128,9 +1136,11 @@ class ReconcileMixin(host_uid.HostUidMixin):
                 self._host_uid_seen = None
             with self._comparison_guard("comparison"):
                 self._log_id_differences(messages, replay_messages, start, ignored)
-        if known is None:
+        by_text = known is None
+        known = self._known_beside_text(messages) if known is None else known
+        if by_text and not known:
             return todays
-        with_id = self._rows_missed_by_text(messages, range(start), known)
+        with_id = [] if by_text else self._rows_missed_by_text(messages, range(start), known)
         with_id += [idx for idx in todays if host_uid.uids_of(messages[idx]) and not self._is_ignored_row(messages[idx])]
         # An ignored row is never stored, so its id must not make a later row with that id a repeat.
         with_id = [idx for idx in with_id if not ignored[idx]]
@@ -1154,7 +1164,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         }
         if not uids:
             return
-        known = host_uid.known(self._store, self._session_id, [uid for own in uids.values() for uid in own], seen)
+        known = host_uid.known_rows(self._store, self._session_id, uids.values(), seen)
         missed = self._rows_missed_by_text(messages, [idx for idx in uids if idx < start], known)
         if missed and host_uid.has_unbound_rows(self._store, self._session_id, seen):
             missed = []  # the unknown id may be that row's: stored before the ids, or before the host gave it one
