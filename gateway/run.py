@@ -5025,14 +5025,14 @@ class GatewayRunner(
                         # (tools/delegate_detached.py, docs/dev/delegate-detached-background.md).
                         # The config is bound per profile: a retry timer calls this after the loop
                         # has moved on, and the late-bound loop variable would be the LAST profile's.
+                        from gateway.fork_relaunch import relaunch_runner
                         from tools.delegate_detached import build_parent_and_runner
 
-                        recovered_runner, interrupt_parent, _parent = build_parent_and_runner(
+                        return relaunch_runner(self, record, build_parent_and_runner(
                             record, continuation, _delegation_cfg,
                             resolve_default=_resolve_runtime_agent_kwargs,
                             resolve_for_provider=_resolve_runtime_agent_kwargs_for_provider,
-                        )
-                        return recovered_runner, interrupt_parent
+                        ))
 
                     summary = recover_async_delegations(
                         current_boot_id=boot_id,

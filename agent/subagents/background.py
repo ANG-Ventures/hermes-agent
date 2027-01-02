@@ -395,6 +395,16 @@ def _owner_liveness() -> Optional[Callable[[Any, Any], bool]]:
     return alive
 
 
+#: Set while a booting gateway has yet to claim the units it will relaunch (t_dd69a5c6).
+relaunch_claim_pending = threading.Event()
+
+
+def _relaunched_here(canonical: dict[str, Any]) -> bool:
+    """A gateway is about to relaunch this unit, or its relaunch runs in a live process: its outcome is still to come."""
+    owner = str((canonical.get("attempt") or {}).get("owner_boot_id") or "")
+    return relaunch_claim_pending.is_set() or bool(owner and _store.is_boot_id_alive(owner))
+
+
 # Evidence-less terminal records already reported this boot (warned once, then DEBUG).
 _NO_EVIDENCE_WARNED: set[str] = set()
 
@@ -420,9 +430,10 @@ def _canonical_evidence(registry: dict[str, Any], mirrored, invalid_ids: Optiona
             continue
         canonical = registry["records"].get(delegation_id) or {}
         if (canonical.get("state") in {"running", "recoverable"}
-                and ((canonical.get("execution") or {}).get("detached") or _store.is_kanban_record(canonical))):
+                and ((canonical.get("execution") or {}).get("detached") or _store.is_kanban_record(canonical)
+                     or _relaunched_here(canonical))):
             settled.add(delegation_id)
-            continue  # its child (or kanban unit) outlives the owner; that unit owns the outcome
+            continue  # its child (or kanban unit, or relaunch) outlives the owner; that unit owns the outcome
         if canonical.get("state") not in {"done", "failed", "cancelled"}:
             continue
         settled.add(delegation_id)
@@ -2813,7 +2824,9 @@ def _children_activity_from_token(token: Any, now: float) -> Optional[list]:
 
 
 _RESTART_CONTINUATION = (
-    "This job was interrupted by a gateway restart at {timestamp}. Read any "
+    "This job was interrupted by a gateway restart at {timestamp}, so this is not its "
+    "first attempt. What an earlier attempt already wrote, sent, pushed or deployed "
+    "stands: check its real state before you do it again. Read any "
     "partial artifact at paths explicitly named in the original goal or context, "
     "then CONTINUE from that work rather than starting over. Do not assume an "
     "artifact exists; inspect before using it."
@@ -2999,6 +3012,13 @@ def recover_async_delegations(
             status = "error"
             handed_off = False
             try:
+                # Before the attempt is marked started: a wait the next restart cuts spent no relaunch.
+                prepare = getattr(_runner, "prepare", None)
+                if prepare is not None and prepare() is False:
+                    handed_off = True
+                    with _records_lock:
+                        _records.pop(_delegation_id, None)
+                    return
                 submitted = _store.mark_submitted(
                     _delegation_id,
                     _attempt_id,

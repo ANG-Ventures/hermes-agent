@@ -459,11 +459,199 @@ def test_import_waits_for_the_pin_its_wake_was_deferred_under(rig, monkeypatch, 
     assert wakes(other) == []
 
 
+# What ``PendingWakes.add`` must be given to make a row again.
+ROW_FIELDS = ("board", "sub", "sub_profile", "cursor", "kinds", "text", "reason", "owner", "home_sid", "session_key",
+              "event_ts")
+
+
+def deferred_under(rig, monkeypatch, pin, mode="off"):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pin))
+    rec.switch(rig.home, owed_wakes=mode)
+    rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="on")
+
+
+def restarted(rig, now=None):
+    """``(wakes sent, rows left)`` of the first tick of a new gateway."""
+    runner = rig.runner()
+    return asyncio.run(defer.tick(runner, now=now)), list(defer._state(runner).rows.values())
+
+
+@pytest.mark.parametrize("push", [True, False])
+def test_owner_is_told_once_that_the_pin_of_its_wake_stays_away(rig, monkeypatch, push):
+    from hermes_cli import kanban_db as kb
+
+    first, second = kb.kanban_db_path(), pinned_copy(rig, monkeypatch)
+    deferred_under(rig, monkeypatch, first)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(second))
+    told = rig.adapter.sent
+    if not push:        # an adapter without lines: the chat is reached by a turn
+        from gateway import wake
+        told = []
+
+        async def deliver(adapter, *, text, **kwargs):
+            told.append(text)
+        monkeypatch.setattr(rig.adapter, "supports_async_delivery", False, raising=False)
+        monkeypatch.setattr(wake, "deliver_wake", deliver)
+    told.clear()
+    _, (row,) = restarted(rig)
+    due = row["first_seen"] + 24 * 3600
+    assert restarted(rig, due - 1) == (0, [row]) and not told
+    for now in (due, due + 5, due + 90000):
+        assert restarted(rig, now) == (0, [{**row, "pin_told": True}])
+        text, = told
+        assert all(name in text for name in (rig.tid, str(first), str(second)))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(first))
+    rig.sql("UPDATE kanban_notify_subs SET last_event_id=0")
+    deferred_under(rig, monkeypatch, first)     # a later event joins the row
+    told.clear()
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(second))
+    assert restarted(rig, due + 90000)[0] == 0 and not told
+    for path in (second, first):
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(path))
+        assert not rig.states()
+    assert restarted(rig, due + 90001) == (1, [])       # the pin is back
+
+
+def test_owner_is_told_once_about_a_wake_that_has_a_receipt(rig, monkeypatch):
+    """The open file is a copy with the same receipt, and the board's name was removed since."""
+    from hermes_cli import kanban_db as kb, kanban_wakes
+
+    first = kb.kanban_db_path()
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — as in pinned_copy
+    deferred_under(rig, monkeypatch, first, mode="on")
+    second = pinned_copy(rig, monkeypatch)
+    row, = defer._state(rig.runner()).rows.values()
+    assert row["wake_refs"] and row["db_pin"] == str(first)
+    due, told = row["first_seen"] + defer.PIN_NOTICE_S, rig.adapter.sent
+    told.clear()
+
+    def away_from_pin(now):
+        with monkeypatch.context() as m:
+            m.setenv("HERMES_KANBAN_DB", str(second))
+            m.setattr(kanban_wakes, "_board_slug", lambda board: None)
+            return restarted(rig, now)
+
+    assert away_from_pin(due - 1) == (0, [row]) and not told
+    for now in (due, due + 5):
+        assert away_from_pin(now) == (0, [{**row, "pin_told": True}]) and len(told) == 1
+    defer.prepare(rig.runner())     # the pin is back, and the board's own copy of the row is read
+    assert away_from_pin(due + 10) == (0, [{**row, "pin_told": True}]) and len(told) == 1
+    assert restarted(rig, due + 11) == (1, []) and rig.states() == [("delivered",)]
+    told.clear()
+    assert away_from_pin(due + 12) == (0, []) and not told      # sent since: the copy's old row is no wake
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_a_failed_write_puts_back_the_row_held_before(rig, monkeypatch, pinned):
+    from hermes_cli import kanban_db as kb
+
+    if pinned:
+        monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — as in pinned_copy
+        deferred_under(rig, monkeypatch, kb.kanban_db_path())
+    else:
+        rec.switch(rig.home, owed_wakes="off")
+        rig.tick(paused=True)
+    runner = rig.runner()
+    state = defer._state(runner)
+    (key, row), = state.rows.items()
+    before = {key: dict(row)}
+
+    def full():
+        raise OSError("disk full")
+    monkeypatch.setattr(state, "write", full)
+    with pytest.raises(OSError):
+        asyncio.run(defer.record(runner, **{**{f: row[f] for f in ROW_FIELDS}, "text": "a later event"}))
+    assert state.rows == before
+
+
+def test_a_row_added_while_the_board_is_away_has_the_key_of_a_row_without_a_pin(rig, monkeypatch):
+    from hermes_cli import kanban_coordinator as coordinator
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned_copy(rig, monkeypatch)))
+    rec.switch(rig.home, owed_wakes="off")
+    rig.tick(paused=True)
+    state = defer._state(rig.runner())
+    row, = state.rows.values()
+    state.rows.clear()
+    monkeypatch.setattr(coordinator, "away",
+                        lambda *_a: coordinator.Pointer(state=coordinator.AWAY, home="b-host", ssh="b"))
+    new = state.add(**{f: row[f] for f in ROW_FIELDS})
+    assert "db_pin" not in new and list(state.rows) == [defer.row_key(new["board"], new["sub"])]
+
+
+def test_notice_that_failed_is_tried_again_later(rig, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_db as kb
+
+    other = pinned_copy(rig, monkeypatch)
+    deferred_under(rig, monkeypatch, kb.kanban_db_path())
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(other))
+    runner, tries = rig.runner(), []
+
+    async def send(chat_id, text, metadata=None):
+        assert metadata["_interim_send"]    # a turn that streams in the chat goes on
+        tries.append(text)
+        return SimpleNamespace(success=len(tries) > 1, error="chat is down")
+
+    monkeypatch.setattr(rig.adapter, "send", send)
+    row, = defer._state(runner).rows.values()
+    due = row["first_seen"] + defer.PIN_NOTICE_S
+    for now, sent in [(due, 1), (due + 5, 1), (due + defer.PIN_NOTICE_RETRY_S, 2), (due + 90000, 2)]:
+        asyncio.run(defer.tick(runner, now=now))
+        assert len(tries) == sent
+
+
+@pytest.mark.parametrize("mirror", ["kept", "lost"])
+def test_wakes_of_two_files_with_one_board_name_are_both_sent(rig, monkeypatch, mirror):
+    from hermes_cli import kanban_db as kb
+
+    first, second = kb.kanban_db_path(), pinned_copy(rig, monkeypatch)
+    deferred_under(rig, monkeypatch, first)
+    before = defer.state_path().read_bytes()
+    deferred_under(rig, monkeypatch, second, mode="off" if mirror == "kept" else "on")
+    if mirror == "lost":    # the second wake is in the rows of its board only
+        defer.state_path().write_bytes(before)
+    sent, rows = restarted(rig)
+    assert sent == 1 and [row["db_pin"] for row in rows] == [str(first)] and rig.states() == [("delivered",)]
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(first))
+    assert restarted(rig) == (1, []) and rig.states() == [("delivered",)]
+    assert len(rig.adapter.handled) == 2
+
+
+def test_a_copy_of_the_board_does_not_stand_in_for_the_file_a_wake_waits_for(rig, monkeypatch):
+    """The copy has the recorded part of a mixed wake too, and the board's name was removed since."""
+    import json
+    from hermes_cli import kanban_db as kb, kanban_wakes
+
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — as in pinned_copy
+    first = kb.kanban_db_path()
+    deferred_under(rig, monkeypatch, first, mode="on")
+    saved = json.loads(defer.state_path().read_text(encoding="utf-8"))
+    row, = saved["pending"].values()
+    row["has_legacy_wake"] = True
+    defer.state_path().write_text(json.dumps(saved), encoding="utf-8")
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned_copy(rig, monkeypatch)))
+    monkeypatch.setattr(kanban_wakes, "_board_gone", lambda board: True)
+    assert restarted(rig) == (0, [row]) and rig.states() == [("deferred",)]
+
+
+def test_a_pinned_row_from_before_the_pin_was_in_its_key(rig, monkeypatch):
+    import json
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — as in pinned_copy
+    deferred_under(rig, monkeypatch, kb.kanban_db_path())
+    (key, row), = json.loads(defer.state_path().read_text(encoding="utf-8"))["pending"].items()
+    defer.state_path().write_text(json.dumps({"pending": {defer.row_key(row["board"], row["sub"]): row}}), encoding="utf-8")
+    assert defer._state(rig.runner()).rows == {key: row}
+
+
 def test_import_without_a_pin(rig):
     rec.switch(rig.home, owed_wakes="off")
     rig.tick(paused=True)
-    row, = defer._state(rig.runner()).rows.values()
-    assert "db_pin" not in row
+    (key, row), = defer._state(rig.runner()).rows.items()
+    assert "db_pin" not in row and key == f"{row['board']}|{rig.tid}|telegram|chat-1|"
     rec.switch(rig.home, owed_wakes="on")
     runner = rig.runner()
     assert asyncio.run(defer.tick(runner)) == 1 and not defer._state(runner).rows
@@ -555,3 +743,75 @@ def test_rollback_during_deferred_claim(rig):
     rig.sql("UPDATE owed_wakes SET claim_expires=0")
     assert asyncio.run(defer.tick(runner)) == 1
     assert rig.states() == [("delivered",)]
+
+
+def test_a_later_event_on_one_file_leaves_the_wake_of_the_other(rig, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_db as kb
+
+    first, second = kb.kanban_db_path(), pinned_copy(rig, monkeypatch)
+    for path in (first, second):
+        deferred_under(rig, monkeypatch, path)
+    runner = rig.runner()
+    rows = defer._state(runner).rows
+    assert len(rows) == 2
+    later = {"board": next(iter(rows.values()))["board"], "sub": next(iter(rows.values()))["sub"],
+             "events": [SimpleNamespace(id=10**6)]}
+    asyncio.run(defer.retire(runner, later))
+    assert [row["db_pin"] for row in rows.values()] == [str(first)]
+
+
+def notice_through(rig, monkeypatch, adapter, sub_profile=None):
+    """The tick of a restarted gateway in which the notice of a wake held for its pin is due, sent by *adapter*."""
+    from gateway import kanban_watchers_notifier as notifier
+    from hermes_cli import kanban_db as kb
+
+    other = pinned_copy(rig, monkeypatch)
+    deferred_under(rig, monkeypatch, kb.kanban_db_path())
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(other))
+    monkeypatch.setattr(notifier, "_adapter_for_subscription", lambda *a: adapter)
+    runner = rig.runner()
+    row, = defer._state(runner).rows.values()
+    row["sub_profile"] = sub_profile
+    return runner, lambda: asyncio.run(defer.tick(runner, now=row["first_seen"] + defer.PIN_NOTICE_S)), row
+
+
+def test_notice_through_a_relay_names_the_platform_of_its_chat(rig, monkeypatch):
+    """No inbound message told the relay the chat's platform since the restart."""
+    from gateway.config import PlatformConfig
+    from gateway.relay.adapter import RelayAdapter
+    from tests.gateway.relay.stub_connector import StubConnector
+    from tests.gateway.relay.test_relay_adapter import make_desc
+
+    connector = StubConnector(make_desc(platform="slack"))
+    connector._identities.append(("telegram", ""))
+    _, tick, row = notice_through(rig, monkeypatch, RelayAdapter(PlatformConfig(), connector._descriptor, connector))
+    tick()
+    assert row["pin_told"] and connector.sent_platforms == ["telegram"]
+    assert "_relay_logical_platform" not in connector.sent[0]["metadata"]
+
+
+def test_notice_turn_runs_in_the_home_of_the_served_profile(rig, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_constants import get_hermes_home
+
+    ops, homes = rig.home / "profiles" / "ops", []
+    ops.mkdir(parents=True)
+
+    async def turn(*, session_id, text, profile, **_):
+        homes.append((profile, get_hermes_home()))
+    monkeypatch.setattr(rig.adapter, "supports_async_delivery", False, raising=False)
+    monkeypatch.setattr(rig.adapter, "run_internal_session_turn", turn, raising=False)
+    runner, tick, row = notice_through(rig, monkeypatch, rig.adapter, "ops")
+    runner.config = SimpleNamespace(multiplex_profiles=True)
+    runner._resolve_profile_home_for_source = lambda source: ops
+    tick()
+    assert row["pin_told"] and homes == [("ops", ops)]
+
+
+@pytest.mark.parametrize("folder", ["/b", "/home/someone/" + "deep/" * 40])
+def test_notice_line_of_a_local_chat_tells_the_two_files_apart(folder):
+    from gateway.wake import _RECEIPT_CHARS
+
+    line = defer._pin_receipt({"task_id": "t_0123abcd", "db_pin": f"{folder}/one/kanban.db"}, 90000, f"{folder}/two/kanban.db")
+    assert len(line) <= _RECEIPT_CHARS and "/one/kanban.db" in line and "/two/kanban.db" in line

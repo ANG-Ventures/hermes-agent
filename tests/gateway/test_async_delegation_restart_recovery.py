@@ -52,6 +52,11 @@ def test_restart_event_uses_existing_process_notification_formatter():
     assert gateway == shared
     assert "RESTARTED" in gateway
     assert "recovery launch 1/2" in gateway
+    assert "No action is required" in gateway
+
+    forks = format_process_notification({**event, "forks": 1})
+    assert "No action is required" not in forks
+    assert "Do not dispatch this work again now" in forks and "dispatch that task again then" in forks
 
 
 def test_gateway_recovery_runs_once_and_reresolves_current_credentials(tmp_path, monkeypatch):

@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.fallback_events import OUT_OF_CREDITS, pending_out_of_credits
 from agent.fork_ext.relay_headers import credit_pin_url, fork_seat_lane, takes_fork_pin
 from agent.fork_ext.seat_hint import inherit_seat_binding
 from agent.lane_facts import pool_capabilities
@@ -72,6 +73,9 @@ _FROZEN_TOOL_SNAPSHOT_GENERATION = 2_147_483_647
 # Owner (Discord 1580367785169526917, hermes-skills#826): a refused fork is never swapped for a brief-only child.
 _REPLACEMENT = ("drop the override to fork, or report this line; "
                 "a brief-only child only when the person asked for one by name")
+#: The same tail for a fork that a gateway restart cut and that could not start again (t_dd69a5c6).
+_RELAUNCH_REPLACEMENT = ("a gateway restart cut this task and it is NOT running now: dispatch it again from this "
+                         "session, and tell it that an earlier attempt may already have made live writes")
 #: Why a requested fork cannot run, one entry per reason the builder can produce (contract-tested).
 REFUSAL_REASONS = {
     "fork_depth": "a fork cannot fork again",
@@ -88,6 +92,7 @@ REFUSAL_REASONS = {
     "same_request_params": "the fork's request parameters would differ from the parent's",
     "explicit_child_route": "a fork cannot change model, provider or effort",
     "pin_refused": "the relay refused the parent's seat for the fork",
+    "out_of_credits": "the parent's lane is out of credits (HTTP 402), so the fork's first call was not served",
     "bridge_seed_refused": ("the bridge cannot seed the fork from the parent's session, so it would run without "
                             "the parent's cache"),
 }
@@ -99,7 +104,12 @@ def refusal_line(reason: str, lane: Any = None) -> str:
     token = str(reason).split(":", 1)[0]
     why = REFUSAL_REASONS.get(token, f"the fork cannot run ({reason})")
     tail = f" [lane={_lane_of(lane)} reason={token}]" if lane is not None else ""
-    return f"fork refused: {why}; {_REPLACEMENT}{tail}"
+    return f"fork refused: {why}; {_replacement(lane)}{tail}"
+
+
+def _replacement(agent: Any) -> str:
+    """What the caller does about a refusal; *agent* is the refused fork or the parent it was asked of."""
+    return _RELAUNCH_REPLACEMENT if isinstance(getattr(agent, "_fork_attempt_note", None), str) else _REPLACEMENT
 
 
 def _lane_of(agent_or_name: Any) -> str:
@@ -132,7 +142,7 @@ class ForkPinRefused(RuntimeError):
         what = ("the fork's first call failed on the parent's lane and a fork never falls back to another model"
                 if unserved else REFUSAL_REASONS["pin_refused"])
         tail = f" [lane={_lane_of(lane)} reason=pin_refused]" if lane is not None else ""
-        super().__init__(f"fork refused: {what} ({why}); {_REPLACEMENT}{tail}")
+        super().__init__(f"fork refused: {what} ({why}); {_replacement(lane)}{tail}")
         self.reason = f"pin_refused:{cause}"
 
 
@@ -144,6 +154,15 @@ class ForkSeedRefused(ForkPinRefused):
     def __init__(self, lane: Any = None):
         RuntimeError.__init__(self, refusal_line("bridge_seed_refused", lane))
         self.reason = "bridge_seed_refused"
+
+
+class ForkOutOfCredits(ForkPinRefused):
+    """t_60632505: the fork's first call got an HTTP 402. The lane can fork and no seat refused; its account has no
+    credit. A ForkPinRefused so every existing catch ends the child the same way."""
+
+    def __init__(self, lane: Any = None):
+        RuntimeError.__init__(self, refusal_line(OUT_OF_CREDITS, lane))
+        self.reason = OUT_OF_CREDITS
 
 
 def _is_bridge_seed_refusal(agent: Any, error: Any) -> bool:
@@ -244,6 +263,8 @@ def raise_if_fork_unserved(agent: Any, reason: Any = None) -> None:
     has_chain = getattr(agent, "_has_pending_fallback", None)
     if (getattr(agent, "_inherit_mode", None) == "fork" and getattr(agent, "_fork_pin_armed", False) is True
             and not getattr(agent, "_fork_first_served", False) and (not callable(has_chain) or has_chain())):
+        if pending_out_of_credits(agent, reason):
+            raise ForkOutOfCredits(lane=agent)
         raise ForkPinRefused(str(getattr(reason, "value", reason) or "retries_spent"), unserved=True, lane=agent)
 
 
@@ -267,6 +288,47 @@ def resolve_inherit_mode(inherit_context: Any, inherit_mode: Any) -> Optional[st
     if mode is not None:
         return mode
     return "fork" if inherit_context else None
+
+
+#: The key a recorded task keeps its dispatch refusal under: the caller was told, so no relaunch may run it.
+DISPATCH_REFUSAL = "dispatch_refusal"
+
+
+def is_fork_task(task: Any) -> bool:
+    """A recorded task that was dispatched as a fork; one its dispatch refused is not started again."""
+    return (isinstance(task, dict) and bool(task.get("inherit_context") or task.get("inherit_mode"))
+            and not task.get(DISPATCH_REFUSAL))
+
+
+#: Where an agent keeps the children its interrupt() reaches, and a stop it already got.
+_STOP_FIELDS = ("_active_children", "_active_children_lock", "_interrupt_requested", "_interrupt_message",
+                "_hard_interrupt_requested", "_tool_interrupt_reason")
+
+
+def recovered_fork_parent(parent: Any, task: Dict[str, Any], record: Dict[str, Any], transcript: Any,
+                          rebuild: Any) -> Any:
+    """The parent a recorded *task* is built from: for a fork the live parent the relaunch waited for
+    (``gateway/fork_relaunch.py``), else ``rebuild()``, the one made from the record. A fork's parent carries the
+    attempt note its child's frame says and its refusal reads."""
+    live = getattr(parent, "_live_fork_parent", None) if is_fork_task(task) else None
+    chosen = rebuild() if live is None else copy.copy(live)
+    if live is not None:
+        # The fork belongs to its unit: a stop of the unit reaches it, a stop of the session's turn does not.
+        vars(chosen).update({name: vars(parent)[name] for name in _STOP_FIELDS if name in vars(parent)})
+        chosen._delegate_children_log = []
+    attempt = record.get("attempt") or {}
+    if is_fork_task(task) and int(attempt.get("generation") or 0) > 0:
+        chosen._fork_attempt_note = attempt_note(int(attempt.get("redispatch_count") or 1) + 1, transcript)
+    return chosen
+
+
+def attempt_note(attempt: int, transcript: Any) -> str:
+    """What a relaunched fork is told about the run the restart cut. Nothing that run did is undone."""
+    read = (f"Its transcript is {transcript}, ending at the last 'final' line; a tool line with no result after it "
+            "may or may not have taken effect. Read it first. ") if transcript else ""
+    return (f"THIS IS ATTEMPT {attempt} OF THIS TASK. A gateway restart cut the attempt before it, possibly in the "
+            "middle of a tool call. Whatever it already did stands: files, commits, pushes, messages, cards, deploys. "
+            f"{read}Check the real state of every write before you make it again, then go on from there.")
 
 
 def parent_cache_ttl_seconds(parent: Any) -> int:
@@ -667,6 +729,10 @@ def bridge_fork_suffix(parent: Any, child: Any) -> Optional[str]:
     return f"fork-{csid}" if len(psid) + len("-fork-") + len(csid) <= _BRIDGE_KEY_BUDGET else None
 
 
+#: What a route's 400 taught the parent about its reasoning effort (agent/route_verdicts.py).
+_EFFORT_VERDICTS = ("_reasoning_effort_rejected", "_reasoning_effort_levels")
+
+
 def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     """Make the built child's prefix the parent's: exact system prompt bytes, tools[],
     cache ttl, transcript. Returns the undo snapshot for ``revert_fork_overlay``.
@@ -681,11 +747,17 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         "_cache_ttl": getattr(child, "_cache_ttl", None),
         "_fork_wire_session_id": getattr(child, "_fork_wire_session_id", None),
         "_bridge_route_suffix": getattr(child, "_bridge_route_suffix", None),
+        **{name: getattr(child, name) for name in _EFFORT_VERDICTS if hasattr(child, name)},
     }
     child._cached_system_prompt = parent._cached_system_prompt
     child._cached_system_prompt_static = getattr(parent, "_cached_system_prompt_static", None)
     child.session_start = getattr(parent, "session_start", getattr(child, "session_start", None))
     child._cache_ttl = getattr(parent, "_cache_ttl", None)
+    # t_60632505: same route, so the effort it refused the parent is refused the fork too: start from that answer
+    # instead of one HTTP 400 per fork. It is also what the parent's own requests now send.
+    for name in _EFFORT_VERDICTS:
+        if hasattr(parent, name):
+            setattr(child, name, getattr(parent, name))
     child.tools = copy.deepcopy(getattr(parent, "tools", None) or [])
     # t_91e37407: the parent's tool SCHEMAS ride for the cache (request bytes) and NOT its
     # permissions. ``valid_tool_names`` (what validation and the executor check) stays the child's
@@ -701,6 +773,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     prefix, child._fork_cut_compacted = fork_cut(parent, turns if isinstance(turns, list) else _parent_history(parent))
     child._fork_history = copy.deepcopy(prefix)
     child._fork_parent_session_id = getattr(parent, "session_id", None)
+    child._fork_attempt_note = getattr(parent, "_fork_attempt_note", None)
     from agent.fork_ext.relay_headers import (
         OPENAI_SEAT_PROVIDERS, _on_lane_relay, direct_api_lane, direct_lane_cache_class, fork_seat_lane,
     )
@@ -861,7 +934,8 @@ def log_ineligible(reason: str, parent: Any, *, delegation_id: Any = None, task_
 # Spec §5.2 + the v1 autonomous-execution contract (boomerang skill); this exact framing
 # passed the INV-4 gate (AC-5, docs/boomerang-v2/evidence/inv4-probes, 19/20, 0/20).
 def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any,
-                     turn_in_flight: bool = False, max_iterations: Any = None, compacted: bool = False) -> str:
+                     turn_in_flight: bool = False, max_iterations: Any = None, compacted: bool = False,
+                     attempt: Any = None) -> str:
     # t_b32a173f: a fork cut from a mid-turn parent (_busy_fork_parent) is told so; the idle frame
     # is unchanged byte for byte. The sentence is in the frame, never the cached prefix.
     in_flight = ("A turn is in flight in the parent and its content is not visible to you.\n"
@@ -873,11 +947,13 @@ def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any,
     from agent.subagents.progress import iteration_cap_note
     cap_note = iteration_cap_note(max_iterations)
     cap_line = f"{cap_note}\n" if cap_note else ""
+    attempt_line = f"{attempt}\n" if isinstance(attempt, str) else ""
     return (
         "[BOOMERANG FORK — you are a forked continuation of this same conversation, running in the\n"
         f"background. The turns above are yours. Parent session: {parent_session_id or '-'}. "
         f"Delegation ID: {delegation_id or '-'}.\n"
         f"{in_flight}"
+        f"{attempt_line}"
         f"Your task now: {goal} Execute\n"
         "autonomously: make reasonable assumptions, do NOT stop to ask questions. If you hit a genuine\n"
         "blocker, complete what you can and report the blocker in your summary.\n"
@@ -895,7 +971,8 @@ def fork_run_inputs(child: Any, goal: Any) -> Tuple[Any, Optional[List[Dict[str,
     frame = build_fork_frame(goal, getattr(child, "_fork_parent_session_id", None), getattr(child, "_delegation_id", None),
                              turn_in_flight=getattr(child, "_fork_turn_in_flight", False) is True,
                              max_iterations=getattr(child, "max_iterations", None),
-                             compacted=getattr(child, "_fork_cut_compacted", False) is True)
+                             compacted=getattr(child, "_fork_cut_compacted", False) is True,
+                             attempt=getattr(child, "_fork_attempt_note", None))
     return frame, copy.deepcopy(history)
 
 

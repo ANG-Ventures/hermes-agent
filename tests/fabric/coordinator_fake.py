@@ -4,6 +4,8 @@ import io
 import json
 import urllib.error
 
+from fabric.contracts import wire
+
 
 class Coordinator:
     """The grant rule of hermes-home ``scripts/allocd.py`` ``SessionLeases.grant`` and ``release``, on the test's
@@ -16,7 +18,9 @@ class Coordinator:
     def __init__(self, now, grant):
         self.now, self.grant, self.row, self.asked = now, grant, None, []
 
-    def post(self, _path, body):
+    def post(self, path, body):
+        if path == "/session/release":
+            return self.release(body)
         self.asked.append(dict(body))
         row, at, host, quiet = self.row, self.now[0], body["host"], body.get("holder_quiet_s")
         if row is None:
@@ -30,6 +34,15 @@ class Coordinator:
             row = {"host": host, "epoch": row["epoch"] + 1}
         self.row = {"host": row["host"], "epoch": row["epoch"], "at": at}
         return {"grant": self.grant(host, row["epoch"])}
+
+    def release(self, call):
+        """A grant that is not the row's current one releases nothing."""
+        assert wire.validate("renew_call", call) == []
+        released = [shown["session_id"] for shown in call["grants"] if not self.row.get("released")
+                    and (shown["host"], shown["epoch"]) == (self.row["host"], self.row["epoch"])]
+        if released:
+            self.row["released"] = True
+        return {"released": released, "refused": {}}
 
     @staticmethod
     def refuse(holder, epoch, reason):

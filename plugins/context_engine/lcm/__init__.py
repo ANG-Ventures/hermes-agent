@@ -469,6 +469,7 @@ def _store_without_engine(session_id: str, history: list, hermes_home: str, *, p
             # Not registered: another turn end of this session would take it, and find it closed.
             engine = LCMEngine(config=replace(LCMConfig.from_env(), replay_identity="uid"), hermes_home=hermes_home,
                                registers=False)
+            engine.stores_rows_without_id = False
         try:
             if first_time(engine._store, "no engine", session_id):
                 logger.warning("LCM session=%s has no engine of its own: its turns are stored at their end only", session_id)
@@ -477,7 +478,7 @@ def _store_without_engine(session_id: str, history: list, hermes_home: str, *, p
                 logger.warning("LCM session=%s has no engine of its own, and %d of its %d messages have no host id: "
                                "messages without one are not stored", session_id, without_id, len(history))
             engine.on_session_start(session_id, platform=platform, conversation_id=conversation_id or None)
-            engine.ingest([msg for msg in history if uids_of(msg)])
+            engine.ingest(history)
         finally:
             engine.shutdown()
 

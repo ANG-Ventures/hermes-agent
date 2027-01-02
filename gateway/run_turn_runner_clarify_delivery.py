@@ -297,7 +297,8 @@ async def deliver_clarify(runner, entry, send):
         runner._publish_execution("message.interim", {"text": text, "already_streamed": False})
     asked = getattr(runner, "_asked", None)
     if asked is not None and asked.questions:
-        await asked.posted(runner._ctx.source, result, adapter=runner._status_adapter_now())
+        await asked.posted(runner._ctx.source, result, adapter=runner._status_adapter_now(),
+                           clarify_id=getattr(entry, "clarify_id", ""))
     if runner._approval_owner is not None and result.success:
         authority, session_id, generation = runner._approval_owner
         from gateway import local_viewer_events

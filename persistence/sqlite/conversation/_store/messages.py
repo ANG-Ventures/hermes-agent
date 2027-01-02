@@ -1465,10 +1465,10 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
         return False
 
     def _do(conn):
-        missing = conn.execute(_DISPLAY_INDEX_MISSING_SQL, (session_id,)).fetchone()
-        if missing is None:
+        if conn.execute(_DISPLAY_INDEX_MISSING_SQL, (session_id,)).fetchone() is None:
             return True
         _reconcile_display_orders(holder, conn, session_id)
+        holder._snapshot_pins.outdated = True  # this thread's open read transaction does not see the slots
         return True
 
     return bool(holder._execute_write(_do))
