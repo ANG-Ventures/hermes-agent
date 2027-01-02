@@ -460,38 +460,37 @@ its row was given to the transcript store, and that row. Every row of an accepte
 through `SessionStore.append_input`, and becomes a database row in `write_transcript_row`. In most
 failures the message still runs once and is one row. These are the cases in which it is not so.
 They are kept on purpose: the fix that was tried (hermes-agent#3094) held back the turns of every
-chat while the database was locked, which is worse than the faults.
+chat while the database was locked, which is worse than the faults. Each limit keeps its number when
+another one is closed.
 
-1. **A failed write and then a kill lose the row.** The database takes no row, so the row waits in
+- **1. A failed write and then a kill lose the row.** The database takes no row, so the row waits in
    the store's retry queue, in memory, and the waiting line goes as if it were written (Prism
    792a7ae3d92c). If the gateway process ends before the retry, its record never has the message.
    The computer has it and may have answered it. Once the chat runs in the gateway again
    (`/host clear`), the model does not know of it. The third failed write of a session in a row
    moves the queue to disk, and from then on nothing is lost. A failed turn that runs in the gateway
    and leaves its rows to the gateway's writer has the same gap.
-2. **After a move, a message that never began is dropped silently.** It was sent to the old
-   computer, its row was written, and the gateway was killed before it began. If the chat is then
-   moved to another computer, the new one is not sent it, as the old one may have run it. The user
-   gets no answer and is not told.
-3. **A redelivery after a move runs the message twice.** The platform delivers the message again
+- **3. A redelivery after a move runs the message twice.** The platform delivers the message again
    after the restart, and the chat now runs on another computer or in the gateway. Only the old
    computer knows that it ran the message.
-4. **After a move, one failed look runs a message twice.** The message began on the old computer and
-   the gateway was killed before it heard so. Whether it was sent there is read from its row. If that
-   one look fails, or the row was lost as in 1, the new computer is sent the message too.
-5. **One failed look writes the message twice.** A look for the row that fails counts as "no row". The
+- **5. One failed look writes the message twice.** A look for the row that fails counts as "no row". The
    error reply of a turn likewise does not see a row that still waits in the retry queue, and a
    redelivery that runs in the gateway does not look for the placed row. The message runs once, but
    the model reads it twice once the chat runs in the gateway. A queued follow-up that ends in an
    error after its row was written is written twice as well when the look for it fails.
-6. **A refused text can stay in the record.** When the provider refuses a message, or the message or
+- **6. A refused text can stay in the record.** When the provider refuses a message, or the message or
    conversation is too long, its row is taken out again. If the row is not in the database yet, or
    cannot be looked up, it stays. It also stays when the gateway raises the refusal as an error after
    the turn was sent. The text is then sent to the model again once the chat runs in the gateway, and
    can be refused again; `/undo` takes it out.
-7. **An error reply that cannot look writes nothing.** A turn that runs in the gateway ends in an
+- **7. An error reply that cannot look writes nothing.** A turn that runs in the gateway ends in an
    error before its row is written, and the look for the row fails: the message is not in the record.
    A queued follow-up that ends so is recorded: for it, a look that fails counts as "no row".
+
+A message that was sent to a computer the chat has left, and is not known to have begun there, is not
+sent to the next one: only the old computer knows whether it ran. Its waiting line says where it was
+sent (`to`). Once the next turn is out, its row is written and the chat is told that it is not known
+whether the message ran and that it was not sent again (`_tell_dropped`).
 
 The list comes from the two tables in `tests/fabric/test_accepted_input_rows.py`. Each case there
 that goes wrong is an expected failure with its number here, and the test fails when one is fixed, so

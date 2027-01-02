@@ -39,7 +39,8 @@ messages of its own that the conversation does not hold (``REPLACED``), of a cha
 read (``LOST``), and of each message that was written into the gateway's transcript while the chat was on a pool
 computer, which never sees it (``UNSEEN``), and of the messages a computer wrote that reached the central copy after
 the chat had moved on and were filed beside the conversation (``LATE``, with how many: ``note_late`` asks the
-central copy at each turn of a chat that was placed, and ``LATE_FILE`` keeps what a line is owed of already).
+central copy at each turn of a chat that was placed, and ``LATE_FILE`` keeps what a line is owed of already), and of
+each message that was sent to a computer the chat has left and is not sent again (``DROPPED``).
 **A move that waits is said.** A turn that waits for the computer the chat leaves (its answer, then its lease)
 shows the chat one line after ``WAIT_LINE_AFTER_S``, with how long a computer that does not answer is waited for.
 **A coordinator that says no is said too, with its reason**, when it first refuses a turn that showed no such line,
@@ -101,6 +102,7 @@ import threading
 import time
 import urllib.error
 import uuid
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Collection, Mapping, NamedTuple, Optional
@@ -134,6 +136,9 @@ UNSEEN = "unseen:"
 #: In ``SILENT_FILE``: ``LATE + "<count>:<host>"``, *count* messages that *host* wrote reached the central copy after
 #: the chat had moved on, and are filed beside the conversation there (a tail).
 LATE = "late:"
+#: In ``SILENT_FILE``: ``DROPPED + host``, one message that was sent to *host*, is not known to have begun there, and is
+#: not sent to the computer the chat is on now (``gateway.fabric_turn._tell_dropped``).
+DROPPED = "dropped:"
 #: In the profile home: session id -> {"<host> <epoch>": how many rows of that tail a line is owed of already}.
 LATE_FILE = "fabric-late-noted.json"
 LATE_ASK_S = 2.0        # how long a turn's reply waits for the central copy's word on what it filed
@@ -179,8 +184,8 @@ class GrantRefused(host_pin.PinnedHostUnavailable):
 
 class Owed(NamedTuple):
     """One line the owner is owed. ``id`` is the entry's own, and no later entry gets it; ``what``: a computer
-    the session left without its word, ``REPLACED`` + a computer, ``LOST``, ``UNSEEN`` + a computer, or ``LATE`` +
-    a count and a computer."""
+    the session left without its word, ``REPLACED`` + a computer, ``LOST``, ``UNSEEN`` + a computer, ``LATE`` +
+    a count and a computer, or ``DROPPED`` + a computer."""
     id: str
     what: str
 
@@ -383,12 +388,13 @@ def _no_row(refusal: bytes) -> bool:
         return False
 
 
-def _owe(home: Path, session_id: str, host: str) -> None:
+def _owe(home: Path, session_id: str, host: str, entry: Optional[str] = None) -> None:
     """The session left *host* without its word (or *host* is ``REPLACED`` + a computer): one more entry, beside
     what is owed already (model ``warning-replaced``). Also of a computer that is owed a line: a message that
-    carries the earlier entry may be on its way, and its acknowledgement must not end this one."""
+    carries the earlier entry may be on its way, and its acknowledgement must not end this one. *entry*: the id, of
+    a caller that can come again with the same thing (a kill came in between) and owes one line of it."""
     with _noting:
-        note_placed(home, session_id, {**_ledger(home, session_id), uuid.uuid4().hex: host}, SILENT_FILE)
+        note_placed(home, session_id, {**_ledger(home, session_id), entry or uuid.uuid4().hex: host}, SILENT_FILE)
 
 
 def note_late(config: Mapping[str, Any], home: Path, session_id: str, host: str) -> None:
@@ -471,6 +477,10 @@ def owed_line(owed: Collection[Owed]) -> str:
     if LOST in whats:
         lines.append("The record of what this chat was owed could not be read: its last messages on a pool computer "
                     "may be missing.")
+    for name, count in Counter(name[len(DROPPED):] for name in whats if name.startswith(DROPPED)).items():
+        it, was = ("they", "were") if count > 1 else ("it", "was")
+        lines.append(f"{count} message{'s' if count > 1 else ''} of this chat had been sent to {name} before the chat "
+                     f"moved. It is not known whether {it} ran there, and {it} {was} not sent again.")
     unseen = [name[len(UNSEEN):] for name in whats if name.startswith(UNSEEN)]
     if unseen:
         hosts, many = ", ".join(sorted({name for name in unseen if name})) or "a pool computer", len(unseen) > 1
@@ -491,7 +501,7 @@ def owed_line(owed: Collection[Owed]) -> str:
 def silent_hosts(owed: Collection[Owed]) -> str:
     """The computers in *owed* that the session left without their word."""
     return ", ".join(dict.fromkeys(
-        entry.what for entry in owed if entry.what != LOST and not entry.what.startswith((REPLACED, UNSEEN, LATE))))
+        entry.what for entry in owed if entry.what != LOST and not entry.what.startswith((REPLACED, UNSEEN, LATE, DROPPED))))
 
 
 def _unwritten(error: OSError) -> HostUnavailable:
