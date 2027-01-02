@@ -84,3 +84,11 @@ def test_an_unusable_wrapper_never_stops_a_command(tmp_path, words):
         assert env.execute("echo ran")["output"].strip() == "ran"
     finally:
         env.cleanup()
+
+
+def test_the_lookup_creates_nothing_in_a_fresh_home(tmp_path, monkeypatch):
+    home = tmp_path / "fresh"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    assert command_wrapper.wrapper_prefix("command", "true") == []
+    assert not list(home.iterdir())

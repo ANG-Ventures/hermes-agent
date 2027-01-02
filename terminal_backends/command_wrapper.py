@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Literal
 
-from hermes_cli.config import load_config_readonly
+from hermes_cli.config import read_raw_config_readonly
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,8 @@ def command_text(text: str) -> Iterator[None]:
 def wrapper_prefix(kind: Kind, text: str | None = None) -> list[str]:
     """argv prefix for a host command that starts now; ``[]`` without a usable ``terminal.command_wrapper``."""
     try:
-        terminal = load_config_readonly().get("terminal")
+        # the raw file: load_config() also creates the home's folders, and a command must not do that
+        terminal = read_raw_config_readonly().get("terminal")
     except Exception as exc:  # as the other terminal settings: an unreadable config never stops a command
         return _skip("config", f"could not be read ({exc})")
     words = terminal.get("command_wrapper") if isinstance(terminal, dict) else None
