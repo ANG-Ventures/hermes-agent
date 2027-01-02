@@ -6306,8 +6306,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         externalize_messages = [False] * n
         prefer_existing_externalized = [False] * n
         for idx in range(self._payloads_from(scan_start, n), n):
-            externalize_messages[idx] = not ignored_original_messages[idx]
-        for idx in range(self._payloads_from(scan_start, n)):
+            externalize_messages[idx] = not ignored_original_messages[idx] and self._may_be_stored(messages[idx])
+        for idx in range(n):  # read only where the row above is not True
             prefer_existing_externalized[idx] = not ignored_original_messages[idx]
         replay_messages = quarantine_suspicious_assistant_messages(
             messages,
