@@ -62,6 +62,9 @@ def _each(session_ids: Iterable[str], move: Callable[[str], "SessionFileMove"], 
 
 
 def _prepare(admin, args) -> int:
+    from hermes_cli.resource_limits import apply_nofile_soft_limit
+
+    apply_nofile_soft_limit()  # a Mac gives a shell 256 open files, fewer than prepare asks for
     made = admin.prepare_session_files()
     limit, used = admin.session_file_descriptors()
     print(f"✓ session file directories ready ({made} made); descriptors: limit {limit}, open {used}")
