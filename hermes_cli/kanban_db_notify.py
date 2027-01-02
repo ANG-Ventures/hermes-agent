@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 from contextlib import closing, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 from typing import Callable
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from hermes_cli.record_switch import Mode
 
 # The three plain modes are the only STORED modes.
+from hermes_cli.kanban_board_home import on_board_home
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
 from hermes_cli.kanban_records_schema import _CLOSED
 # Modes that start an agent turn in the subscriber's session.
@@ -1133,6 +1134,15 @@ class WakeCard:
     hold_open: bool           # its operator merge-hold row (``card_held``)
 
 
+def _wake_card_from_wire(got: Any) -> WakeCard:
+    def made(cls: Any, row: Optional[dict]) -> Any:      # the home may run a commit with more columns
+        return None if row is None else cls(**{k: v for k, v in row.items() if k in cls.__dataclass_fields__})
+    return WakeCard(task=made(_kb.Task, got["task"]), events=[made(_kb.Event, e) for e in got["events"]],
+                    run=made(_kb.Run, got["run"]), subs=got["subs"], waker=got["waker"],
+                    comments=[made(_kb.Comment, c) for c in got["comments"]], hold_open=got["hold_open"])
+
+
+@on_board_home(encode=asdict, decode=_wake_card_from_wire)
 def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
     """The card of the wake on ``event_id``, on a read-only open of ``board``. Raises when it cannot be read."""
     from hermes_cli.kanban_records_pr_state import card_held

@@ -74,6 +74,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Optional, Sequence
 
 from agent import execution
+from hermes_cli import kanban_helper_door
 from hermes_cli import kanban_identity
 from hermes_cli import kanban_move_fit as fitness
 from hermes_cli import kanban_move_guard as guard
@@ -93,7 +94,7 @@ CALL_S = 600               # one forwarded `hermes kanban` or tool call
 NOTIFY_S = 120             # one question of a gateway's notifier tick: a home that hangs is a home that is silent
 FEED_S = 90                # one send of the files the home's dispatcher reads: a connection that hangs ends well inside
 #                            kanban_home_files.STALE_S, and the next tick sends again
-READER_S = {"home-files": FEED_S}
+READER_S = {"home-files": FEED_S, "helper-board": NOTIFY_S}
 RECORD = "move.json"       # <root>/kanban/coordinator-move/: the move this home gives its board to, until the board is back
 MOVER = "mover.json"       # there too, on the computer a move is typed on, until that move is concluded
 BEFORE = "before.json"     # in-<token>/ on the new home: its pointer before it began to take the board
@@ -143,6 +144,7 @@ READERS = {
     "notify-claim": "gateway.kanban_watchers_notifier:home_claim",
     "gateway-wakes": "hermes_cli.kanban_wakes:gateway_op",
     "helper": "hermes_cli.kanban_helper_record:home_op",
+    "helper-board": "hermes_cli.kanban_board_home:run",
     "notify-sub-op": "gateway.kanban_watchers_notifier:sub_op",
     "notify-facts": "gateway.kanban_watchers_notifier:home_facts",
     "notify-receipt": "gateway.kanban_notify_suppress:home_record_suppressed",
@@ -1387,8 +1389,9 @@ def _as_caller(payload: dict) -> None:
     execution.enter_process_from_env()  # it was entered from this computer's own variables
 
 
-def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
-    """Why a call made here does not go to the board's home, or "" when it does."""
+def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool, args: Optional[argparse.Namespace] = None) -> str:
+    """Why a call made here does not go to the board's home, or "" when it does. ``args``: a ``hermes kanban`` call, which
+    a card-event helper may make on its own card (``kanban_helper_door``)."""
     from agent.delegation_context import is_delegated_child_context, is_delegated_child_process_context
     if pointer.state == MOVING or not pointer.ssh:
         return pointer.line()
@@ -1399,7 +1402,11 @@ def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
         return f"{pointer.line()}; a forwarded call is not forwarded again"
     if is_delegated_child_context() or is_delegated_child_process_context():
         # The far side cannot see this context, and a child must not write a card through it.
-        return f"{pointer.line()}; a delegate child's calls are not forwarded"
+        door = kanban_helper_door.carried()
+        if door is None or args is None:
+            return f"{pointer.line()}; a delegate child's calls are not forwarded"
+        if why := kanban_helper_door.refusal(door, args):
+            return f"{pointer.line()}; {why}"
     if os.environ.get("HERMES_KANBAN_DB", "").strip():
         return f"{pointer.line()}; HERMES_KANBAN_DB names a file of this computer, so the call is not forwarded"
     if not reads and kanban_identity.inherited_card():
@@ -1537,7 +1544,7 @@ def kanban_entry(args: argparse.Namespace) -> int:
         return kanban_command(args)
     from hermes_cli import kanban
     from hermes_cli.kanban_read import is_read
-    refusal = _not_forwarded(pointer, action, reads=is_read(args))
+    refusal = _not_forwarded(pointer, action, reads=is_read(args), args=args)
     try:
         files = [] if refusal else _carried(args)
     except (OSError, MoveRefused) as exc:
@@ -1546,7 +1553,13 @@ def kanban_entry(args: argparse.Namespace) -> int:
         print(f"kanban: {refusal}", file=sys.stderr)
         return MOVING_EXIT if pointer.state == MOVING else 1
     argv = sys.argv[sys.argv.index("kanban") + 1:] if "kanban" in sys.argv else []
-    payload = {"argv": argv, **_caller(kanban._caller_session_id()), "files": files, "typed": kvi._typed_in_agent_shell()}
+    caller = _caller(kanban._caller_session_id())
+    env = caller["env"]
+    payload = {"argv": argv, **caller, "files": files, "typed": kvi._typed_in_agent_shell()}
+    from agent.delegation_context import is_delegated_child_process_context
+    if is_delegated_child_process_context():        # let through by its door only, and without the operator's right
+        payload.update(helper=kanban_helper_door.carried(), hand=False)
+        env.pop("KANBAN_OPERATOR_TOKEN", None)
     code = _send_piped(pointer, payload) if kvi.names_stdin(args) else _send(pointer, "serve", payload, capture=False).returncode
     if code == 255:     # ssh's own exit code: no connection, or one that broke off
         print(f"kanban: board {getattr(args, 'board', None) or 'default'}: {pointer.line()}; `ssh {pointer.ssh}` ended "
@@ -1619,6 +1632,12 @@ def _serve(payload: dict) -> int:
             landed.write_bytes(base64.b64decode(sent["b64"]))
             here = ("@" if sent["option"] in AT_PATH_FLAGS else "") + str(landed)
             argv = _with_file(argv, sent["option"], sent["token"], here)
+        if payload.get("helper") is not None:
+            try:
+                argv = kanban_helper_door.admit(payload["helper"], argv)
+            except PermissionError as exc:
+                print(f"kanban: {exc}", file=sys.stderr)
+                return 1
         # A caller of a version before `serve-piped` has read its stdin already and sent it with the request.
         return _serve_argv(argv, base64.b64decode(payload.get("stdin") or ""))
 

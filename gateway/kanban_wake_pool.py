@@ -82,7 +82,9 @@ def _settings() -> tuple[frozenset[str], str]:
 def claim_fields(board: Optional[str], task_id: str, event_id: int, kind: str) -> dict:
     """``{"runs_on": "pool", "pool_profile": ..., "boxed": ...}`` for an event whose helper runs on the pool, else ``{}`` (blocking).
     The profile goes on the claim: the helper starts under the chat's profile, which may have a config of its own."""
-    if kind != "mechanical_wake":
+    from hermes_cli.kanban_coordinator import away
+    # With the board elsewhere the dispatcher here keeps no list of ready pool hosts: the helper runs on this gateway.
+    if kind != "mechanical_wake" or away() is not None:
         return {}
     types, profile = _settings()
     if not types:

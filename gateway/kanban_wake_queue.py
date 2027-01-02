@@ -49,6 +49,7 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from gateway import kanban_wake_carry as wake_carry, kanban_wake_freshness as fresh
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
+from hermes_cli.kanban_board_home import on_board_home, stopped as stopped_file
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
 from hermes_constants import get_hermes_home
@@ -562,7 +563,7 @@ def merge_hold(task_id: str, read_comments: Callable[[], list], row_open: Callab
     stop file is present."""
     from hermes_cli.kanban_close_on_guard import comment_can_hold
 
-    if merge_hold_stop_file_path().exists():
+    if stopped_file(merge_hold_stop_file_path()):
         return False
     held = False
     try:
@@ -664,6 +665,11 @@ class StartCheck:
     fields: dict = field(default_factory=dict)
 
 
+@on_board_home()
+def _status_now(board: Optional[str], task_id: str) -> Optional[str]:
+    return fresh.read_status(board, task_id)
+
+
 @actor_evaluation()
 def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
     """The one place that decides what a wake that waited does, from what is true now (blocking): the emergency
@@ -685,7 +691,7 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
     if refused:
         return StartCheck("drop", refused, home)
     # Before the stop: a surfaced wake is never dropped later, so one a closed card made moot must not become one.
-    status = fresh.read_status(board, tid)
+    status = _status_now(board, tid)
     if status != claim.get("status") and fresh.is_stale(status, ev.kind, ev.payload):
         return StartCheck(moot, f"the card is {status}", home)
     if is_stopped(state):

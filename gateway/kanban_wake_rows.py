@@ -73,9 +73,9 @@ class RowState(ah.BoomerangWakeState):
 
     def __init__(self, path=None):
         super().__init__(path)
-        from hermes_constants import profile_name_for_home
+        from hermes_cli.kanban_board_home import claims_name
         self.home = self.path.parent.parent
-        self.profile = profile_name_for_home(self.home) or 'default'
+        self.profile = claims_name(self.home)
         self.boards = {'default'}
         self.slugs = {'default': 'default'}   # a board's name in the manifest or a claim -> its name now
         self.refs = {}
@@ -121,8 +121,24 @@ class RowState(ah.BoomerangWakeState):
                 grouped.setdefault(board, {}).setdefault(name, {})[task] = n
         return grouped
 
-    def _commit(self, events, *, importing=False, again=False, data=None):
+    def _boot(self):
         from gateway.kanban_watchers_notifier import claimant_id
+        return claimant_id()
+
+    def _own(self):
+        """Same lifetime flock as old gateways. No import or drain beside an old owner."""
+        from gateway.runtime_ownership import process_ownership
+        if not process_ownership.owns(self.home):
+            process_ownership.reserve([self.home])
+
+    def _mirror(self):
+        hot, self._disk_sha = wake_queue.read_state(self.path)
+        return hot
+
+    def _write_mirror(self, hot):
+        super()._write(hot)
+
+    def _commit(self, events, *, importing=False, again=False, data=None):
         batches = {}
         # The import has its own merge of the names below; shadow writes no budgets.
         slug_of = self._slug if data is not None and not importing else str
@@ -167,7 +183,7 @@ class RowState(ah.BoomerangWakeState):
         # Publish a new board before its first non-import claim. A crash can leave
         # an empty board in the manifest, never a committed but invisible claim.
         for board in sorted(batches, key=lambda slug: (slug == 'default') == bool(importing)):
-            self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing, again=again,
+            self._op('boom_write', board, changes=batches[board], boot=self._boot(), importing=importing, again=again,
                      shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None,
                      budgets=budgets.get(board))
             _CUT.difference_update((self.path, ah.claim_key(board, *change[:2])) for change in batches[board])
@@ -246,12 +262,9 @@ class RowState(ah.BoomerangWakeState):
                 logger.warning('record_mismatch name=owed_wakes key=%s boomerang read: %s', self.profile, exc,
                                exc_info=True)
             return data
-        from gateway.runtime_ownership import process_ownership
-        # Same lifetime flock as old gateways. No import or drain beside an old owner.
-        if not process_ownership.owns(self.home):
-            process_ownership.reserve([self.home])
+        self._own()
         first = self._op('boom_read', 'default')
-        hot, self._disk_sha = wake_queue.read_state(self.path)
+        hot = self._mirror()
         unmarked = bool(hot) and not hot.get(ROWS_MARK)
         again = first is not None and unmarked
         self.budgets = {'default': {}}
@@ -265,7 +278,7 @@ class RowState(ah.BoomerangWakeState):
             self._log_import({name: self._restart_spent_of(data, name) for name in _BUDGETS})
             self._archived = {}
             first = self._op('boom_read', 'default')
-            hot, self._disk_sha = wake_queue.read_state(self.path)
+            hot = self._mirror()
         self.boards = set(first[0])
         rows = first[1]
         retired = first[3]
@@ -334,7 +347,7 @@ class RowState(ah.BoomerangWakeState):
                 self._retire(k, item, data)
         hot, cold = self._partition(data)
         self._append_archive(repair + [row for k, row in cold.items() if k in mirror and mirror[k].get('claim')])
-        super()._write(hot)
+        self._write_mirror(hot)
         return data
 
     def _retire(self, key, item, data, removed_at=None):
@@ -369,7 +382,7 @@ class RowState(ah.BoomerangWakeState):
         # Only append newly closed rows; a partial snapshot must never compact the archive.
         hot, cold = self._partition(data)
         self._append_archive([row for k, row in cold.items() if k in changes])
-        super()._write(hot)
+        self._write_mirror(hot)
 
     def _changes(self, events):
         changes = {}
@@ -415,3 +428,33 @@ class RowState(ah.BoomerangWakeState):
 
     def has_claim(self, key):
         return self.get_claim(key) is not None
+
+
+class HomeRows(RowState):
+    """On the board's home, in a step it runs for a gateway on another computer (``hermes_cli.kanban_board_home``): that
+    gateway's rows alone. The files, their import and the process lock are of its computer; this one may run a gateway
+    of its own, which holds the lock here. What a step closes, the gateway's next read puts in its archive."""
+
+    def __init__(self, path=None):
+        from hermes_cli.kanban_board_home import asker
+        from hermes_constants import get_hermes_home
+        super().__init__(get_hermes_home() / 'gateway' / ah.STATE_FILENAME)      # a name only: nothing is there for it
+        self.asker = asker() or {}
+        self.profile = self.asker['profile']
+
+    def _boot(self):
+        return self.asker['boot']
+
+    def _own(self):
+        first = self._op('boom_read', 'default')
+        if first is None or first[2] is None:
+            raise RuntimeError(f"the gateway of profile {self.profile} has not put its helpers' claims on the board yet")
+
+    def _mirror(self):
+        return {ROWS_MARK: True}
+
+    def _write_mirror(self, hot):
+        pass
+
+    def _append_archive(self, records):
+        pass

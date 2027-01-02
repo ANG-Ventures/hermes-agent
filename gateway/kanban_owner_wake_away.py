@@ -31,6 +31,7 @@ class _RowByRow:
 
     def __init__(self, left: Any, until: Optional[float], gives_up: bool = False) -> None:
         self.left, self.until, self.boards_left = left, until, 1
+        self.assess = False     # a helper of the asking gateway may assess a block (:func:`home_scan`)
         # The scan on this computer has nobody to name a row to: after ``ROW_RETRY_LIMIT`` failed reads it skips an
         # owed row, loudly, as it skips a new one. The scan a gateway asks its board's home for keeps and names it.
         self.gives_up = gives_up
@@ -162,9 +163,13 @@ def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], 
     _mark_held_away(state)
     if pointer.state == MOVING:     # nobody is asked during a move, and that is no silence
         return None
+    from gateway.kanban_boomerang_wake import enabled
+    from hermes_cli.kanban_board_home import rows_on
+    helpers = rows_on() and enabled()
     try:    # not sent to a home that let this tick's notifier run into its time limit: one wait a tick, not one each
         got = _ask_home("notify-owner-scan", pointer, now=now, state={
-            **{name: getattr(state, name) for name in _SCAN_STATE}, "record": RECORD, "within": NOTIFY_S * _SCAN_PART})
+            **{name: getattr(state, name) for name in _SCAN_STATE}, "record": RECORD, "within": NOTIFY_S * _SCAN_PART,
+            "assess": helpers})
     except KanbanBoardAway as exc:
         logger.debug("kanban owner-wake: the board's home did not answer the scan: %s", exc)
         home_link(runner).scanned(pointer, {"": str(exc)})
@@ -182,7 +187,7 @@ def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], 
     state.unread = {str(k): float(v) for k, v in got["unread"].items()}
     state.resume = dict(got["resume"])
     _mark_held_away(state)      # what this scan queued is held away too
-    return ow._Board(got["cards"])
+    return ow._Board(got["cards"], helpers and got.get("owed_wakes") == "on")
 
 
 # The part of the asker's time limit the scan on the home may use: the rest is for ssh, the start of the process
@@ -201,8 +206,8 @@ def home_scan(state: dict, now: float) -> dict:
     ``WakeState`` as far as the scan reads and writes it; the answer is the same after the scan, and ``cards``: what
     :func:`read_card` says now for each card held in it (a card that is gone: None; one that cannot be read: no
     entry), and ``owed_wakes``: this home's switch. The copy of the board on the gateway's computer knows nothing made since the move, so nothing of a card
-    is read there. A block that only a boomerang-wake child would assess is not queued: with the board away no such
-    child is started, as with its stop file.
+    is read there. A block that only a boomerang-wake child would assess is queued when the asking gateway starts such
+    children (``state["assess"]``) and their claims are rows here.
 
     ``left_out``: ``{board or unit: why}`` (``kanban_watchers_notifier.BoardsLeftOut``). The scan reads row by row
     (:class:`_RowByRow`): an event row that cannot be read costs that row, a held card that cannot be read now costs
@@ -226,8 +231,9 @@ def home_scan(state: dict, now: float) -> dict:
     held = SimpleNamespace(**{name: dict(state.get(name) or {}) for name in _SCAN_STATE})
     boards = BoardsLeftOut()
     began = time.monotonic()
-    scan(cast(WakeState, held), now, default_pr_health(),      # scan touches _SCAN_STATE only
-         each=_RowByRow(boards, None if within is None else began + within))
+    each = _RowByRow(boards, None if within is None else began + within)
+    each.assess = state.get("assess") is True and record_switch.mode("owed_wakes") == "on"
+    scan(cast(WakeState, held), now, default_pr_health(), each=each)      # scan touches _SCAN_STATE only
     cards: dict = {}
     after, last = held.resume.pop("|card", None), None
     keys = sorted(held.pending)

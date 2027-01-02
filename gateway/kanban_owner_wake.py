@@ -1212,7 +1212,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                     continue
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
-                            else _classify_row(kb, conn, r, pr_health, memo, each is None, modes))
+                            else _classify_row(kb, conn, r, pr_health, memo, each, modes))
                     queued += _queue_row(state, slug, r, item, now)
                 except Exception as exc:
                     if passed:  # that row only: named, passed, and read again
@@ -1270,11 +1270,11 @@ def _queue_row(state: WakeState, slug: str, r: Any, item: Optional[dict], now: f
 class _Board:
     """How one :func:`tick` reads the board after its scan: on this computer, or, with the board on another one,
     from its home's answer (``cards``, :func:`home_scan`). What else a tick reads of the board (the redundancy
-    filter, the land in flight, a boomerang child's claim) would read the copy left here, so away it is off: a wake
-    too many, never one too few."""
+    filter, the land in flight) would read the copy left here, so away it is off: a wake too many, never one too few.
+    ``helpers``: away, a boomerang child may take an event (both computers keep its claims as rows of the board)."""
 
-    def __init__(self, cards: Optional[dict] = None) -> None:
-        self.cards = cards
+    def __init__(self, cards: Optional[dict] = None, helpers: bool = False) -> None:
+        self.cards, self.helpers = cards, helpers
 
     def read_card(self, kb: Any, key: str, card: dict) -> Optional[dict]:
         if self.cards is None:
@@ -1287,7 +1287,7 @@ class _Board:
 
     def boomerang_on(self) -> bool:
         from gateway import kanban_boomerang_wake as _ah
-        return self.cards is None and _ah.enabled()
+        return (self.cards is None or self.helpers) and _ah.enabled()
 
     @staticmethod
     def keeps(item: dict, now: float) -> bool:
@@ -1352,7 +1352,7 @@ def _from_other_chats(items: list[dict]) -> list[dict]:
 
 
 def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
-                  memo: dict, assess: bool, modes: Mapping[str, str]) -> Optional[dict]:
+                  memo: dict, each: Optional[_RowByRow], modes: Mapping[str, str]) -> Optional[dict]:
     if wake_off(r["body"]):
         return None
     try:
@@ -1366,11 +1366,11 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
     if kind == "blocked":
         trig = classify_block(_legacy_block(payload), conn=conn, task_id=r["task_id"],
                               event_id=item["event_id"], mode=modes["waits"])
-        if trig is None and assess and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
+        if trig is None and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
             # Admission only: the boomerang classifier still owns the disposition.
             from gateway.kanban_boomerang_wake import enabled
 
-            if enabled():
+            if enabled() if each is None else each.assess:      # the asking gateway's stop file, not this home's
                 trig = "blocked_assess"
         if trig is None:
             return None
@@ -1444,7 +1444,7 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
             home = kanban_db_notify.inherited_home(conn, r["task_id"]).get("home_conversation_id")
             if home:
                 chats = {"home_chat": home, "actor_chat": p.get("actor_conversation_id") or ""}
-                if not assess:      # a scan on the board's home, for a gateway elsewhere
+                if each is not None:    # a scan on the board's home: the gateway that asks has the conversations
                     item.update(chats)
                 elif _from_home_chat({**item, **chats}):
                     return None

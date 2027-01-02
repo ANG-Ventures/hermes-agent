@@ -179,7 +179,7 @@ def test_a_deadman_page_waiting_for_the_first_read_child(env, monkeypatch, answe
                                              resurface_delivered=True)
         boom._kill(env, first)
     env["adapter"].handled.clear()
-    lock = LockedOnce(monkeypatch, "_episode_claims")
+    lock = LockedOnce(monkeypatch, "_episode_review")
     _settle(env)
     assert lock.raised, lock.seen
     assert env["dispatched"][1:] == [] and env["adapter"].handled == []
@@ -290,7 +290,7 @@ def test_a_waiting_deadman_page_whose_board_never_opens(env, monkeypatch):
     boom._tick(env)
     env["adapter"].handled.clear()
     monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
-    lock = LockedOnce(monkeypatch, "_episode_claims", **_BROKEN)
+    lock = LockedOnce(monkeypatch, "_episode_review", **_BROKEN)
     _settle(env)
     assert lock.raised, lock.seen
     # Dispatched; its child cannot read the board either, so the page itself goes to the owner.
