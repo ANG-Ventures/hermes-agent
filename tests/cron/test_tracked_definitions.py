@@ -349,7 +349,12 @@ def test_a_form_that_sends_every_unset_field_along_keeps_its_live_change(tracked
     ({"repeat": {"times": 3}}, {"repeat": {"times": 3, "completed": 0}}, True), ({"repeat": {"times": 3}}, {"repeat": "3"}, True),
     ({"repeat": {"times": 3}}, {"repeat": None}, False), ({"repeat": None}, {"repeat": 1}, False),
     ({"workdir": "~"}, {"workdir": "~/"}, True), ({"enabled_toolsets": []}, {"enabled_toolsets": None}, False),
-    ({"wrap_response": None}, {"wrap_response": False}, False)])
+    ({"wrap_response": None}, {"wrap_response": False}, False),
+    # The older key alone, which the API server takes too.
+    ({"skills": ["a"], "skill": "a"}, {"skill": "b"}, False), ({"skills": ["a"], "skill": "a"}, {"skill": None}, False),
+    ({"skills": ["a", "b"], "skill": "a"}, {"skill": "a"}, True), ({"skills": None, "skill": "a"}, {"skill": "b"}, False),
+    ({"skills": [], "skill": None}, {"skill": None}, True),
+    ({"script": "./job.sh"}, {"script": "job.sh"}, True), ({"repeat": 3}, {"deliver": "origin"}, True)])
 def test_an_edit_is_judged_by_what_it_means(tracked, stored, sent, same):
     tracked.write_text(json.dumps({"jobs": [_definition(FILE, **stored)]}))
     before = tracked.read_bytes()
@@ -359,6 +364,31 @@ def test_an_edit_is_judged_by_what_it_means(tracked, stored, sent, same):
         with pytest.raises(tracked_definitions.TrackedEditRefused):
             cj.update_job(FILE, sent)
     assert tracked.read_bytes() == before
+
+
+def test_a_link_is_not_its_target(tracked, tmp_path):
+    (tmp_path / "v1").mkdir()
+    (tmp_path / "current").symlink_to(tmp_path / "v1")
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, workdir=str(tmp_path / "current"))]}))
+    assert cj.update_job(FILE, {"workdir": str(tmp_path / "current"), "deliver": "origin"})["deliver"] == "origin"
+    with pytest.raises(tracked_definitions.TrackedEditRefused):
+        cj.update_job(FILE, {"workdir": str(tmp_path / "v1")})
+
+
+def test_a_dashboard_save_with_an_untouched_script_keeps_its_live_change(tracked, monkeypatch):
+    from hermes_cli import profiles, web_models
+    from hermes_cli.web_routers import cron as web_cron
+
+    home = tracked.parent.parent
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: home)
+    monkeypatch.setattr(profiles, "_get_profiles_root", lambda: home / "profiles")
+    (home / "scripts").mkdir()
+    (home / "scripts/job.sh").write_text("echo\n")
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, script="./job.sh")]}))
+    before = tracked.read_bytes()
+    saved = web_cron._update_cron_job_sync(
+        FILE, web_models.CronJobUpdate(updates={"script": "./job.sh", "deliver": "origin"}), "default")
+    assert saved["deliver"] == "origin" and tracked.read_bytes() == before
 
 
 def test_a_run_count_is_runtime(tracked):
@@ -400,6 +430,13 @@ def test_a_skill_rename_in_the_other_modes_changes_the_file(tracked, monkeypatch
     tracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=["old"], skill="old")]}))
     report = cj.rewrite_skill_refs(consolidated={"old": "new"})
     assert _stored(tracked)["skills"] == ["new"] and not report.get("needs_pull_request")
+
+
+def test_a_skill_rename_after_the_json_switch_changes_the_file(tracked, monkeypatch):
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=["old"], skill="old")]}))
+    monkeypatch.setenv(rs.ENV_MODE, "json")  # with overrides still set to only
+    report = cj.rewrite_skill_refs(consolidated={"old": "new"})
+    assert _stored(tracked)["skills"] == ["new"] and not report["needs_pull_request"]
 
 
 def test_the_curator_says_which_jobs_need_a_pull_request(tracked, monkeypatch):

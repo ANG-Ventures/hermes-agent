@@ -8547,7 +8547,9 @@ def rewrite_skill_refs(
 
     with _jobs_lock():
         jobs = load_jobs()
-        found: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        by_pull_request = pull_request_ids()
+        rewrites: list[dict[str, Any]] = []
+        refused: list[dict[str, Any]] = []
         for job in jobs:
             skills_before = _normalize_skill_list(job.get("skill"), job.get("skills"))
             if not skills_before:
@@ -8567,24 +8569,18 @@ def rewrite_skill_refs(
                     new_skills.append(name)
             if not mapped and not dropped:
                 continue
-            found.append((job, {
+            by_pr = str(job.get("id")) in by_pull_request
+            (refused if by_pr else rewrites).append({
                 "job_id": job.get("id"),
                 "job_name": job.get("name") or job.get("id"),
                 "before": list(skills_before),
                 "after": list(new_skills),
                 "mapped": mapped,
                 "dropped": dropped,
-            }))
-        by_pull_request = pull_request_ids() if found else set()
-        rewrites: list[dict[str, Any]] = []
-        refused: list[dict[str, Any]] = []
-        for job, entry in found:
-            if str(job.get("id")) in by_pull_request:
-                refused.append(entry)
-                continue
-            job["skills"] = list(entry["after"])
-            job["skill"] = entry["after"][0] if entry["after"] else None
-            rewrites.append(entry)
+            })
+            if not by_pr:
+                job["skills"] = new_skills
+                job["skill"] = new_skills[0] if new_skills else None
         if refused:
             logger.warning("Curator left the skills of %d cron job(s) alone; git tracks them, so they need a pull "
                            "request: %s", len(refused), ", ".join(str(e["job_id"]) for e in refused))

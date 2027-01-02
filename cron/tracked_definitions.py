@@ -74,9 +74,10 @@ def _text(value: Any) -> Any:
     return (value.strip() if isinstance(value, str) else value) or None
 
 
-def _workdir(value: Any) -> Any:
+def _path(value: Any) -> Any:
+    """The same for ``./job.sh`` and ``job.sh``. A symlink is not its target: it can point elsewhere tomorrow."""
     path = _text(value)
-    return os.path.realpath(os.path.expanduser(path)) if isinstance(path, str) else path
+    return str(Path(os.path.expanduser(path))) if isinstance(path, str) else path
 
 
 def _run_limit(value: Any) -> Any:
@@ -92,7 +93,7 @@ def _run_limit(value: Any) -> Any:
 # How to read a field whose value can be written in more than one way. Not here: ``enabled_toolsets`` (no tools, [], is
 # not the same as no restriction) and ``wrap_response`` (off is not the same as unset).
 _MEANING: dict[str, Callable[[Any], Any]] = {
-    "script": _text, "workdir": _workdir, "timezone": _text, "repeat": _run_limit, "no_agent": bool,
+    "script": _path, "workdir": _path, "timezone": _text, "repeat": _run_limit, "no_agent": bool,
     "failure_deliver": _text, "interpreter": _text, "env": lambda value: value or None}
 
 
@@ -111,9 +112,9 @@ def meaning(job: dict[str, Any], field: str) -> Any:
 def pull_request_ids() -> set[str]:
     """The jobs whose ``TRACKED_FIELDS`` a save refuses to edit: with ``only``, those in a jobs.json git tracks, or may
     track when it cannot say. The caller holds the jobs lock."""
-    from cron.jobs import _current_cron_store, _peek_jobs_unlocked
+    from cron.jobs import _current_cron_store, _peek_jobs_unlocked, _record_mode
 
-    if _rs.overrides_mode() != "only":
+    if _record_mode() != "only":
         return set()
     try:
         if _tracked_as(_current_cron_store().jobs_file) is None:
@@ -131,7 +132,8 @@ def _unchanged_keys(job: dict[str, Any], updates: dict[str, Any]) -> list[str]:
     if {"skill", "skills"}.intersection(updates) and meaning(job, "skills") == meaning(sent, "skills"):
         keys += [k for k in ("skill", "skills") if k in updates]
     repeat = updates.get("repeat")
-    done = (job.get("repeat") or {}).get("completed", 0)
+    stored = job.get("repeat")
+    done = stored.get("completed", 0) if isinstance(stored, dict) else 0
     if "repeat" in updates and meaning(job, "repeat") == meaning(sent, "repeat") and (
             not isinstance(repeat, dict) or repeat.get("completed", done) == done):
         keys.append("repeat")
@@ -144,21 +146,27 @@ def drop_unchanged_fields(job: dict[str, Any], updates: dict[str, Any]) -> None:
     """An editor sends the whole definition of *job* along with every save, in its own spelling. Take what says the
     same as the job out of *updates*: the tracked spelling stays, and so does the slot the job is waiting for. The
     caller holds the jobs lock."""
-    from cron.jobs import parse_schedule
+    from cron.jobs import _normalize_skill_list, parse_schedule
 
     if _rs.overrides_mode() != "only":
         return
     if isinstance(updates.get("schedule"), str):
         updates["schedule"] = parse_schedule(updates["schedule"], timezone=updates.get("timezone", job.get("timezone")))
+    # Alone, the older key of a job with ``skills`` changes nothing. Say what it asks for, so that the save refuses it.
+    asked = {}
+    if "skill" in updates and "skills" not in updates:
+        named = _normalize_skill_list(updates["skill"])
+        if named != meaning(job, "skills")[:1]:
+            asked = {"skills": named}
     # A job made through the tool keeps the new spelling: its definition is a record.
-    if (keys := _unchanged_keys(job, updates)) and str(job.get("id")) in pull_request_ids():
+    keys = _unchanged_keys(job, {**updates, **asked})
+    if (keys or asked) and str(job.get("id")) in pull_request_ids():
+        updates.update(asked)
         for key in keys:
             del updates[key]
 
 
 def _edited_fields(before: dict[str, Any], after: dict[str, Any], resumed: bool) -> list[str]:
-    if before is after:  # the save did not touch this job
-        return []
     fields = [f for f in TRACKED_FIELDS if meaning(before, f) != meaning(after, f)]
     # Not an edit: the due scan repairs a schedule that is no object to {}, and a one-shot resumes at a new time.
     schedule = after.get("schedule")
