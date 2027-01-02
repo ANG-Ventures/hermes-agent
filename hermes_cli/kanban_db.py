@@ -12183,12 +12183,7 @@ def reclaim_task(
         )
         if cur.rowcount != 1:
             return False
-        payload = {
-            "manual": True,
-            "reason": reason,
-            "prev_lock": prev_lock,
-            "retry_status": retry_status,
-        }
+        payload = {"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status}
         if preserve_status:
             # Make the non-promotion explicit in board history so an operator
             # who reclaims a blocked card can see why it did NOT go ready.
