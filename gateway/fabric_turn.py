@@ -858,6 +858,7 @@ def _write_late(store: Any, home: Path, session_id: str, ended: bool = False) ->
     try:
         late = [entry for entry in waiting(home, session_id) if (entry.get("sent") if ended else _row_only(entry))]
         if not late:
+            _full.discard(_waiting_file(home, session_id))
             return 0
         if why := store.takes_no_row(session_id, ended):
             logger.warning("fabric: session %s %s: %d sent message(s) of it get no row", session_id, why, len(late))
@@ -878,7 +879,6 @@ def _leave_to_spool(store: Any, home: Path, session_id: str, late: list[dict]) -
     rows: that is on disk too, and is written before any later row. Blocking."""
     path = _waiting_file(home, session_id)
     if len(late) <= WAITING_MAX:
-        _full.discard(path)
         return
     spooled = store.spooled_inputs()
     over = {entry["owner"] for entry in late[WAITING_MAX:]

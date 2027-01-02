@@ -543,7 +543,7 @@ def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
     class Store:
         rows: list = []
 
-        def append_input_once(self, _session_id, row, now=True):
+        def append_input_once(self, _session_id, row, spooled=None):
             if row["content"] == "two":
                 raise RuntimeError("the store is gone")
             self.rows.append(row)

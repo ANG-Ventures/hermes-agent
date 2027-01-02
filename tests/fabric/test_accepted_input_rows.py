@@ -14,12 +14,14 @@ import pytest
 
 from agent.message_metadata import OVERSIZED_USER_PROMPT
 from gateway import fabric_turn, host_pin
+from gateway.inbound_record import Sent
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import AsyncSessionStore
 from gateway.session_context import _SESSION_TURN_EVENT
 from gateway.shutdown_flush import recover_gateway_pending
-from tests.fabric.test_placed_turn_record import answered, chat, queued, refuses_rows, restarted, sent_to, stored
+from tests.fabric.test_placed_turn_record import (
+    answered, began, chat, looks_fail, queued, refuses_rows, restarted, sent_to, stored)
 from tests.fabric.test_session_host import ALICE, async_wait_until
 
 PAY = "pay the invoice once"
@@ -200,8 +202,73 @@ def test_an_accepted_input_is_one_row_before_its_answer(tmp_path, monkeypatch, e
 WRITE_HELD = fabric_turn._write_held
 
 
-def test_a_waiting_file_that_is_full_takes_no_more_and_says_so_once(tmp_path, monkeypatch, caplog):
-    """The database takes no row for a long time: a message over the cap is answered, and its row waits in the store."""
+async def moves_to_host_c(rig, store, key):
+    rig.answers = True
+    rig.computer("host-c")
+    host_pin.set_session_pin(store, key, "host-c")
+    rig.now[0] += 1000
+
+
+@pytest.mark.parametrize("killed", ["after it began", "before it began"])
+@pytest.mark.parametrize("record", ["written", "queued", "spooled", "unread"])
+def test_a_message_that_began_on_one_computer_is_not_sent_to_another(tmp_path, monkeypatch, record, killed):
+    """host-b has the message when the gateway is killed, and the chat moves to host-c. What began on host-b is not sent
+    there, whatever the record has of it. What is not known to have begun is, unless its row says that it was sent."""
+    async def steps(rig, store, key, session_id, turn):
+        faults = Faults(monkeypatch, store)
+        faults.on |= {"queued": {"writes"}, "spooled": {"writes"}, "unread": {"reads"}}.get(record, set())
+        if record == "spooled":
+            store._transcript_append_failures[session_id] = 99
+        first = turn(PAY, [])
+        await sent_to(rig, first)
+        await async_wait_until({"written": lambda: ("user", PAY) in stored(store, session_id),
+                                "spooled": lambda: list(tmp_path.glob("pending_messages/pending-*.json"))}.get(
+                                    record, lambda: queued(store)))
+        if killed == "after it began":
+            began(rig)
+            assert all(entry["open"] == "" for entry in fabric_turn.waiting(tmp_path, session_id))
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        store = restarted(rig, tmp_path)
+        faults.on.clear()
+        recover_gateway_pending(SimpleNamespace(session_store=store, config=store.config))
+
+        await moves_to_host_c(rig, store, key)
+        second = turn("one more", store.load_transcript(session_id), message_id="m2")
+        sent = await sent_to(rig, second, host="host-c")
+        again = killed == "before it began" and record in ("queued", "unread")      # its row went with the process
+        assert [delivery["message"] for delivery in sent["deliveries"]] == [PAY] * again + ["one more"]
+        rig.hosts._turns[sent["turn"]]["reply"] = "ok"
+        rig.hosts._done({"turn": sent["turn"], "result": {}})
+        await second
+        assert stored(store, session_id) == [("user", PAY), ("user", "one more")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_sent_elsewhere_is_not_sent_again_on_a_failed_look(tmp_path, monkeypatch):
+    """Whether host-c may be sent it cannot be told from a record that cannot be read: the next turn asks again."""
+    async def steps(rig, store, key, session_id, turn):
+        first = turn(PAY, [])
+        await sent_to(rig, first)
+        await async_wait_until(lambda: stored(store, session_id))
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        store = restarted(rig, tmp_path)
+        await moves_to_host_c(rig, store, key)
+        looks_fail(monkeypatch, 1)
+        second = turn("one more", store.load_transcript(session_id), message_id="m2")
+        sent = await sent_to(rig, second, host="host-c")
+        assert [delivery["message"] for delivery in sent["deliveries"]] == ["one more"]
+        assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == [PAY, "one more"]
+        second.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("killed", ["while it waits for its computer", "after the send", "after its answer"])
+def test_a_message_over_the_cap_has_a_copy_on_disk(tmp_path, monkeypatch, caplog, killed):
+    """The database takes no row for a long time. The waiting file keeps its size, and a gateway that is killed at any
+    time has every message on disk: in that file, or as a row in the store's spool."""
     monkeypatch.setattr(fabric_turn, "WAITING_MAX", 2)
 
     async def steps(rig, store, key, session_id, turn):
@@ -210,12 +277,92 @@ def test_a_waiting_file_that_is_full_takes_no_more_and_says_so_once(tmp_path, mo
         for number in range(5):
             await one.run(f"message {number}", f"m{number}", f"reply {number}")
         assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["message 0", "message 1"]
-        assert caplog.text.count("get no copy on disk") == 1
+        assert caplog.text.count("the next ones wait in the store's spool only") == 1
+        if killed == "after its answer":
+            await one.run(PAY, "m5", "paid")
+        else:
+            if killed == "while it waits for its computer":
+                rig.hosts._process, start = (lambda *_a: asyncio.Event().wait()), rig.hosts._process
+            last = turn(PAY, [], message_id="m5")
+            await async_wait_until(lambda: PAY in [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)])
+            if killed == "after the send":
+                await sent_to(rig, last, 6)
+            else:
+                rig.hosts._process = start
+            last.cancel()
+            await asyncio.gather(last, return_exceptions=True)
+        store = one.store = restarted(rig, tmp_path)
         faults.on.clear()
-        await one.run("message 5", "m5", "reply 5")
-        assert stored(store, session_id) == [
-            (role, f"{what} {number}") for number in range(6) for role, what in (("user", "message"), ("assistant", "reply"))]
+        recover_gateway_pending(SimpleNamespace(session_store=store, config=store.config))
+        rig.conns["host-b"].sent.clear()
+        one.sent = 0
+        await one.run("one more", "m6", "ok")
+        want = [(role, f"{what} {number}") for number in range(5) for role, what in (("user", "message"), ("assistant", "reply"))]
+        its = [("user", PAY), ("assistant", "paid")] if killed == "after its answer" else [("user", PAY)]
+        assert stored(store, session_id) == [*want, *its, ("user", "one more"), ("assistant", "ok")]
         assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_refused_message_leaves_the_record_when_the_waiting_file_cannot_be_written(tmp_path, monkeypatch):
+    async def steps(rig, store, key, session_id, turn):
+        one = Chat(rig, store, key, session_id, turn)
+
+        def unwritable():
+            def fails(*_args):
+                raise PermissionError("the folder cannot be written")
+            monkeypatch.setattr(fabric_turn, "_rewrite", fails)
+        await one.run(PAY, "m1", "too long", "the conversation is too long", out=unwritable, written=True)
+        assert stored(store, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("current", [False, True], ids=["no chat is in it", "a chat is in it"])
+def test_a_conversation_a_compression_ended_with_no_live_child_is_tried_once(tmp_path, monkeypatch, caplog, current):
+    """It refuses every row for good: the copy on disk was tried at every turn without end."""
+    async def steps(rig, store, key, session_id, _turn):
+        fabric_turn._keep_sent(tmp_path, session_id, [fabric_turn._entry(session_id, PAY, "m1", None)])
+        if not current:
+            store.reset_session(key)
+            store.persistence.sessions.reopen(session_id)
+        store.persistence.sessions.end(session_id, "compression")
+        for _ in range(3):
+            if current:
+                fabric_turn._write_late(store, tmp_path, session_id)
+            else:
+                fabric_turn._write_ended(store, tmp_path)
+        assert fabric_turn.waiting(tmp_path, session_id) == [] and queued(store) == []
+        assert [record.levelname for record in caplog.records if session_id in record.getMessage()] == ["WARNING"]
+        assert "has no live continuation" in caplog.text
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_waiting_file_that_cannot_be_read_stops_no_other_chat(tmp_path, monkeypatch):
+    async def steps(rig, store, _key, session_id, turn):
+        (tmp_path / fabric_turn.WAITING_DIR).mkdir()
+        (tmp_path / fabric_turn.WAITING_DIR / "damaged").write_bytes(b"\xff\xfe\xff")
+        assert (await answered(rig, turn(PAY, []), reply="paid"))["final_response"] == "paid"
+        assert stored(store, session_id) == [("user", PAY)]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_comes_again_with_a_new_file_is_told_once(tmp_path, monkeypatch):
+    """Sent before the kill, and its line waits on for what became of it: the computer was sent its text twice."""
+    async def steps(rig, store, _key, session_id, turn):
+        first = turn(PAY, [], persist={"sent": (Sent("m1", words=PAY),)})
+        await sent_to(rig, first)
+        await async_wait_until(lambda: stored(store, session_id))
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        store = restarted(rig, tmp_path)
+        bill = tmp_path / "bill.txt"
+        bill.write_text("42")
+        again = turn(PAY, [], persist={"sent": (Sent("m1", words=PAY, files=(str(bill),)),)})
+        sent = await sent_to(rig, again, 2)
+        assert [(one["message"], len(one["parts"])) for one in sent["deliveries"]] == [(PAY, 2)]
+        began(rig)
+        await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [])
+        again.cancel()
     chat(tmp_path, monkeypatch, steps)
 
 
@@ -255,27 +402,46 @@ RAW_WRITERS = {
     "_enqueue_transcript_message": {
         ("session_transcript.py", "_append_to_transcript_serialized"): "as above",
         ("session_transcript.py", "take_back_inputs"): "a note that takes an input out: it never becomes a row"},
-    "messages.append": {
+    "messages.append*": {
         ("session_transcript.py", "_append_transcript_message"): "as above",
         ("shutdown_flush.py", "_recover_one_payload"): "inside write_transcript_row",
         ("host_pin.py", "append_outside_a_turn"): "a row no turn ran for: it has no mark",
-        ("run.py", "_persist_telegram_aggregate_constituents"): "an observed, empty row that carries a platform id"},
+        ("run.py", "_persist_telegram_aggregate_constituents"): "an observed, empty row that carries a platform id",
+        ("mirror.py", "_append_to_sqlite"): "a row no turn ran for: it has no mark",
+        ("wake.py", "persist_delegation_delivery"): "a delegation's result: it has no mark",
+        ("session_ask.py", "_note"): "a note of the gateway: it has no mark",
+        ("session_completion_notes.py", "note_if_unviewed"): "as above",
+        ("session_note.py", "_append"): "as above"},
+    "messages, kept under a name": {
+        ("session_stored_reads.py", "_segment_window"): "the rows of a page that was read",
+        ("outbound/send.py", "_send_on_behalf"): "a function that cuts a text into messages"},
 }
 
 
 def called(tree):
-    """``(function it is in, name)`` of each call, and of each of these names that is handed on."""
-    def walk(node, inside):
+    """``(function it is in, name)`` of each call, and of each of these names that is handed on. A repository of rows
+    (``x.messages``) that is not used at once (``m = x.messages``) is one: what is called on it is not seen."""
+    def walk(node, inside, used=False):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             inside = node.name
         if isinstance(node, ast.Attribute):
-            owner = node.value.attr if isinstance(node.value, ast.Attribute) else ""
-            yield inside, f"{owner}.{node.attr}" if (owner, node.attr) == ("messages", "append") else node.attr
+            if isinstance(node.value, ast.Attribute) and node.value.attr == "messages" and node.attr.startswith("append"):
+                yield inside, "messages.append*"
+            elif node.attr == "messages" and not used:
+                yield inside, "messages, kept under a name"
+            else:
+                yield inside, node.attr
         elif isinstance(node, ast.Name):
             yield inside, node.id
         for child in ast.iter_child_nodes(node):
-            yield from walk(child, inside)
+            yield from walk(child, inside, isinstance(node, ast.Attribute))
     return walk(tree, "")
+
+
+@pytest.mark.parametrize("line", ["store.messages.append(row)", "store.messages.append_batch(rows)",
+                                  "m = store.messages; m.append(row)", "write(store.messages)"])
+def test_the_walk_sees_a_writer_in_each_of_its_shapes(line):
+    assert {name for _inside, name in called(ast.parse(line))} & set(RAW_WRITERS)
 
 
 def test_nobody_writes_a_row_past_the_one_writer():
