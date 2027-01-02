@@ -123,6 +123,8 @@ class CutTurn:
     session_id: str
     marked_at: float
     replaced: bool = False  # a newer conversation has the chat
+    origin: Optional[SessionSource] = None  # of a replaced one: who wrote there, and through which bot
+    transport_profile: Optional[str] = None
 
     @property
     def expired(self) -> bool:
@@ -132,18 +134,23 @@ class CutTurn:
 def untold_cut_turns(entry: SessionEntry) -> list[CutTurn]:
     """The cut turns this chat still has to be told about (``stuck_loop_counts.tell_unanswered``): the one a breaker
     suspended it in while it was marked to resume, and those of suspended conversations new messages replaced."""
-    found = [CutTurn(str(kept["session_id"]), kept["marked_at"], replaced=True)
+    from gateway.session import SessionSource
+    found = [CutTurn(str(kept["session_id"]), kept["marked_at"], True, SessionSource.from_dict(kept["origin"]),
+                     kept["transport_profile"])
              for kept in entry.metadata.get(UNANSWERED_KEY) or ()]
     marked_at = entry.last_resume_marked_at
     if entry.suspended and entry.resume_pending and entry.user_stopped_at is None and marked_at is not None:
-        found.append(CutTurn(entry.session_id, marked_at.timestamp()))
+        found.append(CutTurn(entry.session_id, marked_at.timestamp(), False, entry.origin, entry.transport_profile))
     return found
 
 
 def kept_for_successor(ended: SessionEntry) -> dict[str, Any]:
     """The metadata with which the conversation that replaces *ended* still owes the notice."""
-    untold = [{"session_id": turn.session_id, "marked_at": turn.marked_at}
-              for turn in untold_cut_turns(ended) if not turn.expired]
+    from gateway.bot_peer_notices import automatic_notices_allowed  # a bot gets none, and ``to_dict`` forgets it is one
+    untold = [{"session_id": turn.session_id, "marked_at": turn.marked_at, "origin": turn.origin.to_dict(),
+               "transport_profile": turn.transport_profile}
+              for turn in untold_cut_turns(ended)
+              if turn.origin is not None and automatic_notices_allowed(turn.origin) and not turn.expired]
     return {UNANSWERED_KEY: untold} if untold else {}
 
 

@@ -189,20 +189,23 @@ async def command_starts(adapter: Any, event: Any) -> bool:
     (11 commands of a kill run were lost in those 45 to 200 ms). False when a
     sweep gave it and that write failed: the disk still says unfinished, so it would run now and again at the next
     start. It stays unfinished and does not run. One typed live runs all the same: a full disk never blocks /stop."""
-    state, ids, swept = adapter._restart_recovery, [], {}
+    state, ids, swept, prepared = adapter._restart_recovery, [], {}, False
     try:
         ids = event_ids(state, event)
         swept = state.swept(ids)
         starting = state.unfinished_of(ids)
         if not starting:
             return True
-        if await asyncio.to_thread(state.command_about_to_start, starting):
+        prepared = await asyncio.to_thread(state.command_about_to_start, starting)
+        if prepared:
             state.command_begins(starting)
             return True
     except Exception:
         logger.debug("[%s] could not record a command", adapter.name, exc_info=True)
     if not swept:
         state.settled(ids)
+        if prepared:  # the state can be written and the short append could not: the disk still says unfinished
+            await asyncio.to_thread(state.flush)
         return True
     for mid, cid in swept.items():
         state.take(cid, mid)

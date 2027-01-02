@@ -190,6 +190,32 @@ async def test_two_replaced_conversations_are_both_told(home, monkeypatch):  # n
 
 
 @pytest.mark.asyncio
+async def test_a_bot_that_writes_next_does_not_cancel_the_persons_notice(home, monkeypatch):  # noqa: F811
+    """A shared thread: the notice asked whether the newest sender is a bot, and bots get none."""
+    import dataclasses
+    gateway = _Gateway(home, monkeypatch)
+    _cut_and_suspended(gateway, "first question")
+    gateway.store.get_or_create_session(dataclasses.replace(gateway.source, is_bot=True))
+
+    owed = await gateway.start()
+
+    assert ["your earlier message here was not answered" in text for _chat, text, _marker in owed] == [True]
+
+
+@pytest.mark.asyncio
+async def test_an_old_notice_leaves_the_newer_cut_turn_to_resume(home, monkeypatch):  # noqa: F811
+    """Its ledger row has the chat's key and is newer than the cut turn: it counted as that turn's answer."""
+    gateway = _Gateway(home, monkeypatch)
+    _cut_and_suspended(gateway, "first question")
+    gateway.heard(5, "second question")  # in a new conversation, and cut too
+
+    owed = await gateway.start()
+
+    assert ["your earlier message here was not answered" in text for _chat, text, _marker in owed] == [True]
+    assert gateway.entry().resume_pending, "the second question is neither answered nor told about"
+
+
+@pytest.mark.asyncio
 async def test_a_notice_stored_while_the_conversation_is_replaced_erases_no_other(home, monkeypatch):  # noqa: F811
     from gateway.session import AsyncSessionStore
     from gateway.session_lifecycle import untold_cut_turns
@@ -237,7 +263,7 @@ async def test_the_notice_of_a_replaced_conversation_reads_its_own_profiles_stor
                              user_name="alice", scope_id=None, profile="work")
     entry = SimpleNamespace(session_key="agent:work:discord:dm:1", origin=source, transport_profile="work")
 
-    await _tell_cut_turn(AsyncSessionStore(store), entry, CutTurn("old", time.time(), replaced=True))
+    await _tell_cut_turn(AsyncSessionStore(store), entry, CutTurn("old", time.time(), True, source, "work"))
 
     assert told.call_count == 1, "no message was found in the launch profile's store"
     store.close_all_db_handles()

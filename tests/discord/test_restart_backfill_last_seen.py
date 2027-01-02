@@ -17,7 +17,7 @@ import tests.e2e.conftest  # noqa: F401  # its discord.py double has to be in pl
 import discord
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
-from plugins.platforms.discord import restart_backfill_sweep
+from plugins.platforms.discord import restart_backfill_seen, restart_backfill_sweep
 from plugins.platforms.discord.adapter import _DiscordRestartRecoveryState
 from tests.discord.test_restart_backfill import (
     _build_adapter_with_store, _FakeAuthor, _make_msg, _seed_session_for_channel, append_row)
@@ -939,7 +939,7 @@ async def test_a_command_killed_while_it_waited_runs_once_at_the_next_start(home
 
 @pytest.mark.parametrize("typed", ["heard live", "while away"])
 @pytest.mark.parametrize("killed, runs_again", [
-    ("before it acts", True), ("as it acts", False), ("by a power cut", False), ("after the clock was set", True),
+    ("before it acts", True), ("as it acts", False), ("by a power cut", False), ("where no boot has a name", False), ("after the clock was set", True),
     ("as the append failed", True)])
 @pytest.mark.asyncio
 async def test_a_command_counts_as_finished_only_when_it_acts(home, monkeypatch, typed, killed, runs_again):
@@ -976,6 +976,10 @@ async def test_a_command_counts_as_finished_only_when_it_acts(home, monkeypatch,
     _put_back(at_the_kill["as it acts" if killed == "as it acts" else "before it acts"])
     if killed == "by a power cut":  # the line that says it began may be lost with the page cache
         monkeypatch.setattr("plugins.platforms.discord.restart_backfill_seen.machine_boot", lambda: "the next boot")
+    elif killed == "where no boot has a name":  # Windows: a power cut cannot be told from a kill
+        for path in home.rglob("discord_restart_recovery.json"):
+            path.write_text(path.read_text().replace(restart_backfill_seen.machine_boot(), ""))
+        monkeypatch.setattr("plugins.platforms.discord.restart_backfill_seen.machine_boot", lambda: "")
     elif killed == "after the clock was set":
         monkeypatch.setattr("psutil.boot_time", lambda: time.time() + 1)
     elif killed == "as the append failed":  # the disk took the id and not the end of the line
@@ -1412,6 +1416,23 @@ async def test_a_photo_that_joined_a_stored_prompt_and_is_not_in_its_file_runs_b
     adapter._dispatched.clear()
     await adapter._backfill_missed_messages()
     assert _texts(adapter) == ["the photo"], "no row of its own yet: the next start runs it, and not the prompt"
+
+
+@pytest.mark.asyncio
+async def test_a_live_command_whose_begin_could_not_be_appended_is_on_disk_as_finished_before_it_acts(home, monkeypatch):
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987193, dm_with=PERSON)
+    state = adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    state.note_message(dm.say(_id(60), "the first write is not batched"))
+    state.flush()
+    command = dm.say(_id(1), "/undo")
+    adapter._note_heard(command)
+    monkeypatch.setattr(state, "command_begins", lambda ids: _full_disk())
+
+    assert await adapter.note_command_starts(SimpleNamespace(message_id=str(command.id)))
+
+    after_a_kill = dict(_DiscordRestartRecoveryState(persist_interval_s=3600.0).open_chats()[2])[str(dm.id)]
+    assert command.id not in after_a_kill["o"], "the next start runs it again"
 
 
 @pytest.mark.asyncio

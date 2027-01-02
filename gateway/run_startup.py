@@ -565,10 +565,11 @@ class GatewayStartupMixin:
         turn to resume) and return rows safe to redeliver. Startup recovery is best-effort;
         runtime reconnect recovery (``require_success``) is stricter: if the session-store write
         fails the response must not be sent, or the turn could be resumed too."""
+        from gateway.delivery_ledger import NOTICE_ID
         sendable = []
         for row in claimed:
             session_key = row.get("session_key") or ""
-            if not session_key:
+            if not session_key or str(row.get("obligation_id")).startswith(NOTICE_ID):
                 sendable.append(row)
                 continue
             try:
@@ -1551,11 +1552,15 @@ class GatewayStartupMixin:
             logger.info("Previous gateway exited cleanly — skipping session suspension")
             # A turn the stop cancelled can have stored its reply after the last adapter closed (rig: m019, t_fc476a64).
             failed: set[str] = set()
+            swept = False
             with _log_suppressed(logging.WARNING, "Reply recovery after a clean stop failed: %s"):
                 from gateway.session_lifecycle import crash_turn_max_age
                 if owed := await self._ledger_crash_left_replies(crash_turn_max_age(), failed):
                     logger.info("The last stop left %d stored reply(ies) unsent; they are owed delivery", owed)
+                swept = True
             try:
+                if not swept:  # nobody looked: every marker stays for the next start
+                    failed = {e.active_turn_token for e in await self.async_session_store.snapshot_entries()} - {None}
                 discarded = await self._consume_clean_shutdown_marker(_clean_marker, failed)
             except Exception as exc:
                 logger.error(

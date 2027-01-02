@@ -185,7 +185,8 @@ class SeenChatsState:
             begun = set()
         except OSError:
             return {_as_id(mid) for mid in starting}  # cannot tell: never twice
-        return {_as_id(mid) for mid, boot in starting.items() if _as_id(mid) in begun or boot != machine_boot()}
+        now = machine_boot()  # "" where a boot has no name (Windows): that proves nothing, so never twice
+        return {_as_id(mid) for mid, boot in starting.items() if _as_id(mid) in begun or not now or boot != now}
 
     def command_about_to_start(self, message_ids: Iterable[Any]) -> bool:
         """Write down that these commands begin next, still unfinished until ``command_begins``. False when it could
