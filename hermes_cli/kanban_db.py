@@ -9472,8 +9472,9 @@ def _validate_comment_args(
 
 
 def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False) -> None:
-    """Refuse a ``deadman: hold`` line the deadman would not honour, and an operator's ``merge-hold: release`` line with
-    more text on it (:func:`kanban_records_pr_state.check_release`), judged on the author as
+    """Refuse a ``deadman: hold`` line the deadman would not honour, an operator's ``merge-hold: release`` line with
+    more text on it and a ``merge-hold:`` line that names no checkable end
+    (:func:`kanban_records_pr_state.check_release`, ``check_merge_hold``), judged on the author as
     :func:`add_comment` STORES it (subagent marker included). A caller that writes its comment after
     a lifecycle transition calls this first, so a refusal never strands the transition (Prism e233b2a07b96)."""
     from hermes_cli.kanban_close_on_guard import check_hold_author
@@ -9482,6 +9483,7 @@ def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool =
         author = author.strip() + SUBAGENT_AUTHOR_MARKER
     check_hold_author(task_id, author, body)
     _krstate.check_release(author, body, unproven=unproven)
+    _krstate.check_merge_hold(task_id, author, body)
 
 
 # Bound on an unhonoured ``--author`` label kept for forensics (see add_comment).
@@ -12092,7 +12094,7 @@ def reclaim_task(
     death cannot be proven.
     """
     row = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id "
+        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id, card_kind "
         "FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
@@ -12155,6 +12157,7 @@ def reclaim_task(
     # ``unblock_task`` / ``promote_task`` remain the only ways out of blocked.
     held_status = row["status"]
     preserve_status = held_status in ("blocked", "triage", "scheduled")
+    policy = _kdb.work_policy(row)
     with write_txn(conn):
         if _dead_claim_release_voided(conn, task_id, termination):
             # The override (and every dead-claimer release at the bound,
@@ -12177,26 +12180,23 @@ def reclaim_task(
             # verdict is a live worker the verdict never saw (FleetReview
             # 8a8140b0725a on #1404).
             "AND worker_pid IS ?",
-            (held_status if preserve_status else retry_status, task_id, prev_lock,
+            (held_status if preserve_status else policy.requeue_status(retry_status), task_id, prev_lock,
              row["current_run_id"], row["worker_pid"]),
         )
         if cur.rowcount != 1:
             return False
-        payload = {
-            "manual": True,
-            "reason": reason,
-            "prev_lock": prev_lock,
-            "retry_status": retry_status,
-        }
+        payload = {"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status}
         if preserve_status:
             # Make the non-promotion explicit in board history so an operator
             # who reclaims a blocked card can see why it did NOT go ready.
             payload["status_preserved"] = held_status
-        _record_reclaim(
+        run_id = _record_reclaim(
             conn, task_id, termination,
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
             payload=payload,
         )
+        if not preserve_status and not policy.retry:
+            _kdb.park_event(conn, task_id, outcome="reclaimed", retry_status=retry_status, run_id=run_id)
     # Operator intervention — they've looked at the task, so the
     # consecutive-failures counter is now stale. Give the next retry
     # a fresh budget. (_clear_failure_counter opens its own write_txn,

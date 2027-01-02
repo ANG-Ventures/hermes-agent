@@ -362,6 +362,14 @@ def note_inbound_settled(adapter: Any, event: Any) -> None:
         note(event)
 
 
+def note_inbound_stored(adapter: Any, event: Any) -> None:
+    """``event`` is on disk for the next process, which runs it from there. For an adapter whose sender keeps a copy
+    until it is told (a Discord holder); one that reads its chats again knows the stored messages by their files."""
+    note = getattr(adapter, "note_inbound_stored", None)
+    if callable(note):
+        note(event)
+
+
 async def note_command_starts(adapter: Any, event: Any) -> bool:
     """A typed command is about to act; while it was parked or queued it had not. An adapter that reads its chats
     again after a restart has that on disk when this returns, so a command runs at most once. False: the caller must

@@ -1,9 +1,11 @@
 """Queued relay work is retried on late connection; unknown work stays paused."""
+import asyncio
 import json
 
 import pytest
 
 from gateway.config import GatewayConfig, Platform
+from gateway.platforms.base import SendResult
 from gateway.run import GatewayRunner
 from gateway.session_authority import SessionAuthority, initialize_session_authority
 from tests.fixtures.storage_holder import raw_holder, schema_sql
@@ -73,6 +75,67 @@ async def test_late_relay_connection_recovers_durable_queue(tmp_path, monkeypatc
                     assert connector.replies('late-chat')[-1]['metadata']['user_id'] == 'late-owner'
         finally:
             authority.persistence.close()
+
+
+class _LocalDiscord:
+    """The gateway's own Discord connection, as far as recovery asks it."""
+
+    platform = Platform.DISCORD
+
+    def __init__(self, reachable):
+        self.reachable, self.said = reachable, []
+
+    async def send(self, chat_id, content, metadata=None):
+        self.said.append((chat_id, content))
+        return SendResult(success=self.reachable, error=None if self.reachable else 'no route')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('status', 'reachable', 'relay'), [
+    ('queued', True, None), ('unknown', True, None), ('queued', False, None), ('queued', True, 'ws://relay')])
+async def test_after_a_switch_to_the_local_connection_the_chat_is_told_what_the_holder_had_handed_over(
+        tmp_path, monkeypatch, status, reachable, relay):
+    """Such a message is bound to the holder's link. It stayed stored without a word. Closed only once the chat
+    was told, and not while a relay that may still come could run it."""
+    from gateway.run_runtime import recover_gateway_native_sessions
+    connector, config = _Connector('discord'), GatewayConfig(sessions_dir=tmp_path / 'sessions')
+    raw = {'text': 'left behind', 'message_id': 'left-1', 'source': {
+        'platform': 'discord', 'chat_id': 'left-chat', 'user_id': 'left-owner', 'scope_id': 'left-guild'}}
+    async with websockets.serve(connector, '127.0.0.1', 0) as server:
+        runner = GatewayRunner(config)
+        with monkeypatch.context() as held:
+            held.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
+            authority = await initialize_session_authority(runner, profile_id='default', instance_id='left-1')
+            try:
+                async with _wired_relay(runner, connector, f'ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/relay'
+                                        ) as (_, ws):
+                    await ws.send(json.dumps({'type': 'inbound', 'event': raw, 'bufferId': 'left'}) + '\n')
+                    await async_wait_until(lambda: any(f.get('type') == 'inbound_ack' for f in connector.outgoing),
+                                           timeout=10, what='queued admission ACK')
+                sid = next(iter(authority.sessions))
+                if status == 'unknown':
+                    raw_holder(authority.persistence)._execute_write(
+                        lambda conn: conn.execute("UPDATE session_admissions SET status='unknown',generation=1"))
+            finally:
+                authority.persistence.close()
+
+    runner, local = GatewayRunner(config), _LocalDiscord(reachable)
+    monkeypatch.setattr('gateway.relay.relay_url', lambda: relay)
+    monkeypatch.setattr(runner, '_adapter_for_source', lambda _source: local)
+    authority = await initialize_session_authority(runner, profile_id='default', instance_id='left-2')
+
+    async def no_hosted(_runner):
+        return None
+    monkeypatch.setattr('gateway.session_hosted_service.ensure_hosted_service', no_hosted)
+    try:
+        assert set((await recover_gateway_native_sessions(runner)).values()) == {'not_found'}
+        await asyncio.gather(*runner._background_tasks)
+        rows = authority.persistence.admissions.list(session_id=sid, pending_only=False)
+        closed = reachable and relay is None
+        assert [row.status for row in rows] == ['terminal' if closed else status]
+        assert [chat for chat, text in local.said if '1 earlier message' in text] == ['left-chat'] * (relay is None)
+    finally:
+        authority.persistence.close()
 
 
 def _fail_first_recovery(monkeypatch, run_runtime):

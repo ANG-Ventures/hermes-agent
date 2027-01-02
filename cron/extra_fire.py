@@ -8,11 +8,14 @@ slot on ``fire_claim["extra_slot"]``; every later step (``claim_dispatch``, ``ma
 reads that stamp, so a crash between claim and completion leaves ``next_run_at`` on the slot.
 """
 from datetime import datetime, timedelta
+from itertools import takewhile
 from typing import Any, Optional
 
 from cron import skew_cuts
 
 RESTORE_KEY = "manual_run_restore_at"  # trigger_job's overwritten next_run_at
+AHEAD_KEY = "manual_run_ahead"  # the queued run-now of a one-shot was asked for before its slot was due
+MOVED_KEY = "slot_moved_from"  # ``settle_late``: {"to": where a boot put the slot, "due": its own time}
 _CLAIM_KEY = "extra_slot"
 # What a one-shot's claim took, for the boot that finds its run lost: the slot it used up (None: an extra fire) and the
 # run-now it started. The ledger row of the run is older than the claim, so its times can tell neither.
@@ -38,6 +41,13 @@ def restore_target(job: dict[str, Any]) -> Optional[str]:
     """The slot a new ``trigger_job`` must save: a repeated trigger before the claim keeps the
     first trigger's saved slot, never that trigger's own "now"."""
     return job.get(RESTORE_KEY) if queued(job) else job.get("next_run_at")
+
+
+def ahead_marker(job: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """What ``trigger_job`` writes down for ``_older_than_slot``: a slot can be moved later, its request cannot tell."""
+    if (job.get("schedule") or {}).get("kind") != "once":
+        return {}
+    return {AHEAD_KEY: _future_slot(restore_target(job), now) is not None}
 
 
 def _future_slot(value: Any, now: datetime) -> Optional[str]:
@@ -214,8 +224,30 @@ def left_slot(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     if not slot_unused(job, attempt):
         return False
     if attempt.get("claim") and not slot_unused(job, {**attempt, "claim": {}}):
-        settle(job, _hermes_now().isoformat())
+        settle_late(job, _hermes_now().isoformat())
     return True
+
+
+def moved_back(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
+    """The unused slot of a one-shot (``slot_unused``) lies before *attempt*, so its owner put it there since."""
+    from cron.jobs import _instant_before, _parse_aware
+
+    claimed, slot = _parse_aware(attempt.get("claimed_at")), _parse_aware(restore_target(job))
+    return claimed is not None and slot is not None and not _instant_before(claimed, slot)
+
+
+def settle_late(job: dict[str, Any], now: str) -> None:
+    """``settle`` a one-shot's slot at a boot. Due now, it also runs for a job that does not catch up, and the run
+    still says how late it is (``due_since``)."""
+    was = restore_target(job)
+    settle(job, now)
+    job[MOVED_KEY] = {"to": restore_target(job), "due": due_since(job, was) or was}
+
+
+def due_since(job: dict[str, Any], slot: Any) -> Optional[str]:
+    """The time *slot* was due before ``settle_late`` moved it; None for any other slot."""
+    moved = job.get(MOVED_KEY)
+    return moved["due"] if isinstance(moved, dict) and _same_instant(moved.get("to"), slot) else None
 
 
 def asked_since(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
@@ -232,13 +264,35 @@ def asked_since(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
 
 def _older_than_slot(job: dict[str, Any], now: datetime) -> bool:
     """The queued run-now was asked for over its grace ago, ahead of a slot that is due by now. A dispatch hold in
-    between made it late, but the slot is due too, and that runs with the job's own prompt."""
-    from cron.jobs import ONESHOT_GRACE_SECONDS, _elapsed_seconds, _instant_before, _parse_aware
+    between made it late, but the slot is due too, and that runs with the job's own prompt. The request says that it was
+    ahead (``ahead_marker``): a boot or the end of a run can have moved the slot past one asked for after it."""
+    from cron.jobs import ONESHOT_GRACE_SECONDS, _elapsed_seconds, _parse_aware
 
-    asked, slot = _parse_aware(job["manual_run_at"]), _parse_aware(job[RESTORE_KEY])
-    return (asked is not None and slot is not None and _instant_before(asked, slot)
-            and not _future_slot(job[RESTORE_KEY], now)
+    asked = _parse_aware(job["manual_run_at"])
+    return (bool(job.get(AHEAD_KEY)) and asked is not None and slot_came_by(job, now)
             and _elapsed_seconds(now, asked) > ONESHOT_GRACE_SECONDS)
+
+
+def refused_since(job_id: str, execution_id: str) -> bool:
+    """Was a fire of the job refused after the run *execution_id* was claimed?"""
+    from cron.executions import is_refused, list_executions
+
+    since = takewhile(lambda row: row["id"] != execution_id, list_executions(job_id=job_id))  # newest first
+    return any(is_refused(row) for row in since)
+
+
+def refused_fire_owed(job: dict[str, Any], execution_id: str) -> bool:
+    """A recurring job whose lost run *execution_id* had a fire refused over it, and that still has a queued run-now or
+    a slot that came due since. Recording the lost run on the job would drop both (``mark_job_run``); the run that is
+    owed records its own outcome."""
+    from cron.jobs import _instant_at_or_before, _parse_aware, _hermes_now
+
+    if (job.get("schedule") or {}).get("kind") == "once":
+        return False
+    due = _parse_aware(job.get("next_run_at"))
+    if not (queued(job) or job.get("pending_slot") or due is not None and _instant_at_or_before(due, _hermes_now())):
+        return False
+    return refused_since(job["id"], execution_id)
 
 
 def _past_grace(job: dict[str, Any], now: datetime) -> bool:
@@ -264,12 +318,13 @@ def request_waits(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
             and (job_catches_up(job) or not _past_grace(job, _hermes_now())))
 
 
-def keep_request(job: dict[str, Any]) -> None:
-    """Leave only the queued run-now (``request_waits``): the slot under it is used up."""
-    from cron.jobs import _note_occurrence
+def keep_request(job: dict[str, Any], success: bool, error: Optional[str], status: Optional[str] = None) -> None:
+    """Record the outcome of the run that used up the slot, and leave only the queued run-now (``request_waits``)."""
+    from cron.jobs import _record_run_outcome, _hermes_now
 
-    _note_occurrence(job["id"], finished=False)
-    job[RESTORE_KEY] = None
+    request = {**held_markers(job), RESTORE_KEY: None}
+    _record_run_outcome(job, success, error, None, status, _hermes_now().isoformat())
+    job.update(request)
     _free_dispatch(job)
 
 
@@ -293,11 +348,12 @@ def _free_dispatch(job: dict[str, Any]) -> None:
         repeat["completed"] = min(int(repeat.get("completed") or 0), times - 1)
 
 
-def slot_used_or_release(job_id: str, attempt: dict[str, Any]) -> bool:
+def slot_used_or_release(job_id: str, attempt: dict[str, Any], success: bool = False, error: Optional[str] = None,
+                         status: Optional[str] = None) -> bool:
     """True, and nothing written: the lost run took the job's slot and nothing else waits. Else the pending slot of a
-    one-shot is not the one it was for, or a run-now was queued since: like a hand run's, its ledger row stays and the
-    job only loses the dead claims, as a ``last_run_at`` would say the job ran. Also False without the fire fence, when
-    ``mark_job_run`` writes nothing either."""
+    one-shot is not the one it was for: like a hand run's, its ledger row stays and the job only loses the dead claims,
+    as a ``last_run_at`` would say the job ran. Or a run-now was queued since: the outcome given here is recorded and the
+    run-now stays. Also False without the fire fence, when ``mark_job_run`` writes nothing either."""
     from cron.jobs import _under_fire_fence, _with_job, save_jobs
 
     def apply(jobs, _i, job):
@@ -305,7 +361,7 @@ def slot_used_or_release(job_id: str, attempt: dict[str, Any]) -> bool:
         if left_slot(job, lost):
             keep_slot(job, lost)
         elif request_waits(job, lost):
-            keep_request(job)
+            keep_request(job, success, error, status)
         else:
             return True
         for claim in ("fire_claim", "run_claim"):
@@ -333,7 +389,7 @@ def drop_expired(job: dict[str, Any], now: datetime) -> bool:
     return True
 
 
-_MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt")
+_MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt", AHEAD_KEY)
 
 
 def drop_markers(job: dict[str, Any]) -> None:

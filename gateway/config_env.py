@@ -375,22 +375,24 @@ def _enable_plugin_platforms_from_env(config: GatewayConfig, entries: list) -> N
 
 def _discord_through_holder(config: GatewayConfig) -> bool:
     """``platforms.discord.connection: holder``: the relay on, this gateway's own Discord connection off."""
-    from gateway.relay.holder_switch import NOT_KNOWN, THROUGH_HOLDER, discord_holder
+    from gateway.relay.holder_switch import NOT_KNOWN, NOWHERE, THROUGH_HOLDER, asked_holder
     discord = config.platforms.get(Platform.DISCORD)
     if config.discord_holder is not None:
         # The load's own read of config.yaml; when that failed, the holder the settings last named, and then
         # config.yaml gave this config no Discord block: the bot's token alone must not connect it from here.
         holder = config.discord_holder[0]
-        if holder is NOT_KNOWN:  # nor from anywhere, until a read says who has the connection
-            if discord is not None:
-                discord.enabled = False
-            return False
     elif discord is None or "connection" not in discord.extra:
         return False
     else:  # a status read of another profile's YAML
-        holder = discord_holder(log=not _STATUS_READ.get())
+        holder = asked_holder(log=not _STATUS_READ.get())
     if holder is None:
         return False
+    if holder is NOT_KNOWN:  # nor from anywhere, until the settings say who has the connection
+        wanted = discord is not None and discord.enabled
+        _connector_relay(config)  # one in use stays in use, and may front Discord
+        if discord is not None:
+            discord.enabled, discord.extra[NOWHERE] = False, wanted
+        return True
     relay = _enable_from_env(config, Platform.RELAY)
     relay.extra["relay_url"] = holder.url
     if discord is None:
@@ -404,6 +406,13 @@ def _discord_through_holder(config: GatewayConfig) -> bool:
 
 
 def _relay(config: GatewayConfig) -> None:
+    """``platforms.discord.connection: holder`` hands over Discord alone (``gateway.relay.holder_switch``); else a
+    connector's relay, when one is configured."""
+    if not _discord_through_holder(config):
+        _connector_relay(config)
+
+
+def _connector_relay(config: GatewayConfig) -> None:
     """Relay (connector-fronted, EXPERIMENTAL): enabled by GATEWAY_RELAY_URL or gateway.relay_url;
     the URL is mirrored into extra["relay_url"] for the connected-checker.
 
@@ -411,11 +420,7 @@ def _relay(config: GatewayConfig) -> None:
     direct inbound adapters even if explicitly enabled: a second ingress can duplicate deliveries,
     split sessions and disarm scale-to-zero. A YAML-only URL keeps the additive behavior.
     Opt out with GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true.
-
-    ``platforms.discord.connection: holder`` hands over Discord alone (``gateway.relay.holder_switch``).
     """
-    if _discord_through_holder(config):
-        return
     relay_url_env = getenv("GATEWAY_RELAY_URL").strip()
     existing_relay = config.platforms.get(Platform.RELAY)
     relay_url_yaml = str(existing_relay.extra.get("relay_url") or "").strip() if existing_relay else ""

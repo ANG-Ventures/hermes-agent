@@ -2600,6 +2600,10 @@ class GatewayBusySessionMixin:
             if _skill_reply:
                 await self._send_busy_reply(event, adapter, _skill_reply)
             return True
+        if self._waits_for_idle(event):
+            if _kept := self._defer_quick_command(session_key, event):
+                await self._send_busy_reply(event, adapter, _kept)
+            return True
         # Internal synthetic events (delegation / background completions) must never interrupt or
         # steer; they surface as a NEW turn when idle. Plugin events carry untrusted payload text, so
         # queue them through the FIFO (security metadata kept apart).
@@ -2758,11 +2762,72 @@ class GatewayBusySessionMixin:
             dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None))
         return t("gateway.busy.setting_deferred", command=name)
 
-    def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
-        """Pop the FIRST kept setting, marked released (never appended again), or None.
-        Synchronous: the adapter starts it with no await in between."""
+    def _waits_for_idle(self, event: MessageEvent) -> bool:
+        """A person's quick command (``quick_commands``). Typed mid-turn it was steered in or queued as text, so the
+        model read it and nothing ran it."""
+        command = event.get_command() if event.allow_gateway_control and not event.internal else None
+        return bool(command) and self._hm_quick_command(command)[1] is not None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+
+    def expand_busy_alias(self, event: MessageEvent) -> None:
+        """A person's alias quick command that stands for a command which runs beside or ends a turn (``/halt`` for
+        ``/stop``) becomes that command, before either busy guard reads its name. An alias of anything else waits:
+        its target would be refused mid-turn, or is a turn of its own."""
+        from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command, retired_command
+        from hermes_cli.plugins import plugin_command_runs_mid_turn, registered_plugin_command
+        typed = event.get_command() if event.allow_gateway_control and not event.internal else None
+        if not typed or resolve_command(typed) or retired_command(typed):
+            return
+        quick = self._hm_quick_command(typed)[1]  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if not isinstance(quick, dict) or quick.get("type") != "alias":
+            return
+        target = ((quick.get("target") or "").strip().lstrip("/").split() or [""])[0]
+        builtin = resolve_command(target)
+        if (builtin.name in ACTIVE_SESSION_BYPASS_COMMANDS if builtin
+                else self._hm_quick_command(target)[1] is None and plugin_command_runs_mid_turn(registered_plugin_command(target))):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            self._hm_expand_alias_quick_command(event, quick)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+
+    def _defer_quick_command(self, quick_key: str, event: MessageEvent) -> Optional[str]:
+        """Keep a quick command in the line of the mid-turn settings, which no photo merges into and no queued message
+        waits behind; the reply. One that was released and found another turn running goes back to the head, silent."""
+        line = self._session_state(quick_key).conversation.deferred_settings
+        event._gateway_accepted = True
+        if getattr(event, "_deferred_released", False):
+            event._deferred_released = False
+            line.insert(0, event)
+            return None
+        line.append(dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None))
+        return t("gateway.busy.command_deferred", command=event.get_command())
+
+    def _start_deferred_setting(self, session_key: str) -> None:
+        """A turn ended. An adapter's own task takes the kept settings and commands when it ends; a turn that none runs
+        (a relay's, one recovered at the start) leaves them to this. Messages waiting in the chat's queue go first, as
+        the notice said: the task that runs the last of them takes the kept ones."""
         state = self._peek_session_state(session_key)
-        if state is None or not state.conversation.deferred_settings:
+        if state is None or not state.conversation.deferred_settings or self._draining:
+            return
+
+        def start() -> None:
+            line = state.conversation.deferred_settings
+            adapter = self._delivery_adapter_for(line[0].source) if line and not self._draining else None
+            if adapter is None or session_key in adapter._active_sessions:
+                return
+            if (owner := adapter._session_tasks.get(session_key)) is not None and not owner.done():
+                return
+            if self._is_session_running(session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return
+            event = self._promote_queued_event(session_key, adapter, adapter.get_pending_message(session_key))
+            if event is None:
+                event = self.take_deferred_setting(session_key)
+            if event is not None:
+                adapter._start_session_processing(event, session_key)
+        with contextlib.suppress(RuntimeError):  # no loop here: a release off the loop, at the stop
+            asyncio.get_running_loop().call_soon(start)
+
+    def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
+        """Pop the FIRST kept setting or quick command, marked released (a setting is never appended again), or None,
+        also while a turn no adapter task runs is on. Synchronous: the adapter starts it with no await in between."""
+        state = self._peek_session_state(session_key)
+        if state is None or not state.conversation.deferred_settings or self._is_session_running(session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return None
         event = state.conversation.deferred_settings.pop(0)
         event._deferred_released = True

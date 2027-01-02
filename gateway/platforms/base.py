@@ -5029,6 +5029,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         # Event.wait); never via _process_message_background, whose cleanup races the running task (#4926).
         src = event.source
         self._canonicalize(src)  # identity FIRST (direct callers may skip handle_message)
+        if hasattr(self.gateway_runner, "expand_busy_alias"):
+            self.gateway_runner.expand_busy_alias(event)
         cmd = event.get_command()
         from hermes_cli.commands import (is_interrupt_then_dispatch, should_bypass_active_session)
         if should_bypass_active_session(cmd):

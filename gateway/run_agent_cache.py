@@ -611,6 +611,7 @@ class GatewayAgentCacheMixin:
         # Turn boundary: a running-agent slot was just released; persist the new (lower) in-flight count
         # so the dashboard readout stays current. Preserves gateway_state (see _persist_active_agents).
         self._persist_active_agents()
+        self._start_deferred_setting(session_key)
         if getattr(self, "_draining", False):
             # Another shutdown already owns this bounce: leave submitted SELF intent for the mandatory
             # cross-boot reconciliation; arming here would create a new shutdown task during teardown.

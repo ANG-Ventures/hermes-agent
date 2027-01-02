@@ -16,6 +16,10 @@ took the gateway's port and dials the holder itself is two connections, which di
 ssh forward and a TLS proxy are two connections as well, and nothing on the wire tells them from that program:
 with one of them both sides set ``platforms.discord.holder.forwarded``, and say :data:`FORWARDED` instead. Then
 whoever carries the link can still READ it, and cut it. Nothing here encrypts.
+
+**Files** travel beside the link, over plain HTTP at the same address, where none of this covers them. So the line that
+names a file, either way, has the file's SHA-256, and the side that takes the file refuses other bytes. The gateway
+gives a file only while its link is up: without one, nothing says who listens there.
 """
 
 from __future__ import annotations
@@ -26,6 +30,8 @@ from typing import Any
 
 from gateway.relay.auth import sign
 
+#: What a holder's challenge says it speaks. 2: every file is named with its SHA-256. An older holder names no version.
+LINK_VERSION = 2
 FORWARDED = "forwarded"
 GATEWAY, HOLDER = "gateway", "holder"
 #: How long each side waits for the other's proof.

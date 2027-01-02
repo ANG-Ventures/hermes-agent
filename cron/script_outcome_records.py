@@ -363,7 +363,8 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
     from cron.executions import get_execution, is_hand_run, latest_attempt
-    from cron.extra_fire import held, request_waits, slot_unused, slot_used_or_release
+    from cron.extra_fire import (
+        held, refused_fire_owed, refused_since, request_waits, slot_unused, slot_used_or_release)
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -391,8 +392,9 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         finished_iso = finished_at.isoformat()
         latest = latest_attempt(job_id)
         # A hand run never grades the job, so a newer attempt or outcome is no reason to drop its output.
-        # Nor does a run that left a one-shot's pending slot unused, or a run-now queued since: the job is still to
-        # run there, or has run since.
+        # Nor does a run that left a one-shot's pending slot unused: the job is still to run there, or has run since.
+        # Nor does one that a recurring job still owes a fire after (``refused_fire_owed``), also once that fire has
+        # started.
         attempt = get_execution(execution_id) or (meta if meta.get("claimed_at") else None)
         job = get_job(job_id)
         newer = _newer_attempt(latest, execution_id, meta)
@@ -400,8 +402,10 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         by_hand = bool(meta.get("hand_run")) or is_hand_run(attempt)  # no claim or slot of the job is its own
         if once and attempt and not by_hand and not newer and job.get("fire_claim"):
             attempt = held(job, attempt)  # settled before the boot released its claim
-        unused = once and not by_hand and bool(attempt) and (slot_unused(job, attempt) or request_waits(job, attempt))
-        hand = by_hand or unused or (once and newer)
+        unused = once and not by_hand and bool(attempt) and slot_unused(job, attempt)
+        already_counted = bool(job) and _newer_run_recorded(job, meta)
+        owed = bool(job) and not newer and not already_counted and refused_fire_owed(job, execution_id)
+        hand = by_hand or unused or owed or (newer and (once or refused_since(job_id, execution_id)))
         if not hand and newer:
             # A newer attempt exists (an interval job fired again, or someone ran it by hand):
             # its own result is the current one.
@@ -413,10 +417,9 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         if job is None:
             discard(base)
             return SKIPPED
-        # Recorded after this run started = restart recovery (or the shutdown mark) already
+        # ``already_counted``: recorded after this run started = restart recovery (or the shutdown mark) already
         # counted this run via mark_job_run. With the attempt still the newest, that write is
         # about THIS run.
-        already_counted = _newer_run_recorded(job, meta)
         if already_counted and not hand and not is_recovery_stamp(job):
             # The run was recorded by its owner (it finished after the reap had marked its row
             # unknown, or died between mark_job_run and finish_execution) or by a newer run: that
@@ -470,6 +473,8 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
                 # (repeat, next_run_at and streaks were advanced by that first write).
                 applied = correct_counted_run_outcome(job_id, success, error,
                                                       last_run_at=finished_iso)
+            elif once and attempt and request_waits(job, attempt):  # a run-now asked for since is a run of its own
+                applied = not slot_used_or_release(job_id, attempt, success, error)
             else:
                 applied = mark_job_run(job_id, success, error)
         if not applied:

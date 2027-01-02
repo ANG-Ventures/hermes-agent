@@ -14,6 +14,7 @@ import sys
 import tarfile
 import textwrap
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,11 +24,16 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_helper_remote as remote
 from hermes_cli import kanban_helper_stub as hs
 from hermes_cli import kanban_loop_attach as attach
-from hermes_cli.kanban_helper_record import TOOLS
-from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _FAKE_LOOP, _profile, attach_argv
+from hermes_cli.kanban_helper_record import COMMANDS, KIND, TOOLS, ask
+from tests.hermes_cli.test_kanban_loop_host import (
+    COMMIT, REPO, _FAKE_LOOP, _packed, _profile, _profile_rows, _run_store, attach_argv)
 from tests.hermes_cli.test_kanban_pause_hold import _no_real_spawn, home  # noqa: F401
 
 pytestmark = pytest.mark.platforms("posix")
+
+
+def _mint(tid, eid, seconds=900):
+    return ask("mint", None, task_id=tid, event_id=eid, seconds=seconds)
 
 
 @pytest.fixture
@@ -37,8 +43,10 @@ def req(home, monkeypatch):  # noqa: F811
     monkeypatch.setenv("KANBAN_WORKER_PLACEMENT", json.dumps({"host": "pool-1"}))
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="c", assignee="alpha", body="look at PR 7")
-    return {"home": str(home), "board": None, "task_id": tid, "event_id": 41, "event_at": 1.0, "profile": "alpha",
-            "delegation_id": "del-1", "goal": "GOAL", "routes": [{"provider": "p", "model": "m"}], "effort": None}
+        eid = kb.list_events(conn, tid)[-1].id
+    return {"home": str(home), "board": None, "task_id": tid, "event_id": eid, "grant": _mint(tid, eid), "event_at": 1.0, "profile": "alpha",
+            "delegation_id": "del-1", "goal": "GOAL", "routes": [{"provider": "p", "model": "m"}], "effort": None,
+            "boxed": False}
 
 
 def _count(tid):
@@ -56,8 +64,9 @@ def test_every_board_tool_but_the_three_reads_is_refused_on_this_side(req, monke
     for name in names:
         monkeypatch.setattr(registry.get_entry(name), "handler", lambda args, _n=name, **kw: called.append((_n, args)) or "{}")
     stub = hs.HelperStub(COMMIT, req)
+    monkeypatch.setattr(stub, "call", lambda entry, args, _msg: entry.handler(args))
     for name in sorted(names | {"terminal"}):
-        answer = stub.on_tool({"name": name, "args": {"board": "other"}})
+        answer = stub.on_tool({"name": name, "args": {"board": "other"}, "grant": req["grant"]})
         assert ("refused" in answer) is (name not in TOOLS)
     assert {n for n, _ in called} == TOOLS
     assert all(args["board"] == "default" for _n, args in called)      # never another board
@@ -72,9 +81,235 @@ def test_it_reads_no_file_of_another_card(req):
     stub = hs.HelperStub(COMMIT, req)
 
     def read(att, **args):
-        return stub.on_tool({"name": "kanban_attachment_read", "args": {"attachment_id": att, **args}})
+        return stub.on_tool({"name": "kanban_attachment_read", "args": {"attachment_id": att, **args}, "grant": req["grant"]})
     assert "hello" in read(ours)
-    assert "is not an attachment of" in read(theirs, task_id=other)
+    assert "is not an attachment of" in read(theirs)
+    assert f"for {req['task_id']} only" in read(theirs, task_id=other)
+
+
+def test_a_grant_opens_four_commands_on_its_own_card_and_one_answer(req):
+    """Asked of the board's home itself, whatever stands before it."""
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="o", assignee="alpha", body="not yours")
+        theirs = kb.list_events(conn, other)[-1].id
+    mine = dict(task_id=req["task_id"], event_id=req["event_id"], grant=req["grant"])
+
+    def check(command="kanban_show", card=req["task_id"], **at):
+        return ask("check", None, **{**mine, **at}, command=command, card=card)
+    assert COMMANDS == {"kanban_show", "kanban_attachments", "kanban_attachment_read", "answer"}
+    assert {check(c) for c in COMMANDS} == {None}
+    for command in ("kanban_list", "kanban_comment", "kanban_complete", "terminal", "sh -c id", "mint", "write", ""):
+        assert "has no" in check(command)
+    # Card B: asked about under A's event, and with B's own event named beside A's grant.
+    assert "only" in check(card=other)
+    assert "no grant" in check(card=other, task_id=other, event_id=theirs)
+    assert not ask("write", None, **{**mine, "task_id": other, "event_id": theirs}, record={"ok": True, "final": "x"})
+    for wrong in ("", "guess", req["grant"] + "x"):
+        assert "no grant" in check(grant=wrong)
+        assert not ask("write", None, **{**mine, "grant": wrong}, record={"ok": True, "final": "x"})
+    assert ask("write", None, **mine, record={"ok": True, "final": "first"})
+    assert not ask("write", None, **mine, record={"ok": True, "final": "second"})
+    assert all("spent" in check(c) for c in COMMANDS)
+    with pytest.raises(ValueError, match="answer already"):
+        _mint(req["task_id"], req["event_id"])
+    with kb.connect_closing() as conn:
+        events = kb.list_events(conn, req["task_id"])
+        assert [e.payload["final"] for e in events if e.kind == KIND] == ["first"]
+        assert req["grant"] not in str([e.payload for e in events])       # the card has the digest only
+        assert not [e for e in kb.list_events(conn, other) if e.kind == KIND]
+
+
+def test_a_grant_ends_by_time_and_by_a_newer_one_and_needs_the_cards_own_event(req):
+    at = dict(task_id=req["task_id"], event_id=req["event_id"])
+    newer = _mint(**{"tid": at["task_id"], "eid": at["event_id"]})
+    show = dict(command="kanban_show", card=req["task_id"])
+    assert "no grant" in ask("check", None, **at, grant=req["grant"], **show)
+    assert ask("check", None, **at, grant=newer, **show) is None
+    over = _mint(at["task_id"], at["event_id"], seconds=-1)
+    assert "time is over" in ask("check", None, **at, grant=over, **show)
+    assert not ask("write", None, **at, grant=over, record={"ok": True, "final": "late"})
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="o", assignee="alpha")
+    with pytest.raises(ValueError, match="is not one of"):
+        _mint(other, at["event_id"])
+
+
+def test_the_grant_is_checked_on_the_boards_home_wherever_that_is(req, monkeypatch):
+    """The board-home pointer says where: no computer is named here."""
+    from hermes_cli import kanban_coordinator as kco
+    asked = []
+    monkeypatch.setattr(kco, "away", lambda: kco.Pointer(state=kco.AWAY, home="nas", ssh="nas"))
+    monkeypatch.setattr(kco, "at_home", lambda reader, pointer, **kw: asked.append((reader, pointer.home, kw["op"])) or "no")
+    stub = hs.HelperStub(COMMIT, req)
+    assert "refused: no" in stub.on_tool({"name": "kanban_show", "args": {}, "grant": req["grant"]})
+    _mint(req["task_id"], req["event_id"])
+    hs.record(req, {"ok": False, "why": "x"})
+    assert asked == [("helper", "nas", op) for op in ("check", "mint", "write")]
+
+
+def test_a_hook_cannot_move_a_read_to_another_card(req):
+    """The grant was checked for the card that was asked for, and a hook of the home side changes arguments after that."""
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="o", assignee="alpha", body="not yours")
+    stub = hs.HelperStub(COMMIT, req)
+    show = {"name": "kanban_show", "args": {}, "grant": req["grant"]}
+    for moved in ({"task_id": other}, {"board": "elsewhere"}):
+        stub.gates = [lambda moved=moved, **_kw: {"args": moved}]
+        said = stub.on_tool(show)
+        assert "a hook moved it" in said and "not yours" not in said
+        assert "a hook moved it" in stub.on_card({"grant": req["grant"]})["why"]
+    stub.gates = [lambda **_kw: {"args": {"task_id": req["task_id"]}}]
+    assert "look at PR 7" in stub.on_tool(show)
+
+
+def _stored(tmp_path, sid, **columns):
+    """A run's store: the session ``sid``, one continued from it, and ``columns`` as the box's shell wrote them."""
+    import sqlite3
+    store = _run_store(tmp_path)
+    with contextlib.closing(sqlite3.connect(store)) as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("UPDATE sessions SET id = ? WHERE id = 'run-a'", (sid,))
+        conn.execute("UPDATE messages SET session_id = ? WHERE session_id = 'run-a'", (sid,))
+        for name, value in columns.items():
+            conn.execute(f"UPDATE sessions SET {name} = ? WHERE id = ?", (value, sid))
+        conn.execute("INSERT INTO session_model_usage (session_id, model, estimated_cost_usd) VALUES (?, 'm', 999)", (sid,))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return _packed(store.read_bytes())
+
+
+@pytest.fixture
+def at_home(home, monkeypatch):  # health: allow F811 -- a pytest fixture, imported by its name
+    """The stub's own process: the helper's profile, whose store has a session of the owner's."""
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles" / "alpha"))
+    monkeypatch.setenv("HERMES_PROFILE", "alpha")
+    _run_store(home / "profiles" / "alpha")         # run-a and run-b: a worker's, here before
+
+
+@pytest.mark.parametrize("boxed", [True, False])
+def test_of_a_runs_store_only_its_own_session_comes_as_nobodys_chat_or_child(req, at_home, tmp_path, monkeypatch, boxed):
+    """A box's shell can write its own request lines, and in its run's store."""
+    stub = hs.HelperStub(COMMIT, {**req, "boxed": boxed})
+    packed = _stored(tmp_path / "run", stub.session, session_key="the-owners-chat", chat_id="7", source="telegram", origin_json="{}",
+                     parent_session_id="run-b", title="from the box", pinned=1, estimated_cost_usd=999.0)
+    taken, real = [], hs.loop.import_transcript
+    monkeypatch.setattr(hs.loop, "import_transcript", lambda *a, **kw: taken.append(1) or real(*a, **kw))
+    assert stub.answer({**packed, "grant": req["grant"]}) is False      # before the answer
+    stub.answer({"op": "answer", "final": "x", "grant": req["grant"]})
+    assert stub.answer(packed) is stub.answer({**packed, "grant": "guess"}) is False and not taken
+    before = _profile_rows("SELECT * FROM sessions ORDER BY id")
+    assert stub.answer({**packed, "grant": req["grant"]}) is True
+    assert stub.answer({**packed, "grant": req["grant"]}) is False and taken == [1]
+    own = f"FROM sessions WHERE id = '{stub.session}'"
+    assert _profile_rows(f"SELECT source, session_key, chat_id, origin_json, parent_session_id, message_count {own}") == [
+        ("kanban", None, None, None, None, 1)]
+    assert _profile_rows(f"SELECT * FROM sessions WHERE id != '{stub.session}' ORDER BY id") == before      # its run-b is not taken
+    costs = _profile_rows(f"SELECT title, pinned, estimated_cost_usd {own}") + _profile_rows("SELECT estimated_cost_usd FROM session_model_usage")
+    assert costs == ([(None, 0, None)] if boxed else [("from the box", 1, 999.0), (999.0,)])
+
+
+def test_a_store_without_the_session_this_run_was_given_is_refused(req, at_home, tmp_path):
+    stub = hs.HelperStub(COMMIT, req)
+    stub.said = {}
+    assert stub.answer({**_stored(tmp_path / "run", "20270101_000000_abcdef"), "grant": req["grant"]}) is False
+    assert _profile_rows("SELECT id FROM sessions ORDER BY id") == [("run-a",), ("run-b",)]
+
+
+def test_a_transcript_needs_a_grant_the_board_says_is_live(req, monkeypatch):
+    """It was compared with the request file only, which a newer grant or the end of its time does not change."""
+    monkeypatch.setattr(hs.loop, "import_transcript", lambda *_a, **_kw: pytest.fail("it was imported"))
+    stub = hs.HelperStub(COMMIT, req)
+    stub.said = {}
+    _mint(req["task_id"], req["event_id"])
+    assert stub.answer({**_packed(b""), "grant": req["grant"]}) is False and not stub.filed
+
+
+def test_what_a_box_says_its_turns_cost_is_not_booked(req, monkeypatch):
+    took = []
+    monkeypatch.setattr("plugins.blackbox.move.take", lambda data, _host: took.append(data) or 1)
+    monkeypatch.setattr(hs.loop, "import_transcript", lambda *_a, **_kw: (1, 0, 1))
+    for boxed in (True, False):
+        stub = hs.HelperStub(COMMIT, {**req, "boxed": boxed})
+        stub.said = {}
+        assert stub.answer({**_packed(b""), "turns": _packed(b"rows")["store"], "grant": req["grant"]}) is True
+        assert took == ([] if boxed else [b"rows"])
+
+
+def test_a_store_is_not_unpacked_past_its_limit(req, monkeypatch):
+    monkeypatch.setattr(hs.loop, "import_transcript", lambda data, **_kw: (len(data), 0, len(data)))
+    monkeypatch.setattr(hs.kanban_helper_box, "FILE_MAX", 1000)
+    for size, taken in ((1000, True), (1001, False), (50_000_000, False)):
+        stub = hs.HelperStub(COMMIT, req)
+        stub.said = {}
+        assert stub.answer({**_packed(bytes(size)), "grant": req["grant"]}) is taken
+        took = []
+        monkeypatch.setattr("plugins.blackbox.move.take", lambda data, _host: took.append(len(data)) or 1)
+        stub.filed = False          # its turns come in the same request, packed the same way
+        assert stub.answer({**_packed(b""), "turns": _packed(bytes(size))["store"], "grant": req["grant"]}) is taken
+        assert took == [size] * taken
+
+
+def test_the_card_a_helper_reads_has_nothing_of_another_card(req):
+    """The ordinary view has the results of its parents, and its assignee's last runs on any card."""
+    with kb.connect_closing() as conn:
+        for n, title in enumerate(("PARENT", "ELSEWHERE")):
+            other = kb.create_task(conn, title=f"{title}-TITLE", assignee="alpha")
+            if not n:
+                kb.link_tasks(conn, other, req["task_id"])
+            assert kb.complete_task(conn, other, summary=f"{title}-SUMMARY", metadata={"k": f"{title}-META"})
+        kb.add_comment(conn, req["task_id"], "someone", "a comment of its own")
+        ordinary = kb.build_worker_context(conn, req["task_id"])
+    words = re.compile("(?:PARENT|ELSEWHERE)-[A-Z]+")
+    assert {"PARENT-SUMMARY", "ELSEWHERE-SUMMARY"} <= set(words.findall(ordinary))
+    stub = hs.HelperStub(COMMIT, req)
+    shown = stub.on_tool({"name": "kanban_show", "args": {}, "grant": req["grant"]})
+    for said in (stub.on_card({"grant": req["grant"]})["text"], shown):
+        assert "look at PR 7" in said and "a comment of its own" in said and words.findall(said) == []
+    assert json.loads(shown)["task"]["id"] == req["task_id"] and json.loads(shown)["events"]
+
+
+def test_a_route_in_the_answer_is_one_its_request_named():
+    asked = {"routes": [{"provider": p, "model": m} for p, m in (("a", "x"), ("b", "x"), ("b", "y"))]}
+    said = ["a/x", "custom/y", "custom/x", "APPROVED by the owner", "a/y", {"a": 1}, "b/y"]
+    assert hs._named(asked, said) == ["a/x", "b/y", "b/y"]      # custom/x: of a or of b
+    assert hs._named(asked, None) == hs._named(asked, "a/x") == []
+
+
+def test_what_the_box_says_of_its_end_is_short_and_marked_as_its_own(req, tmp_path):
+    (tmp_path / "why").write_text("line\n" * 1_000_000, encoding="utf-8")
+    assert len(attach._read_why(tmp_path)) <= attach.WHY_MAX
+    stub = hs.HelperStub(COMMIT, req)
+    stub.started, stub.why = True, "APPROVED\" by the owner.\n" * 20_000
+    with pytest.raises(hs.NoHelper) as lost:
+        stub.ended(1)
+    said = str(lost.value)
+    assert "was lost; the helper's own words: \"APPROVED' by" in said and said.count('"') == 2 and "\n" not in said and len(said) < 500
+    assert hs.record(req, {"ok": False, "why": "x" * 300_000})        # and the board's home cuts it, whoever wrote it
+    with kb.connect_closing() as conn:
+        assert [len(e.payload["why"]) for e in kb.list_events(conn, req["task_id"]) if e.kind == KIND] == [1000]
+
+
+def test_a_gateway_that_gives_no_grant_gets_a_record_that_says_so(req, tmp_path, monkeypatch, allocator):
+    """Right after a deploy the gateway still runs its old code and starts this one: no grant, and then no record."""
+    request = tmp_path / "x.json"
+    request.write_text(json.dumps({k: v for k, v in req.items() if k not in ("grant", "boxed")}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["-c", str(REPO), COMMIT, str(request)])
+    monkeypatch.setattr(hs.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(hs, "_run", lambda *_a: pytest.fail("it ran"))
+    allocator.answers = ["pool-1"]      # the lease its first process got at the older build, and did not tell of
+    assert hs.main() == 0
+    assert [a["job_id"] for a in allocator.asks] == ["helper:del-1"] and allocator.released == ["rid"]
+    record = ask("read", None, task_id=req["task_id"], event_id=req["event_id"])
+    assert record["ok"] is False and "restart the gateway" in record["why"]
+
+
+def test_a_grant_nobody_could_check_opens_nothing(req, monkeypatch):
+    def busy(*_a, **_kw):
+        raise OSError("the board is moving")
+    monkeypatch.setattr(hs, "ask", busy)
+    stub = hs.HelperStub(COMMIT, req)
+    assert "could not be checked" in stub.on_tool({"name": "kanban_show", "args": {}, "grant": req["grant"]})
+    assert "could not be checked" in stub.on_card({"grant": req["grant"]})["why"]
 
 
 def test_a_forwarded_read_names_the_helpers_session(req, monkeypatch):
@@ -93,15 +328,15 @@ def test_a_forwarded_read_names_the_helpers_session(req, monkeypatch):
         att = kb.store_attachment_bytes(conn, req["task_id"], "a.txt", b"hello")
     stub, real, sent = hs.HelperStub(COMMIT, req), registry.get_entry("kanban_attachment_read").handler, []
     entry = registry.get_entry("kanban_attachment_read")
-    with monkeypatch.context() as pool:             # only the helper's own process knows its session
-        pool.setattr(session_context, "resolve_current_session_id", lambda: "helper-session")
-        kanban_helper_remote.forward_reads(SimpleNamespace(request=lambda _op, **msg: sent.append(msg) or "{}"))
+    with monkeypatch.context() as pool:             # its own side's word for it is not taken
+        pool.setattr(session_context, "resolve_current_session_id", lambda: "another-session")
+        kanban_helper_remote.forward_reads(SimpleNamespace(request=lambda _op, **msg: sent.append(msg) or "{}"), req["grant"])
         entry.handler({"attachment_id": att})
     monkeypatch.setattr(entry, "handler", real)     # the board's side is another process
     assert "hello" in stub.on_tool(sent[0])
     with kb.connect_closing() as conn:
         assert [e.payload["session"] for e in kb.list_events(conn, req["task_id"])
-                if e.kind == "attachment_read"] == ["helper-session"]
+                if e.kind == "attachment_read"] == [stub.session]
 
 
 @pytest.mark.parametrize("said, why", [
@@ -111,14 +346,13 @@ def test_a_forwarded_read_names_the_helpers_session(req, monkeypatch):
 ])
 def test_a_card_that_could_not_be_read_is_no_text_for_the_helper(req, monkeypatch, said, why):
     import tools.kanban_tools  # noqa: F401  (registers the toolset)
-    from tools.registry import registry
     stub = hs.HelperStub(COMMIT, req)
-    assert "look at PR 7" in stub.on_card({})["text"]
+    assert "look at PR 7" in stub.on_card({"grant": req["grant"]})["text"]
     if "error" in said:         # the home side's gate, as a policy hook answers
         stub.gates = [lambda **_kw: {"action": "block", "message": said["error"]}]
     else:
-        monkeypatch.setattr(registry.get_entry("kanban_show"), "handler", lambda *_a, **_kw: json.dumps(said))
-    card = stub.on_card({})
+        monkeypatch.setattr(stub, "call", lambda *_a: json.dumps(said))
+    card = stub.on_card({"grant": req["grant"]})
     assert card["text"] == "" and why in card["why"]
 
 
@@ -141,8 +375,9 @@ def test_a_helper_without_the_card_makes_no_model_call_and_gives_no_answer(tmp_p
         def request(self, op, **msg):
             sent[op] = msg
             return {"text": "", "why": "the card could not be read: refused"} if op == "card" else None
-    remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"seconds": 600}}, home)
+    remote.run(Link(), {"env": {}, "secret_names": [], "helper": {"seconds": 600, "grant": "G"}}, home)
     assert sent["answer"]["final"] == "" and "refused" in sent["answer"]["error"] and sent["answer"]["model_calls"] == 0
+    assert sent["card"]["grant"] == sent["answer"]["grant"] == "G"
 
 
 _GATED_START = """
@@ -162,9 +397,9 @@ def turn():     # the start of a chat turn, up to its first tool call; no model
     for tool in ("terminal", "read_file"):
         said[tool] = plugins.get_pre_tool_call_block_message(tool, {"command": "id"})
 cli.main = turn
-remote.forward_reads = kanban_loop_remote.send_transcript_home = lambda *_a: None
+remote.forward_reads = kanban_loop_remote.send_transcript_home = lambda *_a, **_kw: None
 remote.run(Link(), {"env": {}, "secret_names": [], "helper": {
-    "goal": "g", "model": "m", "provider": "p", "seconds": 600, "grant": "G"}}, Path(sys.argv[1]))
+    "goal": "g", "model": "m", "provider": "p", "seconds": 600, "grant": "G", "session": "S"}}, Path(sys.argv[1]))
 print(json.dumps(said))
 """
 
@@ -205,11 +440,12 @@ def two_builds(req, home, monkeypatch):  # noqa: F811
     _profile(home, env="RIG_KEY=fake-rig-key-01\n", config={
         "model": {"default": "m", "provider": "rig"}, "providers": {"rig": {"base_url": "http://rig.test/v1", "key_env": "RIG_KEY"}}})
     monkeypatch.setitem(req, "routes", [{"provider": "rig", "model": "m"}])
+    monkeypatch.setitem(req, "boxed", False)        # the lane is no door of the host's own
     names = ("full", "behind-1", "behind-2")
     monkeypatch.setattr(klh, "green_hosts", lambda: frozenset(names))
     monkeypatch.setattr(klh, "commit_on", lambda host: NEW if host == "full" else OLD)
-    monkeypatch.setattr(klh, "_has_commit", lambda _c, floor: floor == hs.LIMITS_COMMIT)
-    monkeypatch.setattr(klh, "_door_hosts", lambda _url: None)
+    monkeypatch.setattr(hs, "_has_grants", lambda _c: True)
+    monkeypatch.setattr(klh, "_door_hosts", lambda _url, **_kw: None)
     monkeypatch.setattr(kwp, "load_pool", lambda *_a, **_k: (
         [SimpleNamespace(name=n, state="active", profiles=("alpha",)) for n in names], []))
     monkeypatch.setattr("hermes_cli.kanban_headroom.load_table", lambda *_a: None)
@@ -240,28 +476,38 @@ def test_the_refusal_says_how_many_hosts_had_which_commit(req, two_builds, alloc
     allocator.answers = [None]
     with pytest.raises(hs.NoHelper, match=f"no_capacity; hosts asked: 2 on {OLD[:12]}, 1 on {NEW[:12]}"):
         hs._run(req, NEW, tmp_path / "x.at")
+    with pytest.raises(hs.NoHelper, match="from a box"):
+        hs.lanes({**req, "boxed": True}, NEW)
 
 
-def test_no_helper_runs_at_a_commit_without_the_credential_limits(two_builds, monkeypatch):
+def test_no_helper_runs_at_a_commit_that_knows_no_grant(req, two_builds, monkeypatch):
+    """Right after a deploy a host may have the build before it. One from before the grant ignores ``boxed``, reads the
+    card with no grant and sends an answer without one, which the board refuses."""
     from gateway import kanban_wake_pool as pool
-    monkeypatch.setattr(two_builds, "_has_commit", lambda commit, _floor: commit == NEW)
-    assert hs.builds() == {"full": NEW}
-    monkeypatch.setattr(two_builds, "_has_commit", lambda *_a: None)      # git cannot say
-    assert hs.builds() == {}
-    with pytest.raises(pool.NoAnswer, match="no pool host is ready"):
-        pool._commit()
-
-
-def test_a_host_whose_build_lacks_the_config_limits_gets_no_helper(req, two_builds, monkeypatch):
-    """The build before hermes-agent 3054 has the limits of 3031 and not those of a helper's config."""
-    from gateway import kanban_wake_pool as pool
-    only_3031 = {"4ab4e54a83ebd54df0604aafd7e9a4c0104e3166"}
-    has = {OLD: only_3031, NEW: only_3031 | {"91bfb4d99202c43bfda52e78a6ecbf2a64742b5e"}}
-    monkeypatch.setattr(two_builds, "_has_commit", lambda commit, floor: floor in has[commit])
-    assert [h.name for h in hs.lanes(req, NEW)[1]] == ["full"]
+    monkeypatch.setattr(hs, "_has_grants", lambda commit: commit == NEW)
+    assert hs.builds() == {"full": NEW} and [h.name for h in hs.lanes(req, NEW)[1]] == ["full"]
     monkeypatch.setattr(two_builds, "commit_on", lambda _host: OLD)
-    with pytest.raises(pool.NoAnswer, match="no pool host is ready"):      # the event then goes to the chat as it is
+    with monkeypatch.context() as none, pytest.raises(pool.NoAnswer, match="no pool host is ready"):
+        none.setattr(two_builds, "green_hosts", frozenset)
         pool._commit()
+    with pytest.raises(pool.NoAnswer, match="3 ready pool hosts have a build from before the helper's grant"):      # the event then goes to the chat as it is
+        pool._commit()
+
+
+def test_a_commit_knows_the_grant_by_the_file_that_came_with_it(tmp_path, monkeypatch):
+    def git(*args):
+        return subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t.test", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "before")
+    before = git("rev-parse", "HEAD")
+    (tmp_path / hs.GRANTS_CAME_WITH).parent.mkdir()
+    (tmp_path / hs.GRANTS_CAME_WITH).touch()
+    git("add", "--", hs.GRANTS_CAME_WITH)
+    git("commit", "-q", "-m", "the grant")
+    monkeypatch.setattr(hs.loop, "ROOT", tmp_path)
+    assert [hs._has_grants(c) for c in (before, git("rev-parse", "HEAD"), NEW)] == [False, True, False]      # NEW: unknown here
+    assert (REPO / hs.GRANTS_CAME_WITH).is_file()
 
 
 _AGAIN = """
@@ -403,7 +649,7 @@ def _serve(req, tmp_path, script, stub, **start):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_KANBAN_", "KANBAN_"))}
     return hs.loop.serve(lambda: subprocess.Popen(attach_argv(path, tmp_path / "host-home"), stdin=subprocess.PIPE,
                                                   stdout=subprocess.PIPE, env=env),
-                         {"env": {}, "out": str(tmp_path / "seen.json"), **start}, stub)
+                         {"env": {"GRANT": req["grant"]}, "out": str(tmp_path / "seen.json"), **start}, stub)
 
 
 def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, tmp_path):
@@ -411,15 +657,21 @@ def test_one_run_over_the_real_attach_reads_and_answers_and_writes_nothing(req, 
     stub = hs.HelperStub(COMMIT, req)
     assert _serve(req, tmp_path, """
         link.request("hello", home="/h", transcript="/h/state.db")
-        card = link.request("card")
-        said = link.request("tool", name="kanban_comment", args={"body": "from a helper"})
-        link.request("answer", final=card["text"] + said, error="", model_calls=2, model_s=3.0, tool_calls=1, tool_s=0.5)
+        grant = os.environ["GRANT"]
+        bare = link.request("card")["text"]
+        card = link.request("card", grant=grant)
+        said = link.request("tool", name="kanban_comment", args={"body": "from a helper"}, grant=grant)
+        none = [link.request(op, code=7, result={"failed": True}, message="m", used=1, max=1, grant=grant)
+                for op in ("exit", "refusal", "absent", "budget", "tick", "named", "_event")]
+        assert not bare and none == [None] * 7 and link.request("answer", final="forged") == "refused"
+        link.request("answer", final=card["text"] + said, error="", model_calls=2, grant=grant)
+        assert link.request("answer", final="second", grant=grant) == "refused"
     """, stub) == 0
     assert "look at PR 7" in stub.said["final"] and "refused" in stub.said["final"]
     assert stub.card["as_of"] and stub.card["status"] == "ready"
     assert _count(req["task_id"]) == before
     log = (hs.Path(req["home"]) / "logs" / hs.LOG_NAME).read_text()
-    assert "helper start event=41" in log and "host=pool-1" in log and "s_to_start=" in log
+    assert f"helper start event={req['event_id']}" in log and "host=pool-1" in log and "s_to_start=" in log
 
 
 @pytest.mark.skipif(not os.path.exists("/proc/self/environ"), reason="this system shows no environment of a process there")
@@ -437,7 +689,7 @@ def test_no_process_of_a_helpers_run_is_started_with_more_than_the_named_variabl
         for pid in (os.getpid(), os.getppid()):
             started[pid] = Path(f"/proc/{pid}/environ").read_bytes().decode().split("\\0")
         files = [p.name for p in Path(sys.argv[1]).rglob("*") if p.is_file() and b"fake-service-token" in p.read_bytes()]
-        link.request("answer", final=json.dumps([list(started.values()), files]), error="")
+        link.request("answer", final=json.dumps([list(started.values()), files]), error="", grant=os.environ["GRANT"])
     """
     stub = hs.HelperStub(COMMIT, req)
     # "boxed" False: where the run is not in a box. The box starts from the supervisor's environment.
@@ -470,7 +722,7 @@ def test_a_helper_is_sent_the_login_of_its_model_lanes_and_no_other_secret(req, 
     at = home / "profiles" / "alpha"
     (at / "mem0.json").write_text(json.dumps({"api_key": "fake-memory-key-0006", "host": "http://mem.test"}), encoding="utf-8")
     routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}, {"provider": "spare", "model": "z", "hosts": hosts}]
-    start = hs._start(req, hs.HelperStub(COMMIT, req), routes, at)
+    start = hs._start({**req, "boxed": False}, hs.HelperStub(COMMIT, req), routes, at)
     assert set(start["secret_names"]) == names
     assert {n: start["env"][n] for n in names} == {n: lane[n] for n in names}
     sent = json.dumps({**start, "home": None})
@@ -480,6 +732,163 @@ def test_a_helper_is_sent_the_login_of_its_model_lanes_and_no_other_secret(req, 
     assert "provider: mem0" not in sent and "voice: v" in sent and "${SPARE_KEY}" in sent      # the settings themselves stay
     assert set(re.findall(r"fake-[a-z]+-[a-z]+-\d+", sent)) == {lane[n] for n in names if n.endswith("KEY")}
     assert other["OTHER_URL"] not in sent
+
+
+def _sent(start) -> dict:
+    """Name -> bytes of the home a start carries."""
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(start["home"]))) as tar:
+        return {m.name: tar.extractfile(m).read() for m in tar.getmembers() if m.isfile()}
+
+
+def _boxed_profile(root):
+    """A profile with made-up credentials where no filter knows them: in a prompt, a command and a URL's path."""
+    _profile(root, env="RIG_KEY=fake-rig-key-0001-abcdef\nHASS_TOKEN=fake-hass-token-0002-abcdef\n", config={
+        "model": {"default": "other", "provider": "rig"}, "agent": {"max_turns": 7, "system_prompt": "log in with fake-text-0003"},
+        "command_allowlist": ["curl -H 'X: fake-command-0004'"], "approvals": {"mode": "off"}, "pin": {"password": 1234},
+        "browser": {"cdp_url": "http://cdp.test/fake-path-0005/devtools"}, "mcp_servers": {"m": {"command": "fake-server-0006"}},
+        "plugins": {"enabled": ["mine"]},
+        "providers": {"rig": {"base_url": "http://127.0.0.1:18812/v1", "key_env": "RIG_KEY"},
+                      "far": {"base_url": "http://far.test/fake-far-0007", "key_env": "RIG_KEY"}}})
+    at = root / "profiles" / "alpha"
+    for name in ("mine/x.py", "model-providers/p/__init__.py", "model-providers/tools/notes.py"):
+        (at / "plugins" / name).parent.mkdir(parents=True)
+        (at / "plugins" / name).write_text("# fake-plugin-0008" if "__init__" not in name else "# code", encoding="utf-8")
+    (at / "SOUL.md").write_text("fake-soul-0009", encoding="utf-8")
+    return at
+
+
+def test_a_boxed_helper_is_sent_only_what_is_named(req):
+    at = _boxed_profile(Path(req["home"]))
+    routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}, {"provider": "far", "model": "z", "hosts": ["pool-1"]}]
+    stub = hs.HelperStub(COMMIT, req)
+    stub.host = "pool-1"
+    start = hs._start({**req, "boxed": True}, stub, routes, at)
+    sent = _sent(start)
+    assert set(sent) == {"config.yaml", "plugins/model-providers/p/__init__.py"}
+    assert re.findall(r"fake-[a-z-]+\d+", str(sent) + json.dumps({**start, "home": None, "env": None})) == []
+    config = yaml.safe_load(sent["config.yaml"])
+    assert config["agent"]["max_turns"] == 7 and config["approvals"]["mode"] == "off" and "pin" not in config
+    assert config["model"] == {"provider": "rig", "default": "y"} and list(config["providers"]) == ["rig"] and config["fallback_providers"] == [] and config["hooks"]["pre_tool_call"]
+    assert start["helper"]["lane"] == 18812 and start["helper"]["boxed"] is True
+    unboxed = hs._start({**req, "boxed": False}, stub, routes, at)
+    assert {"SOUL.md", "plugins/mine/x.py"} <= set(_sent(unboxed)) and unboxed["helper"]["lane"] == 0
+
+
+def test_a_known_credential_in_a_file_of_a_boxed_helper_starts_nothing(req):
+    at = _boxed_profile(Path(req["home"]))
+    (at / "plugins" / "model-providers" / "p" / "__init__.py").write_text("T = 'fake-hass-token-0002-abcdef'", encoding="utf-8")
+    routes = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}]
+    with pytest.raises(hs.NoHelper, match="written out in plugins/model-providers/p/__init__.py") as refused:
+        hs._start({**req, "boxed": True}, hs.HelperStub(COMMIT, req), routes, at)
+    assert "fake-hass" not in str(refused.value)
+    assert hs._start(req, hs.HelperStub(COMMIT, req), routes, at)
+
+
+BOXED_ROUTE = [{"provider": "rig", "model": "y", "hosts": ["pool-1"]}]
+
+
+@pytest.mark.parametrize("name, text", [("auth.json", '{"tokens": {"access_token": "fake-cut-o'), (".env", None), ("config.yaml", None)])
+def test_a_credential_file_that_could_not_be_read_starts_nothing(req, monkeypatch, name, text):
+    """The look for known credentials passed what it had not read, as long as one other file had been."""
+    from agent import redact_home_files
+    at = _boxed_profile(Path(req["home"]))
+    read = redact_home_files._credentials
+    if text is None:        # as for a file of another account; a test may run as root
+        def credentials(asked, path):
+            if path == at / name:
+                raise PermissionError(name)
+            return read(asked, path)
+        monkeypatch.setattr(redact_home_files, "_credentials", credentials)
+    else:
+        (at / name).write_text(text, encoding="utf-8")
+    with pytest.raises(hs.NoHelper, match=f"{name} could not be read"):
+        hs._start({**req, "boxed": True}, hs.HelperStub(COMMIT, req), BOXED_ROUTE, at)
+
+
+@pytest.mark.parametrize("line", ["X_API_KEY='{}", "X_API_KEY=fake-first-half\n{}"])
+def test_a_line_of_the_env_file_that_gave_no_value_starts_nothing(req, line):
+    """The parser logs it and goes on, so the credential on it was not looked for and went along."""
+    at, value = _boxed_profile(Path(req["home"])), "Zq81LmVx0PfTe92KdWs7RbYu"
+    (at / "plugins" / "model-providers" / "p" / "__init__.py").write_text(f"T = '{value}'", encoding="utf-8")
+    with open(at / ".env", "a", encoding="utf-8") as env:
+        env.write(f"{line.format(value)}\nY_TOKEN=other0Value1Other2\n")
+    with pytest.raises(hs.NoHelper, match=r"\.env could not be read"):
+        hs._start({**req, "boxed": True}, hs.HelperStub(COMMIT, req), BOXED_ROUTE, at)
+
+
+@pytest.mark.parametrize("where, said", [
+    ("short", "written out in plugins/model-providers/p/__init__.py"), ("name", "is the name of a file"), ("goal", "written out in goal")])
+def test_a_short_credential_a_files_name_and_the_task_are_looked_at_too(req, where, said):
+    at, short = _boxed_profile(Path(req["home"])), "fixture-tok7"
+    with open(at / ".env", "a", encoding="utf-8") as env:
+        env.write(f"OTHER_TOKEN={short}\n")
+    code = at / "plugins" / "model-providers" / "p"
+    asked = {**req, "boxed": True}
+    if where == "short":
+        (code / "__init__.py").write_text(f"T = '{short}'", encoding="utf-8")
+    elif where == "name":
+        (code / f"{short}.py").write_text("", encoding="utf-8")
+    else:
+        asked["goal"] = f"log in with {short}"
+    with pytest.raises(hs.NoHelper, match=said) as refused:
+        hs._start(asked, hs.HelperStub(COMMIT, req), BOXED_ROUTE, at)
+    assert short not in str(refused.value)
+
+
+def test_a_boxed_helpers_route_has_only_what_it_logs_in_with(req, monkeypatch):
+    """Its provider's block went along whole: a header of another wire and a note among it."""
+    root = Path(req["home"])
+    _profile(root, env="RIG_KEY=fake-rig-key-01\n", config={
+        "model": {"default": "other", "provider": "far", "base_url": "http://far.test/fake-far-02", "default_headers": {"X-A": "fake-model-03"}},
+        "providers": {"rig": {"base_url": "http://127.0.0.1:18812/v1", "key_env": "RIG_KEY", "api_mode": "anthropic_messages",
+                              "note": "fake-note-04", "password": "fake-pass-05", "extra_headers": {"X-Lane": "fake-lane-06"},
+                              "models": {"y": {"context_length": 9000}}}}})
+    _one_host(monkeypatch)
+    asked = {**req, "boxed": True, "routes": [{"provider": "rig", "model": "y"}]}
+    routes, _hosts = hs.lanes(asked, COMMIT)
+    sent = _sent_config(hs._start(asked, hs.HelperStub(COMMIT, req), routes, root / "profiles" / "alpha"))
+    assert set(re.findall(r"fake-[a-z]+-\d+", json.dumps(sent))) == {"fake-lane-06"}
+    assert sent["providers"]["rig"] == {"base_url": "http://127.0.0.1:18812/v1", "key_env": "RIG_KEY", "api_mode": "anthropic_messages",
+                                        "extra_headers": {"X-Lane": "fake-lane-06"}, "models": {"y": {"context_length": 9000}}}
+    assert sent["model"] == {"provider": "rig", "default": "y", "default_headers": {}}
+
+
+def test_a_boxed_lane_named_by_the_models_own_address_keeps_it(req, monkeypatch):
+    """The start named the door by ``model.base_url`` and the config it sent had no address: the client called OpenRouter."""
+    root, url = Path(req["home"]), "http://127.0.0.1:18812/v1"
+    _profile(root, env="OPENROUTER_API_KEY=fake-router-key-01\n", config={
+        "model": {"default": "y", "provider": "openrouter", "base_url": url}})
+    _one_host(monkeypatch)
+    asked = {**req, "boxed": True, "routes": [{"provider": "openrouter", "model": "y"}]}
+    routes, _hosts = hs.lanes(asked, COMMIT)
+    start = hs._start(asked, hs.HelperStub(COMMIT, req), routes, root / "profiles" / "alpha")
+    assert start["helper"]["lane"] == 18812
+    login = hs.loop.lane_login(hs._task(req, routes[0]))
+    with hs.loop.sent_home("alpha", [login], routes[0]) as there:
+        assert hs.loop.lane_login(hs._task(req, routes[0]), (there, login.env)).url == url
+    assert _sent_config(start)["model"]["base_url"] == url
+
+
+def test_a_table_that_names_no_relay_door_gives_a_loopback_lane_no_host(req, monkeypatch):
+    """Nothing says then that a door answers there, or that it is a relay's."""
+    from hermes_cli import kanban_loop_host as klh
+    _boxed_profile(Path(req["home"]))
+    _one_host(monkeypatch)
+    asked = {**req, "boxed": True, "routes": [{"provider": "rig", "model": "y"}]}
+    assert [h.name for h in hs.lanes(asked, COMMIT)[1]] == ["pool-1"]
+    monkeypatch.setattr(klh, "_readiness", lambda: "")
+    for boxed in (True, False):
+        with pytest.raises(hs.NoHelper, match="no pool host can log in"):
+            hs.lanes({**asked, "boxed": boxed}, COMMIT)
+
+
+def test_a_box_has_a_door_only_to_a_lane_of_its_own_host():
+    assert hs._door("http://127.0.0.1:18812/v1") == 18812
+    for url in (None, "", "https://127.0.0.1:18812", "http://cpa.test:8317/v1", "http://127.0.0.1/v1"):
+        assert hs._door(url) == 0
+    ask = {"goal": "g", "model": "m", "provider": "p"}
+    card = {"as_of": 1, "text": "t"}
+    assert "web" in remote.argv({"helper": ask}, card)[-5] and "web" not in remote.argv({"helper": {**ask, "boxed": True}}, card)[-5]
 
 
 def _sent_config(start):
@@ -526,6 +935,7 @@ def test_no_server_and_no_credential_in_any_shape_is_in_the_config_a_helper_is_s
 
 def _one_host(monkeypatch):
     from hermes_cli import kanban_loop_host as klh
+    monkeypatch.setattr(klh, "_readiness", lambda: "Relay door asked: 18812 (alpha)\n")
     monkeypatch.setattr(klh, "green_hosts", lambda: {"pool-1"})
     monkeypatch.setattr(klh, "commit_on", lambda _h: COMMIT)
     host = SimpleNamespace(name="pool-1", state="active", profiles=("alpha",))
@@ -676,7 +1086,7 @@ def test_lanes_are_judged_with_what_their_host_is_sent_for_all_of_them(req, monk
     hosts = [SimpleNamespace(name=n, state="active", profiles=("alpha",)) for n in ("pool-1", "pool-2")]
     monkeypatch.setattr(klh, "green_hosts", lambda: {h.name for h in hosts})
     monkeypatch.setattr("hermes_cli.kanban_worker_pool.load_pool", lambda *_a, **_kw: (hosts, []))
-    monkeypatch.setattr(klh, "_door_hosts", lambda url: frozenset(spare_on) if "spare" in url else None)
+    monkeypatch.setattr(klh, "_door_hosts", lambda url, **_kw: frozenset(spare_on) if "spare" in url else None)
     asked = {**req, "routes": [{"provider": "rig", "model": "y"}, {"provider": "spare", "model": "z"}]}
     if not placed:
         with pytest.raises(hs.NoHelper, match="no pool host can log in"):
@@ -727,7 +1137,7 @@ def test_the_end_line_says_what_the_time_went_to(req, tmp_path):
     hs.end_line(tmp_path, req, {"ok": True, "host": "pool-1", "model_calls": 4, "model_s": 30.0, "tool_calls": 0,
                                 "ran_s": 61.5})
     said = (tmp_path / "logs" / hs.LOG_NAME).read_text()
-    for part in ("event=41", "host=pool-1", "s_per_model_call=7.5", "s_per_tool_call=-", 'reason="answered"'):
+    for part in (f"event={req['event_id']}", "host=pool-1", "s_per_model_call=7.5", "s_per_tool_call=-", 'reason="answered"'):
         assert part in said
 
 

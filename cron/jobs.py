@@ -6385,7 +6385,8 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
             f"Cannot run: job '{name}' is {job.get('state')} (terminal). "
             f"Create a new occurrence with 'hermes cron resume {name} "
             "--run-now' or '--at <ISO-8601>'.")
-    manual_run_at = _hermes_now().isoformat()
+    now = _hermes_now()
+    manual_run_at = now.isoformat()
     return update_job(job["id"], {
         "enabled": True,
         "state": "scheduled",
@@ -6395,7 +6396,7 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
         # Run-now intent, so cron expression/TZ repair guards don't treat it as stale state; the
         # overwritten slot comes back at claim time (an extra fire, cron/extra_fire.py).
         "manual_run_at": manual_run_at, extra_fire.RESTORE_KEY: extra_fire.restore_target(job),
-        "manual_run_prompt": (extra_prompt or None),
+        "manual_run_prompt": (extra_prompt or None), **extra_fire.ahead_marker(job, now),
         **({SKIP_MISSED_ON_RESUME: None} if job.get(SKIP_MISSED_ON_RESUME) else {}),
     })
 
@@ -6772,6 +6773,7 @@ def _record_run_outcome(
     job.pop("manual_run_restore_at", None)
     # The transient manual-run context is single-fire: the run that just completed consumed it.
     job.pop("manual_run_prompt", None)
+    job.pop(extra_fire.AHEAD_KEY, None)
     delivery_failed = isinstance(delivery_error, str) and bool(delivery_error.strip())
     # rc 76 is the house DEFERRED exit (hermes-home scripts/lib/cron_exit_contract.py DEFERRED_RC:
     # host in its other OS / outside its window). The job did not run, so it is neither a failure nor a
@@ -7915,8 +7917,12 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     from cron.dispatch_hold import grace_starts_at
     from cron.missed_runs import _book_missed, job_catches_up
 
-    overdue_s = _elapsed_seconds(d.scan.now, d.next_run_dt)
+    overdue_s = late_s = _elapsed_seconds(d.scan.now, d.next_run_dt)
+    if due := _parse_aware(extra_fire.due_since(d.job, d.next_run)):  # a boot moved the slot; its run is late all the same
+        late_s = _elapsed_seconds(d.scan.now, due)
     if overdue_s <= ONESHOT_GRACE_SECONDS:
+        if late_s > ONESHOT_GRACE_SECONDS:
+            d.job[LATE_FIRE_KEY] = int(late_s)
         return False
     cron_dir, due_at = _current_cron_store().cron_dir, d.next_run_dt.timestamp()
     claim = d.job.get("run_claim")
@@ -7926,7 +7932,7 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     d.outage = store_health.outage_covers(cron_dir, due_at, ONESHOT_GRACE_SECONDS) or bool(
         isinstance(claim, dict) and claim.get("outage") and not d.job.get("fire_claim"))
     if d.outage:
-        d.job[LATE_FIRE_KEY] = int(overdue_s)
+        d.job[LATE_FIRE_KEY] = int(late_s)
         return False
     catchup_s = _oneshot_catchup_seconds()
     # A run before this slot (a run-now, ``extra_fire.settle``) is not a run of it.
@@ -7934,7 +7940,7 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     ran = last_run is not None and _instant_after(last_run, d.next_run_dt)
     if (unclaimed and not manual_run and overdue_s <= catchup_s and not ran
             and d.job.get("catch_up") is not False):
-        d.job[LATE_FIRE_KEY] = int(overdue_s)
+        d.job[LATE_FIRE_KEY] = int(late_s)
         logger.warning(
             "Job '%s': one-shot due %s is %.0f min past due (inside the %ds restart catch-up "
             "window) — firing late now",
@@ -7947,7 +7953,7 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         return False
     if job_catches_up(d.job):
         if unclaimed and not manual_run:
-            d.job[LATE_FIRE_KEY] = int(overdue_s)
+            d.job[LATE_FIRE_KEY] = int(late_s)
         logger.info("Job '%s' missed its one-shot time %s; firing it once now (catch_up on).",
                     d.label, d.next_run)
         return False

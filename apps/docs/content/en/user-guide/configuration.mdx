@@ -1559,7 +1559,9 @@ gateway:
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Scripts send it with the
 internal verb `note` of the [local control socket](../developer-guide/gateway-internals.md#local-control-socket-public-client-contract),
 which takes the same address as `wake`. The reply is `{"written": true}`, or `{"written": false, "error": "<reason>"}`
-when nothing was kept: the switch is off, the gateway has no session for the chat, or the chat runs on another computer.
+when nothing was kept: the switch is off, the gateway has no session for the chat, another chat runs the same session
+after a `/resume`, or the chat runs on another computer. A line already kept when such a `/resume` happens waits until
+only one of the two chats is on that session.
 
 ## Gateway Restart Drain
 
@@ -3467,6 +3469,7 @@ Usage: type `/status`, `/disk`, `/update`, `/gpu`, or `/restart` in the CLI or a
 
 - **30-second timeout** — long-running commands are killed with an error message
 - **Priority** — quick commands are checked before skill commands, so you can override skill names
+- **While a turn runs** (messaging) — a quick command waits for the chat to be idle, behind the messages already queued, and is kept over a gateway restart. An alias of a command that works mid-turn, such as `/stop` or `/status`, acts at once
 - **Autocomplete** — quick commands are resolved at dispatch time and are not shown in the built-in slash-command autocomplete tables
 - **Type** — supported types are `exec` and `alias`; other types show an error
 - **Works everywhere** — CLI, Telegram, Discord, Slack, WhatsApp, Signal, Email, Home Assistant
