@@ -611,6 +611,7 @@ class GatewayAgentCacheMixin:
         # Turn boundary: a running-agent slot was just released; persist the new (lower) in-flight count
         # so the dashboard readout stays current. Preserves gateway_state (see _persist_active_agents).
         self._persist_active_agents()
+        self._start_deferred_setting(session_key)
         if getattr(self, "_draining", False):
             # Another shutdown already owns this bounce: leave submitted SELF intent for the mandatory
             # cross-boot reconciliation; arming here would create a new shutdown task during teardown.
@@ -1181,7 +1182,7 @@ class GatewayAgentCacheMixin:
                     and self._session_state(session_key).persistent.run_generation == _generation_at_interrupt):
                 # Catch arrivals during the interrupt awaits; no runnable wake survives /stop.
                 from gateway import queue_mgmt
-                queue_mgmt.hold_user_items(self, session_key, adapter)
+                await queue_mgmt.hold_and_save(self, session_key, adapter)
             elif adapter and not _reason.startswith("stop_command") and hasattr(adapter, "get_pending_message"):
                 # Discard a stale human follow-up (the slot held only user text when /stop started doing
                 # this, 59575d6a917) — but an internal wake (async-delegation completion, notify+wake)

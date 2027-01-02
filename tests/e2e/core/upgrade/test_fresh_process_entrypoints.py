@@ -511,7 +511,7 @@ def test_every_shipped_module_imports_from_a_clean_first_party_graph(tmp_path, b
     spec = {
         "tree": str(WORKTREE), "first_party": sorted(first_party), "modules": entries,
         # Each child is one fork + import, mostly CPU: use every CPU (an 8-vCPU CI guest ran 4 wide
-        # and crossed the 60 s wall; 8 wide measured 17 s vs 29 s on 8 ACE-AI cores, t_0271e437).
+        # and crossed the 60 s wall; 8 wide measured 17 s vs 29 s on 8 pool-host cores, t_0271e437).
         "workers": max(2, min(8, os.cpu_count() or 4)), "timeout": 180,
         "out": str(out), "preload": list(_PRELOAD),
     }

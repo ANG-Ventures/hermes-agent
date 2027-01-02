@@ -43,6 +43,10 @@ blackbox:
   duet_late_urls: [http://127.0.0.1:49024/v1]
 ```
 
+A kanban worker's process ends with its turn. So the default profile's process also
+asks for the Duet turns of the last two days in the other profiles' stores, every ten
+minutes, and it is that profile's `duet_late_urls` that count for them.
+
 Twenty minutes after a turn ended, a step that still has no amount says why in
 `turns.cost_receipts_json`:
 
@@ -65,9 +69,11 @@ and an entry named like a subscription lane (`claude-bridge`, `cpa`) on a host t
 is neither its vendor's nor this machine. A child delegated to such an entry is
 recorded as `custom` too.
 
-In `state.db` the same name is `session_model_usage.billing_name`, which the
-dashboard's Models page and `hermes insights` read; the route columns of that
-table and of `sessions` stay `custom`, because a resume reads them.
+`state.db` has the same name in `billing_provider`, in `sessions` and in
+`session_model_usage`. Rows from before 2027-01-02 say `custom` there, with the
+name in `session_model_usage.billing_name`. A resume uses the name only while the
+entry still serves the row's `billing_base_url`; otherwise it reads the row as
+`custom` at that address.
 
 ## Which route a turn row names
 

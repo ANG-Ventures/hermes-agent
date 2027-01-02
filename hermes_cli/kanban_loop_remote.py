@@ -474,7 +474,7 @@ def pack_store(store: Path) -> str:
         return base64.b64encode(gzip.compress(copy.read_bytes())).decode()
 
 
-def pack_turns(home: Path) -> dict[str, Optional[str]]:
+def pack_turns(home: Path) -> dict[str, Any]:
     """The run's recorded turns (tokens and dollars per call), as the fields the board's host takes (``import_turns``):
     ``turns``, packed for a JSON line, None when the run has none; or ``turns_unread``, why they could not be read, so
     that the run still owes them. Never raises: what cannot be read must not keep the transcript here."""

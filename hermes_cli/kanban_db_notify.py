@@ -1365,7 +1365,7 @@ def claim_unseen_events_for_sub(
 
 
 def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=None,
-                   recipient=None, event_ids=(), boot_id=None, reason=None):
+                   recipient=None, event_ids=(), boot_id=None, reason=None, reopen=True):
     """Board-home operation. A reference is the id and generation this delivery owns."""
     from hermes_cli import kanban_wakes as wakes
 
@@ -1373,7 +1373,8 @@ def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=
         if action == "claim":
             held = {}
             waiting = False
-            wakes.reopen_unstarted(conn, task_id=task_id, recipient=recipient, event_ids=event_ids)
+            if reopen:
+                wakes.reopen_unstarted(conn, task_id=task_id, recipient=recipient, event_ids=event_ids)
             for row in wakes.open_for(conn, recipient=recipient, task_id=task_id):
                 if row.cause_event_id not in event_ids or row.state == "deferred":
                     continue

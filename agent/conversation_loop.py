@@ -1901,7 +1901,7 @@ def _account_unaccepted_billed_call(
         try:
             if not getattr(agent, "_session_db_created", True):
                 agent._ensure_db_session()
-            from agent.turn_usage import billing_name_column, queue_usage
+            from agent.turn_usage import billing_columns, queue_usage
             queue_usage(
                 agent,
                 session_id=session_id,
@@ -1917,8 +1917,7 @@ def _account_unaccepted_billed_call(
                 ),
                 cost_status=cost_status,
                 cost_source=cost_result.source,
-                billing_provider=provider,
-                **billing_name_column(billing_provider, provider),
+                **billing_columns(billing_provider, provider),
                 billing_base_url=base_url,
                 billing_mode="subscription_included"
                 if cost_result.status == "included" else None,

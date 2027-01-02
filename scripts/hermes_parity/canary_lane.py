@@ -258,7 +258,7 @@ def is_affected(manifest: Path, changed: Iterable[str]) -> tuple[bool, str]:
 def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int,
               extra_env: dict[str, str] | None = None) -> dict:
     """One pytest process for one test file's nodeids (scripts/run_tests.sh isolation shape: a single
-    process over every registered file cross-contaminates module state and hung on ace-media)."""
+    process over every registered file cross-contaminates module state and hung on a pool host)."""
     with tempfile.TemporaryDirectory(prefix="canary-lane-") as td:
         report = Path(td) / "report.json"
         env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV or k.startswith("HERMES_TEST_")} | _FIXED_ENV

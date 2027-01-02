@@ -6,8 +6,11 @@ relay log that could stand in for the turn's own row.
 from __future__ import annotations
 
 import contextlib
+import json
 import signal
 import sqlite3
+import subprocess
+import sys
 import time
 
 import pytest
@@ -17,11 +20,13 @@ from agent.usage_pricing import CanonicalUsage
 from plugins.blackbox import move, store
 from plugins.blackbox.record import TurnRecord
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_loop_remote as remote
 from hermes_cli import kanban_loop_stub as stub_mod
 from hermes_cli import kanban_loop_transcript as transcript
 
-from tests.hermes_cli.kanban_loop_host.test_killed_transcript import _pool_host, _tick, fetching  # noqa: F401
-from tests.hermes_cli.test_kanban_loop_host import COMMIT, _events, _run_store, _serve
+from tests.hermes_cli.kanban_loop_host.test_killed_transcript import _owe, _pool_host, _tick, fetching  # noqa: F401
+from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _events, _run_store, _serve
+from tests.hermes_cli.test_kanban_loop_reattach import _ended_run
 
 pytestmark = [pytest.mark.platforms("linux", "macos"), pytest.mark.usefixtures("execution_from_env")]
 USD = 2.3625
@@ -76,7 +81,7 @@ def test_a_finished_runs_turns_are_in_the_profiles_store_once(card, home, tmp_pa
     assert _events(card, transcript.OWED) == []
 
 
-def test_a_killed_runs_turns_are_fetched_with_its_transcript(card, home, tmp_path, monkeypatch, fetching):  # noqa: F811
+def test_a_killed_runs_turns_are_fetched_with_its_transcript(card, home, tmp_path, monkeypatch):
     run = _run_store(tmp_path / "there" / "run")
     _record_turn(monkeypatch, run.parent)
     _pool_host(tmp_path, monkeypatch)
@@ -93,7 +98,7 @@ def test_a_killed_runs_turns_are_fetched_with_its_transcript(card, home, tmp_pat
         """, Reclaimed(COMMIT))
     assert _booked(home) == []
     with kb.connect_closing() as conn:
-        _tick(conn, fetching)
+        _tick(conn, transcript._running)
     assert _events(card, transcript.CAME) == [{"how": "home"}]
     assert _booked(home) == WANT
 
@@ -110,7 +115,7 @@ def test_turns_that_were_not_taken_leave_the_run_owing_them(card, tmp_path, monk
     assert [e["transcript"] for e in _events(card, transcript.OWED)] == [str(run)]
 
 
-def test_turns_that_could_not_be_read_are_fetched_later(card, home, tmp_path, monkeypatch, fetching):  # noqa: F811
+def test_turns_that_could_not_be_read_are_fetched_later(card, home, tmp_path, monkeypatch):
     """The transcript comes home at once. The turns stay owed, through a fetch that cannot read them either."""
     run = _run_store(tmp_path / "there" / "run")
     _record_turn(monkeypatch, run.parent)
@@ -124,14 +129,33 @@ def test_turns_that_could_not_be_read_are_fetched_later(card, home, tmp_path, mo
         assert conn.execute("SELECT count(*) FROM sessions").fetchone() == (2,)
     assert [e["transcript"] for e in _events(card, transcript.OWED)] == [str(run)]
     with kb.connect_closing() as conn:
-        _tick(conn, fetching)
+        _tick(conn, transcript._running)
         assert _events(card, transcript.CAME) == [] and _booked(home) == []
         assert "could not be read: DatabaseError" in _events(card, transcript.TRIED)[-1]["why"]
         (there / "turns.db").unlink()
         there.rmdir()
         aside.rename(there)
         monkeypatch.setattr(transcript, "FETCH_SECONDS", 0)     # the next fetch is due now
-        _tick(conn, fetching)
+        _tick(conn, transcript._running)
+    assert _events(card, transcript.CAME) == [{"how": "home"}]
+    assert _booked(home) == WANT
+
+
+def test_a_host_whose_commit_sends_no_turns_yet_leaves_the_run_owing_them(card, home, tmp_path, monkeypatch):
+    """The next fetch, once the host has the commit that sends them, brings them."""
+    run = _run_store(tmp_path / "there" / "run")
+    _record_turn(monkeypatch, run.parent)
+    _pool_host(tmp_path, monkeypatch)
+    older = tmp_path / "older.json"
+    older.write_text(json.dumps({"packed": remote.pack_store(run)}) + "\n", encoding="utf-8")
+    with kb.connect_closing() as conn:
+        run_id = _ended_run(card)
+        _owe(conn, card, run_id, commit=COMMIT, transcript=str(run))
+        subprocess.run([sys.executable, "-m", transcript.__name__, str(kb.kanban_db_path()), card, str(run_id), "pool-1",
+                        str(run), "cat", str(older)], check=True, cwd=REPO)
+        assert _events(card, transcript.CAME) == []
+        assert "sent no turns field" in _events(card, transcript.TRIED)[-1]["why"]
+        _tick(conn, transcript._running)
     assert _events(card, transcript.CAME) == [{"how": "home"}]
     assert _booked(home) == WANT
 

@@ -512,7 +512,7 @@ def _pin_words(cache: dict):
 
 def pinned_to(body: Optional[str], host: str, cache: dict, *, requirements=None) -> bool:
     """Whether the card's effective ``host:`` pin names ``host`` (by id, registry alias or fwa registry name;
-    ``host: studio`` names ``mac-studio``). No pin, ``host: any`` or a pin to another host is NOT pinned: such a card
+    ``host: studio`` names the Studio's id). No pin, ``host: any`` or a pin to another host is NOT pinned: such a card
     is placed by the allocator, so a hold on its last host does not freeze it (t_72362742)."""
     from hermes_cli import kanban_worker_pool as _kwp
     names = _host_names(str(host), cache)
@@ -529,7 +529,7 @@ def pinned_to(body: Optional[str], host: str, cache: dict, *, requirements=None)
 def local_host() -> str:
     """The dispatcher's own host as an fwa directory name: ``socket.gethostname()`` short form, lower-cased. Its
     registry aliases (``<kanban_home()>/config/fleet-hosts.json``) are resolved by :func:`_host_names`, so a hold
-    written under the canonical id (``mac-studio``, ``ci-box``) closes a local start too."""
+    written under the canonical id (``STUDIO_HOST``, ``host-a``) closes a local start too."""
     import socket
     try:
         return socket.gethostname().split(".", 1)[0].strip().lower()
@@ -1001,7 +1001,7 @@ def clear_stale_labels(conn, result, dry_run: bool, cache: dict) -> list:
 
     The hold itself is always re-derived from the manifest by :func:`decide`; this only retires the LABEL a card
     keeps when the dispatcher never routes it again (no_worker, a human-lane assignee, a card whose origin_host was
-    dropped). 11-06: t_1bf66aac / t_6aa3a051 read ``pause_hold (ci-box:...)`` 37 h after ci-box resumed and its
+    dropped). 11-06: t_1bf66aac / t_6aa3a051 read ``pause_hold (host-a:...)`` 37 h after that host resumed and its
     manifest was archived. Best-effort, never raises; nothing on a dry run or with the switch off."""
     if dry_run or not enabled():
         return []

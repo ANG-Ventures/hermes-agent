@@ -650,10 +650,12 @@ def _unpacked(packed: str) -> bytes:
 def import_turns(sent: dict, host: Optional[str], unpacked: Callable[[str], bytes] = _unpacked) -> None:
     """Add the turns a run on ``host`` ``sent`` (``pack_turns``) to this profile's Blackbox store, where cost reports and
     the usage ledger read them: a Claude Duet turn has its dollars nowhere else. Raises when they were not added, also
-    when the host could not read them: the run then still owes them."""
+    when the host could not read them or its commit does not send them yet: the run then still owes them."""
     if sent.get("turns_unread"):
         raise OSError(f"the run's turns could not be read: {sent['turns_unread']}")
-    if sent.get("turns") is None:       # the run recorded none
+    if "turns" not in sent:
+        raise ValueError(f"{host} sent no turns field: its commit is older than the one that sends them")
+    if sent["turns"] is None:           # the run recorded none
         return
     from plugins.blackbox.move import take
     _log(f"turns: {take(unpacked(sent['turns']), host)} rows added")

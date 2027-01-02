@@ -29,7 +29,7 @@ def test_a_first_home_that_died_between_its_receipt_and_its_pointer_writes_again
     task = _card_with_file()
     b = hosts("b")
     _given(a, b, "out", hosts)
-    kco.point(a, state=kco.AWAY, home="b-host", epoch=1, token="out")
+    kco.point(a, state=kco.AWAY, home=socket.gethostname(), epoch=1, token="out")
     assert kco.status(a)["gave"]["taken"]
     hosts("b")
     kco.pack(b, final=True, token="back", to_home="a-host")
@@ -215,7 +215,7 @@ def test_a_board_that_comes_back_can_leave_again(hosts):
     hosts("a")
     kco.pack(a, final=True, token="out", to_home="b-host")
     kco._write_record(a, {**kco._record(a), "taken": True})
-    kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", epoch=1))
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, socket.gethostname(), epoch=1))
     assert kco._reservation(a).read_text() == "out"
     hosts("b")
     shutil.copytree(a / "kanban" / "attachments", b / "kanban" / kco.STAGING / "in-out" / "attachments")
@@ -261,5 +261,6 @@ def test_a_home_the_board_leaves_gives_back_the_profiles_it_was_sent(hosts):
         (sent / name).write_text(text)
     (sent / khf.SENT_FILES).write_text(json.dumps({n: khf._sha((sent / n).read_bytes()) for n in (".env", "plugins/p.py")}))
     kco.pack(a, final=True, token="tok", to_home="b-host")
+    kco.asking(a, "tok")
     assert "left" not in kco.point(a, state=kco.AWAY, home="b-host", epoch=1, token="tok")
-    assert sorted(p.name for p in sent.iterdir()) == sorted([khf.MARK, khf.SENT_FILES, "own.log"])
+    assert sorted(p.name for p in sent.iterdir()) == sorted([khf.MARK, khf.RETIRED, khf.SENT_FILES, "own.log"])

@@ -39,7 +39,7 @@ def env(hermes_env, monkeypatch):
 
 
 def _hide_older_processes(monkeypatch):
-    """One cut walks the host's process table dozens of times: 20 s with 9,000 processes on ci-box. A process
+    """One cut walks the host's process table dozens of times: 20 s with 9,000 processes on a CI host. A process
     older than the test is not its script's, so the walk skips it; the scan and the kill stay the real ones."""
     listed = psutil._psplatform.pids
     older = set(listed()) - {os.getpid()}

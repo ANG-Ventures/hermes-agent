@@ -655,7 +655,7 @@ def _profile_rows(sql="SELECT s.id, s.parent_session_id, s.profile_name, s.sourc
 def _packed(data):
     import base64
     import gzip
-    return {"op": "transcript", "store": base64.b64encode(gzip.compress(data)).decode()}
+    return {"op": "transcript", "store": base64.b64encode(gzip.compress(data)).decode(), "turns": None}
 
 
 def test_the_transcript_is_imported_once_over_the_one_connection(card, tmp_path, capsys):
@@ -1281,7 +1281,7 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
 # t_142eefbf: select the delegation runner by card kind rather than board slug.
 # t_146f848f: pin the claimed board ID and switch owner for all workers. t_d8da4bc1: two ssh steps timed.
-MAIN_SPAWN_SHA256 = "3f785d656d11d29cc3f349cdfb05691eb053c2cccb813c1055e54fba3746f167"
+MAIN_SPAWN_SHA256 = "060949cf2a142f80f1d32f6ffd16f6dab473bc4d4c86a7271487e986543e4bcc"
 
 
 def _mains_default_spawn():

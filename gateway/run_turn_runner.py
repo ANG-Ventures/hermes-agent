@@ -20,6 +20,7 @@ from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.fallback_notice import lane_name
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
@@ -1982,6 +1983,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "output_tokens": getattr(agent, "session_completion_tokens", 0) if has_comp else 0,
             "model": resolved_model,
             "provider": resolved_provider,
+            # The footer's name for the route: a ``providers:`` entry runs as provider ``custom``.
+            "provider_label": lane_name(agent) if agent else None,
             "reasoning_config": getattr(agent, "reasoning_config", None) if agent else None,
             "context_length": (getattr(comp, "context_length", 0) or 0) if has_comp else 0,
             # The rest of the `-z --usage-file` ledger (hermes_cli/oneshot._USAGE_KEYS): a finite

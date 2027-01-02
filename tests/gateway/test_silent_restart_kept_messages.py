@@ -333,12 +333,14 @@ def test_the_file_paths_of_a_message_are_not_stored_with_it():
 
 
 @pytest.mark.asyncio
-async def test_a_held_item_does_not_name_its_deleted_file(home):
+async def test_a_held_item_keeps_one_file_through_a_start_and_a_stop(home):
+    """A hard kill after the start would lose it otherwise; the orderly stop does not store it twice."""
     rf.spool_followup("agent:main:telegram:dm:701", "held", _source().to_dict(), reason="queue_held")
     life = await _started(home)
     (event,) = life.runner._session_state("agent:main:telegram:dm:701").conversation.held_queue
-    assert event.text == "held" and event._followup_files == () and _spooled() == []
+    assert event.text == "held" and event._followup_files == tuple(str(p) for p in _spooled()) != ()
     await life.stop()
+    assert [json.loads(p.read_text())["text"] for p in _spooled()] == ["held"]
 
 
 def test_a_message_that_kills_every_process_is_given_up(tmp_path):
