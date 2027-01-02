@@ -6,6 +6,7 @@ the other one. Here the board lives on ``b`` and every call is typed on ``a``, w
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -198,3 +199,13 @@ def test_nothing_changes_while_the_board_is_here(hosts, monkeypatch):
                  "session-closeout nobody --no-network", f"rehome {card} --session nobody"):
         assert "is not sent there" not in kanban.run_slash(rest) and kco.away() is None
         kco.run_slash(rest)
+
+
+def test_a_copy_of_the_board_is_made_whole_here(away, tmp_path):
+    """The Studio's backup runs it on copies it took from the board's home: two files here, no board."""
+    copy = tmp_path / "default.kanban.db"
+    with sqlite3.connect(copy) as conn:
+        conn.execute("CREATE TABLE tasks(id TEXT)")
+    done = _cli("--board", "default", "comment-archive", "whole", str(copy), "--archive", str(tmp_path / "kanban-archive.db"))
+    assert done.returncode == 0 and json.loads(done.stdout) == {"copy": str(copy), "cards": 0}, done.stderr
+    assert "kanban comment-archive ..." in _refused(_cli("--board", "default", "comment-archive", "run"))

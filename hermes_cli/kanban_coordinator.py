@@ -1502,7 +1502,8 @@ def kanban_entry(args: argparse.Namespace) -> int:
     if action == "coordinator":
         return run(args)
     pointer = away()
-    if pointer is None or not action or action in LOCAL_VERBS | ASKING_VERBS:
+    if pointer is None or not action or action in LOCAL_VERBS | ASKING_VERBS or (
+            getattr(args, "ca_action", None) == "whole"):     # comment-archive whole: two files of this computer, no board
         from hermes_cli.kanban import kanban_command
         return kanban_command(args)
     from hermes_cli import kanban
