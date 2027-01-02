@@ -402,7 +402,8 @@ def fleet_root(monkeypatch, tmp_path):
     """A fleet root whose draft list names hermes-home only, as the live one does."""
     import hermes_constants
     (tmp_path / "config").mkdir()
-    (tmp_path / "worker-pr-draft.json").write_text(json.dumps({"repos": [HOME]}))
+    (tmp_path / "config" / "worker-pr-draft.json").write_text(json.dumps({"repos": [HOME]}))
+    monkeypatch.delenv("KANBAN_WORKER_PR_DRAFT")   # read the list where the fleet has it, not through the override
     monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path)
     return tmp_path
 
