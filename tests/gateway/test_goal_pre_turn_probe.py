@@ -356,7 +356,7 @@ async def test_the_probe_acts_for_the_session_s_profile(rig, tmp_path):
     other = tmp_path / ".hermes" / "profiles" / "other"
     other.mkdir(parents=True)
     rig.runs("import os\nprint(json.dumps({'verdict': 'work', 'items': [os.environ['HERMES_HOME']]}))")
-    probe = rig.runner._goal_probe(SID)
+    probe = rig.runner._goal_probe(SID, rig.source)
     token = set_hermes_home_override(other)
     try:
         answer = await asyncio.to_thread(probe.ask, SID, "1")
