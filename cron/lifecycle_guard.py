@@ -472,14 +472,14 @@ def _match_is_ssh_remote(text: str, match_start: int) -> bool:
     ssh invocation targeting a non-loopback host.
 
     Two shapes count. (1) The match's own shell segment starts with ssh
-    (``ssh ace-ai 'systemctl restart hermes-gateway'``). (2) The match is
+    (``ssh host-a 'systemctl restart hermes-gateway'``). (2) The match is
     INSIDE a quoted remote-command string that an ssh invocation opened
     earlier — on a previous line, or before a ``;`` in the same string
-    (``ssh ace-ai 'cd ~/.hermes<NL>systemctl --user restart hermes-gateway'``).
+    (``ssh host-a 'cd ~/.hermes<NL>systemctl --user restart hermes-gateway'``).
     The local shell hands the whole quoted string to ssh, so a newline or
     separator inside it never starts a new LOCAL segment; the old line-scoped
     scan mis-read exactly that as a local restart and blocked a legitimate
-    sibling-host fleet op (2026-09-25, ACE-AI's Agora unit, which happens to
+    sibling-host fleet op (2026-09-25, a pool host's Agora unit, which happens to
     share the ``hermes-gateway`` unit name with this host's).
 
     Fail-closed in shape (2): a double-quoted region containing ``$(`` or a

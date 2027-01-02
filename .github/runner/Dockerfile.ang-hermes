@@ -11,7 +11,7 @@
 #     hosted runners; on self-hosted there is no docker socket, so the binary must
 #     be on PATH)
 #
-# Build (on ACE-AI):
+# Build (on a pool host):
 #   sudo docker build -f /opt/ci-runners/Dockerfile.ang-hermes -t ci-runner-ang-hermes:1 /opt/ci-runners
 # Wire (systemd drop-in for the ANG pool):
 #   /etc/systemd/system/ci-runner-pool@ang-hermes-agent.service.d/20-ang-image.conf

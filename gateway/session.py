@@ -26,13 +26,13 @@ from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import (
     BROADCAST_DM_PLATFORMS, counted_alone, receiving_bridge_home, refresh_shared, replace_source, transport_profile_of)
-from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, RESUME_RESET, _DB_UNPINNED, _SESSIONS_JSON_README
+from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
 from hermes_cli.conversations import ConversationStoreUnavailable
 from gateway.session_routing_state import RoutingIndexState, moved_route
-from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, stamp_cut_turn
+from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, kept_for_successor, stamp_cut_turn
 from gateway.session_transcript import SessionTranscriptMixin
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
 from persistence.core.errors import RewindWouldOrphanError, TransientStoreError
@@ -710,6 +710,9 @@ class SessionEntry:
     # intended/serving RouteIdentity, observed_tier, pending_correction). Written only after the
     # note it reflects reached the transcript; survives restarts so a re-init does not re-announce.
     route_known: Optional[dict[str, Any]] = None
+    # ``yolo`` came with a route read while state.db could not be, so state.db's value replaces it (``reconciled_route``).
+    # Goes with the value to an entry made from this one; setting ``yolo`` clears it. Never saved.
+    yolo_unconfirmed: bool = field(default=False, repr=False, compare=False)
 
     # Fields (de)serialized verbatim, in wire order (``from_dict`` reads them with
     # ``data.get(name, <dataclass default>)``), split around the three ISO-datetime/token keys.
@@ -728,46 +731,22 @@ class SessionEntry:
 
     def __setattr__(self, name: str, value: Any) -> None:
         object.__setattr__(self, name, value)
+        if name == "yolo":
+            self.yolo_unconfirmed = False
         if self.touched is not None:
             self.touched.add(name)
 
     def track_changes(self, *touched: str) -> None:
         """Note every field set from here on: this route was read or made while state.db could not be read, and
-        only those fields go over the row it has (``reconciled``)."""
+        only those fields go over the row it has (``reconciled_route``)."""
         # Its own copy: ``to_dict`` hands out the live dict, and the loaded row must not change with it.
         object.__setattr__(self, "metadata", dict(self.metadata))
         object.__setattr__(self, "touched", set(touched))
+        object.__setattr__(self, "yolo_unconfirmed", "yolo" not in touched)
 
     def stop_tracking(self) -> None:
+        object.__setattr__(self, "yolo_unconfirmed", False)
         object.__setattr__(self, "touched", None)
-
-    def reconciled(self, durable: "SessionEntry", loaded: dict[str, Any]) -> "SessionEntry":
-        """This key's route after an outage start, now that state.db answers with *durable*. *loaded*: the row
-        that start took from sessions.json (empty: it had none)."""
-        touched = self.touched
-        if touched is None:
-            return self  # a /new, /resume or the like made here: the user's newest word on this chat
-        same_start = durable.session_id == loaded.get("session_id")
-        moved_on = "session_id" in touched and same_start  # compressed here: still that conversation
-        if self.session_id != durable.session_id and not moved_on:
-            if same_start:
-                return self  # the session both name had ended, and routing replaced it here
-            # The start knew no route, or an older one, only because it could not read state.db.
-            if "updated_at" in touched:
-                durable.updated_at = self.updated_at
-            if "yolo" in touched and durable.yolo and not self.yolo:
-                durable.yolo = self.yolo  # an OFF holds for the chat; an ON was given to the other session
-            if "user_stopped_at" in touched and self.user_stopped_at is not None:
-                for name in ("user_stopped_at", "user_stopped_boot_id", "user_stopped_message_id", *RESUME_RESET):
-                    setattr(durable, name, getattr(self, name))
-            return durable
-        known = loaded.get("metadata") or {}
-        mine = {name: value for name, value in self.metadata.items() if name not in known or known[name] != value}
-        for item in fields(self):
-            if item.name not in touched:
-                setattr(self, item.name, getattr(durable, item.name))  # in place: a running turn holds this entry
-        self.metadata = {**durable.metadata, **mine}  # written key by key, so *touched* does not name them
-        return self
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -1149,6 +1128,7 @@ class _RouteDecision:
     reset_reason: Optional[str] = None
     reset_had_activity: bool = False
     prev_session_id: Optional[str] = None
+    metadata: dict[str, Any] = field(default_factory=dict)  # what the successor takes over
     # A proven chat owner to hand a delegate-captured route back to (see _RouteChecks), and the
     # captured session the route must still name when the swap happens.
     restore_owner: Optional[str] = None
@@ -1159,6 +1139,7 @@ class _RouteDecision:
         self.reset_reason = reason
         self.reset_had_activity = had_activity
         self.prev_session_id = ended.session_id
+        self.metadata = kept_for_successor(ended)
 
 
 def _offload_store_call(sync):
@@ -1632,6 +1613,7 @@ class SessionStore(
             chat_type=source.chat_type, was_auto_reset=decision.reset_reason is not None,
             auto_reset_reason=decision.reset_reason, reset_had_activity=decision.reset_had_activity,
             prev_session_id=decision.prev_session_id, transport_profile=transport_profile_of(source),
+            metadata=decision.metadata,
         )
         create_kwargs = self._session_create_kwargs(
             session_id=session_id, session_key=session_key, origin=source,
@@ -1795,7 +1777,7 @@ class SessionStore(
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
         entry yet or it is unchanged."""
         def _apply(entry: SessionEntry):
-            changed = entry.yolo is not enabled
+            changed = entry.yolo is not enabled or self._state.awaits_db_reconcile  # a restart needs it in the file
             entry.yolo = enabled  # set even when equal: after an outage start this is the user's word, not the file's
             return changed
         return self._update_entry(session_key, _apply)
@@ -2073,7 +2055,7 @@ class SessionStore(
                 new_entry, save = self._replace_route_locked(
                     session_key, old_entry, target_session_id, _now(),
                     display_name=old_entry.display_name,
-                    yolo=old_entry.yolo,
+                    yolo=old_entry.yolo, yolo_unconfirmed=old_entry.yolo_unconfirmed,
                     prompt_pin=(
                         dict(old_entry.prompt_pin)
                         if preserve_prompt_pin and old_entry.prompt_pin is not None else None

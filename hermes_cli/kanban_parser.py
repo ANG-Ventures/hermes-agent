@@ -202,6 +202,7 @@ def _obligation_setup(p: argparse.ArgumentParser) -> None:
     a.add_argument("--card", dest="task_id")
 
 
+_TOKEN_ON_STDIN = _arg("--operator-token-on-stdin", action="store_true")     # a step of `coordinator move`: the caller's token is its first stdin line
 _TASK_ID = _arg("task_id")
 _ATTR_FLAGS = [_arg("--host"), *(_arg("--" + name, action="append")
                                for name in ("requires", "reach", "repo", "kind", "scope"))]
@@ -359,8 +360,9 @@ _REQUIRES_UNKNOWN_OK = _arg(
 _STUDIO_PIN_OK = _arg(
     "--studio-pin-ok", dest="studio_pin_ok", metavar="REASON",
     help="Create a card (or edit a body to one) that pins the Studio beside a browser need, or declares "
-         "requires: studio-host (normally refused; t_542759ce, t_5ef4be2f). The reason is recorded as a "
-         "studio_pin_override event.",
+         "requires: studio-host (normally refused; t_542759ce, t_5ef4be2f). On a card a worker runs the reason "
+         "must start with 'ssh cannot:' and say why ssh studio cannot do the work (t_e448fb9e). The reason is "
+         "recorded as a studio_pin_override event.",
 )
 _RETIRED_REPO_OK = _arg(
     "--retired-repo-ok", dest="retired_repo_ok", metavar="REASON",
@@ -822,9 +824,12 @@ _SPECS = [
         _cmd("pack", [_arg("--final", action="store_true"), _arg("--release-running", action="store_true"),
                       _arg("--to-home", default=""), _arg("--to-root", default=""), _arg("--token", default=""),
                       _arg("--reach", default=""),
-                      _arg("--remote-cmd", default=""), _arg("--mover", default="")], help=argparse.SUPPRESS),
+                      _arg("--remote-cmd", default=""), _arg("--mover", default=""), _TOKEN_ON_STDIN],
+             help=argparse.SUPPRESS),
+        _cmd("consent", [_arg("--to-home", default=""), _arg("--giver", default=""), _arg("--origin", default=""),
+                         _TOKEN_ON_STDIN], help=argparse.SUPPRESS),
         _cmd("fit", [_arg("--token", default="")], help=argparse.SUPPRESS),
-        _cmd("files-out", help=argparse.SUPPRESS),
+        _cmd("files-out", [_TOKEN_ON_STDIN], help=argparse.SUPPRESS),
         _cmd("files-in", [_arg("--token", required=True)], help=argparse.SUPPRESS),
         _cmd("reaches", [_arg("--ssh", required=True), _arg("--remote-cmd", required=True),
                          _arg("--home", required=True)], help=argparse.SUPPRESS),
@@ -834,7 +839,8 @@ _SPECS = [
         _cmd("point", [_arg("--state", required=True, choices=("here", "away")), _arg("--home", default=""),
                        _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
                        _arg("--epoch", type=int, default=0), _arg("--token", default=""),
-                       _arg("--origin", default=""), _arg("--not-moved", action="store_true")], help=argparse.SUPPRESS),
+                       _arg("--origin", default=""), _arg("--not-moved", action="store_true"),
+                       _arg("--giver", default=""), _TOKEN_ON_STDIN], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
         _cmd("serve-piped", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),
@@ -1382,27 +1388,17 @@ _SPECS = [
          help="Show the wake gate: wake or notify (host load / lane headroom)"),
     _cmd("notify-unsubscribe", [_TASK_ID, *_NOTIFY_TARGET], help="Remove a gateway subscription from a task"),
     _cmd("notify-repair", [
-        _arg("--dry-run", action="store_true", help="Report what would change without writing"),
+        _arg("--dry-run", action="store_true",
+             help="No effect: --dedupe only reports unless --apply is given"),
         _arg("--all-boards", action="store_true",
              help="Sweep every board DB (default + boards/*/kanban.db), not just the active board"),
         _arg("--dedupe", action="store_true",
-             help="Instead of the identity backfill: list cards with more than one "
-                  "subscription per platform, keep the card's home-session chat "
-                  "(else the oldest), drop the rest. Dry-run unless --apply."),
+             help="Required. List cards with more than one subscription per platform, keep the "
+                  "card's home-session chat (else the oldest), drop the rest. Dry-run unless --apply."),
         _arg("--apply", action="store_true",
              help="With --dedupe: delete the extra subscriptions."),
         _json_flag(),
-    ], help="Backfill missing key identity on legacy notify subscriptions", description=(
-        "Repairs legacy notify-sub rows missing user_id, user_id_alt, or scope_id. Without the "
-        "same identity fields as the creator, the wake injector can rebuild a SECOND session key "
-        "for the same chat — one no human can send to, which therefore never receives the "
-        "/reasoning or /model overrides the user set. The complete creator identity is read from "
-        "the gateway routing index: a row is repaired only when exactly ONE routing identity "
-        "exists for that chat, so the participant and workspace scope are unambiguous. A chat "
-        "with no per-user session (cron / CLI / home-channel origins, which are legitimately "
-        "user-less) is left alone — an identity is never invented. Idempotent and fill-a-hole "
-        "only: existing identity fields are never re-pointed."
-    )),
+    ], help="Drop duplicate notify subscriptions (--dedupe): one subscriber chat per card and platform"),
     _cmd("log", [_TASK_ID, _arg("--tail", type=int, help="Only print the last N bytes")],
          help="Print the worker log for a task (from <kanban-root>/kanban/logs/)"),
     _cmd("runs", [_TASK_ID, _json_flag(), *_run_state_args("filter runs by task_runs column")],
@@ -1485,12 +1481,12 @@ _SPECS = [
          help="Durable work obligations: open/claim/progress/resolve decision rows on a card",
          description="See docs/kanban-obligations.md for verbs, JSON shapes and exit codes."),
     _cmd("home-lint", [
-        _arg("--backfill", action="store_true", help="Stamp each homeless open card 'unhomed' + comment"),
-        _arg("--dry-run", action="store_true", help="With --backfill: list what would be stamped"),
+        _arg("--backfill", action="store_true", help=argparse.SUPPRESS),   # removed: parsed to say what replaced it
+        _arg("--dry-run", action="store_true", help=argparse.SUPPRESS),
         _json_flag(),
         _arg("--open-prs", action="store_true",
-             help="List done cards (last 7 days) whose result names a still-OPEN GitHub PR (exit 1 when any)"),
-    ], help="Report open cards with no home session (exit 1); --backfill stamps them 'unhomed'"),
+             help="Required. List done cards (last 7 days) whose result names a still-OPEN GitHub PR (exit 1 when any)"),
+    ], help="Report done cards whose PR is still open (--open-prs)"),
     _cmd("repair", [
         _json_flag(help="Emit the repair report as JSON"),
         _arg("--reclassify-quota-crashes", action="store_true",

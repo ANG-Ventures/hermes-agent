@@ -7,6 +7,7 @@ import threading
 import time
 from typing import Optional
 
+from process_identity import describe_this_process
 from utils.gc_hold import automatic_collection_held
 from hermes_cli.kanban_lock_priority import Lift
 
@@ -157,15 +158,16 @@ def _released_at_full_speed(lock, conn):
 
 
 @contextmanager
-def writer_mutex_until(lock, deadline, *, db=None, site=None):
+def writer_mutex_until(lock, deadline, *, db=None, site=None, log_refusal=True):
     """Do not let an observation or lease renewal queue forever behind another writer.
 
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
-    recorded: no SQL, parameters or frame locals. Automatic garbage collection waits until the mutex is free."""
+    recorded: no SQL, parameters or frame locals. Automatic garbage collection waits until the mutex is free.
+    ``log_refusal=False``: the caller keeps what it could not write, so a refusal costs nothing and logs nothing."""
     if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
         holder = _describe_writer_owner(db) if db is not None else ""
-        if db is not None:
+        if db is not None and log_refusal:
             _log_writer_owner(db, site, holder)
         raise WriterMutexTimeout(
             "database is locked (in-process state.db writer mutex exceeded write patience)", holder
@@ -198,11 +200,11 @@ def _log_writer_owner(db, waiter_site, holder: str) -> None:
             return
         _owner_logged_at[key] = now
     logger.warning(
-        "%s: in-process writer mutex unavailable within write patience for %s on thread %r; held by %s. "
+        "%s: in-process writer mutex unavailable within write patience for %s on thread %r (%s); held by %s. "
         "Not a foreign SQLite writer; the refused write is retried or deferred by its caller. "
         "Logged at most once per %.0fs per database.",
         getattr(getattr(db, "db_path", None), "name", key), describe_site(waiter_site),
-        threading.current_thread().name, holder, _OWNER_LOG_INTERVAL_S,
+        threading.current_thread().name, describe_this_process(), holder, _OWNER_LOG_INTERVAL_S,
     )
 
 

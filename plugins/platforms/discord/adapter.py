@@ -132,6 +132,8 @@ _DISCORD_COMMAND_DRIFT_CHECK_INTERVAL_SECONDS = 3600.0
 # can't spin forever re-POSTing every ~1s and leave a permanent "is typing…"
 # bubble after the response was already sent. A healthy POST resets the counter.
 _DISCORD_TYPING_MAX_CONSECUTIVE_FAILURES = 5
+# The forum posts a holder's keyed sends opened, newest kept: the next try of a key goes on in its post.
+_FORUM_POSTS_KEPT = 64
 # Discord expires typing after 10s. Leave headroom for HTTP/event-loop latency;
 # rate-limit backoff still takes precedence over this healthy refresh cadence.
 _DISCORD_TYPING_REFRESH_INTERVAL_SECONDS = 5.0
@@ -443,7 +445,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from utils.url_safety import is_safe_url
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal, env_is_connected as _env_is_connected,
-    extra_or_secret as _extra_or_secret, platform_gate_env as _scoped_gate_env, request_never_left,
+    extra_or_secret as _extra_or_secret, platform_gate_env as _scoped_gate_env, answer_lost, request_never_left,
     replace_bridged_env as _replace_bridged_env, send_error, yaml_env_setter as _yaml_env_setter
 )
 
@@ -1198,7 +1200,7 @@ from plugins.platforms.discord.standalone_rest import (
     attachment_warnings, forum_result, multipart as _multipart, post_paced as _post_paced,
     read_bytes_limited as _standalone_read_response_bytes_limited)
 from plugins.platforms.discord.adapter_opus import load_opus_codec
-from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message
+from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message, sent_as
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
 from plugins.platforms.discord.adapter_skill_catalog import DiscordSkillCatalogMixin
 from plugins.platforms.discord.adapter_live_gates import DiscordLiveGatesMixin
@@ -3571,7 +3573,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return SendResult(success=False, error=f"Channel {chat_id} not found")
             # Forum channels reject channel.send() — create a thread post instead.
             if self._is_forum_parent(channel):
-                result = await self._send_to_forum(channel, content)
+                result = await self._send_to_forum(channel, content, metadata)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
             chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
@@ -3592,33 +3594,39 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         message_id = str(getattr(starter_msg, "id", thread_id)) if starter_msg else thread_id
         return thread_channel, thread_id, starter_msg, message_id
 
-    async def _send_to_forum(self, forum_channel: Any, content: str) -> SendResult:
+    async def _send_to_forum(self, forum_channel: Any, content: str,
+                             metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Create a forum thread post with the message as starter (forum channels reject direct
-        sends; name from the first line). Chunk failures land in ``raw_response['warnings']``."""
+        sends; name from the first line). ``raw_response['thread_id']`` is the post, also when a part failed. A
+        holder's next try of the same ``send_key`` goes on in the post the first one opened: a post has no nonce."""
         formatted = self.format_message(content)
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         thread_name = _derive_forum_thread_name(content)
         starter_content = chunks[0] if chunks else thread_name
+        opened, send_key = self.__dict__.setdefault("_forum_posts", {}), (metadata or {}).get("send_key")
+        post_key = (str(forum_channel.id), send_key)  # one key may name replies to two forums
         try:
-            thread = await forum_channel.create_thread(name=thread_name, content=starter_content)
+            thread = opened.get(post_key) or await forum_channel.create_thread(name=thread_name, content=starter_content)
         except Exception as e:
             logger.error("[%s] Failed to create forum thread in %s: %s", self.name, forum_channel.id, e)
+            if isinstance(e, TimeoutError) and not request_never_left(e):
+                # It may be there with the first part. Counted as partly posted: sent again, in this form or as plain
+                # text, it opened a second post.
+                return SendResult(success=False, error="Discord did not say whether it opened the forum post",
+                                  raw_response={"partial_overflow": True, "post_unconfirmed": True})
             return SendResult(success=False, error=f"Forum thread creation failed: {e}")
+        if send_key:
+            opened[post_key] = thread
+            while len(opened) > _FORUM_POSTS_KEPT:
+                del opened[next(iter(opened))]
         thread_channel, thread_id, _starter_msg, message_id = self._forum_thread_parts(thread)
-        message_ids = [message_id]
-        warnings: list[str] = []
-        for chunk in chunks[1:]:
-            try:
-                msg = await thread_channel.send(content=chunk)
-                message_ids.append(str(msg.id))
-            except Exception as e:
-                warning = f"Failed to send follow-up chunk to forum thread {thread_id}: {e}"
-                logger.warning("[%s] %s", self.name, warning)
-                warnings.append(warning)
-        raw_response: dict[str, Any] = {"message_ids": message_ids, "thread_id": thread_id}
-        if warnings:
-            raw_response["warnings"] = warnings
-        return SendResult(success=True, message_id=message_ids[0], raw_response=raw_response)
+        # The rest of the text under ``send()``'s own contract: a refused part fails the send and is named, so it is
+        # posted again in the thread or its loss is said. It used to count as delivered, with a warning nobody read.
+        result = await self._send_chunks(
+            thread_channel, thread_id, chunks[1:], [message_id], reply_to=None, metadata=metadata, content=content,
+            in_post=True, past_refused=self._goes_past_a_refused_part)
+        result.raw_response = {**(result.raw_response or {}), "thread_id": thread_id}
+        return result
 
     async def _forum_post_file(
         self, forum_channel: Any, *, thread_name: Optional[str] = None, content: str = "",
@@ -3647,7 +3655,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 "[%s] Failed to create forum thread with file in %s: %s", self.name,
                 getattr(forum_channel, "id", "?"), e,
             )
-            return SendResult(success=False, error=f"Forum thread creation failed: {'timed out' if isinstance(e, TimeoutError) and not request_never_left(e) else e}")
+            unknown = answer_lost(e)
+            return SendResult(success=False, error=f"Forum thread creation failed: {str(e) or 'timed out'}",
+                              raw_response={"delivery_uncertain": True} if unknown else None)
         _thread_channel, thread_id, starter_msg, message_id = self._forum_thread_parts(thread)
         if file is not None or files:
             attachments = getattr(starter_msg, "attachments", None) or []
@@ -5438,8 +5448,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         messages, which ones is on disk before its row can be, or a kill during the turn has the next start run the
         others again (6 of 170 in a kill run)."""
         try:
+            await restart_backfill_sweep.split_from_restored(self)
             ids = [*(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
-            if len(ids) > 1 and self._restart_recovery.joined(getattr(event, "message_id", None), ids):
+            if len(ids) > 1 and self._restart_recovery.joined(restart_backfill_sweep.turn_row_id(event), ids):
                 await asyncio.to_thread(self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a joined turn's messages", self.name, exc_info=True)
@@ -6990,11 +7001,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             raise ValueError(f"Blocked unsafe attachment URL (SSRF protection): {att.url}")
         import aiohttp
         from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
+        from gateway.platforms.helpers import ssrf_checked_aiohttp_get
+        from utils.url_safety import create_ssrf_safe_aiohttp_session
         _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
-        async with aiohttp.ClientSession(**_sess_kw) as session:
-            async with session.get(
-                att.url, timeout=aiohttp.ClientTimeout(total=30), **_req_kw,
+        async with create_ssrf_safe_aiohttp_session(**_sess_kw) as session:
+            async with ssrf_checked_aiohttp_get(
+                session, att.url, first_hop_vetted=True, timeout=aiohttp.ClientTimeout(total=30), **_req_kw,
             ) as resp:
                 if resp.status != 200:
                     raise Exception(f"HTTP {resp.status}")
@@ -7386,9 +7399,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
             reply_to_author_id=reply_to_author_id, reply_to_is_own_message=reply_to_is_own,
             native_reply=getattr(message, "type", None) == discord.MessageType.reply or None,  # ty: ignore[missing-attribute]  # SDK
-            timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
-            channel_context=_channel_context,
-        )
+            timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt, channel_context=_channel_context)
+        event.record_sender(**sent_as(message, normalized_content, self._attachment_message_type))
         event.record_said(   # a clip also on the message replied to is not his alone
             normalized_content, [u for u in media_urls[:sender_media_count] if u not in media_urls[sender_media_count:]],
             forwarded=getattr(message, "message_snapshots", None))

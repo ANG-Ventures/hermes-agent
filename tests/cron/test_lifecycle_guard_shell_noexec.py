@@ -2,7 +2,7 @@
 executing (POSIX sh(1) "-n: Read commands but do not execute them"). A lifecycle command inside
 such a script never runs, so the guard must not walk the operand.
 
-Recorded 2026-10-06 (Apollo): every `bash -n` on a script written FOR a remote host (ACE-AI's
+Recorded 2026-10-06 (Apollo): every `bash -n` on a script written FOR a remote host (a pool host's
 sync-skills.sh, which bounces THAT box's gateway) was refused inside the Studio gateway, while
 `shellcheck script` and `cat script` on the same file passed. Same class as the heredoc-data
 false positive (pc-fccd2771).

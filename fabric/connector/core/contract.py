@@ -11,16 +11,18 @@ import os
 import re
 from typing import Any, Callable, Mapping
 
-from gateway.inbound_record import one_message
+from gateway.inbound_record import KEY, Sent, one_message, sent
 from gateway.platforms.event import MessageEvent, clean_attachment_filename
+from gateway.relay.link_seal import SEAL_BYTES
+from gateway.relay.media import file_sha256
 
 #: The version this connector speaks. A gateway that moves past it needs this package reviewed first.
 CONTRACT_VERSION = 1
 #: The commit of the contract file this was written against (contract section 9).
 CONTRACT_COMMIT = "1082f34cf4b603fd22a8a6f9dacbee88f4c2cd6e"
 
-#: The session host's websocket client closes the link (1009) on a larger message.
-MAX_FRAME_BYTES = 1024 * 1024
+#: The session host's websocket client closes the link (1009) on a message over 1 MiB, the link's seal included.
+MAX_FRAME_BYTES = 1024 * 1024 - SEAL_BYTES
 
 # The host adds this heading itself when it renders ``context``.
 _CONTEXT_HEADING = "[Recent channel messages]\n"
@@ -45,9 +47,24 @@ def _media_entry(url: str, ref: str, mime: str, name: str) -> dict[str, Any]:
     entry = {"url": url, "kind": major if major in {"image", "audio", "video"} else "document", "mime": mime}
     if url != ref:
         name = name or _CACHE_PREFIX.sub("", os.path.basename(ref))
+        if sha256 := file_sha256(ref):  # the file travels beside the link, and this line is sealed
+            entry["sha256"] = sha256
     if name := clean_attachment_filename(name):
         entry["filename"] = name
     return entry
+
+
+def _made_of(event: MessageEvent) -> list[dict[str, Any]]:
+    """The platform messages *event* is made of (``inbound_record.Sent``), each with the places of its files among the
+    event's; empty where the event's own fields say the same. A connector can give a joined event or an edit an id of
+    its own: the host names each message by this when it comes again, alone or in other company."""
+    messages, urls = sent(event), list(event.media_urls)
+    whole = Sent(str(event.message_id) if event.message_id else None, words=event.text or "", files=tuple(urls))
+    if messages == (whole,):
+        return []
+    return [{**{name: value for name, value in zip(Sent._fields, one[:-1]) if value},
+             **({"files": files} if (files := [urls.index(path) for path in one.files if path in urls]) else {})}
+            for one in messages]
 
 
 def event_to_wire(event: MessageEvent, share_file: Callable[[str], str]) -> dict[str, Any]:
@@ -55,7 +72,8 @@ def event_to_wire(event: MessageEvent, share_file: Callable[[str], str]) -> dict
 
     *share_file* turns a local path into a URL the session host can fetch; public URLs pass as they are.
     The contract has no field for ``media_text_inlined``, ``channel_prompt``, ``auto_skill``,
-    ``reply_to_author_id``, the ``record_said`` note or the timestamp, so a session host does not see them.
+    ``reply_to_author_id``, the ``record_said`` note or the timestamp, so a session host does not see them. Of the
+    event's ``metadata`` only the adapter's ``inbound_record`` crosses.
     """
     wire: dict[str, Any] = {
         "text": event.text,
@@ -65,6 +83,10 @@ def event_to_wire(event: MessageEvent, share_file: Callable[[str], str]) -> dict
     }
     if one_message(event):
         wire["one_message"] = True
+    if made_of := _made_of(event):
+        wire["made_of"] = made_of
+    if record := event.metadata.get(KEY):
+        wire[KEY] = record
     if event.reply_to_message_id:
         wire["reply_to_message_id"] = event.reply_to_message_id
         quoted = {"text": event.reply_to_text, "author": event.reply_to_author_name,

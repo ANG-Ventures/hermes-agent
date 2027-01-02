@@ -13,7 +13,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from hermes_cli import kanban_actors, kanban_db_waits, kanban_event_status, kanban_records as rec, kanban_superseded_open
+from hermes_cli import kanban_actors, kanban_db_waits, kanban_records as rec, kanban_superseded_open
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
@@ -26,9 +26,10 @@ _OPEN = "t.status NOT IN ('done','archived')"
 # Archiving a card that was never done leaves completed_at empty; the status audit has the time.
 _CLOSED_AT = ('coalesce(t.completed_at,(SELECT max(a.changed_at) FROM task_status_audit a '
               'WHERE a.task_id=t.id AND a.new_status=t.status))')
+_UNNAMED = ("reviews with no known implementer, name one with 'hermes kanban assign <id> <worker>' (in review: "
+            '--request-changes "<reason>")')
 _RATE = 50.0  # per minute: the fleet's gh shim refuses a caller after 600 requests in 10 minutes
 _WORKERS = 4
-_WAITS = ('blocked', 'scheduled', 'todo', 'triage')
 _BACKOFF_S, _BACKOFF_MAX_S = 5.0, 300.0
 _GIVE_UP = 8  # failures in a row; the pauses between them add up to 615 s, longer than the shim's window
 _RECHECK_S = 86400  # a PR that was not merged yet can change, so its kept answer counts for a day
@@ -75,7 +76,7 @@ def setup_parser(sub):
                         help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay')
     parser.add_argument('--check', action='store_true',
                         help='Only count what a rebuild would still write, without asking GitHub. Exit 1 while a row of '
-                             f"{', '.join(_MANDATORY_TABLES)} is missing or a review cannot be placed: until it "
+                             f"{', '.join(_MANDATORY_TABLES)} is missing, or a card's review, ruling or PR would be lost: until it "
                              'is 0 on every board, records.prs, reviews and decisions may not go to on')
     parser.add_argument('--into', type=Path, help='Replay with original proof on an existing offline copy only')
     parser.set_defaults(records_run=_command)
@@ -164,26 +165,28 @@ def _undo(c, links):
     The list of what to undo goes last, so an interrupted undo can run again."""
     noted = "IN (SELECT row_id FROM records_rebuilt WHERE tab='{}')".format
     yield from _delete(c, 'card_prs', f"source='rebuilt' AND id NOT {noted('card_prs')}")
-    # Active rows first: then none that is about to be demoted stands in the way of one that becomes active again.
+    # Active rows first, those to demote before the others: then none stands in the way of one that gets its PR back.
     for row_id, was, wrote in c.execute(
             'SELECT n.row_id,n.was,n.wrote FROM records_rebuilt n JOIN card_prs p ON p.id=n.row_id '
-            "WHERE n.tab='card_prs' ORDER BY p.ended_at IS NOT NULL").fetchall():
+            "WHERE n.tab='card_prs' ORDER BY p.ended_at IS NOT NULL,json_extract(n.was,'$.role')='implements'").fetchall():
         old, wrote = json.loads(was), json.loads(wrote)
         now = c.execute('SELECT * FROM card_prs WHERE id=?', (row_id,)).fetchone()
-        if now is None or now['source'] != wrote['source']:
-            continue   # a live correction has taken the row over
+        if now is None or any(now[k] != wrote[k] for k in ('source', 'role', 'run_id', 'created_at')):
+            continue   # a live correction or hand-back has taken the row over
         end = old
         if any(now[k] != wrote[k] for k in ('ended_at', 'end_reason')) or old['ended_at'] is None and c.execute(
                 "SELECT 1 FROM card_prs WHERE id!=? AND ended_at IS NULL AND repo=? AND number=? "
                 "AND (task_id=? OR (role='implements' AND ?='implements'))",
                 (row_id, old['repo'], old['number'], old['task_id'], old['role'])).fetchone():
             end = now   # live work has ended it, or given the PR to another row
+            if now['ended_at'] is None:
+                continue
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
     for table in ('pr_authors', 'review_steps'):
         yield from _delete(c, table, "source='rebuilt'")
-    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')[:-1]} AND was IS NULL)")
+    yield from _delete(c, f'{links}.pr_links', f"proof IN {state.REBUILT} AND id {noted('pr_links')[:-1]} AND was IS NULL)")
     for row_id, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_links' "
                                         'AND was IS NOT NULL').fetchall():
         old, now = json.loads(was), c.execute(f'SELECT * FROM {links}.pr_links WHERE id=?', (row_id,)).fetchone()
@@ -281,12 +284,11 @@ def _note_cycle(c, tid, had):
               (now['id'], was and json.dumps(was), json.dumps(wrote)))
 
 
-def _named_outside(c, tid, before=sys.maxsize, waits=_WAITS):
+def _named_outside(c, tid, before=sys.maxsize, waits=reviews.WAITS):
     """``(named, back, ended)`` of the card's newest hand-over before the event ``before``. ``named``: the assignments made
-    while the review waited, newest first. An assignment says which status it was made in. That counts more than the order
-    of the events: the one that took the card out of review may be pruned, and then the order shows the builder an
-    operator named while the review waited as its next reviewer. ``back``: the review has gone on since. ``ended``: an
-    older hand-over in review is there to go by. ``waits``: the statuses that count as waiting."""
+    while the review waited (:func:`kanban_records_reviews.named_outside`), newest first. ``back``: the review has gone on
+    since. ``ended``: an older hand-over in review is there to go by; ``(who,)`` got the card by it. ``waits``: the
+    statuses that count as waiting."""
     from hermes_cli import kanban_db as kb
 
     named, back, reopened = [], False, False
@@ -295,7 +297,7 @@ def _named_outside(c, tid, before=sys.maxsize, waits=_WAITS):
         said = kb._json_dict(payload)
         if kind == 'reopened':
             if said.get('to_status') == 'review' and said.get('assignee'):   # it named the reviewer itself
-                return named, back, True
+                return named, back, (said['assignee'],)
             reopened = said.get('to_status') == 'review'
         elif kind == 'review_requested':
             # The wake of a review assigns nobody. The trigger or a reopen writes it; any other hand-off is a real one, also
@@ -303,31 +305,31 @@ def _named_outside(c, tid, before=sys.maxsize, waits=_WAITS):
             # its own can come before ``reopened``.
             if named or not (reopened and 'provenance' in said or said.get('source') == 'lifecycle_entry_repair'
                              and reviews.brought_back(c, tid, event)):
-                return named, back, True
+                return named, back, (said.get('reviewer') or said.get('implementer'),)
             back, reopened = True, False
         else:
-            status = kanban_event_status.status_after(payload)
-            # An assignment with no status (an older version's, or the stamp was off) leaves only the order to go by.
-            if status not in waits and (status or kb._review_cycle_scan(c, tid, event + 1)[1]):
-                return named, back, True
+            if not reviews.named_outside(c, tid, event, payload, waits):
+                return named, back, (said.get('assignee'),)
             named.append(said)
-    return named, back, False
+    return named, back, None
 
 
 def _handed(c, tid, recorded=None, mine=False, over=None):
     """``(reviewer, in_review)`` of the card's newest hand-over. ``recorded``: the reviewer the records name, who stands
     when nothing older than an assignment made outside review is left: it may have replaced another builder. ``mine``: an
-    earlier rebuild wrote the card's stamp, so it is no evidence as long as the events still tell. ``over``: the event that
-    ended the review that is asked about. What came after it, and who was named while the card was ready, is not about
-    that review."""
+    earlier rebuild wrote the card's stamp, so it is no evidence as long as the events still tell: they do not when that
+    hand-over gave the card to another than who has it, for then the assignment the stamp was read from is gone. ``over``:
+    the event that ended the review that is asked about. What came after it, and who was named while the card was ready,
+    is not about that review."""
     from hermes_cli import kanban_db as kb
 
-    named, back, ended = _named_outside(c, tid) if over is None else _named_outside(c, tid, over, (*_WAITS, 'ready'))
+    named, back, ended = _named_outside(c, tid) if over is None else _named_outside(c, tid, over, (*reviews.WAITS, 'ready'))
     if named:
         if recorded and not back and not ended:
             return recorded, False
         return (not back and named[-1].get('from')) or kb._event_reviewer(c, tid), False
-    known = None if mine and ended else reviews.assignment_stamp(c, tid)
+    holder = c.execute('SELECT assignee FROM tasks WHERE id=?', (tid,)).fetchone()[0]
+    known = None if mine and ended == (holder,) else reviews.assignment_stamp(c, tid)
     return kb._event_reviewer(c, tid), kb._review_cycle_scan(c, tid)[1] if known is None else bool(known)
 
 
@@ -381,7 +383,11 @@ def _openings(c, tid):
         elif first is None or (reviews._entered_again(c, tid, first[0], eid + 1)
                                if said.get('source') == 'lifecycle_entry_repair' else _built_again(c, tid, first[0], said)):
             past = first or past
-            first = (eid, said.get('implementer'), at)
+            name = said.get('implementer')
+            # The board's own repair writes a placeholder when it knows no builder.
+            if said.get('source') in ('lifecycle_entry_repair', 'lifecycle_repair') and not reviews.is_builder(name):
+                name = None
+            first = (eid, name, at)
     return first, past
 
 
@@ -405,12 +411,53 @@ def _past(c, tid):
         c.execute('DELETE FROM review_cycles WHERE id=?', (row,))
 
 
+def _name_builder(c, tid):
+    """A writer that did not know the review it went on with left its cycle without a builder; the hand-off names him. It
+    must be of the same review: nothing ended that one before the event the cycle has. With no event, nothing ties them."""
+    from hermes_cli import kanban_db as kb
+
+    last = kb._last_cycle(c, tid)
+    if last is None or last['implementer'] or last['open_event'] is None:
+        return
+    for opening in _openings(c, tid):   # the newest first
+        if (opening and opening[0] <= last['open_event'] and not reviews._ended_by_event(c, tid, opening[0], last['open_event'])
+                and not reviews._entered_again(c, tid, opening[0], last['open_event'] + 1)):
+            c.execute('UPDATE review_cycles SET implementer=? WHERE id=?', (opening[1], last['id']))
+            return
+
+
+def _put_stamp(c, tid, status, event, in_review, had):
+    """Write the card's stamp and note it. ``had``: its last cycle before this rebuild."""
+    was = _stamp(c, tid)
+    reviews._assignment(c, tid, reviews._Seen(event, 0, status), in_review)
+    noted = had and _cycle_note(c, had['id'])   # an undo leaves the stamp live work has used, as it leaves the cycle
+    c.execute("INSERT INTO records_rebuilt SELECT 'review_assignments',rowid,?,? FROM review_assignments WHERE task_id=? "
+              'ON CONFLICT DO UPDATE SET was=CASE WHEN wrote=excluded.was AND NOT ? THEN was ELSE excluded.was END,wrote=excluded.wrote',
+              (was, _stamp(c, tid), tid, bool(noted and _used(c, had, *noted))))
+
+
+def _stamp_ended(c, tid, status, had):
+    """A card can keep the reviewer of its ended review: only the stamp tells a late send-back that he was not chosen to
+    go on with the work."""
+    from hermes_cli import kanban_db as kb
+
+    last, given = kb._last_cycle(c, tid), reviews._newest(c, tid, 'assigned', 'review_requested') or 0
+    if (last is None or last['closed_at'] is None or given < (last['open_event'] or 0)
+            or reviews.assignment_stamp(c, tid) is not None):
+        return
+    chosen = _named_outside(c, tid, waits=(*reviews.WAITS, 'ready'))[0]
+    _put_stamp(c, tid, status, given, not chosen and kb._review_cycle_scan(c, tid)[1], had)
+
+
 def _cycle(c, tid, assignee, created):
     from hermes_cli import kanban_db as kb
 
     if reviews._open_row(c, tid):
         return
-    event, implementer, at = _openings(c, tid)[0] or (None, None, created)
+    # Dated from before its entry, the next rebuild would take that entry for the end of the review.
+    entered = c.execute("SELECT max(changed_at) FROM task_status_audit WHERE task_id=? AND new_status='review' AND "
+                        "old_status!='review'", (tid,)).fetchone()[0]
+    event, implementer, at = _openings(c, tid)[0] or (None, None, entered or created)
     reviewer = _handed(c, tid)[0] or assignee
     last = kb._last_cycle(c, tid)
     if last and event and last['open_event'] == event and last['outcome'] == reviews.WITHDRAWN:
@@ -418,6 +465,21 @@ def _cycle(c, tid, assignee, created):
         return
     c.execute('INSERT INTO review_cycles(task_id,implementer,reviewer,opened_at,open_event) VALUES(?,?,?,?,?)',
               (tid, implementer, reviewer, at, event))
+
+
+def _send_backs(c, tid, status, copy):
+    """The verdicts of the send-backs that no writer recorded. A producer's names its PR, so each one counts, also one
+    that met no review. A reviewer's may name none, and the card's PR of today need not be the one he read: only that of
+    the review :func:`_past` seeded. The older ones have their comment (:func:`_verdicts`)."""
+    for event, at, cycle, opened in c.execute(
+            "SELECT e.id,e.created_at,r.id,r.open_event FROM task_events e LEFT JOIN review_cycles r ON r.task_id=e.task_id "
+            "AND r.close_event=e.id AND r.outcome=? WHERE e.task_id=? AND (+e.kind='sendback' OR "
+            "+e.kind='changes_requested' AND r.id IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM pr_verdicts v WHERE "
+            'v.task_id=e.task_id AND v.event_id=e.id) ORDER BY e.id', (reviews.CHANGES_REQUESTED, tid)).fetchall():
+        row = reviews._conclude(c, tid, cycle, event if opened is None else opened, reviews.CHANGES_REQUESTED,
+                                reviews._Seen(event, 0, status), None)
+        c.execute('UPDATE pr_verdicts SET created_at=?,proof=CASE WHEN ? THEN proof ELSE ? END WHERE id=?',
+                  (at, copy, 'rebuilt', row))
 
 
 def _cycle_at(c, tid, cid, at):
@@ -462,17 +524,22 @@ def _review(c, tid, status, assignee, created):
     """Seed the review the card is in, or waits to go back to, and say what the records still cannot tell about it."""
     from hermes_cli import kanban_db as kb
 
-    parked, recorded = status in _WAITS, False
+    parked, recorded, had = status in reviews.WAITS, False, kb._last_cycle(c, tid)
     if not (status == 'review' or status == 'running' and reviews.review_run(c, tid, kb._current_run_id(c, tid))
             or parked and kb._event_resume(c, tid) == 'review'):
         block = _review_block(c, tid) if status == 'blocked' else None
         if block is None:
             _past(c, tid)
+            _name_builder(c, tid)
+            _stamp_ended(c, tid, status, had)
+            last = kb._last_cycle(c, tid)
+            if (last and last['closed_at'] is not None and not last['implementer'] and status in ('ready', 'todo')
+                    and assignee == last['reviewer'] and reviews.assignment_stamp(c, tid)):
+                return 'unnamed'   # a late send-back has nobody to go to
         # The records know the review, and go on with it once the switch is on. Only its stamp can be out of date.
         recorded = block in ('gone', 'lost') and kb._cycle_resume(c, tid) == 'review'
         if block != 'seed' and not recorded:
             return block
-    had = kb._last_cycle(c, tid)
     if not recorded and (not parked or not (reviews._open_row(c, tid) or reviews._parked(c, tid, reviews._seen(c, tid)))):
         _cycle(c, tid, assignee, created)
         row = reviews._open_row(c, tid)
@@ -487,6 +554,7 @@ def _review(c, tid, status, assignee, created):
                 if not had or had[0] != row[0]:
                     c.execute('DELETE FROM review_cycles WHERE id=?', (row[0],))
                 return 'lost'
+    _name_builder(c, tid)
     last = kb._last_cycle(c, tid)
     if last['open_event'] and (builder := _reopened_with(c, tid, last['open_event'])):
         c.execute('UPDATE review_cycles SET implementer=? WHERE id=?', (builder, last['id']))
@@ -500,11 +568,7 @@ def _review(c, tid, status, assignee, created):
     same = had and had[0] == last['id']
     reviewer, in_review = _handed(c, tid, had['reviewer'] if same else None, bool(mine)) if mine or not fresh else (None, None)
     if not fresh or mine and in_review != bool(fresh[0]):
-        reviews._assignment(c, tid, reviews._Seen(given, 0, status), in_review)
-        noted = had and _cycle_note(c, had['id'])   # an undo leaves the stamp live work has used, as it leaves the cycle
-        c.execute("INSERT INTO records_rebuilt SELECT 'review_assignments',rowid,?,? FROM review_assignments WHERE task_id=? "
-                  'ON CONFLICT DO UPDATE SET was=CASE WHEN wrote=excluded.was AND NOT ? THEN was ELSE excluded.was END,wrote=excluded.wrote',
-                  (was, _stamp(c, tid), tid, bool(noted and _used(c, had, *noted))))
+        _put_stamp(c, tid, status, given, in_review, had)
         # A new row has its reviewer. An older one follows the hand-over the stamp is about.
         if same and reviewer:
             c.execute('UPDATE review_cycles SET reviewer=? WHERE id=?', (reviewer, had[0]))
@@ -518,12 +582,12 @@ def _scope(args):
     return '1' if args.since is None else f'({_OPEN} OR {_CLOSED_AT}>={args.since})'
 
 
-def _own(c, scope):
+def _own(c, scope, args=()):
     from hermes_cli import kanban_db as kb, kanban_open_pr as op
 
     for run, tid, at, outcome, data in c.execute(
             'SELECT r.id,r.task_id,r.started_at,r.outcome,r.metadata FROM task_runs r JOIN tasks t ON t.id=r.task_id '
-            f'WHERE r.metadata IS NOT NULL AND {scope} ORDER BY r.id'):
+            f'WHERE r.metadata IS NOT NULL AND {scope} ORDER BY r.id', args):
         said = kb._json_dict(data)
         # As the live writer reads a hand-back: a run older than ``own_prs`` names its PR in pr_url, pr_urls or pr, and
         # ``--survivor-pr`` names the PR that holds the card's work. In a card closed as superseded it is another's.
@@ -536,6 +600,64 @@ def _own(c, scope):
             yield tid, run, at, prs._key(ref.repo, ref.number)
 
 
+def _claimed(c, card, key):
+    """``(earliest, latest)`` the card can first have handed the PR back, each ``(time, event)``, or None when no run names
+    it. A run has the order of its hand-back's event, not that of its id: that one dates from the claim. An edit of the
+    finished run may be what named the PR, or may have named it once more: the span holds both, unless the rows written
+    at the hand-back tell."""
+    spans = []
+    for _, run, _, pr in _own(c, 't.id=?', (card,)):
+        if pr != key:
+            continue
+        started, at, event = c.execute(
+            "SELECT started_at,coalesce(ended_at,started_at),(SELECT min(id) FROM task_events WHERE task_id=r.task_id AND "
+            "run_id=r.id AND +kind IN ('completed','review_requested')) FROM task_runs r WHERE id=?", (run,)).fetchone()
+        first, last = (at, event or 0), (at, event or sys.maxsize)
+        edits = [tuple(r) for r in c.execute(
+            "SELECT created_at,id FROM task_events WHERE task_id=? AND run_id=? AND +kind='edited' AND json_valid(payload) "
+            "AND instr(json_extract(payload,'$.fields'),'\"metadata\"') ORDER BY id", (card, run))]
+        if edits:
+            # A row of an offline copy's rebuild has the time its run started.
+            live = {tuple(r) for r in c.execute(
+                "SELECT repo,number FROM card_prs WHERE task_id=? AND run_id=? AND source='handback' AND created_at>=? "
+                'AND created_at>? AND created_at<?', (card, run, at, started, edits[0][0]))}
+            if key not in live:
+                first, last = edits[0] if live else first, max(last, edits[-1])
+        spans.append((first, last))
+    return (min(first for first, _ in spans), min(last for _, last in spans)) if spans else None
+
+
+def _first(c, tid, holder, key):
+    """The card handed the PR back before the card ``holder`` that implements it: its writer recorded nothing then, and the
+    later card's did. None when nothing tells who was first. A correction by hand stands, also one that confirmed the
+    holder: then only its event tells."""
+    source, created = c.execute('SELECT source,created_at FROM card_prs WHERE task_id=? AND repo=? AND number=? '
+                                'AND ended_at IS NULL', (holder, *key)).fetchone()
+    said = c.execute("SELECT json_extract(payload,'$.role') FROM task_events WHERE task_id=? AND +kind='card_pr_linked' AND "
+                     "json_valid(payload) AND json_extract(payload,'$.pr')=? ORDER BY id DESC LIMIT 1",
+                     (holder, f'{key[0]}#{key[1]}')).fetchone()
+    mine = _claimed(c, tid, key)
+    if source == 'verb' or said and said[0] == prs.IMPLEMENTS or mine is None:
+        return False
+    theirs, row = _claimed(c, holder, key), ((created, 0), (created, sys.maxsize))
+    if theirs is None:   # the run is gone
+        theirs = row
+    elif source == 'opened':   # its branch claimed the PR
+        theirs = min(theirs[0], row[0]), min(theirs[1], row[1])
+    return True if mine[1] < theirs[0] else False if theirs[1] < mine[0] else None
+
+
+def _unsettled(c, scope):
+    """``(PR, its card, the other)`` where another card may have handed the PR back first and nothing tells."""
+    found = set()
+    for tid, _, _, key in _own(c, scope):
+        role, source = prs._open_row(c, tid, *key)
+        holder = role == prs.WORKS_ON and source != 'verb' and prs._implementer(c, *key)
+        if holder and _first(c, tid, holder, key) is None:
+            found.add((f'{key[0]}#{key[1]}', holder, tid))
+    return sorted(found)
+
+
 def _known(c, tid, key, *, sure=False):
     """The card's row for the PR needs no rebuild. ``sure``: nor will it when another card's row has ended meanwhile."""
     row = c.execute('SELECT role,source,ended_at,end_reason FROM card_prs WHERE task_id=? AND repo=? AND number=? '
@@ -546,12 +668,15 @@ def _known(c, tid, key, *, sure=False):
         kanban_superseded_open.superseded_prs(c, tid, successors=successors)
         if f'{key[0]}#{key[1]}' in successors:
             return None
-    return row and not (row[0] == prs.WORKS_ON and row[1] in ('stamp', 'rebuilt') and row[2] is None
-                        and (sure or not prs._implementer(c, *key)))
+    if not row or row[0] != prs.WORKS_ON or row[1] == 'verb' or row[2] is not None:
+        return row
+    holder = prs._implementer(c, *key)
+    return not (row[1] in ('stamp', 'rebuilt') and (sure or not holder) or holder and _first(c, tid, holder, key))
 
 
 def _answers(path):
-    """The usable answers earlier runs kept. A line cut off by a kill is skipped, so that PR is asked again."""
+    """The usable answers earlier runs kept. A line cut off by a kill is skipped, so that PR is asked again, and so is
+    a merged one without its time, from an older build."""
     kept = {}
     try:
         lines = path.read_text(encoding='utf-8-sig', errors='replace').splitlines()
@@ -560,7 +685,7 @@ def _answers(path):
     for line in lines:
         try:
             row = json.loads(line)
-            if row['state'] == 'MERGED' or row['at'] > time.time() - _RECHECK_S:
+            if row.get('merged_at') if row['state'] == 'MERGED' else row['at'] > time.time() - _RECHECK_S:
                 kept[row['repo'], row['number']] = {'state': row['state'], 'merged_at': row.get('merged_at')}
         except (ValueError, KeyError, TypeError):
             continue
@@ -609,12 +734,24 @@ def _ask(todo, rate, keep):
                 todo.clear()
 
 
-def _unrecorded(c, scope):
-    return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key, sure=True)}
+def _to_ask(c, scope):
+    """The PRs without a usable row, and the recorded ones of a card with a link line: which of them had merged when it
+    was written says whose wait it is."""
+    line = "(instr(lower(m.body),'lands-after:') OR instr(lower(m.body),'stacked-on:'))"   # also in prose or a fence
+    said = {tid for tid, body in c.execute(f'SELECT m.task_id,m.body FROM task_comments m JOIN tasks t ON t.id=m.task_id '
+                                           f'WHERE {scope} AND {line}') if any(state._markers(body, 'lands-after', 'stacked-on'))}
+    return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key, sure=True)} | {
+        tuple(row) for tid in said for row in c.execute(
+            "SELECT repo,number FROM card_prs WHERE role='implements' AND task_id=?", (tid,))}
+
+
+def _merged_at(answer):
+    at = answer['state'] == 'MERGED' and answer.get('merged_at')
+    return int(datetime.fromisoformat(at).timestamp()) if at else None
 
 
 def _states(c, scope, path, rate):
-    keys = _unrecorded(c, scope)
+    keys = _to_ask(c, scope)
     kept = _answers(path)
     states = {key: kept[key] for key in keys if key in kept}
     reused, begun = len(states), time.monotonic()
@@ -647,7 +784,7 @@ def _states(c, scope, path, rate):
                     break
                 # The lookups can take hours. Nothing ends a row when its PR merges later, so ask once more about
                 # the PRs that were open, and about any handed back meanwhile.
-                keys |= _unrecorded(c, scope)
+                keys |= _to_ask(c, scope)
                 if not refreshed:
                     states = {key: state for key, state in states.items() if state['state'] != 'OPEN'}
                     refreshed = True
@@ -691,7 +828,7 @@ def _supersede(c, tid):
             _change(c, row, ended_at=parked[pr], end_reason='superseded')
 
 
-def _owner(c, states, copy, item):
+def _owner(c, states, copy, scope, item):
     tid, run, at, key = item
     if not _known(c, tid, key):
         if not states.get(key):
@@ -699,12 +836,21 @@ def _owner(c, states, copy, item):
         reason, ended = None, int(time.time())
         if states[key]['state'] == 'MERGED':
             reason = 'merged'
-            if merged := states[key].get('merged_at'):   # a comment read again asks which PRs the card had then
-                ended = int(datetime.fromisoformat(merged).timestamp())
+            ended = _merged_at(states[key]) or ended   # a comment read again asks which PRs the card had then
         elif f'{key[0]}#{key[1]}' in kanban_superseded_open.superseded_prs(c, tid):
             reason = 'superseded'
             ended = _parked(c, tid).get(f'{key[0]}#{key[1]}', ended)
-        role = prs.WORKS_ON if not reason and prs._implementer(c, *key) else prs.IMPLEMENTS
+        holder = None if reason else prs._implementer(c, *key)
+        if holder and _first(c, tid, holder, key):
+            if not c.execute(f'SELECT 1 FROM tasks t WHERE t.id=? AND {scope}', (holder,)).fetchone():
+                # Only a rebuild that also covers the holder may take the PR from it.
+                if prs._open_row(c, tid, *key)[0]:
+                    return
+            else:
+                _change(c, c.execute("SELECT * FROM card_prs WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL",
+                                     (holder, *key)).fetchone(), role=prs.WORKS_ON)
+                holder = None
+        role = prs.WORKS_ON if holder else prs.IMPLEMENTS
         values = dict(role=role, source='handback' if copy else 'rebuilt', run_id=run, created_at=at,
                       ended_at=ended if reason else None, end_reason=reason)
         have = c.execute('SELECT * FROM card_prs WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL',
@@ -720,17 +866,12 @@ def _last(c, table):
     return c.execute(f'SELECT coalesce(max(id),0) FROM {table}').fetchone()[0]
 
 
-def _verdicts(c, row, said, copy, opened):
+def _verdicts(c, row, said, copy, opened, proof='rebuilt'):
     tid, cid = row['task_id'], row['id']
     if not said:
         return
     existing = Counter(r[0] for r in c.execute(
         'SELECT record FROM pr_verdicts WHERE task_id=? AND comment_id=? AND event_id IS NULL', (tid, cid)))
-    # A send-back with its own coverage writes one row, on its event.
-    def content(record):   # the event's row has other JSON escapes than the comment, and can say ``operator_kind``
-        return json.dumps({k: v for k, v in record.items() if k != 'operator_kind'}, sort_keys=True)
-    sent_back = Counter(content(json.loads(r[0])) for r in c.execute(
-        'SELECT record FROM pr_verdicts WHERE task_id=? AND comment_id=? AND event_id IS NOT NULL', (tid, cid)))
     missing = []
     holds = said.holds
     if holds and existing['{}']:
@@ -739,8 +880,6 @@ def _verdicts(c, row, said, copy, opened):
     for posted in said.records:
         if existing[posted.text]:
             existing[posted.text] -= 1
-        elif sent_back[content(posted.record)]:
-            sent_back[content(posted.record)] -= 1
         elif copy or not opened or reviews._verdict(posted.record) != 'approve':
             missing.append(posted)
     said = replace(said, records=missing, holds=holds)
@@ -751,11 +890,13 @@ def _verdicts(c, row, said, copy, opened):
     c.execute('UPDATE pr_verdicts SET created_at=?,cycle_id=? WHERE id>?',
               (row['created_at'], _cycle_at(c, tid, cid, row['created_at']), last))
     if not copy:
-        c.execute("UPDATE pr_verdicts SET proof='rebuilt',head_sha=CASE WHEN verdict!='approve' THEN head_sha END "
-                  'WHERE id>?', (last,))
+        # Storing the comment can also end the review: that row has an event, and ``proof`` is not about it.
+        c.execute("UPDATE pr_verdicts SET proof=CASE WHEN event_id IS NULL THEN ? ELSE 'rebuilt' END,"
+                  "head_sha=CASE WHEN verdict!='approve' THEN head_sha END WHERE id>?", (proof, last))
 
 
-def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
+def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES, merged=None, machine=False,
+             verdict_proof=None):
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
@@ -765,12 +906,14 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
             prs.record_comment(c, tid, body, run_id=run)
             c.execute('UPDATE card_prs SET source=?,created_at=? WHERE id>?', ('stamp' if copy or journal else 'rebuilt', at, last))
         if 'pr_verdicts' in tables and 'review_cycles' in tables:
-            said = reviews.read_comment(by, body, run_id=run, grant_id=grant)
-            _verdicts(c, row, said, copy, opened)
+            said = reviews.read_comment(by, body.strip(), run_id=run, grant_id=grant)   # as the live writer reads it
+            if said and machine:   # as reviews.sent_back has it
+                said = replace(said, proof='machine', holds=False)
+            _verdicts(c, row, said, copy, opened, 'machine' if machine and verdict_proof == 'machine' else 'rebuilt')
         decision = decisions.read_comment(by, body, run_id=run, grant_id=grant) if 'decisions' in tables else None
         if decision and not c.execute('SELECT 1 FROM decisions WHERE task_id=? AND comment_id=?', (tid, cid)).fetchone():
             decisions.record_comment(c, tid, decision if copy else replace(decision, proof='rebuilt'), cid, at)
-        gate = close.for_comment(c, tid, by, body, None, grant) if 'close_conditions' in tables else None
+        gate = close.for_comment(c, tid, by, body, None, grant) if 'close_conditions' in tables and not machine else None
         if gate and not journal and not copy and c.execute("SELECT 1 FROM close_conditions WHERE task_id=? AND proof!='rebuilt'",
                                                                (tid,)).fetchone():
             gate = None
@@ -783,7 +926,7 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
                 and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())
                 and (may := state.declarer(c, row, by, proof))):
             changed = []
-            made = state._comment_links(c, tid, body, by, may, local=local, said_at=at, changed=changed)
+            made = state._comment_links(c, tid, body, by, may, local=local, said_at=at, changed=changed, merged=merged)
             if not journal:
                 for link in made:
                     _note(c, 'pr_links', link)
@@ -841,20 +984,24 @@ def _project_holds(c, tid, comments, copy):
                                tuple(row)[1:]).lastrowid)
 
 
-def restored(c, cid, *, actor_proof=None, links=True):
+def restored(c, cid, *, actor_proof=None, links=True, indent='', machine=False, verdict_proof=None):
     """The records of a comment a journal restore put back. ``links=False``: the board is not the default one, whose
-    file holds every link; the restore lists the comment for the operator instead."""
+    file holds every link; the restore lists the comment for the operator instead. ``indent``: what stood before the
+    stored text when it was posted. ``machine``: a machine's send-back posted it. ``verdict_proof``: the
+    proof its verdicts had; only ``machine`` is kept, which gives no authority."""
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if tables.isdisjoint(_TABLES):
         return  # pre-D1 snapshot
-    schema.migrate_holds(c)
+    schema.migrate_for_rebuild(c)
     if not links:
         tables.discard('pr_links')
     row = dict(c.execute('SELECT * FROM task_comments WHERE id=?', (cid,)).fetchone())
     if actor_proof in ('token', 'gateway'):
         row['actor_proof'] = actor_proof
+    row['body'] = indent + row['body']
     status = c.execute('SELECT status FROM tasks WHERE id=?', (row['task_id'],)).fetchone()[0]
-    _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True, tables=tables)
+    _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True, tables=tables,
+             machine=machine, verdict_proof=verdict_proof)
 
 
 def _authors(c, scope):
@@ -873,6 +1020,7 @@ def _fill(c, scope, states, copy, local, apply):
     from hermes_cli import kanban_db as kb
 
     owed = {'lost': [], 'gone': [], 'unnamed': []}
+    merged = {key: at for key, answer in states.items() if (at := _merged_at(answer)) is not None}
 
     def card(tid):
         # Read again: the board goes on between two batches.
@@ -887,8 +1035,14 @@ def _fill(c, scope, states, copy, local, apply):
         reviews.settle(c, tid)
         reviews.close_ended(c, tid)
         ended = kb._last_cycle(c, tid)
+        if had and _end(had) != _end(ended) and ended['close_event'] and (
+                reviewer := _handed(c, tid, over=ended['close_event'])[0]):   # he can have taken over since ``had``
+            c.execute('UPDATE review_cycles SET reviewer=? WHERE id=?', (reviewer, ended['id']))
+            ended = kb._last_cycle(c, tid)
         if lacks := _review(c, tid, status, assignee, created):
             owed[lacks].append(tid)
+        with _noting(c):
+            _send_backs(c, tid, status, copy)
         _note_cycle(c, tid, had if had and _end(had) == _end(ended) else ended)
         with _noting(c):
             for said, at in c.execute("SELECT payload,created_at FROM task_events WHERE task_id=? AND +kind='operator_override'",
@@ -899,7 +1053,7 @@ def _fill(c, scope, states, copy, local, apply):
             yield
             row = dict(comment)
             with _noting(c):
-                _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local)
+                _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local, merged=merged)
             if 'review_coverage:' in row['body'] or 'merge-hold:' in row['body'].lower():
                 holds.append(row)
         if holds:
@@ -918,7 +1072,7 @@ def _fill(c, scope, states, copy, local, apply):
         for tid in parked:
             yield _supersede(c, tid)
         for item in own:
-            yield _owner(c, states, copy, item)
+            yield _owner(c, states, copy, scope, item)
         yield from _authors(c, scope)
         for tid in cards:
             yield from card(tid)
@@ -965,6 +1119,54 @@ def _target(path, apply):
             yield c
 
 
+def _lost(c, said):
+    """No reader gets from the rows what the text of the ruling ``said`` gives it. It asks the readers themselves: another
+    row counts only for the home that posted it, the message it cites and where its marker stands."""
+    from hermes_cli import kanban_db as kb
+
+    tid = said.task_id
+    if said.subject == 'home':
+        home = c.execute('SELECT session_id FROM tasks WHERE id=?', (tid,)).fetchone()[0]
+        sids = {home, *kb.home_ids(home)} if home else set()
+        refs = {kb.derive_session_ref(sid) for sid in sids}
+
+        def cited(row):
+            ref = c.execute('SELECT session_ref FROM task_comments WHERE id=?', (row.comment_id,)).fetchone()
+            return int(row.source_msg) if ref and ref[0] in refs else 0
+        events = [kb._json_dict(r[0]) for r in c.execute(   # the reader takes these with the switch on, too
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='operator_override'", (tid,))]
+        return cited(said) > max((*(cited(row) for row in kb._trusted_decisions(c, tid, 'ruling', 'home')),
+                                  *(kb.ruling_msg_id(str(e.get('reason') or '')) or 0 for e in events
+                                    if sids & set(e.get('by_sessions') or ()))), default=0)
+    if not decisions.opens_its_comment(c, said):
+        return False
+    if said.kind == 'model_route':
+        return not kb._recorded_route(c, tid, said.subject)
+    asked = reviews._newest(c, tid, 'blocked', 'block_loop_detected')   # only the answer to the card's newest block counts
+    return said.subject == str(asked) and not kb._recorded_answer(c, tid, asked)
+
+
+def _proven(c, row):
+    """The readers accept the author of the comment: its stamp, or from before there were stamps, the label alone."""
+    from hermes_cli.kanban_identity import is_operator_label
+
+    if row['actor_proof'] is None and not any(row.get(k) for k in ('run_id', 'grant_id', 'cron_job', 'via_child')):
+        return is_operator_label(row['author']) and schema.label_was_the_rule(c, row['id'])
+    return _author(c, row)[1] == 'operator'
+
+
+def _unusable(c):
+    """The open cards with a proven ruling whose row is ``rebuilt``. Such a row permits nothing and answers nothing, while
+    the text does: the card would lose its ruling. One said again since has a row that counts."""
+    proven = {}
+    for row in c.execute("SELECT d.id AS decision,m.* FROM decisions d JOIN task_comments m ON m.id=d.comment_id JOIN tasks t ON "
+                         f"t.id=d.task_id WHERE {_OPEN} AND d.proof='rebuilt' AND d.kind IN ('ruling','model_route')").fetchall():
+        if _proven(c, dict(row)):
+            proven.setdefault(row['task_id'], set()).add(row['decision'])
+    return sorted(tid for tid, ids in proven.items()
+                  if any(said.id in ids and _lost(c, said) for said in decisions.decisions(task_id=tid, conn=c)))
+
+
 def _check(c, board, scope, copy):
     """Rebuild the private copy ``c`` and compare. A PR nobody has asked GitHub about counts as open: its row is missing
     whatever the answer would be."""
@@ -972,15 +1174,29 @@ def _check(c, board, scope, copy):
         return Counter(map(tuple, c.execute(f'SELECT * FROM {table}')))
 
     before = {table: rows(table) for table in _MANDATORY_TABLES}
-    unknown = _unrecorded(c, scope)
+    unknown = _to_ask(c, scope)
     owed = _fill(c, scope, dict.fromkeys(unknown, {'state': 'OPEN'}), copy, True, False)
     missing = {table: (rows(table) - before[table]).total() for table in _MANDATORY_TABLES}
     print(f'{board}: ' + ', '.join(f'{table} {n}' for table, n in missing.items())
           + f"; pull requests to ask GitHub about {len(unknown)}; reviews to unblock first {len(owed['lost'])}")
-    if not any(missing.values()) and not owed['lost']:
+    unusable, unsettled = _unusable(c), _unsettled(c, scope)
+    if owed['unnamed']:
+        print(f"{_UNNAMED}: {len(owed['unnamed'])}", *owed['unnamed'])
+    if unusable:
+        print('proven rulings with a rebuilt row, which no reader accepts; say each again in a new comment, '
+              'a home ruling from the chat of the card and with its message id: '
+              f'{len(unusable)}', *unusable)
+    if unsettled:
+        print("pull requests that one of two cards handed back first and nothing tells which, name it with 'hermes kanban "
+              f"records pr-link <card> <PR> --role implements': {len(unsettled)}",
+              *(f'{pr} ({holder} has it, or {other})' for pr, holder, other in unsettled))
+    if any(missing.values()) or owed['lost']:
+        print('REFUSED: records.prs, reviews and decisions may not go to on: run this command with --apply instead of --check')
+    elif owed['unnamed'] or unusable or unsettled:
+        print('REFUSED: records.prs, reviews and decisions may not go to on: see to the cards above, --apply cannot')
+    else:
         print('complete: the rows hold the history of this board')
         return 0
-    print('REFUSED: records.prs, reviews and decisions may not go to on: run this command with --apply instead of --check')
     return 1
 
 
@@ -1037,12 +1253,12 @@ def _command(args):
             if args.check:
                 with kb.write_txn(c):
                     c.execute(_UNDO_SQL)
-                    schema.migrate_holds(c)
+                    schema.migrate_for_rebuild(c)
                 return _check(c, board, scope, copy)
             states = _states(c, scope, path.with_name(path.name + '.pr-lookups.jsonl'), args.rate)  # no network inside a write transaction
             with kb.write_txn(c):
                 c.execute(_UNDO_SQL)
-                schema.migrate_holds(c)
+                schema.migrate_for_rebuild(c)
             before = _counts(c, default)
             writing = args.apply
             owed = _fill(c, scope, states, copy, copy or not args.apply, args.apply)
@@ -1065,8 +1281,7 @@ def _command(args):
             # Done is not enough to go on: an after-merge parent holds the card until its PR has merged too.
             print("of these, still held by a parent, run 'hermes kanban assign <id> human' now and the steps above only when "
                   f"a new run no longer names the card here: {len(waiting)}", *waiting)
-        print("reviews with no known implementer, name one with 'hermes kanban assign <id> <worker>' (in review: "
-              f"--request-changes \"<reason>\"): {len(owed['unnamed'])}", *owed['unnamed'])
+        print(f"{_UNNAMED}: {len(owed['unnamed'])}", *owed['unnamed'])
         return 0
     except KeyboardInterrupt:
         print(f"records rebuild: interrupted, {'part of the' if writing else 'no'} records written; "

@@ -531,6 +531,29 @@ def test_card_end_drains_once_and_settles(monkeypatch, tmp_path, spawner):
     assert _queued() == []
 
 
+@pytest.mark.parametrize("unit_store", ["own", "home"])
+def test_a_killed_unit_reclaimed_by_the_worker_sweep_tells_its_parent(home, monkeypatch, tmp_path, spawner, unit_store):
+    """The worker-sweep cron can reclaim a dead runner's card before the dispatcher's crash sweep sees it. That card
+    went back to ``ready``, which is no end, so the parent was told nothing and the retry waited for a host."""
+    from hermes_cli import kanban_db as kb
+
+    (home / "config.yaml").write_text(f"delegation:\n  unit_store: {unit_store}\n", encoding="utf-8")
+    handle, _ = _dispatch(monkeypatch, tmp_path, spawn_fn=spawner)
+    did = handle["delegation_id"]
+    task_id = _record(did)["kanban"]["task_id"]
+    spawner.cleanup()  # SIGKILL: no result was written
+    with kb.connect_closing(board="delegations") as conn:
+        assert kb.reclaim_task(conn, task_id, reason="worker sweep: PID is not alive")
+    assert _drain()["failed"] == 1
+    queued = _queued()
+    assert [(q["delegation_id"], q["status"]) for q in queued] == [(did, "error")]
+    assert "unit worker ended without a result" in queued[0]["error"] and ad.active_count() == 0
+    _deliver(queued)
+    _drain()
+    card, kinds = _card(task_id)
+    assert card.status == "archived" and kinds.count("spawned") == 1 and _queued() == []
+
+
 def test_targeted_drain_touches_only_its_record():
     rec_a, _ = store.persist_dispatch(delegation_id="deleg_a", durable_spec=_spec("/tmp"), boot_id=BOOT,
                                       dispatched_at=time.time())

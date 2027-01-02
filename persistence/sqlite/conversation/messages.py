@@ -45,13 +45,14 @@ from ._store.messages import (
     conversation_revision, deactivate_messages_by_display_kind, display_message_count,
     find_pr_url_messages, get_active_message_ids, get_active_message_watermark, get_message_role, get_messages,
     get_messages_by_ids, has_steered_platform_message_id, user_message_contains,
-    get_messages_around, get_messages_as_conversation, resume_projections, gateway_input_owner_row, has_gateway_input_owner,
+    get_messages_around, get_messages_as_conversation, resume_projections,
     has_platform_message_id, latest_conversation_boundary, latest_conversation_role, latest_message_row_id,
     message_count, purge_stale_tool_call_markers, replace_messages, resolve_active_row_id,
     set_latest_matching_message_display_kind, set_message_reaction, set_user_message_content, take_unseen_reactions,
 )
 from ._store.mutation_transcript import deactivate_message
 from ._store.reply_delivery import pending_reply_holds, settle_reply_visibility
+from ._store.input_owner import gateway_input_owner_row, has_gateway_input_owner, input_owner_check
 from ._store.media import FILES_TAKEN_OUT
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
 from ._store.retirement import RETIRED_PREFIX, clear_messages
@@ -348,10 +349,19 @@ class SQLiteMessageRepository:
 
     def append(self, session_id: SessionId, message: NewMessage, *,
                turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> MessageId:
+        return MessageId(self._append(session_id, message, None, turn_lease_holder, turn_lease_ttl_seconds))
+
+    def append_unless_input_owner(self, session_id: SessionId, message: NewMessage, owner: str, *,
+                                  taken_back: bool = False) -> Optional[MessageId]:
+        row_id = self._append(session_id, message, (owner, taken_back))
+        return MessageId(row_id) if row_id else None
+
+    def _append(self, session_id: SessionId, message: NewMessage, unless_owner: Optional[tuple[str, bool]],
+                turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0) -> int:
         holder = self._store.holder()
         msg = _message_dict(message)
         with _refusals(holder, session_id):
-            return MessageId(append_message(holder,
+            return append_message(holder,
                 session_id, message.role, content=message.content, tool_name=message.tool_name,
                 tool_calls=msg.get("tool_calls"), tool_call_id=message.tool_call_id, token_count=message.token_count,
                 finish_reason=message.finish_reason, reasoning=message.reasoning,
@@ -362,7 +372,8 @@ class SQLiteMessageRepository:
                 timestamp=message.timestamp, api_content=message.api_content, display_kind=message.display_kind,
                 display_metadata=msg.get("display_metadata"),
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
-                message_uid=message.message_uid, origin=message.origin))
+                message_uid=message.message_uid, origin=message.origin,
+                unless=None if unless_owner is None else input_owner_check(holder, session_id, *unless_owner))
 
     def append_outside_turn(self, session_id: SessionId, role: str, content: str) -> Optional[MessageId]:
         holder = self._store.holder()
@@ -922,10 +933,10 @@ class SQLiteMessageRepository:
             return has_steered_platform_message_id(holder, session_id, platform_message_id)
 
     @_none_when_deleted
-    def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
+    def has_gateway_input_owner(self, session_id: SessionId, owner: str, *, taken_back: bool = False) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
-            return has_gateway_input_owner(holder, session_id, owner)
+            return has_gateway_input_owner(holder, session_id, owner, taken_back)
 
     @_none_when_deleted
     def gateway_input_owner_row(self, session_id: SessionId, owner: str) -> Optional[MessageId]:

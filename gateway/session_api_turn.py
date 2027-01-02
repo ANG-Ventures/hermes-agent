@@ -305,11 +305,10 @@ _STARTUP_SWEEPS_LOCK = threading.Lock()
 
 
 def _collect_unheld_api_images_off_loop(store, authority):
-    """Startup's retained-image sweep reads every transcript row (``history_mentions``): on a large
-    store that is minutes of CPU, and run inline it blocked the event loop past the liveness
-    watchdog, so every restart was killed with exit 75 and retried until the page cache was warm.
-    Run it on a daemon thread instead, in the caller's owner scope (``copy_context`` carries the
-    profile's home override). Concurrent turns are safe: ``release_unheld_media`` re-checks holders
+    """Startup's retained-image sweep asks the store about every retained image. When that still read
+    every transcript row, it took minutes of CPU on a large store, and run inline it blocked the event
+    loop past the liveness watchdog, so every restart was killed with exit 75. Run it on a daemon
+    thread instead, in the caller's owner scope (``copy_context`` carries the profile's home override). Concurrent turns are safe: ``release_unheld_media`` re-checks holders
     under the write lock, as the post-delete sweep in ``api_server`` already relies on; a store
     failure is logged inside ``collect_unheld_api_images``. An adapter reconnect re-runs recovery:
     while this store's sweep is still running, it is not started again. The sweep is the profile's
@@ -626,6 +625,19 @@ def wire_api_observers(agent, owner, want_interim):
     agent.tool_progress_callback = tool_progress_callback
     if want_interim:
         agent.interim_assistant_callback = interim_assistant_callback
+
+
+def publish_api_status(owner, kind, message):
+    """One status line from the turn itself (not its agent) to this admission's API observers. Returns whether
+    one took it; False outside an API admission."""
+    if owner is None or api_execution.get() is None:
+        return False
+    authority, session_id, generation = owner
+    try:
+        return authority.with_running_generation(
+            session_id, generation, lambda: _notify_observers(authority, session_id, 'status_callback', kind, message))
+    except AuthorityRefusal:
+        return False
 
 
 def publish_api_event(authority, session_id, event_type, payload):

@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import zlib
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -31,7 +32,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Literal, Mapping, NamedTuple, Optional, TypeVar, Union
 
 from persistence.core.errors import PersistenceError
-from sqlite_support import open_db, read_only_db_uri, secure_db_files
+from sqlite_support import empty_wal, open_db, read_only_db_uri, secure_db_files
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli.sqlite_util import write_txn
 from hermes_constants import fleet_home_for, get_process_hermes_home, named_profile_is_live, profile_name_for_home
@@ -42,7 +43,9 @@ if TYPE_CHECKING:
     from persistence import Persistence
 
 _BUSY_TIMEOUT_S = 5.0
-_USER_VERSION = 1  # a release that changes the schema raises it; an older one then leaves the file alone
+# A release that changes these tables raises it; an older one then leaves the file alone. _MERGES does not: an older
+# release can ignore those tables, and a merge it makes is then not in them, which proves no receiver.
+_USER_VERSION = 1
 _log = logging.getLogger(__name__)
 
 # Run inside a write's transaction (:func:`_migrate`), so two first writers cannot race and no reader sees half of it.
@@ -72,6 +75,17 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_conversations_current ON conversations (current_session_id)",
     # The recorded renames these rows have followed: a second time would take the rows of a later profile of that name.
     "CREATE TABLE IF NOT EXISTS followed_renames (rename_id TEXT PRIMARY KEY, followed_at INTEGER NOT NULL)",
+)
+# What a merge takes from the other tables, made by the first merge: a store without one has neither.
+_MERGES = (
+    # The address a merged row had: its own columns are wiped, so the survivor can take it. *survivor_id* follows the
+    # merges of this release only: where it is not the row's *merged_into*, an older one merged the survivor again.
+    """CREATE TABLE IF NOT EXISTS merged_addresses (
+  conversation_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, chat_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+  participant_id TEXT NOT NULL, participant_alt_id TEXT, survivor_id TEXT NOT NULL)""",
+    # What each side of a merge ran itself. conversation_sessions gives the survivor the merged one's sessions too.
+    """CREATE TABLE IF NOT EXISTS own_sessions (
+  conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (conversation_id, session_id))""",
 )
 
 
@@ -172,10 +186,90 @@ def _open_read_only(path: Path) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+class _IdleConnection:
+    """One connection that a process which reads the store again keeps open, so that no read is the last close of the
+    file: macOS writes the whole ``-shm`` to the drive at each of those (36 KB a read, 348 GB a day in the gateway).
+
+    It is never read from after its first statement, so it has no read transaction and a checkpoint can finish. A read
+    never depends on it: where it cannot be opened, the read says what is wrong.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seen: Optional[tuple] = None  # the file of the last read
+        self._files: Optional[tuple] = None  # what _conn has open
+        self._conn: Optional[sqlite3.Connection] = None
+
+    @staticmethod
+    def _identity(path: Path) -> Optional[tuple]:
+        """The store and its ``-shm``. A copy made over the file in place keeps both inodes, so the time of the last
+        change counts too: this connection's ``-shm`` and lock on the file would be those of the old content."""
+        try:
+            main = same_file(path)
+            return main and (path, main, path.stat().st_mtime_ns, same_file(path.with_name(path.name + "-shm")))
+        except OSError:
+            return None
+
+    def _kept(self, now: Optional[tuple]) -> bool:
+        if self._conn is not None and now != self._files:
+            self._conn.close()  # the file was removed, replaced, restored or checkpointed
+            self._conn = None
+        return self._conn is not None
+
+    def before_write(self, path: Path) -> None:
+        """A writer shares the ``-shm`` that this process has open: that of a store restored in place is the old one's."""
+        with self._lock:
+            self._kept(self._identity(path))
+
+    def before_read(self, path: Path) -> None:
+        with self._lock:
+            now = self._identity(path)
+            if self._kept(now):
+                return
+            again = now is not None and self._seen == now[:2]
+            self._seen = now and now[:2]
+            if now and again:
+                self._open(path, now)
+
+    def _open(self, path: Path, now: tuple) -> None:
+        try:
+            conn = connect_tracked(read_only_db_uri(path), uri=True, timeout=0, tracking_path=path,
+                                   check_same_thread=False)  # whichever thread reads next may close it
+        except sqlite3.Error:
+            return
+        try:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()  # opens the -shm
+        except sqlite3.Error:
+            conn.close()
+            return
+        files = self._identity(path)
+        if files is None or files[:3] != now[:3]:  # replaced or written meanwhile
+            conn.close()
+            return
+        self._conn, self._files = conn, files
+
+
+_idle = _IdleConnection()
+_inherited: list[_IdleConnection] = []
+
+
+def _reset_after_fork() -> None:
+    """SQLite forbids a child to use or close its parent's connection, and the lock may be held by a thread that the
+    child does not have."""
+    global _idle
+    _inherited.append(_idle)
+    _idle = _IdleConnection()
+
+
+if hasattr(os, "register_at_fork"):  # POSIX only
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 @contextlib.contextmanager
 def _read() -> Iterator[sqlite3.Connection]:
     """Read-only, so a read never creates the file and an absent one is an error, not an empty store."""
     path = conversations_db_path()
+    _idle.before_read(path)
     with _available(path), _open_read_only(path) as conn:
         conn.row_factory = sqlite3.Row
         if (version := _version(conn)) < _USER_VERSION:
@@ -190,15 +284,21 @@ def _write(*, create: bool = False) -> Iterator[sqlite3.Connection]:
     with _available(path):
         if not create and not path.exists():
             raise FileNotFoundError("no conversation store")
+        _idle.before_write(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         secure_db_files(path, create_main=create)  # before the first row: it holds every profile's chat addresses
         with _open_read_only(path) as conn:  # open_db may already change the file of a newer release
             _version(conn)
         with contextlib.closing(
             open_db(path, db_label="conversations.db", busy_timeout_ms=int(_BUSY_TIMEOUT_S * 1000))
-        ) as conn, write_txn(conn):
-            _migrate(conn, create=create)
-            yield conn
+        ) as conn:
+            with write_txn(conn):
+                _migrate(conn, create=create)
+                yield conn
+            # What the last close does, and this one is not the last while a process keeps its idle connection: rows
+            # left in the -wal would be replayed over a backup that is moved or copied over the store.
+            with contextlib.suppress(sqlite3.Error):  # the rows are committed: the next write empties it
+                empty_wal(conn, wait_ms=100)  # a lookup is over by then, and a long reader must not hold up a chat
 
 
 def ensure() -> None:
@@ -471,10 +571,15 @@ def _refuse(conn: sqlite3.Connection, wanted: dict, conversation_id: Optional[st
                                holder["conversation_id"]) from exc
 
 
-def _list_session(conn: sqlite3.Connection, profile: str, session_id: str, conversation_id: str) -> None:
+def _list_session(conn: sqlite3.Connection, profile: str, session_id: str, conversation_id: str, *,
+                  ran: bool = True) -> None:
+    """*ran* False: the session only led to the conversation, maybe by a merge, which does not say that it ran it."""
     conn.execute(
         "INSERT OR IGNORE INTO conversation_sessions (profile, session_id, conversation_id, started_at) "
         "VALUES (?, ?, ?, ?)", (profile, session_id, conversation_id, int(time.time())))
+    if ran and _merges_kept(conn):
+        conn.execute("INSERT OR IGNORE INTO own_sessions SELECT ?1, ?2 WHERE EXISTS "
+                     "(SELECT 1 FROM own_sessions WHERE conversation_id = ?1)", (conversation_id, session_id))
 
 
 def _holders(conn: sqlite3.Connection, profile: str, session_id: str) -> list[str]:
@@ -485,7 +590,8 @@ def _holders(conn: sqlite3.Connection, profile: str, session_id: str) -> list[st
 
 
 def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], session_id: str,
-           transport_profile: Optional[str] = None, addressed: bool = True) -> str:
+           transport_profile: Optional[str] = None, addressed: bool = True,
+           current: Optional[Callable[[], Optional[str]]] = None) -> str:
     """Record that *session_key*'s conversation now runs *session_id*; returns the conversation's id.
 
     *transport_profile* is the receiving bot a saved route names: its restored *source* no longer does.
@@ -496,6 +602,8 @@ def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], s
     Raises :class:`ConversationConflict` when another conversation holds the address: that route needs
     :func:`rekey` or :func:`merge`, not a second row. While both routes are live neither is right, and
     *addressed* False gives this one a row without the address.
+
+    With *current* the conversation has run *session_id*, and what it runs now is *current*'s answer (:func:`also_ran`).
     """
     session_key = session_key or None
     with _write(create=True) as conn:
@@ -522,8 +630,29 @@ def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], s
                     tuple(wanted.values()))
             except sqlite3.IntegrityError as exc:
                 _refuse(conn, wanted, None, exc)
-        _list_session(conn, profile, session_id, conversation_id)
+        _list_session(conn, profile, session_id, conversation_id, ran=session_key is not None)
+        if current is not None and session_key is not None:
+            _run_current(conn, conversation_id, current)
         return conversation_id
+
+
+def _run_current(conn: sqlite3.Connection, conversation_id: str, current: Callable[[], Optional[str]]) -> None:
+    """Record that the keyed conversation runs *current* now ('': no route, None: not known, left as it is). A keyless
+    one of its platform that runs that session is the same chat, as in :func:`upsert`.
+
+    *current* is asked in the transaction. A gateway saves a route before it writes the row, so an answer read earlier
+    could replace what that gateway wrote in between.
+    """
+    runs = current()
+    if runs is None:
+        return
+    if runs:
+        profile, key, platform = conn.execute("SELECT profile, session_key, platform FROM conversations "
+                                              "WHERE conversation_id = ?", (conversation_id,)).fetchone()
+        _keyed_id(conn, profile, key, platform, runs)
+        _list_session(conn, profile, runs, conversation_id)
+    conn.execute("UPDATE conversations SET current_session_id = ?, updated_at = ? "
+                 "WHERE conversation_id = ? AND current_session_id <> ?", (runs, int(time.time()), conversation_id, runs))
 
 
 def _keyed_id(conn: sqlite3.Connection, profile: str, session_key: str, platform: Optional[str],
@@ -560,16 +689,51 @@ def rekey(conversation_id: str, new_key: Optional[str], *, profile: Optional[str
 
 @dataclass(frozen=True)
 class Rename:
-    """One rename of a profile, as the code that made it recorded it. *moved*: the profile's routes have the new name."""
+    """One rename of a profile, as the code that made it recorded it. *moved*: the profile's routes have the new name.
+    *only*: a repair, which moves these conversations and no other (:func:`conversations_of`)."""
     rename_id: str
     old: str
     new: str
     moved: bool = False
     at: float = field(default=0.0, compare=False)  # when the record was written
+    only: Optional[tuple[str, ...]] = None
 
 
-def new_rename(old: str, new: str) -> Rename:
-    return Rename(f"rnm_{secrets.token_hex(8)}", old, new)
+def new_rename(old: str, new: str, only: Optional[tuple[str, ...]] = None) -> Rename:
+    return Rename(f"rnm_{secrets.token_hex(8)}", old, new, only=only)
+
+
+def conversations_of(old: str, home: Path) -> Optional[tuple[str, ...]]:
+    """The conversations that still have the name *old* and are of the renamed profile at *home*: its own store has a
+    session of them, or state.db a route that the repair moves. A deleted profile that had the name in between leaves
+    its conversations under it, but neither of these. None with the switch off. Raises ``OSError`` when that cannot be
+    read.
+    """
+    from gateway.session import named_profile_key_prefix
+    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+    if _off():
+        return None
+    if not conversations_db_path().exists():
+        return ()
+    found: set[str] = set()
+    try:
+        with _read() as conn:
+            rows = conn.execute(
+                "SELECT c.conversation_id, c.session_key, s.session_id FROM conversations c "
+                "LEFT JOIN conversation_sessions s USING (conversation_id) WHERE c.profile = ? AND c.state = 'live'",
+                (old,)).fetchall()
+        for store in (home, fleet_home_for(home)):
+            if not store_exists(profile_scope(home=store)):
+                continue
+            with open_persistence_reader(store) as reader:
+                for conversation_id, key, session in rows:
+                    if conversation_id not in found and (
+                            store == home and session and reader.sessions.get(session)
+                            or key and key.startswith(named_profile_key_prefix(old)) and reader.routing.routes_of_key(key)):
+                        found.add(conversation_id)
+    except (ConversationStoreUnavailable, PersistenceError) as exc:
+        raise OSError(f"the conversations of {old}: {exc}") from exc
+    return tuple(sorted(found))
 
 
 def last_rename(old: str, new: str) -> Optional[Rename]:
@@ -613,24 +777,32 @@ def rename_to_repeat(old: str, new: str, home: Path) -> Optional[Rename]:
 
 
 def _went_back(old: str, new: str, home: Path, known: Mapping[str, Rename]) -> str:
-    """What says that the profile at *home* had the name *old* once more after its last recorded rename to *new*; ''
-    when nothing does. With the switch off a rename leaves no record, but it does list the name it took away in
-    ``profile.yaml``, once however often, and it does rename the profile's own sessions."""
+    """What says that the profile at *home* had the name *old* once more after its last recorded rename to *new*, or
+    may have had it; '' when it did not. With the switch off a rename leaves no record, but it does list the name it
+    took away in ``profile.yaml``, once however often, and it does rename the profile's own sessions. So where a
+    recorded rename explains that line, only a session of before the last record tells."""
     from persistence.core.admin import AdminUnsupported
-    from persistence_assembly import open_profile_repair, profile_scope
+    from persistence_assembly import open_persistence_reader, open_profile_repair, profile_scope
     from hermes_cli.profiles import read_profile_meta  # here: it needs yaml, as in record_rename
     been = [known[rename_id] for rename_id in _renames_of(home) if rename_id in known]
     left = {rename.old for rename in been} | {rename.new for rename in been[:-1]}
-    if new in read_profile_meta(home)["previous_names"] and new not in left:
+    listed = new in read_profile_meta(home)["previous_names"]
+    if listed and new not in left:
         return f"{home / 'profile.yaml'} lists {new} as a former name, and no record says when the profile left it"
-    repair = open_profile_repair(profile_scope(home=home), read_only=True)
-    if isinstance(repair, AdminUnsupported):
-        return ""
     try:
-        foreign = repair.find_crossed_profile_sessions(new)["foreign"]
+        repair = open_profile_repair(profile_scope(home=home), read_only=True)
+        keyed = [] if isinstance(repair, AdminUnsupported) else repair.find_crossed_profile_sessions("")["foreign"]
+        if any(row["key_profile"] == old for row in keyed):
+            return f"sessions of {new} still have the name {old}"
+        if not listed:
+            return ""
+        with open_persistence_reader(home) as reader:  # the first is the oldest
+            oldest = next((reader.sessions.get(row["id"]) for row in keyed if row["key_profile"] == new), None)
     except PersistenceError as exc:
         raise OSError(f"the sessions of {new}: {exc}") from exc
-    return f"sessions of {new} still have the name {old}" if any(row["key_profile"] == old for row in foreign) else ""
+    if oldest is not None and oldest.started_at <= been[-1].at:
+        return ""
+    return f"{new} had the name {old} more than once, and no session of then is left to tell whether it had it again"
 
 
 def _off() -> bool:
@@ -706,7 +878,8 @@ def _renames() -> tuple[list[Rename], list[tuple[int, bytes]]]:
             # a new id moves every row that a later profile of the old name has by now.
             if row.pop("crc") != _crc(row):
                 raise ValueError("crc")
-            rename = Rename(str(row["rename_id"]), str(row["old"]), str(row["new"]), row["moved"] is True, float(row["at"]))
+            rename = Rename(str(row["rename_id"]), str(row["old"]), str(row["new"]), row["moved"] is True, float(row["at"]),
+                            None if row.get("only") is None else tuple(map(str, row["only"])))
         except (ValueError, KeyError, TypeError):
             _log.warning("%s: line %d is not a rename: %r", renames_path(), number, line)
             damaged.append((number, line))
@@ -722,7 +895,7 @@ def rename_profile(rename: Rename, old_prefix: str, new_prefix: str,
     Once per *rename*: a profile that takes the old name later has rows of its own there. *late* names the rows that
     the caller itself wrote under the old name, by key with the session it wrote: when another process followed the
     rename before that write, such a row is the conversation that moved. The key alone does not say so, since a new
-    profile can have it by now.
+    profile can have it by now. A repair (*rename.only*) moves the rows it names and those.
 
     No live profile had the new name, so a conversation that has the key or the address of a moving one there is
     from a deleted profile that did: it is merged into the one that moves. A session in common merges nothing.
@@ -733,8 +906,9 @@ def rename_profile(rename: Rename, old_prefix: str, new_prefix: str,
         moving = conn.execute(
             "SELECT conversation_id, session_key, current_session_id FROM conversations "
             "WHERE profile = ? AND state = 'live' ORDER BY session_key IS NOT NULL, conversation_id", (rename.old,)).fetchall()
-        if not first:
-            moving = [row for row in moving if row[1] in late and late[row[1]] == row[2]]
+        if not first or rename.only is not None:
+            named = rename.only or () if first else ()
+            moving = [row for row in moving if row[0] in named or row[1] in late and late[row[1]] == row[2]]
         together, merged = frozenset(row[0] for row in moving), []
         for conversation_id, key, _ in moving:
             if key and key.startswith(old_prefix):
@@ -827,7 +1001,29 @@ def merge(loser_id: str, survivor_id: str) -> bool:
         return True
 
 
+def _merges_kept(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'own_sessions'").fetchone() is not None
+
+
+def _keep_merge(conn: sqlite3.Connection, loser: str, survivor: str) -> None:
+    """Keep what :func:`_merge` is about to wipe or mix: the address of *loser*, and what each of the two ran itself."""
+    for statement in _MERGES:
+        conn.execute(statement)
+    conn.execute("INSERT OR REPLACE INTO merged_addresses SELECT conversation_id, scope_id, chat_id, thread_id, "
+                 "participant_id, participant_alt_id, ? FROM conversations WHERE conversation_id = ?", (survivor, loser))
+    conn.execute("UPDATE merged_addresses SET survivor_id = ? WHERE survivor_id = ?", (survivor, loser))
+    for side in (loser, survivor):
+        if conn.execute("SELECT 1 FROM own_sessions WHERE conversation_id = ?", (side,)).fetchone():
+            continue  # since an earlier merge, :func:`_list_session` keeps them
+        # An older release merged another one into it: its sessions are mixed, and only the current one is surely its own.
+        mixed = conn.execute("SELECT 1 FROM conversations WHERE merged_into = ?", (side,)).fetchone()
+        conn.execute("INSERT OR IGNORE INTO own_sessions " + (
+            "SELECT conversation_id, current_session_id FROM conversations WHERE conversation_id = ?" if mixed else
+            "SELECT conversation_id, session_id FROM conversation_sessions WHERE conversation_id = ?"), (side,))
+
+
 def _merge(conn: sqlite3.Connection, loser: str, survivor: str) -> None:
+    _keep_merge(conn, loser, survivor)
     _update(conn, loser, state="dead", merged_into=survivor, session_key=None,
             scope_id="", chat_id="", thread_id="", participant_id="", participant_alt_id=None)
     conn.execute("UPDATE conversations SET merged_into = ? WHERE merged_into = ?", (survivor, loser))
@@ -843,6 +1039,75 @@ def ids_for(conversation_id: str) -> frozenset[str]:
         return frozenset(row[0] for row in conn.execute(
             "SELECT conversation_id FROM conversations WHERE conversation_id = ? OR merged_into = ?",
             (live, live)))
+
+
+def _ids(participant_id: str, participant_alt_id: Optional[str]) -> set[str]:
+    return {i for i in (participant_id, participant_alt_id) if i}
+
+
+def _is_of(ids: set[str], asked: Address, member: set[str]) -> bool:
+    """Whether a conversation with *ids*, in the *asked* chat, is *member*'s (the one or two ids the address names)."""
+    # Two Slack workspaces can share a channel id and a user id: without the workspace, equal ids prove nothing.
+    # A Signal number can move to another account: when both sides name two ids, both must match.
+    return bool((asked.scope_id or asked.platform != "slack") and member & ids and (member <= ids or ids <= member))
+
+
+def _ran_itself(conn: sqlite3.Connection, conversation_id: str, session_id: str) -> bool:
+    """Whether the conversation, live or merged, ran *session_id* itself: a merge also lists the sessions of the merged
+    one under the survivor, and those are no proof."""
+    if conn.execute("SELECT 1 FROM conversations WHERE conversation_id = ? AND current_session_id = ?",
+                    (conversation_id, session_id)).fetchone():
+        return True
+    if _merges_kept(conn) and conn.execute("SELECT 1 FROM own_sessions WHERE conversation_id = ?",
+                                           (conversation_id,)).fetchone():
+        table = "own_sessions"
+    elif conn.execute("SELECT 1 FROM conversations WHERE merged_into = ?", (conversation_id,)).fetchone():
+        return False  # merged by an older release, which did not keep whose sessions they were
+    else:
+        table = "conversation_sessions"
+    return conn.execute(f"SELECT 1 FROM {table} WHERE conversation_id = ? AND session_id = ?",
+                        (conversation_id, session_id)).fetchone() is not None
+
+
+def _merged_from(conn: sqlite3.Connection, session_id: str, asked: Address, member: set[str], profile: str) -> set[str]:
+    """The conversations that took in one of *member* in the *asked* chat which ran *session_id* itself. An address
+    without a member (a DM, a shared group) is proven only by a merged conversation that had none either."""
+    if not _merges_kept(conn):
+        return set()
+    rows = conn.execute(
+        "SELECT m.conversation_id, m.merged_into, a.participant_id, a.participant_alt_id "
+        "FROM merged_addresses a JOIN conversations m USING (conversation_id) "
+        "WHERE a.survivor_id = m.merged_into AND m.profile = ? AND m.platform = ? "
+        "AND a.chat_id = ? AND a.chat_id <> '' AND a.thread_id = ? AND (? = '' OR a.scope_id = ?)",
+        (profile, asked.platform, asked.chat_id, asked.thread_id, asked.scope_id, asked.scope_id)).fetchall()
+    everyone = bool(asked.scope_id or asked.platform != "slack")
+    return {survivor for merged, survivor, *pair in rows
+            if (_is_of(_ids(*pair), asked, member) if asked.participant_id else everyone and not _ids(*pair))
+            and _ran_itself(conn, merged, session_id)}
+
+
+def successor(session_id: Optional[str], asked: Address, member: set[str], *, profile: str) -> Optional[Conversation]:
+    """The conversation in the *asked* chat that answers for a route of *member* (their ids) that ran *session_id* and
+    has no conversation now. A conversation that carries their id is looked at first. It answers only when it is the
+    one match and is proven theirs: it, or a conversation of theirs merged into it, ran the session, or it carries both
+    ids. An id alone is no proof: a number or a mailbox can have moved, or be shared. Nor is the session alone: another
+    member can have resumed it. Without a match, only the conversation that theirs was merged into answers."""
+    with _read() as conn:
+        conn.execute("BEGIN")  # one snapshot: a merge between two reads would mix its two sides
+        here = [Conversation(**dict(row)) for row in conn.execute(
+            f"SELECT {_COLUMNS} FROM conversations c WHERE c.profile = ? AND c.platform = ? AND c.chat_id = ? "
+            "AND c.chat_id <> '' AND c.thread_id = ? AND (? = '' OR c.scope_id = ?) AND c.state = 'live' "
+            "AND c.current_session_id <> ''",
+            (profile, asked.platform, asked.chat_id, asked.thread_id, asked.scope_id, asked.scope_id))]
+        took_in = _merged_from(conn, session_id, asked, member, profile) if session_id else set()
+        own = [chat for chat in here if _is_of(_ids(chat.participant_id, chat.participant_alt_id), asked, member)]
+        if own:
+            chat = own[0]
+            linked = session_id and (took_in == {chat.conversation_id}
+                                     or _ran_itself(conn, chat.conversation_id, session_id))
+            both = len(member) == 2 and member == _ids(chat.participant_id, chat.participant_alt_id)
+            return chat if len(own) == 1 and (linked or both) else None
+    return next((chat for chat in here if took_in == {chat.conversation_id}), None)
 
 
 def get(conversation_id: str) -> Optional[Conversation]:
@@ -873,23 +1138,15 @@ def has_run(session_key: str, session_id: str, *, profile: str) -> bool:
 
 
 def also_ran(session_key: str, session_id: str, *, profile: str, current: Callable[[], Optional[str]]) -> bool:
-    """Record that the conversation of *session_key* has run *session_id*, and that it runs *current* now ('': no
-    route, None: not known, left as it is); False without such a conversation.
-
-    *current* is asked in the transaction. A gateway saves a route before it writes the row, so an answer read earlier
-    could replace what that gateway wrote in between.
-    """
+    """Record that the conversation of *session_key* has run *session_id*, and runs *current* now
+    (:func:`_run_current`); False without such a conversation."""
     with _write() as conn:
-        row = conn.execute("SELECT conversation_id, current_session_id FROM conversations "
-                           "WHERE profile = ? AND session_key = ?", (profile, session_key)).fetchone()
+        row = conn.execute("SELECT conversation_id FROM conversations WHERE profile = ? AND session_key = ?",
+                           (profile, session_key)).fetchone()
         if row is None:
             return False
         _list_session(conn, profile, session_id, row[0])
-        runs = current()
-        if runs is not None and runs != row[1]:
-            _update(conn, row[0], current_session_id=runs)
-            if runs:
-                _list_session(conn, profile, runs, row[0])
+        _run_current(conn, row[0], current)
         return True
 
 
@@ -1017,16 +1274,17 @@ def _session_in(raw: str) -> Optional[str]:
 
 def saved_session(persistence: Optional[Persistence], scope: str, key: str, was: str) -> Optional[str]:
     """What state.db says that the chat *key* runs, for a gateway of *scope* that missed the rename of *was* to it: the
-    route there, else the one that gateway saved under *was*. '' when it has neither, None when that is not known."""
+    route there, of whichever gateway, else the one that gateway saved under *was*. '' when it has neither, None when
+    that is not known: gateways with another sessions directory each have a route, and the routes disagree."""
     if persistence is None:
         return None
     try:
         routes, before = (persistence.routing.routes_of_key(name) for name in (key, was))
     except PersistenceError as exc:
         raise ConversationStoreUnavailable(f"the saved routes: {exc}") from exc
-    if raw := routes.get(scope) or before.get(scope):
-        return _session_in(raw)
-    return None if any(routes) else ""  # any: a gateway with another scope has it
+    if told := {_session_in(raw) for where, raw in routes.items() if where}:  # '' is no gateway's (has_route)
+        return told.pop() if len(told) == 1 else None
+    return _session_in(before[scope]) if scope in before else ""
 
 
 def has_route(persistence: Persistence, key: str, session_id: str) -> bool:
@@ -1043,13 +1301,15 @@ def renamed_keys(renames: Iterable[Rename], first: Mapping[str, tuple[str, float
     same keys: its routes are younger than the rename, and none began with a session of the renamed chat. Where the
     index (*routes*) has the chat under both keys, a session in common does not tell, and an existing profile of the
     old name keeps its own. A profile that has its first name back keeps the key, which is given too: its route is as
-    old as the rename. When none of the renames can be told so, and no profile has the old name, a route there
-    without a row is the chat of the last one: a gateway that had not heard of the rename saved it, and ended before it
-    wrote the row. *asked* keeps the store's answers.
+    old as the rename. The time of a repair tells nothing: a profile deleted before it may have left the route. When
+    none of the renames can be told so, and no profile has the old name, a route there without a row is the chat of the
+    last one: a gateway that had not heard of the rename saved it, and ended before it wrote the row. *asked* keeps the
+    store's answers.
     """
     from gateway.session import named_profile_key_prefix
     profiles = conversations_db_path().parent.parent / "profiles"
-    steps = [(r.at, r.old, r.new, named_profile_key_prefix(r.old), named_profile_key_prefix(r.new)) for r in renames]
+    steps = [(r.at if r.only is None else 0.0, r.old, r.new, named_profile_key_prefix(r.old),
+              named_profile_key_prefix(r.new)) for r in renames]
     found: dict[str, str] = {}
     unwritten: dict[str, str] = {}
     back: set[str] = set()

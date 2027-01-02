@@ -15,7 +15,7 @@ import json
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from hermes_cli import kanban_records as rec
 
@@ -139,6 +139,29 @@ def _conflict(conn, task_id: str, pr: str, holder: str, source: str, run_id: Opt
     kb._append_event(conn, task_id, "card_pr_conflict", {"pr": pr, "held_by": holder, "source": source}, run_id=run_id)
 
 
+def _take_from_a_later_card(conn: sqlite3.Connection, task_id: str, ref, since: tuple[int, int]) -> None:
+    """A shadow row is written after the board's commit, and another card may have got its row for the PR in between. The
+    card that handed the PR back first implements it, as with the switch on: a later one works on it. ``since``: the
+    board's newest event and the time inside the hand-back's own transaction. A correction by hand stands, and so does a
+    row that is not surely later."""
+    repo, number = _key(ref.repo, ref.number)
+    row = conn.execute("SELECT id, task_id, source, run_id, created_at FROM card_prs WHERE repo = ? AND number = ? "
+                       "AND role = 'implements' AND ended_at IS NULL", (repo, number)).fetchone()
+    if row is None or row[1] == task_id or _open_row(conn, task_id, repo, number)[1] == "verb":
+        return
+    later = row[2] == "opened" and row[4] > since[1]
+    if row[2] == "handback":
+        # ``+kind``: by the index on kind SQLite reads every event of the board of that kind.
+        # A row with no run (a card completed outside one) is of the newest hand-back.
+        event = conn.execute(f"SELECT {'max' if row[3] is None else 'min'}(id) FROM task_events WHERE task_id = ? AND "
+                             "COALESCE(?, run_id) IS run_id AND +kind IN ('completed', 'review_requested')",
+                             (row[1], row[3])).fetchone()[0]
+        later = event is not None and event > since[0] and row[4] >= since[1]
+    if later:
+        conn.execute("UPDATE card_prs SET role = ? WHERE id = ?", (WORKS_ON, row[0]))
+        _conflict(conn, row[1], f"{repo}#{number}", task_id, row[2], row[3])
+
+
 def _link_declared(conn: sqlite3.Connection, task_id: str) -> None:
     from hermes_cli.kanban_records_pr_state import link_declared   # it imports this module
 
@@ -150,6 +173,8 @@ def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[d
     """The hand-back's own PRs, by the one rule that fills ``own_prs``. ``superseded``: PRs the hand-back replaced."""
     if not metadata and not survivor_pr:
         return
+    since = rec.prepare("prs", lambda: (   # board tables only: no record table is read in the board's transaction
+        conn.execute("SELECT COALESCE(max(id), 0) FROM task_events").fetchone()[0], int(time.time())))
 
     def rows() -> None:
         from hermes_cli.kanban_open_pr import extract_pr_refs, own_pr_slugs
@@ -159,28 +184,62 @@ def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[d
                          "WHERE task_id = ? AND repo = ? AND number = ? AND ended_at IS NULL",
                          (int(time.time()), task_id, *_key(ref.repo, ref.number)))
         for ref in extract_pr_refs(*own_pr_slugs(metadata, survivor_pr=survivor_pr)):
+            if since:
+                _take_from_a_later_card(conn, task_id, ref, since)
             _link(conn, task_id, ref, role=IMPLEMENTS, source="handback", run_id=run_id)
     rec.write(conn, "prs", rows)
     _link_declared(conn, task_id)
 
 
-def head_found(conn: sqlite3.Connection, ref, head_ref: Optional[str], *, source: str, task_id: str):
-    """Record whose PR the branch says it is, then answer from the record. A branch nobody could read leaves none, and
-    an older one does not answer for it."""
+def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], metadata: Optional[dict], *,
+                  run_id: int) -> None:
+    """An operator replaced the metadata ``was`` of the finished run. A PR that only it named was never the card's: its
+    row ends as a mistake, and the card that had claimed the PR after this one implements it. A row that a correction by
+    hand, the PR's own branch or another run stands behind stays."""
+    if metadata is None:   # the author rows can know more than what is left of the metadata
+        return
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_open_pr import HeadOwner, head_owner, read_prs
+
+    given: list[str] = []
+
+    def rows() -> None:
+        from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs
+
+        def named(said) -> set:
+            return {_key(ref.repo, ref.number) for ref in extract_pr_refs(*recorded_pr_refs(said))}
+
+        for repo, number in named(was) - {key for run in kb.list_runs(conn, task_id) for key in named(run.metadata)}:
+            conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'mistake' WHERE task_id = ? AND repo = ? AND number = ? "
+                         "AND source IN ('handback', 'rebuilt') AND (run_id IS NULL OR run_id = ?) "
+                         "AND (ended_at IS NULL OR end_reason = 'merged')", (int(time.time()), task_id, repo, number, run_id))
+            # Only a claim that lost to another card's is a hand-back or an opened PR with the role works_on.
+            heir = _implementer(conn, repo, number) is None and conn.execute(
+                "SELECT id, task_id FROM card_prs WHERE repo = ? AND number = ? AND role = 'works_on' AND ended_at IS NULL "
+                "AND task_id != ? AND source IN ('handback', 'opened') ORDER BY id LIMIT 1", (repo, number, task_id)).fetchone()
+            if heir:
+                conn.execute("UPDATE card_prs SET role = 'implements', created_at = ? WHERE id = ?", (int(time.time()), heir[0]))
+                given.append(heir[1])
+
+    rec.write(conn, "prs", rows)
+    for card in given:
+        _link_declared(conn, card)
+    record_handback(conn, task_id, metadata, run_id=run_id)
+    record_authors(conn, run_id)
+
+
+def head_found(conn: sqlite3.Connection, ref, head_ref: Optional[str], *, source: str, task_id: str):
+    """Whose PR the branch that was just read says it is, recorded before any gate judges it. A branch nobody could read
+    leaves no row. The answer is that of this branch, never of an older row: a dry run or the break-glass leaves none."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_open_pr import HeadOwner, head_owner
 
     if not head_ref:
         return HeadOwner()
     key, owner = _key(ref.repo, ref.number), head_owner(head_ref)
     row = (head_ref, json.dumps(owner.cards), int(owner.operator))
 
-    def stored():
-        with rec._reading(f"{key[0]}#{key[1]}"):
-            return conn.execute("SELECT head_ref, cards, operator FROM pr_branches WHERE repo = ? AND number = ?", key).fetchone()
-
     def rows() -> None:
-        have = stored()
+        have = conn.execute("SELECT head_ref, cards, operator FROM pr_branches WHERE repo = ? AND number = ?", key).fetchone()
         if have is None or tuple(have) != row:
             conn.execute("INSERT OR REPLACE INTO pr_branches (repo, number, head_ref, cards, operator, source, found_for, "
                          "seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*key, *row, source, task_id, int(time.time())))
@@ -190,21 +249,39 @@ def head_found(conn: sqlite3.Connection, ref, head_ref: Optional[str], *, source
         rec.write(conn, "prs", rows)
     finally:
         kb._PENDING_HOME_CHECK.reset(check)
-
-    def read() -> HeadOwner:
-        _, cards, operator = stored()
-        return HeadOwner(tuple(json.loads(cards)), bool(operator))
-    return read_prs("{}#{}".format(*key), "head", lambda: owner, read)
+    return owner
 
 
-def record_timeout(conn: sqlite3.Connection, task_id: str, pr: str, run_id: Optional[int]) -> None:
+def look_for_pushed(conn: sqlite3.Connection, task_id: str, lookup: Callable[..., Optional[dict]],
+                    started_at: int) -> tuple[Optional[dict], Optional[rec.RecordsUnreadable], bool]:
+    """``(hand-back, failed read, refused)``: the PR a killed run had pushed. ``refused``: the row of its branch could not
+    be written. Any other failure is logged and means no hand-back."""
+    from hermes_cli import kanban_db as kb
+
+    found = None
+    try:
+        with rec.one_card(conn, task_id, "pushed hand-back") as step:
+            found = lookup(conn, task_id, started_at)
+        return found, None, step.refused
+    except rec.RecordsUnreadable as exc:
+        return None, exc, False
+    except Exception as exc:  # health: allow BLE001 -- the run ends all the same and is retried; it is logged
+        kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", task_id, exc)
+        return None, None, False
+
+
+def record_timeout(conn: sqlite3.Connection, task_id: str, handback: Optional[dict], run_id: Optional[int]) -> None:
     """A run was killed after it had pushed its PR: the card has it, also when nobody hands it back."""
     from hermes_cli.kanban_open_pr import extract_pr_refs
 
+    if not handback:
+        return
+
     def rows() -> None:
-        for ref in extract_pr_refs(pr):
+        for ref in extract_pr_refs(handback["pr"]):
             _link(conn, task_id, ref, role=IMPLEMENTS, source="branch", run_id=run_id)
     rec.write(conn, "prs", rows)
+    _link_declared(conn, task_id)
 
 
 def authors_of(metadata: Optional[dict]) -> dict[tuple[str, int], bool]:
@@ -220,6 +297,9 @@ def authors_of(metadata: Optional[dict]) -> dict[tuple[str, int], bool]:
 
 def record_authors(conn: sqlite3.Connection, run_id: Optional[int]) -> None:
     """The PRs the run handed back, from its row as stored: call it after the write of the metadata."""
+    if run_id is None:
+        return
+
     def rows() -> None:
         from hermes_cli.kanban_db import _json_dict
 
@@ -228,15 +308,15 @@ def record_authors(conn: sqlite3.Connection, run_id: Optional[int]) -> None:
             return
         conn.execute("DELETE FROM pr_authors WHERE run_id = ?", (run_id,))   # edited: the new hand-back is what counts
         write_authors(conn, run_id, run[0], run[1], _json_dict(run[2]), source="handback", at=int(time.time()))
-    if run_id is not None:
-        rec.write(conn, "prs", rows)
+    rec.write(conn, "prs", rows)
 
 
 def write_authors(conn: sqlite3.Connection, run_id: int, task_id: str, profile: Optional[str], metadata: dict, *,
                   source: str, at: int) -> None:
     conn.executemany("INSERT OR IGNORE INTO pr_authors (run_id, repo, number, task_id, profile, own, source, created_at) "
                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                     [(run_id, *key, task_id, profile, own, source, at) for key, own in authors_of(metadata).items()])
+                     [(run_id, *key, task_id, profile, own, source, at) for key, own in authors_of(metadata).items()
+                      if key[1] < 2**63])   # no PR has a number SQLite cannot hold: a typing error refuses no hand-back
 
 
 def own_work(conn: sqlite3.Connection, task_id: str) -> list[str]:
@@ -248,7 +328,7 @@ def own_work(conn: sqlite3.Connection, task_id: str) -> list[str]:
 
 def authored(conn: sqlite3.Connection, profiles: list[str], task_id: Optional[str], prs: list[tuple[str, int]]) -> set:
     """``(card, repo, number)`` of every PR that a run of one of ``profiles`` handed back, on the card or among ``prs``."""
-    asked = [("task_id = ?", (task_id,))] if task_id else []
+    asked: list[tuple[str, tuple]] = [("task_id = ?", (task_id,))] if task_id else []
     asked += [("repo = ? AND number = ?", key) for key in prs]
     with rec._reading(task_id or str(prs)):
         return {tuple(r) for which, params in asked for r in conn.execute(
@@ -366,6 +446,7 @@ def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, 
         if taken:
             conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
                          "AND number = ? AND ended_at IS NULL", (int(time.time()), taken, repo, number))
+            _link_declared(conn, taken)   # its line can pass to a PR it already has
     if have == IMPLEMENTS and role == WORKS_ON:
         # The ended row stays: whoever implemented the PR once may not sign for it later.
         now = int(time.time())

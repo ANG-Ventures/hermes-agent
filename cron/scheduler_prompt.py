@@ -14,6 +14,7 @@ import re
 from hermes_time import now as _hermes_now
 from typing import Optional
 
+from agent.redaction.url_params import url_masked, url_masked_head, url_masked_tail
 from cron.scheduler_failure_copy import script_failure_summary
 
 # Log-record parity with the origin module.
@@ -39,7 +40,7 @@ def _parse_wake_gate(script_output: str) -> bool:
 
 def _prepend_context_block(prompt: str, heading: str, intro: str, body: str) -> str:
     """Prefix ``prompt`` with a fenced ``## heading`` data block."""
-    return f"## {heading}\n{intro}\n\n```\n{body}\n```\n\n{prompt}"
+    return f"## {heading}\n{intro}\n\n```\n{url_masked(body)}\n```\n\n{prompt}"
 
 
 def _job_skill_names(job: dict) -> list[str]:
@@ -135,7 +136,7 @@ def _clip_to_context_budget(text: str) -> str:
         return text
     keep = _MAX_CONTEXT_CHARS // 2
     omitted = len(text) - 2 * keep
-    return f"{text[:keep]}\n\n[... {omitted} chars omitted ...]\n\n{text[-keep:]}"
+    return f"{url_masked_head(text, keep)}\n\n[... {omitted} chars omitted ...]\n\n{url_masked_tail(text, keep)}"
 
 
 def _inject_context_from(job: dict, prompt: str) -> tuple[str, bool]:
@@ -352,7 +353,7 @@ def _build_job_prompt(
     # must not be scanned with the strict user-prompt set — see _scan_assembled_cron_prompt.
     has_injected_data = False
     if runtime_data_prompt:
-        prompt = f"{prompt}\n\n## Run Context\n{runtime_data_prompt}"
+        prompt = f"{prompt}\n\n## Run Context\n{url_masked(runtime_data_prompt)}"
         has_injected_data = True
 
     script_path = job.get("script")

@@ -263,12 +263,13 @@ def _check_resume_parent(conn, session_id, epoch, cause, parent):
     from ._runtime import RESULT_PREFIX
     # resolve_unknown closes the facts row before the next claim. The old admission
     # distinguishes this interrupted execution from a completed turn without text.
+    # A superseded one is recovered only when the owner found that no transcript has its question (``_handoff``).
     if cause != 'resume' or not isinstance(parent, str) or not conn.execute("""
             SELECT 1 FROM turn_facts t JOIN session_admissions a ON a.admission_id=t.head_admission_id
             WHERE t.turn_id=? AND t.session_id=? AND a.target_session_id=t.session_id
               AND a.generation=t.generation AND a.owner_epoch<? AND t.owner_epoch<?
               AND a.status='terminal' AND a.outcome='interrupted' AND t.reply_row IS NULL
-              AND (t.stop_cause IS NULL OR t.stop_cause IN ('restart','crash'))
+              AND (t.stop_cause IS NULL OR t.stop_cause IN ('restart','crash','superseded'))
               AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=? || a.admission_id)
             """, (parent, session_id, epoch, epoch, RESULT_PREFIX)).fetchone():
         raise AuthorityRefusal('invalid_params', field='resume_of')
@@ -607,7 +608,13 @@ def replace_queued_text(holder, epoch, session_id, admission_id, text):
             raise AuthorityRefusal('stale_generation')
         payload = json.loads(row['payload_json'])
         payload['text'] = text
-        payload.get('native_text_v1', {}).pop('one_message', None)  # its message did not say the new text
+        native = payload.get('native_text_v1', {})
+        for note in ('one_message', 'sent'):    # its message, or messages, did not say the new text
+            native.pop(note, None)
+        if native.get('event', {}).get('message_id'):   # as ``inbound_record.mark_edited``
+            native.pop('delivery_id', None)
+        if 'inbound_record' in native:   # likewise: it keeps the words he sent
+            native['inbound_record']['edited'] = True
         conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
                      (_sqlite_payload_json(payload), admission_id))
     holder._execute_write(write)

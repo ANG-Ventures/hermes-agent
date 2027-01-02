@@ -176,9 +176,12 @@ def test_control_metadata(rig):
     from tests.gateway.test_control_socket_wake import RecordingAdapter, _human_turn, _params, _runner
     from gateway import kanban_wake_freshness as fresh
 
-    _human_turn(rig.store)
+    from hermes_cli import conversations
+
+    entry = _human_turn(rig.store)
+    conversations.upsert(entry.origin, profile="default", session_key=entry.session_key, session_id=entry.session_id)
     adapter = RecordingAdapter()
-    params = _params(text="opaque", card_id=rig.tid, obligation_ids=["ob_123456789abc"])
+    params = _params(text="opaque", user_id=entry.origin.user_id, card_id=rig.tid, obligation_ids=["ob_123456789abc"])
     assert asyncio.run(_runner(rig.store, adapter)._deliver_control_wake(params))["delivered"]
     event, = adapter.handled
     assert event.metadata["obligation_ids"] == params["obligation_ids"]
@@ -406,12 +409,77 @@ def test_structured_control_preserves_claim_rows():
         f"- {i} (open): choose\n  claim: hermes kanban --board default obligation claim {i}" for i in ids]
 
 
-def test_away_import_uses_gateway_store(rig, monkeypatch):
+def pinned_copy(rig, monkeypatch):
+    """A file to pin. It is a copy of the default board: a write meant for the one finds its card on the other too."""
+    import sqlite3
+    from contextlib import closing
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — it turns every pin off; the home is a tmp one
+    path = rig.home.parent / "pinned.db"
+    with closing(sqlite3.connect(kb.kanban_db_path())) as src, closing(sqlite3.connect(path)) as dst:
+        src.backup(dst)
+    return path
+
+
+@pytest.mark.parametrize("then,now", [("default", "copy"), ("copy", "default"), ("copy", None)])
+def test_import_waits_for_the_pin_its_wake_was_deferred_under(rig, monkeypatch, then, now):
+    import sqlite3
+    from contextlib import closing
+    from hermes_cli import kanban_db as kb
+
+    def wakes(path):
+        with closing(sqlite3.connect(path)) as conn:
+            return conn.execute("SELECT state FROM owed_wakes").fetchall()
+
+    def fire():
+        runner = rig.runner()       # a restarted gateway
+        return asyncio.run(defer.tick(runner)), defer._state(runner)
+
+    files = {"default": kb.kanban_db_path(), "copy": pinned_copy(rig, monkeypatch)}
+    pin, other = files[then], files[now or "default"]
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pin))
+    rec.switch(rig.home, owed_wakes="off")
+    rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="on")
+    if now:
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(other))
+    else:
+        monkeypatch.delenv("HERMES_KANBAN_DB")
+    for _ in range(2):
+        fired, state = fire()
+        (key, row), = state.rows.items()
+        assert fired == 0 and state.unimported == {key} and "wake_refs" not in row and row["db_pin"] == str(pin)
+        assert wakes(other) == wakes(pin) == []
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pin))
+    for fired in (1, 0):
+        sent, state = fire()
+        assert sent == fired and not state.rows
+        assert len(rig.adapter.handled) == 1 and wakes(pin) == [("delivered",)]
+    assert wakes(other) == []
+
+
+def test_import_without_a_pin(rig):
+    rec.switch(rig.home, owed_wakes="off")
+    rig.tick(paused=True)
+    row, = defer._state(rig.runner()).rows.values()
+    assert "db_pin" not in row
+    rec.switch(rig.home, owed_wakes="on")
+    runner = rig.runner()
+    assert asyncio.run(defer.tick(runner)) == 1 and not defer._state(runner).rows
+    assert len(rig.adapter.handled) == 1 and rig.states() == [("delivered",)]
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_away_import_uses_gateway_store(rig, monkeypatch, pinned):
     import json
     from hermes_cli import conversations, kanban_coordinator as coordinator, kanban_wakes
 
     rec.switch(rig.home, owed_wakes="off")
+    if pinned:      # the pin of this computer says nothing about the file of the board's home
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(pinned_copy(rig, monkeypatch)))
     rig.tick(paused=True)
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
     rec.switch(rig.home, owed_wakes="on")
 
     def rpc(reader, target, **kwargs):

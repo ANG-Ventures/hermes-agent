@@ -15,6 +15,7 @@ import contextlib
 import json
 import logging
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -24,7 +25,13 @@ from dataclasses import dataclass, field, replace
 from itertools import accumulate, islice, pairwise
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypeGuard, Unpack, cast
 
+from agent.context_compressor import _TOOL_RESULT_SUMMARIZERS, _is_demotable_text
+from agent.replay_cleanup import _INTERRUPTED_NOTICES
+from session_rules.recovery import DANGLING_NOTICES, is_projected_orphan
+
 from .config import REPLAY_IDENTITY_MODES as MODES
+from .ingest_protection import _is_hermes_persisted_output_marker, protect_message_for_ingest
+from .message_content import normalize_content_value
 from .sqlite_util import GuardedConnection, StoreClosed, _temporary_sqlite_busy_timeout
 from .store import MessageStore
 
@@ -32,8 +39,8 @@ if TYPE_CHECKING:
     from .engine import LCMEngine
 
 __all__ = ["MODES", "HostUidMixin", "Known", "RowMap", "Seen", "bind", "extend_chain", "first_time", "has_merged_ids",
-           "has_unbound_rows", "known", "new_rows", "proven_pairs", "record_emitted", "same_ids", "stored_ids", "uids_of",
-           "unbound_sessions"]
+           "has_unbound_rows", "is_projected_orphan", "known", "new_rows", "proven_pairs", "record_emitted", "same_ids",
+           "stored_ids", "uids_of", "unbound_sessions"]
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +53,17 @@ _BIND_ROWS = 20_000  # a session with more rows no summary has replaced is not b
 #                      to be read and compared (about 40 us), or a second copy of a text would go unseen
 _BIND_BUSY_MS = 250  # how long the binding of a resume waits for another process's write. The first message waits with it,
 #                      and a binding that gave up costs nothing: the next resume tries again
+
+# The host's resume shows one of these under the id of a tool result whose call was interrupted. Compared whole: a tool
+# can print text that begins the same way.
+_NOTES = frozenset((*_INTERRUPTED_NOTICES, *DANGLING_NOTICES))
+# How the host shows a result it saved to a file: a block with the path and the first lines. An untrusted tool's block
+# stands inside another one, and a hint can follow it. A tool that prints such a block returns it as JSON, on one line.
+_PREVIEW = re.compile(r"^<persisted-output>\nThis tool result was too large \(", re.MULTILINE)
+# What follows the name in the host's one line for a tool it has no format of its own for: a call that was refused, or the
+# arguments and the size of the result.
+_OTHER_TOOL_SUMMARY = re.compile(
+    r"(?: `(?s:.{1,200}?)`)? (?:BLOCKED|awaiting the user's approval), not run|.* \([\d,]+ chars result\)")
 
 _reported: set[tuple[str, ...]] = set()
 _reported_lock = threading.Lock()
@@ -121,6 +139,23 @@ def uids_of(msg: Mapping[str, Any]) -> tuple[str, ...]:
         return (own,)
     others = absorbed if isinstance(absorbed, list) else []
     return tuple(dict.fromkeys([own, *(uid for uid in others if isinstance(uid, str) and uid)]))
+
+
+def _is_preview(content: Any) -> bool:
+    parts = content if isinstance(content, list) else [{"text": content}]
+    return any(isinstance(part, dict) and _PREVIEW.search(str(part.get("text"))) for part in parts)
+
+
+def _is_summary_of_call(text: str, call_id: Any, messages: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether ``text`` is the host's one line for a cleared result of this call. Each form starts with the tool's name in
+    brackets, or its first words (``[todo]`` for ``todo_list``). That is enough for a tool with its own format:
+    none of those heads a result so. Any other tool (a plugin's) can, so there the rest must fit too."""
+    label = re.match(r"\[([^\]\s]+)\](?= )", text)
+    names = {(call.get("function") or {}).get("name")
+             for msg in messages for call in msg.get("tool_calls") or () if call.get("id") == call_id}
+    return label is not None and any(
+        f"{name}_".startswith(f"{label[1]}_") if name in _TOOL_RESULT_SUMMARIZERS
+        else name == label[1] and _OTHER_TOOL_SUMMARY.match(text, label.end()) is not None for name in names)
 
 
 def same_ids(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
@@ -512,8 +547,35 @@ class HostUidMixin:
     ) -> int:
         """The ingest cursor of a resume: by id when the ids decide it (``known``), else by the text of ``compared``."""
         if known is None:
-            return self._reconcile_ingest_cursor_from_store(compared)
+            rows = self._rows_to_compare(messages, compared)
+            cursor = self._reconcile_ingest_cursor_from_store([compared[idx] for idx in rows])
+            return rows[cursor - 1] + 1 if cursor else 0
         return self._first_unknown_row(messages, replay_messages, known)
+
+    def _rows_to_compare(
+        self: LCMEngine, messages: List[Dict[str, Any]], compared: List[Dict[str, Any]], start: int = 0
+    ) -> List[int]:
+        """Indexes of the live rows whose texts are compared with the stored ones: each row before ``start``, and from
+        there on all but the results the host made up on load. The store has none of those, so one in the middle would
+        end a match. Engines before t_fd42e3ac stored them: one with such a copy is compared like any other row."""
+        made_up = [idx for idx in range(start, len(messages)) if is_projected_orphan(messages[idx])]
+        left_out = self._orphans_without_a_copy({idx: compared[idx] for idx in made_up}, len(messages)) if made_up else ()
+        return [idx for idx in range(len(messages)) if idx not in left_out]
+
+    def _orphans_without_a_copy(self: LCMEngine, orphans: Mapping[int, Dict[str, Any]], count: int) -> set[int]:
+        """Which of these made-up results have no stored copy among the rows that ``count`` live rows are compared with."""
+        calls = {msg.get("tool_call_id") for msg in orphans.values()}
+        copies = Counter(self._message_replay_identity(row, stored_row=True)
+                         for row in self._store.get_session_tail(self._session_id, limit=max(count * 4, 256))
+                         if row["role"] == "tool" and row["tool_call_id"] in calls)
+        left_out = set()
+        for idx, msg in orphans.items():
+            identity = self._message_replay_identity(msg)
+            if copies[identity]:
+                copies[identity] -= 1
+            else:
+                left_out.add(idx)
+        return left_out
 
     def _first_unknown_row(
         self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]],
@@ -521,7 +583,7 @@ class HostUidMixin:
     ) -> int:
         """The ingest cursor of a resume the ids decide: the first row to store."""
         cursor = min(self._rows_missed_by_text(messages, range(len(messages)), known), default=len(messages))
-        self._count_changed_texts(replay_messages, list(range(cursor)), known)
+        self._count_changed_texts(messages, replay_messages, list(range(cursor)), known)
         self._record_ingest_reconciliation(
             action="advanced cursor", reason="matched by host id", cursor=cursor, incoming=len(messages),
             session_count=self._store.get_session_count(self._session_id), stored_tail_count=0,
@@ -631,6 +693,42 @@ class HostUidMixin:
                     self._session_id, bound, len(wanted) - bound)
         return bound
 
+    def _put_results_over_notes(
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]],
+        hits: Mapping[int, Optional[Known]], stored: dict[int, Dict[str, Any]],
+    ) -> None:
+        """``uid``: the first text of an id stays, unless it is the host's note that a result is missing and the host
+        has the result now. By id the message is stored, so nothing else would ever save the result. What the host
+        leaves in place of a result it cleared is not one, and neither is the preview of one it saved to a file, unless
+        the file is read here: either would stay for good. ``stored`` gets the new text, so a second row with the id
+        finds no note."""
+        if self._config.replay_identity != "uid":
+            return
+        for idx, hit in hits.items():
+            old, new = stored.get(hit.store_id) if hit else None, replay_messages[idx]
+            if (not hit or not old or not old["role"] == new.get("role") == "tool"
+                    or old["content"] not in _NOTES
+                    or (text := normalize_content_value(new.get("content")) or "") in _NOTES
+                    or not _is_demotable_text(text, 0) or _is_summary_of_call(text, new.get("tool_call_id"), messages)
+                    or self._is_ignored_row(messages[idx])):
+                continue
+            # The file behind a marker is found by the marker as the host wrote it, before redaction; an insert does
+            # the same.
+            if _is_hermes_persisted_output_marker(sent := normalize_content_value(messages[idx].get("content"))):
+                new = {**new, "content": sent}  # sidecar-exempt: a copy for the store, never replayed
+            elif _is_preview(messages[idx].get("content")):
+                continue
+            kept = protect_message_for_ingest(new, config=self._config, hermes_home=self._hermes_home,
+                                              session_id=str(old["session_id"]))
+            result = normalize_content_value(kept.get("content")) or ""
+            if _is_preview(result):
+                continue
+            if self._store.gc_externalized_tool_result(
+                hit.store_id, result,
+                before_commit=lambda conn, store_id: self._archive_chunks_for_messages([store_id], connection=conn),
+            ):
+                stored[hit.store_id] = {**old, "content": result}  # sidecar-exempt: LCM store row, it has no sidecar column
+
     def _payloads_from(self: LCMEngine, scan_start: int, count: int) -> int:
         """The first of ``count`` rows whose broken output an ingest saves to a file of its own."""
         return scan_start
@@ -646,7 +744,8 @@ class HostUidMixin:
         chosen = _copy_of_each({at: same for at, msg in enumerate(messages) if (own := uids[id(msg)])
                                 and uses[own[0]] == 1 and (same := copies.get(_own_and_merged(own)))}, frontier)
         by_id = {id(messages[at]): place for at, place in chosen.items()}
-        rest = {id(msg): uids[id(msg)] for msg in messages if id(msg) not in by_id and not self._is_emitted_row(msg)}
+        rest = {id(msg): uids[id(msg)] for msg in messages
+                if id(msg) not in by_id and not self._is_emitted_row(msg) and not is_projected_orphan(msg)}
         unknown_may_be_old = (
             bool(rest) and has_unbound_rows(self._store, self._session_id)
             and self._may_hold_unbound_rows([by_id.get(id(msg)) for msg in messages]))

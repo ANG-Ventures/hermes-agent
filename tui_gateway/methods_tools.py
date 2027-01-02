@@ -158,17 +158,17 @@ def _session_key_or_err(rid, session, module: str, label: str):
         return None, None, _err(rid, 5030, f"{label} unavailable: {exc}")
 
 
-def _user_turn_indices(session):
+def _user_turn_indices(session, retry=False):
     """(history, indices of user-originated turns) minus ephemeral scaffolding. Call under history_lock."""
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    return history, _tools_mod("session_rules.origin").user_indices(history)
+    return history, _tools_mod("session_rules.origin").user_indices(history, retry)
 
 
 def _rewind_prelude(rid, session, cmd: str, empty_msg: str):
     """Under history_lock: re-check busy, then (history, user_indices, None) or (None, None, error)."""
     if busy := _busy_error(rid, session, cmd):
         return None, None, busy
-    history, user_indices = _user_turn_indices(session)
+    history, user_indices = _user_turn_indices(session, retry=cmd == "retry")
     if not user_indices:
         return None, None, _err(rid, 4018, empty_msg)
     return history, user_indices, None
@@ -752,7 +752,7 @@ def _cmd_retry(rid, params, session, name, arg):
         history, user_indices, err = _rewind_prelude(rid, session, "retry", "no previous user message to retry")
         if err:
             return err
-        _prefix, live_view = cc.history_before_user_originated_turn(history, user_indices[-1])
+        _prefix, live_view = cc.history_before_user_originated_turn(history, user_indices[-1], requests=True)
         retried = history[user_indices[-1]]  # before the rewind, which may cut this list
         try:
             content = cc.retryable_user_text(live_view.get("content"))

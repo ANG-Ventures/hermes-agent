@@ -561,12 +561,13 @@ def _store_stops(authority, turns, cause, restart_id=lambda: None):
     """Write the causes in a daemon thread: neither a full worker pool nor process exit waits for a stuck store."""
     from agent.memory_provider import spawn_context_thread
     from gateway.session_persistence import authority_persistence
+    from gateway.relay.holder_switch import process_has_holder
     from gateway.session_results import turn_facts_mode
 
     def write():
         try:
             store = authority_persistence(authority)
-            if turn_facts_mode(store) != 'off':
+            if turn_facts_mode(store) != 'off' or process_has_holder():  # a turn with no record takes no cause
                 store.turn_facts.stop_running(turns=turns, cause=cause, restart_id=restart_id())
         except Exception:  # health: allow BLE001 -- a turn stops with or without its record
             logger.warning('Stop cause %s of %d turn(s) not stored', cause, len(turns), exc_info=True)

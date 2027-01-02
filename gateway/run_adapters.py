@@ -990,6 +990,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             logging.DEBUG, "failed-obligation redelivery after %s reconnect failed",
             platform.value, exc_info=True,
         ):
+            await self._send_what_boot_could_not()
             await self._redeliver_failed_obligations_for_platform(platform)
         if platform is Platform.RELAY:
             from gateway.relay.obligation_replay import replay_on_relay_replacement
@@ -998,10 +999,9 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         with suppress(Exception):
             from gateway.channel_directory import build_channel_directory
             await build_channel_directory(self.adapters)
-        # A late Relay connection must retry the durable FIFO, not only legacy resume_pending rows.
-        if platform == Platform.RELAY:
-            from gateway.session_native_recovery_routes import recover_after_late_connection
-            await recover_after_late_connection(self)
+        # Boot bound no chat of an adapter that was down: retry the durable FIFO, not only legacy resume_pending rows.
+        from gateway.session_native_recovery_routes import recover_after_late_connection
+        await recover_after_late_connection(self)
         # A platform offline at startup skipped its restart-interrupted sessions; resume them now.
         try:
             await self._prepare_auto_resume_decisions(platform=platform)

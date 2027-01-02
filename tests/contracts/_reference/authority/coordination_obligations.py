@@ -22,6 +22,7 @@ from persistence.authority.coordination import (
     RecordedOwner,
     RetryCandidate,
     RetryDue,
+    SessionObligation,
     flood_not_before,
     is_flood_error,
 )
@@ -233,6 +234,13 @@ class ObligationLedger:
                                     error_kind=row.get("error_kind"), retry_after=row.get("retry_after"))
                      for row in self._obligations().values()
                      if row["state"] == "failed" and row["platform"] == platform and row["adapter_profile"] == expected_profile and _stamped(row, owner))
+
+    def list_session_obligations(self, *, session_key: str) -> tuple[SessionObligation, ...]:
+        return tuple(SessionObligation(
+            obligation_id=row["obligation_id"], platform=row["platform"], state=row["state"],
+            owner=RecordedOwner(row["owner_pid"], row["owner_started_at"]), attempts=row["attempts"], created_at=row["created_at"],
+            updated_at=row["updated_at"], last_error=row["last_error"], error_kind=row.get("error_kind"), retry_after=row.get("retry_after"))
+            for row in sorted(self._obligations().values(), key=lambda row: row["created_at"]) if row["session_key"] == session_key)
 
     def list_pending_obligation_sessions(self) -> dict[str, float]:
         newest: dict[str, float] = {}

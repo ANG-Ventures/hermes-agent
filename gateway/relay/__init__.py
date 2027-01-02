@@ -23,11 +23,13 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from gateway.relay.holder_switch import (
     HOLDER_REDIAL_FIRST_S,
     HOLDER_REDIAL_MAX_S,
+    dialled,
     discord_holder,
+    keep_secret_private,
     platform_blocks,
 )
 from hermes_cli.urllib_security import open_tls_or_loopback_url
@@ -157,11 +159,11 @@ def relay_explicitly_disabled() -> bool:
 
 
 def relay_url() -> Optional[str]:
-    """Effective connector URL; an explicit platform disable vetoes even an env URL."""
+    """Effective connector URL, as it is dialled (``dialled``); an explicit platform disable vetoes even an env URL."""
     if relay_explicitly_disabled():
         return None
     holder = discord_holder()
-    return holder.url if holder else _env_or_cfg_url("GATEWAY_RELAY_URL", "relay_url")
+    return dialled(holder.url) if holder else _env_or_cfg_url("GATEWAY_RELAY_URL", "relay_url")
 
 
 def relay_platform_identities() -> list[tuple[str, str]]:
@@ -882,6 +884,14 @@ def register_relay_adapter(force: bool = False, url: Optional[str] = None) -> bo
             from gateway.relay.ws_transport import WebSocketRelayTransport
 
             gateway_id, upgrade_secret = relay_connection_auth()
+            holder = discord_holder()
+            to_holder: dict[str, Any] = {}
+            if holder is not None:
+                keep_secret_private()
+                # One gateway dials a holder, and its turns wait for the link: short windows, no fleet to spread.
+                to_holder = {"reconnect_backoff_s": HOLDER_REDIAL_FIRST_S,
+                             "reconnect_max_backoff_s": HOLDER_REDIAL_MAX_S,
+                             "to_holder": True, "forwarded": holder.forwarded, "named_url": holder.url}
             transport = WebSocketRelayTransport(
                 resolved_url,
                 platform,
@@ -895,9 +905,7 @@ def register_relay_adapter(force: bool = False, url: Optional[str] = None) -> bo
                 # went idle re-establishes its socket, which triggers the connector's
                 # buffered-flip drain on the new handshake.
                 reconnect=True,
-                # One gateway dials a holder, and its turns wait for the link: short windows, no fleet to spread.
-                **({"reconnect_backoff_s": HOLDER_REDIAL_FIRST_S, "reconnect_max_backoff_s": HOLDER_REDIAL_MAX_S}
-                   if discord_holder() else {}),
+                **to_holder,
             )
         return RelayAdapter(config, placeholder, transport=transport)
 

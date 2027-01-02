@@ -1087,16 +1087,19 @@ class ReconcileMixin(host_uid.HostUidMixin):
         a replay whose reconcile only skipped the scaffold head (no durable rows consumed) still re-ingests the tail.
         Double-counting is avoided by suppressing the guard when the reconcile already consumed the durable tail.
         """
-        new_messages = replay_messages[cursor:]
-        if not new_messages or reconcile_consumed_durable_tail:
+        if cursor >= len(messages) or reconcile_consumed_durable_tail:
             return cursor
-        overlap = self._compacted_replay_stored_tail_overlap(new_messages, messages[cursor:], replay_messages)
+        rows = self._rows_to_compare(messages, replay_messages, cursor)
+        replay = [replay_messages[idx] for idx in rows]
+        overlap = self._compacted_replay_stored_tail_overlap(
+            replay[cursor:], [messages[idx] for idx in rows[cursor:]], replay)
         if overlap == 0 and reconciled_this_call:
             # Re-bind replay whose fresh tail is not an exact stored suffix
             # (store-only rows interleaved): match it against the stored rows
             # since its anchor instead (t_0877ab8b).
-            overlap = self._rebind_replay_stored_window_overlap(new_messages, replay_messages)
+            overlap = self._rebind_replay_stored_window_overlap(replay[cursor:], replay)
         if overlap > 0:
+            overlap = rows[cursor + overlap - 1] + 1 - cursor
             self._record_ingest_reconciliation(
                 action="skipped overlap",
                 reason="skipped already-stored compacted tail",
@@ -1105,11 +1108,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
                 session_count=self._store.get_session_count(self._session_id),
                 stored_tail_count=overlap,
             )
-            logger.debug(
-                "LCM skipped %d already-stored rows after compacted replay: session=%s",
-                overlap,
-                self._session_id,
-            )
+            logger.debug("LCM skipped %d already-stored rows after compacted replay: session=%s", overlap, self._session_id)
         return cursor + overlap
 
     # -- The host's message ids (fork-only; docs/ontology/a1-providers-messages-cron.md, section 5) ----------
@@ -1193,13 +1192,14 @@ class ReconcileMixin(host_uid.HostUidMixin):
                 and not msg.get("_absorbed_message_uids"))
 
     def _is_left_out_of_the_store(self: LCMEngine, msg: Dict[str, Any], known: dict[str, host_uid.Known]) -> bool:
-        """A row the engine wrote into the live context itself, or one the ignore patterns drop. The host gives it an
-        id like any other, and the store never gets that id. An engine row the host merged a new message into is not
-        left out: it holds that person's words."""
+        """A tool result the host made up on load, a row the engine wrote into the live context itself, or one the ignore
+        patterns drop. The host gives the last two an id, which the store never gets. An engine row the host merged a
+        new message into is not left out: it holds that person's words."""
         own, *merged = host_uid.uids_of(msg) or [""]
         engine_row = (own in known and known[own].via == "emitted" or self._is_replayed_context_scaffold_message(msg)
                       or self._is_preserved_todo_context_message(msg))
-        return (engine_row and all(uid in known for uid in merged)) or self._is_ignored_row(msg)
+        return (host_uid.is_projected_orphan(msg) or engine_row and all(uid in known for uid in merged)
+                or self._is_ignored_row(msg))
 
     def _is_ignored_row(self: LCMEngine, msg: Dict[str, Any]) -> bool:
         text = text_content_for_pattern_matching(msg.get("content")) or ""
@@ -1239,8 +1239,9 @@ class ReconcileMixin(host_uid.HostUidMixin):
     ) -> list[int]:
         """Indexes of the rows to store. Today's answer is every row from ``start``. The ids answer for each row that
         has one; ``uid`` uses their answer, ``shadow`` uses today's and logs each difference. ``ignored`` marks the
-        rows this ingest drops, also those only their stored copy shows to match an ignore pattern."""
-        todays = list(range(start, len(messages)))
+        rows this ingest drops, also those only their stored copy shows to match an ignore pattern. A result the host
+        made up on load is never stored."""
+        todays = [idx for idx in range(start, len(messages)) if not host_uid.is_projected_orphan(messages[idx])]
         if self._config.replay_identity == "shadow":
             if reconciled_this_call:
                 self._host_uid_seen = None
@@ -1254,7 +1255,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         with_id = [idx for idx in with_id if not ignored[idx]]
         new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
         again = [idx for idx in with_id if idx not in new]
-        self._count_changed_texts(replay_messages, [idx for idx in again if idx >= start], known)
+        self._count_changed_texts(messages, replay_messages, [idx for idx in again if idx >= start], known)
         return sorted(new.union(todays).difference(again))
 
     def _log_id_differences(
@@ -1280,7 +1281,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         with_id = [idx for idx in with_id if not ignored[idx]]
         new = {with_id[at] for at in host_uid.new_rows([messages[idx] for idx in with_id], known)}
         again = [idx for idx in with_id if idx >= start and idx not in new]
-        self._count_changed_texts(replay_messages, again, known)
+        self._count_changed_texts(messages, replay_messages, again, known)
         for idx in sorted([*again, *new.intersection(missed)]):
             uid = uids[idx][0]
             if host_uid.first_time(self._store, "mismatch", self._session_id, uid):
@@ -1295,7 +1296,8 @@ class ReconcileMixin(host_uid.HostUidMixin):
             seen.compared.update(own)
 
     def _count_changed_texts(
-        self: LCMEngine, replay_messages: List[Dict[str, Any]], again: list[int], known: dict[str, host_uid.Known]
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], again: list[int],
+        known: dict[str, host_uid.Known],
     ) -> None:
         """Count rows of ``again`` whose text differs from the first row with their id, once per id. The first text
         stays: the host shortens old tool results in place, and the store exists to keep the original. A merged row
@@ -1305,6 +1307,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
             return
         with self._comparison_guard("text comparison"):  # only the count is lost, never a new row
             stored = self._store.get_batch([hit.store_id for hit in hits.values() if hit and hit.via == "uid"])
+            self._put_results_over_notes(messages, replay_messages, hits, stored)
             with self._replay_identity_memo_scope():
                 for idx, hit in hits.items():
                     self._count_changed_text(replay_messages, idx, hit, stored)
@@ -1818,7 +1821,7 @@ class ReconcileMixin(host_uid.HostUidMixin):
         # Callers re-map the whole uncompacted backlog several times per turn,
         # so stored-row identities are kept across calls (see
         # _cached_stored_row_identities); the dict is rebuilt from this call's
-        # candidates so it never outgrows the live backlog.
+        # candidates, and compress() drops it when a compaction ends.
         previous_stored_cache = getattr(self, "_stored_row_identity_cache", None) or {}
         next_stored_cache: dict[int, tuple[tuple[Any, ...], tuple[Any, ...], Optional[tuple[Any, ...]]]] = {}
         for place, stored in enumerate(candidates):

@@ -1,6 +1,6 @@
 """The fork's voice warm client (pipecat-house-voice ``server/tier3_warm_client.py``) sends params the
 upstream contracts do not know. With ``extra="forbid"`` an unknown key answers 4000 and every tier-2
-voice turn fails (ACE-AI 2026-10-03 19:30 PT, t_f146c725). These pin the exact frames the client sends.
+voice turn fails (a pool host 2026-10-03 19:30 PT, t_f146c725). These pin the exact frames the client sends.
 """
 
 from __future__ import annotations

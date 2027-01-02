@@ -416,7 +416,7 @@ def reanchor_current_turn_user_idx(
         if msg.get("content") == user_message:
             idx = i
             break
-        live_view = user_originated_turn_view(msg)
+        live_view = user_originated_turn_view(msg, requests=True)
         if live_view is None:
             continue
         if live_view.get("content") == user_message:
@@ -521,7 +521,7 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
 
     user_message = relabel_route_note_content(user_message)  # E11: same canonical text as the row
 
-    live_view = user_originated_turn_view(row)
+    live_view = user_originated_turn_view(row, requests=True)
     if row.get("content") != user_message and not (
         isinstance(live_view, dict) and live_view.get("content") == user_message
     ):
@@ -2212,7 +2212,7 @@ def build_api_messages(
     # A provider that keeps its own transcript (a bridge over a resident CLI session) is told each row's ids and
     # not sent the harness-authored interrupt-close row (t_f40dc54a): it never produced that reply, and answers it
     # with a full-history re-mint. Looked up once per request; an error reads as no (row sent, no ids).
-    _owns_transcript = provider_owns_transcript(getattr(agent, "provider", None))
+    _owns_transcript = provider_owns_transcript(agent.provider, getattr(agent, "model", None))
     _tool_call_names: dict[Any, Any] = {}  # call id -> tool name, for result rows that carry no name
     # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
     # history or unrelated transports: later user-role nudges must not renew a task deadline.

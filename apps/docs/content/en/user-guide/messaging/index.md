@@ -373,6 +373,9 @@ Semantics are honest at-least-once:
   still sending, is redelivered with a visible
   "♻️ Recovered reply — … may be a duplicate" prefix. Ambiguity is labeled,
   never silently resent.
+- If the chat's platform is **not connected at boot**, the response is redelivered when it connects.
+  With `gateway.chat_queue_in_process: false`, messages that `/stop` held in that chat wait until the
+  response is out. If it was given up (3 attempts, or a day old), the chat is told so before they run.
 - A **file attached to a response** is redelivered by the same two rules. If the file is gone or its
   content has changed since the response, the chat gets a notice with its name instead.
 - A final send refused by **flood control** (such as Telegram rate limits) is retried automatically
@@ -418,6 +421,10 @@ gateway:
 - Any message, voice note, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
   Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
   the API server cancels nothing, unless it answers the question itself.
+- A question that the agent stopped waiting for (`agent.clarify_timeout`) still gets its text and call. Both then say that
+  the buttons have expired and to type the answer in the chat. An answer, or the agent withdrawing the question, ends both.
+- A text or call that an agent sends him by hand through `get-ace-attention` cancels only the question it names: by the
+  ask id (`A47`), the same link or the same words. One that names no question, or another one, cancels nothing.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
 - Open questions are kept in memory: a restart forgets them ([filed asks](#open-asks-in-the-owners-inbox) are timed again). If a gateway on the host restarted or reconnected
   since the question, nothing is sent. While one is starting, does not report or is behind with reading, the text or call waits, at most 15
@@ -513,7 +520,7 @@ ask. Asks that do not block never text or call. The same rules apply: any activi
 nothing for an ask that is being timed when a gateway on the host reconnects or another gateway restarts. Only the
 gateway of the default profile does this. When it restarts itself, the 15 minutes of each open blocking ask start again
 once it listens, unless that ask was already texted, or was cancelled by any activity from him or a text or call by hand
-since the filing, the daily limit or the `OFF` file. An ask that a call read out
+about it since the filing, the daily limit or the `OFF` file. An ask that a call read out
 before its text gets only the text. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
 about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
 
@@ -726,6 +733,13 @@ gateway:
 ```
 
 **Backward compat:** if `allow_admin_from` is not set for a scope, the tier split is disabled for that scope and every allowed user has full access. Existing installs keep working with no changes — opt in when you want the distinction.
+
+**`/kanban` keeps its host forms for admins.** A non-admin who holds `kanban` runs the board verbs, but not the forms that use files or processes on the machine running Hermes:
+
+- naming a file or directory there: `--body-file` on any verb, `--json @<path>`, `--coverage @<path>`, `create --workspace dir:<path>` / `worktree:<path>`, `attach`, `boards export`, `boards import`, `boards create --default-workdir`, `boards set-default-workdir <path>`, `comment-archive`, `allocation --gate`, and `session-closeout --out` / `--vault-out` / `--vault` / `--root`;
+- running git or the dispatcher, stopping a worker, or deleting files: `clone`, `base-check`, `complete --survivor-ref`, `daemon`, `dispatch`, `admit`, `reclaim`, `archive` of a card whose worker is running, `reassign --reclaim`, `set-model --reclaim`, `coordinator`, `resource add` / `mark` / `release`, `gc`, `reclaim-workspaces`, `boards rm --delete` and `boards delete`.
+
+Those answer *⛔ … is admin-only here*. Files are held back the same way: a non-admin's `complete`, `request-review` or `edit --result` is announced as text, without attaching a file it names, and so is every reply to their `/kanban`. A worker's or an admin's files are still attached. In a scope without an admin list nothing is held back.
 
 **Folded forms have their own key.** Allowing a command does not allow these forms of it: `goal-add` (`/goal add`, `/goal remove`, `/goal subgoals`), `model-runtime` (`/model --runtime`), `status-egress` (the egress block of `/status`) and `help-pages` (`/help <page>`). A list that still names the old command (`subgoal`, `codex-runtime`, `egress`, `commands`) grants its new key, and `topup` grants `billing`. `reload-mcp` and `reload-skills` still admit `/reload mcp` and `/reload skills` (one each); `reload` admits both.
 

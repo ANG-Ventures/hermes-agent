@@ -48,7 +48,7 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.dispatch_route import live_route, recorded_provider
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
-from agent.fallback_notice import recorded_cause, shown_failure
+from agent.fallback_notice import lane_name, per_hop_line_on, recorded_cause, shown_failure
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
 from agent.refused_routes import note_other_failure
@@ -69,6 +69,7 @@ from agent.message_metadata import (
     take_answered_call_id,
 )
 from agent.message_sanitization import (
+    provider_owns_transcript,
     _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates, _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, strip_images_for_rejecting_model,
 )
@@ -111,7 +112,7 @@ from agent.fork_ext.seat_hint import merge_seat_hint, note_seat_binding
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current, stream_writer_superseded
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
-from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal, note_replayed_tool
+from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_model_call_started, note_refusal, note_replayed_tool
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_unrouted_base_url
 
@@ -1451,7 +1452,7 @@ def _report_stale_nonstream_kill(agent, api_kwargs: dict, elapsed: float, stale_
 
 def _touch_stale_kill_activity(agent, elapsed: float) -> None:
     try:
-        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s")
+        agent._touch_activity(f"stale non-streaming call killed after {int(elapsed)}s", progress=False)
     except Exception:
         logger.debug("stale activity touch failed", exc_info=True)
 
@@ -1630,7 +1631,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
             check_retired()
         if hooks is not None:
             hooks[0](True)
-        agent._model_call_started = True
+        note_model_call_started(agent)
 
     if agent.api_mode == "codex_responses":
         request_client = make_client("codex_stream_request")
@@ -2395,7 +2396,7 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
         base_url=getattr(agent, "_anthropic_base_url", None),
         fast_mode=request_overrides.get("speed") == "fast",
         drop_context_1m_beta=bool(getattr(agent, "_oauth_1m_beta_disabled", False)),
-        preserve_thinking=preserve_thinking,
+        preserve_thinking=preserve_thinking, progress_notes=getattr(agent, "progress_notes", False) is True,
         thinking_window=thinking_window, header_identity=(*route[:2], getattr(agent, "_anthropic_api_key", None)))
     # Stamp the pool affinity header (per-request, pool-scoped) so the relay's
     # reset-weighted router can pin this conversation to one sub for the prompt
@@ -2504,7 +2505,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
     # Strip image parts on both paths; registered providers used to bypass this.
     compat = resolve_request_compat(**request_compat_inputs(agent, profile=_profile))
     api_messages = agent._prepare_messages_for_non_vision_model(api_messages)
-    _envelope = request_envelope(agent, api_messages) if getattr(_profile, "owns_transcript", False) is True else None
+    _envelope = request_envelope(agent, api_messages) if provider_owns_transcript(agent.provider, agent.model) else None
     _common = dict(request_compat=compat, model=agent.model, messages=api_messages,
         tools=tools_for_api, base_url=agent.base_url, timeout=agent._resolved_api_call_timeout(),
         max_tokens=agent.max_tokens, ephemeral_max_output_tokens=_ephemeral_out,
@@ -3044,7 +3045,7 @@ def _emit_fallback_announce(
     agent,
     old_model: str,
     new_model: str,
-    new_provider: str,
+    new_provider: str | None,
     *,
     old_provider: str | None = None,
     old_window: int | None = None,
@@ -3302,7 +3303,7 @@ def _emit_switch_announce(
     agent,
     old_model: str,
     new_model: str,
-    new_provider: str,
+    new_provider: str | None,
     *,
     old_provider: str | None = None,
     old_window: int | None = None,
@@ -3363,7 +3364,9 @@ def chat_pin_is_own(agent, pin, session_override=None) -> bool:
     """Whether the emitting session IS the pinned one, i.e. its primary route (or its persisted
     session override) is the pin, so a reply on another route is its own failover, not a
     different session's route (t_40a9186f)."""
-    return bool(pin) and (_route_matches_pin(getattr(agent, "_primary_runtime", None), pin)
+    primary = getattr(agent, "_primary_runtime", None)
+    named = {**primary, "provider": lane_name(primary)} if isinstance(primary, dict) else None
+    return bool(pin) and (_route_matches_pin(primary, pin) or _route_matches_pin(named, pin)
                           or _route_matches_pin(session_override, pin))
 
 
@@ -3381,7 +3384,7 @@ def format_chat_pin_notice(model, provider, pin, *, reason=None):
 def _format_switch_announce(
     old_model: str,
     new_model: str,
-    new_provider: str,
+    new_provider: str | None,
     *,
     old_provider: str | None = None,
     old_window: int | None = None,
@@ -3834,6 +3837,11 @@ def _note_pool_exhausted_model(agent) -> None:
 from agent.route_snapshot import route_mutation
 
 
+def _refusal_ends_helper(agent, reason) -> bool:
+    """A safety refusal of a card-event helper: its owner moves the job to another route, never a list (t_c5b7a0f1)."""
+    return reason is FailoverReason.content_policy_blocked and getattr(agent, "_card_event_helper", False) is True
+
+
 @route_mutation
 def try_activate_fallback(
     agent,
@@ -3866,6 +3874,8 @@ def try_activate_fallback(
 
     if is_persistent_config(getattr(agent, "reasoning_config", None)):
         return False  # an explicit persistent session never fails over to another route (t_470c9456)
+    if _refusal_ends_helper(agent, reason):
+        return False
     from agent import fallback_wiring as _fw
     from agent.fallback_cooldown import (
         _RATE_LIMIT_FAILOVER_REASONS, _fallback_chain_exhausted, _on_primary_route, _provider_reset_delay,
@@ -4101,7 +4111,7 @@ def try_activate_fallback(
                 elif not fb_api_mode_explicit and fb_api_mode == "chat_completions":
                     fb_api_mode = _fallback_api_mode_resolved(agent, fb_provider, fb_model, fb_base_url)
 
-            old_model, old_provider, old_base_url = agent.model, agent.provider, agent.base_url
+            old_model, old_provider, old_base_url, old_name = agent.model, agent.provider, agent.base_url, lane_name(agent)
             # Snapshot the primary reasoning effort BEFORE the per-entry override
             # below mutates ``agent.reasoning_config`` — the route-change announce
             # and audit sink need the OLD (primary) effort to compare against the
@@ -4230,7 +4240,7 @@ def try_activate_fallback(
                 return True
             _announce_fallback_switch(
                 agent, _fw, _plan, reason, display_reason, error_context,
-                old_provider, old_model, fb_provider, fb_model,
+                old_provider, old_name, old_model, fb_provider, fb_model,
                 _old_reasoning_config, _old_ctx_window,
             )
             # The stale-call streak measured the OLD provider; carrying it over would
@@ -4332,7 +4342,7 @@ def _reresolve_fallback_reasoning_config(agent) -> None:
 
 def _announce_fallback_switch(
     agent, _fw, _plan, reason, display_reason, error_context,
-    old_provider, old_model, fb_provider, fb_model,
+    old_provider, old_name, old_model, fb_provider, fb_model,
     _old_reasoning_config, _old_ctx_window,
 ) -> None:
     """Always-recorded route-change AUDIT + gated chat ANNOUNCE for one failover hop.
@@ -4361,7 +4371,7 @@ def _announce_fallback_switch(
         )
         # Durable audit sink — always, gate-independent, dedupe-independent.
         _append_route_change(
-            "failover", old_provider, old_model, fb_provider, fb_model,
+            "failover", old_name, old_model, lane_name(agent), fb_model,
             old_effort=_old_eff, new_effort=_new_eff,
         )
         # Fallback ledger row beside the sink line (spec Phase 1): same
@@ -4398,6 +4408,8 @@ def _announce_fallback_switch(
                 reason=reason, error_context=error_context,
                 cooldown_s=_cool, extra={**(_policy_extra or {}), **_same_err},
             )
+            # Classed on the runtime ids, shown by the configured names.
+            _ledger_row["from_provider"], _ledger_row["to_provider"] = old_name or None, lane_name(agent) or None
             if display_reason is not None and display_reason != reason:
                 # Display-only class (Codex safety text): the banner's label and
                 # rider both read it; trigger_class and the policy never do.
@@ -4408,29 +4420,20 @@ def _announce_fallback_switch(
         # a pinned route that ended up elsewhere is visible on the board.
         from hermes_cli.kanban_worker_route import record_worker_route_substitution
         record_worker_route_substitution(
-            stage="runtime", from_provider=old_provider, from_model=old_model,
-            to_provider=fb_provider, to_model=fb_model,
+            stage="runtime", from_provider=old_name, from_model=old_model,
+            to_provider=lane_name(agent), to_model=fb_model,
             reason=getattr(reason, "value", reason),
             cause=recorded_cause(reason, display_reason, _ledger_row),  # what the banner says
         )
-        # Chat announce — gated on model.announce_route_change (default on).
-        _announce_on = True
-        try:
-            from hermes_cli.config import read_raw_config
-            _raw = read_raw_config() or {}
-            _model_cfg = _raw.get("model", {}) if isinstance(_raw, dict) else {}
-            _announce_on = bool(_model_cfg.get("announce_route_change", True))
-        except Exception:
-            pass  # config read failure → default-on
         try:
             _emit_fallback_announce(
-                agent, old_model, fb_model, fb_provider,
-                old_provider=old_provider,
+                agent, old_model, fb_model, lane_name(agent),
+                old_provider=old_name,
                 old_window=_old_ctx_window,
                 new_window=_new_ctx_window,
                 old_effort=_old_eff,
                 new_effort=_new_eff,
-                announce_enabled=_announce_on,
+                announce_enabled=per_hop_line_on("announce_route_change"),
                 record_event=True,
                 kind="fallback",
                 # Display-only classification must not affect routing/cooldown.
@@ -5763,7 +5766,10 @@ class _StreamingCall(StreamingWaitMonitor):
                 "Clean EOF, no finish_reason: server ended the stream (no transport exception) after delivering "
                 "text with no tool calls. The server or a proxy closed the stream cleanly.")
             return _build_partial_stream_stub(role, full_content, full_reasoning, model_name, usage_obj, clean_eof=True)
-        effective_finish_reason = "length" if has_truncated_tool_args else (finish_reason or "stop")
+        # A helper's content_filter stop is kept: as "length" the cut call would be asked again (t_c5b7a0f1).
+        refused = finish_reason == "content_filter" and _refusal_ends_helper(
+            self.agent, FailoverReason.content_policy_blocked)
+        effective_finish_reason = "length" if has_truncated_tool_args and not refused else (finish_reason or "stop")
         provider_stream_error = _provider_stream_error_from_text(
             full_content or "", effective_finish_reason, response=getattr(stream, "response", None))
         if provider_stream_error is not None:
@@ -6444,6 +6450,7 @@ class _StreamingCall(StreamingWaitMonitor):
             # (t_997efe88, #1660). The partial-stream stub below would turn it into a length
             # continuation / content-filter fallback; re-raise it so the loop's exception path
             # classifies it (content_policy_blocked, should_fallback=False) and ends the turn.
+            # A card-event helper ends on every classified refusal: the stub would be continued.
             try:
                 from agent.error_classifier import classify_api_error as _sgr_classify, is_safeguard_refusal as _sgr_is
                 _sgr_cls = _sgr_classify(
@@ -6453,7 +6460,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 )
             except Exception:
                 _sgr_cls = None
-            if _sgr_cls is not None and _sgr_is(_sgr_cls):
+            if _sgr_cls is not None and (_sgr_is(_sgr_cls) or _refusal_ends_helper(self.agent, _sgr_cls.reason)):
                 raise error
             if self.deltas_were_sent["yes"]:
                 return self._partial_stream_stub(error)

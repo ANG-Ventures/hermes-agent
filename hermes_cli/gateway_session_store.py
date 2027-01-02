@@ -360,20 +360,22 @@ class GatewaySessionStore:
         from persistence.conversation.messages import RewindTargetUnavailable, UserTurnRewind
         snapshot = self.call("session.resume", session_id=session_id)
         durable = [m for m in snapshot.get("messages") or [] if not m.get("archived")]  # the live rows
-        durable_user = user_indices(durable)
+        durable_user = user_indices(durable, requests=require_retryable)
         if user_ordinal < 0:
             user_ordinal = max(len(durable_user) + user_ordinal, 0)
         if user_ordinal >= len(durable_user):
             raise RewindTargetUnavailable("target user message is no longer in session history")
         target = durable[durable_user[user_ordinal]]
-        durable_prefix, live_view = history_before_user_originated_turn(durable, durable_user[user_ordinal])
+        durable_prefix, live_view = history_before_user_originated_turn(
+            durable, durable_user[user_ordinal], require_retryable)
         prefix = [{k: v for k, v in m.items() if k != "row_id"} for m in durable_prefix]
         if warm_history is not None:
             warm = [m for m in warm_history if not _is_ephemeral_scaffolding(m)]
-            warm_user = user_indices(warm)
+            warm_user = user_indices(warm, requests=require_retryable)
             if len(warm_user) != len(durable_user):
                 raise RuntimeError(HISTORY_CHANGED)
-            prefix, warm_live = history_before_user_originated_turn(warm, warm_user[user_ordinal])
+            prefix, warm_live = history_before_user_originated_turn(
+                warm, warm_user[user_ordinal], require_retryable)
             if comparison_content(live_view) != comparison_content(warm_live):
                 raise RuntimeError(HISTORY_CHANGED)
         live_text = retryable_user_text(live_view.get("content")) if require_retryable else None

@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional
 
 from agent.deadline import poll_until
 from hermes_constants import get_hermes_home
+from bots.desktop import host_watch
 from terminal_backends import streams
 
 logger = logging.getLogger(__name__)
@@ -114,7 +115,7 @@ def marker_sandbox_alive(marker: dict[str, Any]) -> bool:
 def remote_root(env: Any) -> str:
     """``<sandbox tmp>/hermes-bot-desktop``, suffixed with the login on an ssh host. A pool host's /tmp is
     shared by every login that works there: a root another login made 0700 refused mkdir to the next one
-    (kanbanw's, left when workers moved to the host owner's login), so every placed browser failed (t_f1a3ee84)."""
+    (a retired worker login's, left when workers moved to the host owner's login), so every placed browser failed (t_f1a3ee84)."""
     base = f"{streams.sandbox_temp_dir(env).rstrip('/')}/hermes-bot-desktop"
     login = getattr(env, "user", None) if streams.shell_joined(env) else None
     return f"{base}-{login}" if login else base
@@ -332,7 +333,7 @@ def start(env: Any, profile: str, *, geometry: str, wait_seconds: float = 20.0,
     # whole group (Xvnc, dbus, Xfce) with one kill. `setsid -f` forks, so `$!` would be the wrong pid: the
     # launcher records ITS OWN pid (= its session id) before doing anything else.
     # The display: the first of :20.. that no live server holds. A docker sandbox gets :20; an ssh host may
-    # already run other logins' and other profiles' screens (t_f1a3ee84: kanbanw's Xvnc held :20 on ace-media).
+    # already run other logins' and other profiles' screens (t_f1a3ee84: the worker login's Xvnc held :20 on a pool host).
     # A lock we own whose server died is free again (the launcher clears it).
     pick = ("for n in $(seq 20 99); do l=/tmp/.X$n-lock; "  # no-tmp: ok — X11 lock path, fixed by the protocol
             "{ [ ! -e $l ] && [ ! -e /tmp/.X11-unix/X$n ]; } && break; "  # no-tmp: ok — X11 socket path
@@ -357,10 +358,31 @@ def start(env: Any, profile: str, *, geometry: str, wait_seconds: float = 20.0,
                        f"{tail.decode('utf-8', 'replace')}")
 
 
+def _watch_host(env: Any, rdir: str) -> None:
+    """An ssh host outlives every user of its screens, so a watcher there stops them (:mod:`host_watch`); a docker
+    sandbox bounds its own. ``idle_stop_minutes: 0`` keeps this screen up, as on the gateway host: the file it leaves
+    holds for every watcher there, also another profile's. Best effort: the next start or finished pool child on that
+    host starts a watcher again."""
+    from bots.desktop import runtime  # health: allow PLC0415 -- runtime imports this module
+    if not streams.shell_joined(env):
+        return
+    keep = shlex.quote(f"{rdir}/{host_watch.KEEP_UP}")
+    watched = runtime.idle_stop_seconds() > 0
+    script = f"rm -f {keep}; {host_watch.command(remote_root(env))}" if watched else f"touch {keep}"
+    try:
+        proc = streams.run_in(env, ["bash", "-c", script], user=_user_for(env), timeout=15,
+                              stdin=host_watch.source().encode() if watched else None)
+        if proc.returncode != 0:
+            logger.warning("Bot Desktop: no watcher on the ssh host: %s", proc.stderr.decode("utf-8", "replace")[-300:])
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Bot Desktop: no watcher on the ssh host: %s", exc)
+
+
 def _record(env: Any, rdir: str, profile: str, live: dict[str, str]) -> dict[str, str]:
     _marker().parent.mkdir(parents=True, exist_ok=True)
     _marker().write_text(json.dumps({"display": live["DISPLAY"], "dir": rdir, "profile": profile,
                                      **_owner_identity(env)}), encoding="utf-8")
+    _watch_host(env, rdir)
     return live
 
 

@@ -26,6 +26,7 @@ MAP = {
               "ace-ai": {"capabilities": ["lan-reach"]}},
 }
 READ_LEASE = "Read the last 3 Amazon orders.\nrequires: browser-session (amazon container)\nhost: studio\n"
+WHY = "ssh cannot: the health data stays on the Studio"
 SIGN_BACK_IN = "AliExpress logged us out; sign back in.\nrequires: browser-session\nhost: studio\n"
 
 
@@ -131,11 +132,11 @@ def test_operator_create_is_refused_too(board, monkeypatch, capsys):
 
 def test_cli_override_stores_and_records_event(board):
     args = _parse("create", "caddy", "--body", "Reload Caddy.\nrequires: studio-host\n", "--unhomed",
-                  "--assignee", "peer", "--studio-pin-ok", "the reload acts on the Studio itself")
+                  "--assignee", "peer", "--studio-pin-ok", WHY)
     assert kc._cmd_create(args) == 0
     [tid] = _ids()
     [ev] = _events(tid, ksbp.OVERRIDE_EVENT)
-    assert ev["rule"] == "studio-host" and ev["reason"] == "the reload acts on the Studio itself"
+    assert ev["rule"] == "studio-host" and ev["reason"] == WHY
 
 
 def test_override_on_an_allowed_body_records_nothing(board):
@@ -200,7 +201,7 @@ def test_cli_edit_that_adds_the_pin_is_refused_and_writes_nothing(board, capsys)
 
 
 def test_cli_edit_of_an_already_pinned_card_still_works(board):
-    tid = _create("Reload Caddy.\nrequires: studio-host\n", "--studio-pin-ok", "acts on the Studio")
+    tid = _create("Reload Caddy.\nrequires: studio-host\n", "--studio-pin-ok", WHY)
     assert kc._cmd_edit(_parse("edit", tid, "--body", "Reload Caddy now.\nrequires: studio-host\n")) == 0
     assert "Reload Caddy now." in _body(tid)
     assert len(_events(tid, ksbp.OVERRIDE_EVENT)) == 1          # the create's event only
@@ -208,13 +209,49 @@ def test_cli_edit_of_an_already_pinned_card_still_works(board):
 
 def test_cli_edit_override_stores_and_records_event(board):
     tid = _create("x\nrequires: browser-session\n")
-    assert kc._cmd_edit(_parse("edit", tid, "--body", READ_LEASE, "--studio-pin-ok", "keychain re-login")) == 0
+    assert kc._cmd_edit(_parse("edit", tid, "--body", READ_LEASE, "--studio-pin-ok", WHY)) == 0
     assert "host: studio" in _body(tid)
     [ev] = _events(tid, ksbp.OVERRIDE_EVENT)
-    assert ev["rule"] == "browser" and ev["reason"] == "keychain re-login"
+    assert ev["rule"] == "browser" and ev["reason"] == WHY
 
 
 def test_cli_edit_to_an_allowed_body_is_not_refused(board):
     tid = _create("x\nrequires: browser-session\n")
     assert kc._cmd_edit(_parse("edit", tid, "--body", SIGN_BACK_IN)) == 0
     assert _events(tid, ksbp.OVERRIDE_EVENT) == []
+
+
+# t_e448fb9e: eleven worker cards of 2027-01-01 passed this refusal with --studio-pin-ok and waited out the start line.
+PINNED = "Fix the tablet page.\nrequires: studio-host\n"
+POOL = "Fix the tablet page.\nrequires: none\nreach: studio\n"
+
+
+@pytest.mark.parametrize("reason", [
+    "the wall-tablet builder exists only on the Studio",        # t_22ab895d
+    "the PG&E browser identity lives on the Studio",            # t_8eb063ed
+    "ssh cannot:", "ssh cannot: why",
+])
+@pytest.mark.parametrize("lane", [("--assignee", "peer"), ()])      # nine of the eleven got their lane after the create
+@pytest.mark.parametrize("from_file", [False, True])
+def test_a_worker_card_is_not_pinned_for_what_ssh_serves(board, capsys, tmp_path, reason, lane, from_file):
+    path = tmp_path / "body.md"
+    path.write_text(PINNED, encoding="utf-8")
+    body = ("--body-file", str(path)) if from_file else ("--body", PINNED)
+    assert kc._cmd_create(_parse("create", "tablet", *body, "--unhomed", *lane, "--studio-pin-ok", reason)) == 2
+    assert _ids() == []
+    assert kc._cmd_create(_parse("create", "tablet", "--body", POOL, "--unhomed", *lane)) == 0
+    [tid] = _ids()
+    before = _body(tid)
+    capsys.readouterr()
+    assert kc._cmd_edit(_parse("edit", tid, *body, "--studio-pin-ok", reason)) == 2
+    err = capsys.readouterr().err
+    assert "`requires: none`" in err and "`reach: studio`" in err and "ssh -n studio" in err and "ssh cannot:" in err
+    assert _body(tid) == before and _events(tid, ksbp.OVERRIDE_EVENT) == []
+
+
+def test_only_a_card_no_worker_runs_takes_a_plain_override(board):
+    flags = ("--body", PINNED, "--unhomed", "--studio-pin-ok", "the board is on the Studio's USB port")
+    assert kc._cmd_create(_parse("create", "flash", *flags, "--assignee", "peer")) == 2
+    assert kc._cmd_create(_parse("create", "flash", *flags, "--assignee", "human:apollo")) == 0
+    [tid] = _ids()
+    assert len(_events(tid, ksbp.OVERRIDE_EVENT)) == 1

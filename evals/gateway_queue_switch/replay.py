@@ -17,6 +17,8 @@ import tempfile
 # turn not settled, settled with the send just begun, and with the answer out but the stopped messages not released yet.
 # A truncated answer is delivered, but it did not complete the turn: the stopped messages stay held.
 HELLO_CUTS = ('hello-turn', 'hello-answered', 'hello-truncated', 'hello-send', 'hello-release')
+# Each with the boot after it: True blocks the resend of the answer past the recovery of the chat.
+HELLO_BOOTS = tuple((cut, cut == 'hello-send') for cut in HELLO_CUTS) + (('hello-answered', True),)
 
 
 def read_day(lines, day):
@@ -52,7 +54,7 @@ def read_day(lines, day):
     return sorted(day_events, key=lambda row: datetime.fromisoformat(row[0]))
 
 
-def child(home, phase, events=(), memory=False):
+def child(home, phase, events=(), memory=False, platform='telegram'):
     config = f'records: {{turn_facts: "on"}}\ngateway: {{chat_queue_in_process: {str(memory).lower()}}}\ndisplay: {{busy_input_mode: steer}}\n'
     (home / 'config.yaml').write_text(config)
     (home / 'schedule').write_text(json.dumps(events))
@@ -60,7 +62,7 @@ def child(home, phase, events=(), memory=False):
            'HERMES_DISABLE_LAZY_INSTALLS': '1', 'TELEGRAM_ALLOWED_USERS': 'fixture-user',
            'HERMES_GATEWAY_BUSY_ACK_ENABLED': 'false',  # compare commands, not unsolicited steer notices
            'PYTHONPATH': str(Path(__file__).resolve().parents[2])}
-    run = subprocess.run([sys.executable, '-m', 'evals.gateway_queue_switch.replay', '--worker', phase],
+    run = subprocess.run([sys.executable, '-m', 'evals.gateway_queue_switch.replay', '--worker', phase, '--platform', platform],
                          env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=None if phase == 'reconnect' else subprocess.DEVNULL, timeout=330)
     assert run.returncode == (-signal.SIGKILL if phase in ('cut', 'stop', 'send-cut', *HELLO_CUTS) else 0), (phase, run.returncode)
     print(phase, (home / 'pid').read_text(), 'exit', run.returncode, flush=True)
@@ -135,21 +137,22 @@ async def reconnect(chat, patch):
     print('timeout and marked retry', flush=True)
 
 
-async def worker(home, phase):
+async def worker(home, phase, platform='telegram'):
     from pytest import MonkeyPatch
-    from tests.gateway.test_chat_reply_order import _chat
+    from tests.gateway.test_chat_reply_order import HeldAdapter, _chat
     from tests.waiting import async_wait_until
+    from gateway.config import Platform
     from gateway.platforms.event import MessageEvent
     from gateway.session_results import claimed_turn, execution_result
     from gateway.run_runtime import recover_profile_native_sessions
     from persistence.conversation.messages import NewMessage
     from gateway import inbox_log
 
-    if home != Path(os.environ['HERMES_HOME']) or not (home / 'schedule').is_file():
+    if home.resolve() != Path(os.environ['HERMES_HOME']).resolve() or not (home / 'schedule').is_file():
         raise RuntimeError('worker requires an isolated replay home')
     (home / 'pid').write_text(str(os.getpid()))
     patch = MonkeyPatch()
-    chat = await _chat(patch)
+    chat = await _chat(patch, adapter=HeldAdapter(platform=Platform(platform)))
     runner, owner, adapter = chat.runner, chat.authority, chat.adapter
     if phase == 'send-cut':
         from tests.gateway.test_chat_reply_order import _sending, _another_chat_is_answered
@@ -228,7 +231,7 @@ async def worker(home, phase):
         if runner.chat_queue_in_process:
             # The fake replaces run_turn, including its recursive drain. Use its actual selector,
             # not the adapter's idle rescue (which cannot see the runner's overflow FIFO).
-            while (following := runner._select_and_dequeue(quick_key, adapter)) is not None:
+            while (following := runner._select_and_dequeue(quick_key, adapter, 0)) is not None:
                 await adapter.send(source.chat_id, reply)
                 reply = await turn(following, source, quick_key, run_generation)
         return reply
@@ -310,6 +313,7 @@ async def worker(home, phase):
                 await sent.wait()
                 return await going(*args, **kwargs)
             patch.setattr(adapter, 'send', blocked)
+            await runner._recover_unclean_sessions()  # ledgers an answer that only the transcript holds
         claimed = await runner._claim_pending_obligations()
         runner._queue_claimed_obligations(claimed)
         sweep = asyncio.create_task(runner._redeliver_claimed_obligations(claimed))
@@ -354,14 +358,14 @@ def check_recovery(result, original):
     assert result['runs'][0][1::2] == [2, original]
 
 
-def hello_cut(root, phase):
+def hello_cut(root, phase, blocked=False):
     """Five messages stopped, then a fresh one whose turn a kill cuts at *phase*: after one boot it is answered once
-    and the five follow it, with no further message."""
-    home = root / phase
+    and the five follow it, with no further message. *blocked*: that boot's resend of the answer is slow."""
+    home = root / f'{phase}-{blocked}'
     home.mkdir()
     child(home, 'stop')
     child(home, phase)
-    result = child(home, 'recover-blocked' if phase == 'hello-send' else 'recover')
+    result = child(home, 'recover-blocked' if blocked else 'recover')
     five = [f'item{i}x' for i in range(5)]
     if phase == 'hello-truncated':
         assert not result['sent'] and len(result['resent']) == 1 and len(result['hold']) == 5, result
@@ -395,13 +399,14 @@ if __name__ == '__main__':
         raise RuntimeError('queue drills require assertions; run without -O')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--worker', help=argparse.SUPPRESS)
+    parser.add_argument('--platform', default='telegram', help=argparse.SUPPRESS)
     parser.add_argument('--drill', action='store_true')
     parser.add_argument('--transport', action='store_true')
     parser.add_argument('--day', type=lambda s: datetime.strptime(s, '%Y-%m-%d').date().isoformat())
     parser.add_argument('logs', nargs='*', type=Path)
     args = parser.parse_args()
     if args.worker:
-        asyncio.run(worker(Path.cwd(), args.worker))
+        asyncio.run(worker(Path.cwd(), args.worker, args.platform))
     elif args.transport:
         for memory in (True, False):
             print('chat_queue_in_process', memory, flush=True)
@@ -413,8 +418,8 @@ if __name__ == '__main__':
     elif args.drill:
         with tempfile.TemporaryDirectory() as tmp:
             drill(Path(tmp))
-            for phase in HELLO_CUTS:
-                hello_cut(Path(tmp), phase)
+            for phase, blocked in HELLO_BOOTS:
+                hello_cut(Path(tmp), phase, blocked)
         print('resume=1 queued=5 held=5 rollback=1, as expected after each cut:', *HELLO_CUTS)
     else:
         if not args.day or not args.logs:

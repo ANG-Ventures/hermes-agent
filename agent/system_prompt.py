@@ -369,14 +369,18 @@ def _skills_prompt(agent: Any, *, kept: bool = False) -> Optional[str]:
         if _sub_compact:
             _compact_cats = frozenset({"*"}) | _compact_cats
             _promoted = frozenset(getattr(agent, "_delegate_skills", ()) or ())
+    # A lean card-event helper lists only the skills such helpers load (agent/subagents/card_event.py).
+    _only = vars(agent).get("_skills_index_only")
+    if _only:
+        _compact_cats = frozenset()
     tools, skills_dir, guides = set(agent.valid_tool_names), _agent_skills_dir(agent), gateway_guides_in_reach(agent)
     build = partial(_pb.build_skills_system_prompt, available_tools=tools, available_toolsets=avail_toolsets,
-                    compact_categories=_compact_cats or None, promoted_skills=_promoted or None,
+                    compact_categories=_compact_cats or None, promoted_skills=_promoted or None, only_skills=_only,
                     skills_dir_override=skills_dir, include_gateway_guides=guides)
     # Of config.yaml only the wording is in the key: a session keeps the paragraph it starts with, so one started
     # right after a switch must not take the old one. Any other change arrives with the next background pass.
     key = ("index", skill_roots_identity(skills_dir), can_read_skills(), _pb._current_session_platform_hint(),
-           _pb._oneshot_prompt_variant(), frozenset(tools), frozenset(avail_toolsets), _compact_cats, _promoted, guides,
+           _pb._oneshot_prompt_variant(), frozenset(tools), frozenset(avail_toolsets), _compact_cats, _promoted, _only, guides,
            skills_prompt_wording(skills_dir))
     return skills_refresh.read(key, build) if kept else skills_refresh.settled(key, build)
 

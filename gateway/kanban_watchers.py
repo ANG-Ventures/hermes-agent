@@ -119,53 +119,6 @@ def resolve_wake_identity(
     return next(iter(candidates))
 
 
-def resolve_wake_participant(
-    sub_user_id: Optional[str],
-    live_participants: Iterable[str],
-) -> Optional[str]:
-    """Pick the participant a kanban wake should be delivered as.
-
-    This is the *prevention* half of the phantom-session fix. #555 made an
-    identity-less ``kanban_notify_subs`` row RECOVERABLE (``add_notify_sub``
-    backfills, ``notify-repair`` collapses existing rows); it did not stop the
-    wake itself from opening a user-less session key in the meantime. Every
-    identity-less row still mints the bare key on its FIRST wake, before any
-    repair can run.
-
-    So resolve at the point of harm instead: when the row names no participant
-    but the gateway's own live routing index shows exactly ONE per-user session
-    for that chat, wake as that participant — the key the human's own messages
-    already resolve to. One session for the channel, not two.
-
-    Rules, in order:
-
-    * ``sub_user_id`` set  -> always wins, untouched. The row's own identity is
-      authoritative; a second human subscribing in the same chat must never be
-      able to repoint the first one's lane.
-    * exactly one live participant -> adopt it. This is evidence, not a guess:
-      the gateway resolved that key from a real inbound message in this chat.
-    * zero participants -> ``None``. A cron / CLI / home-channel origin is
-      legitimately user-less and must keep delivering to the shared per-chat
-      session. Never fabricate an identity.
-    * two or more -> ``None``. A shared channel has no single right answer, and
-      picking one would route a system notification into some human's private
-      per-user session. Same refusal ``notify-repair`` already makes.
-
-    Pure and side-effect free so the decision is testable without a gateway;
-    the caller owns the evidence (``_live_chat_participants``) and the write.
-    """
-    identity = resolve_wake_identity(
-        sub_user_id,
-        None,
-        None,
-        (
-            _WakeRoutingIdentity(str(p or "").strip(), "", "")
-            for p in live_participants
-        ),
-    )
-    return identity.participant or None
-
-
 # Benign-decline buckets on a ``DispatchResult``: the dispatcher looked at the
 # board and chose NOT to spawn for a self-clearing reason (a concurrency cap is
 # saturated, a worker bounced off a provider rate-limit / quota wall, another
@@ -1136,8 +1089,8 @@ def _land_verb(pr_url: str, card=None) -> Optional[str]:
     parsed = _github_pr(pr_url)
     if parsed is None:
         return None
-    return "python3 ~/.hermes/scripts/lib/operator_approve.py " + shlex.join(
-        ["--card", str(card or "<card>"), "--head", "<head sha>", "--pr", f"{parsed[0]}#{parsed[1]}", "--by", "apollo/operator"])
+    return "python3 ~/.hermes/scripts/lib/operator_approve.py " + shlex.join(["--card", str(card or "<card>"), "--head",
+        "<head sha>", "--pr", f"{parsed[0]}#{parsed[1]}", "--by", "apollo/operator", "--caught", "<nothing|what your read caught>"])
 
 
 def _active_pr_detail(board: str, item: dict) -> str:
@@ -1662,9 +1615,8 @@ class GatewayKanbanWatchersMixin:
         """Complete identities the gateway has resolved for this chat.
 
         Evidence for :func:`resolve_wake_participant`. Read from the live
-        ``session_store`` routing index — the same structure ``notify-repair``
-        mines out of ``state.db``'s ``gateway_routing`` table, except in-process
-        and current, so a wake can use it BEFORE a repair pass ever runs.
+        ``session_store`` routing index, which is in-process and current, so a
+        wake can use it before its session key is built.
 
         Only entries whose key shape proves the required identity count.
         Deliberately narrow:
@@ -1851,7 +1803,7 @@ class GatewayKanbanWatchersMixin:
             platform=plat,
             chat_id=sub["chat_id"],
             chat_type=str(sub.get("chat_type") or "") or "group",
-            thread_id=sub.get("thread_id") or None,
+            thread_id=sub.get("thread_id") or None, user_id=sub.get("user_id") or None,
             scope_id=sub.get("scope_id") or None,
         )) or None
 
@@ -1886,6 +1838,7 @@ class GatewayKanbanWatchersMixin:
         *,
         profile: Optional[str] = None,
         creator_session_key: Optional[str] = None,
+        conversation=None,
     ) -> "tuple[Any, _WakeRoutingIdentity]":
         """Build the ``SessionSource`` a push wake is delivered as.
 
@@ -1904,9 +1857,10 @@ class GatewayKanbanWatchersMixin:
         """
         from gateway.session import SessionSource
 
-        if "_wake_key" in sub:
+        if conversation is not None or "_wake_key" in sub:
             from gateway.routing_identity import stored_wake_source
-            source = stored_wake_source(self.session_store, sub["_wake_key"], plat)
+            key = conversation.session_key if conversation is not None else sub["_wake_key"]
+            source = stored_wake_source(self.session_store, key, plat)
             return source, _WakeRoutingIdentity(source.user_id or "", source.user_id_alt or "", source.scope_id or "")
 
         if not profile:
@@ -1936,7 +1890,7 @@ class GatewayKanbanWatchersMixin:
         # gateway's own live routing index, before the key is ever built.
         # Refuses (leaves user_id None, delivering to the shared per-chat
         # session) unless exactly one per-user participant is known for this
-        # chat — see resolve_wake_participant. The subscription's own scope
+        # chat — see resolve_wake_identity. The subscription's own scope
         # falls back to the adapter/metadata scope (upstream's
         # _wake_scope_id) so Slack wakes key the workspace either way.
         identity = resolve_wake_identity(
@@ -1964,53 +1918,58 @@ class GatewayKanbanWatchersMixin:
         )
         return share_as_stored(self, source), identity
 
+    def _control_source(self, plat, adapter, sub, profile):
+        from gateway.control_address import with_workspace
+        from gateway.routing_identity import StoredRouteGone
+        from gateway.session import SessionSource
+        from gateway.kanban_home_link import wake_mode
+        from hermes_cli import conversations
+
+        if wake_mode(self)[0] != "on":
+            return self._build_wake_source(plat, adapter, sub, profile=profile)
+        sub = with_workspace(self, adapter, sub)
+        profile = profile or self._wake_route_profile(plat, sub)
+        owner = profile or self._active_profile_name() or "default"
+        source = SessionSource(platform=plat, profile=profile, **sub)
+        key = self.session_store._generate_session_key(source)
+        cid = conversations.of_key(key, profile=owner)
+        from gateway.config import session_isolation_flags
+        group, thread = session_isolation_flags(self.session_store.config, plat)
+        asked = conversations.address_of(source, shared=bool(not group or (source.thread_id and not thread)))
+        if not cid:
+            addressed = conversations.by_address(owner, asked)
+            if addressed:
+                cid = addressed.conversation_id
+        chat = conversations.get(cid) if cid else None
+        old = self.session_store.lookup_by_session_key(chat.session_key if chat and chat.session_key else key)
+        if not chat or not (chat.current_session_id or old):
+            # No route answers at this key. Never create one here. A DM's address names a chat, not a member.
+            member = set() if source.chat_type == "dm" else set(filter(None, (source.user_id, source.user_id_alt)))
+            chat = conversations.successor(old and old.session_id, asked, member, profile=owner) or chat
+        if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
+            raise StoredRouteGone("no live conversation for control wake")
+        return self._build_wake_source(plat, adapter, sub, profile=profile, conversation=chat)
+
     async def _deliver_control_wake(self, params: dict) -> dict:
         """Run one cross-process wake (control-socket ``wake`` verb).
 
         ``params``: platform, chat_id, chat_type, text (required); thread_id,
         user_id, user_id_alt, scope_id, profile (optional). Routing is the
-        notifier's (``_build_wake_source``: live-routing identity fill,
-        phantom refusal), delivery is ``gateway.wake.deliver_wake``. Answers
+        notifier's (stored conversation in row mode), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
         """
-        from gateway.config import Platform as _Platform
-        from gateway.wake import adapter_supports_push, deliver_wake
+        from gateway.control_address import AddressRefused, control_address, with_workspace
+        from gateway.wake import deliver_wake
 
         def _fail(error: str) -> dict:
             logger.warning("control wake refused: %s", error)
             return {"delivered": False, "error": error}
 
-        platform_str = str(params.get("platform") or "").strip().lower()
-        chat_id = str(params.get("chat_id") or "").strip()
-        chat_type = str(params.get("chat_type") or "").strip()
-        text = str(params.get("text") or "")
-        profile = str(params.get("profile") or "").strip()
-        if not platform_str or not chat_id or not text.strip():
-            return _fail("platform, chat_id and text are required")
-        if not chat_type:
-            # A guessed chat_type keys a different session shape (DM vs
-            # group) and wakes a phantom; the caller must know it.
-            return _fail("chat_type is required")
         try:
-            plat = _Platform(platform_str)
-        except ValueError:
-            return _fail(f"unknown platform {platform_str!r}")
-        adapter = self._kanban_route_adapter(platform_str, None if profile in ("", "default") else profile)
-        if adapter is None:
-            return _fail(
-                f"no connected {platform_str} adapter for profile "
-                f"{profile or 'default'}"
-            )
-        if not adapter_supports_push(adapter):
-            return _fail(f"{platform_str} adapter cannot push a wake turn")
-        sub = {
-            "chat_id": chat_id,
-            "chat_type": chat_type,
-            "thread_id": str(params.get("thread_id") or "").strip(),
-            "user_id": str(params.get("user_id") or "").strip(),
-            "user_id_alt": str(params.get("user_id_alt") or "").strip(),
-            "scope_id": str(params.get("scope_id") or "").strip(),
-        }
+            plat, adapter, sub, profile = control_address(self, params)
+        except AddressRefused as refused:
+            return _fail(str(refused))
+        platform_str, chat_id, text = plat.value, sub["chat_id"], str(params.get("text") or "")
         # Same contention gate as the kanban notifier (t_74bf5296): under
         # host load or a capped lane of the profile that would run the turn,
         # the caller sends a notify. ``human_owner`` (t_b0f092ba): the caller
@@ -2019,7 +1978,7 @@ class GatewayKanbanWatchersMixin:
         # never downgrades it, dispatcher proc_paused and the lane still do.
         downgrade = await _to_thread_process_service(
             _wake_downgrade_reason, self,
-            self._wake_gate_profile(plat, sub, profile or None),
+            self._wake_gate_profile(plat, await off_loop(self, with_workspace, self, adapter, sub), profile or None),
             params.get("human_owner") is True,
         )
         if downgrade:
@@ -2034,12 +1993,12 @@ class GatewayKanbanWatchersMixin:
             }
         try:
             source, identity = await off_loop(
-                self, self._build_wake_source, plat, adapter, sub, profile=profile or None,
+                self, self._control_source, plat, adapter, sub, profile or None,
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
             from gateway.wake_kind import control_wake_identity
-            _wake_kind, _wake_detail = control_wake_identity(params, text)
+            _wake_kind, _wake_detail = await asyncio.to_thread(control_wake_identity, params, text, self)
             text, wake_metadata = obligation_wake(text, detail=_wake_detail, board=params.get("board"))
             wake_metadata = {**(wake_metadata or {}), **job_result_meta(params, text)}
             # An external caller (a script/cron watcher) names itself: ``wake_name`` (else its
@@ -2387,8 +2346,8 @@ class GatewayKanbanWatchersMixin:
                     # notify. The subscription row is not changed.
                     wake_downgrade = None
                     # t_b7b31563: a human-owned card's wake weighs the lane
-                    # and the dispatcher's proc_paused state, not load1 alone,
-                    # and a downgrade of a handback kind is DEFERRED below.
+                    # and the dispatcher's proc_paused state, not load1 alone.
+                    # Every downgraded wake is DEFERRED below (t_3df05052).
                     _defer_owner = _defer.human_owner(task, d["events"])
                     _defer_pending = False
                     # api_server has no push channel: its wake self-post IS
@@ -2747,8 +2706,8 @@ class GatewayKanbanWatchersMixin:
                         if kind in ("completed", "review_requested") and not d.get("files_elsewhere"):
                             try:
                                 _art_paths = await asyncio.to_thread(
-                                    self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None), task,
-                                )
+                                    self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None),
+                                    task if d.get("result_files", True) else None)
                             except Exception as art_exc:
                                 logger.debug(
                                     "kanban notifier: artifact scan for %s failed: %s",
@@ -2959,7 +2918,7 @@ class GatewayKanbanWatchersMixin:
                             # Put back so a later tick can retry. After too many failures,
                             # dropping the subscription is the terminal action.
                             if plan and (_target_gone or sub_fail_counts.get(sub_key, 0) + 1 >= MAX_SEND_FAILURES):
-                                await take_wakes(d)
+                                await take_wakes(d, giving_up=True)
                                 await finish_wakes(d, "dead", reason="passive send failed")
                             await _settle.delivery_failed(
                                 self, d, f"send failed for {sub['task_id']} on {platform_str}", exc,
@@ -3014,7 +2973,7 @@ class GatewayKanbanWatchersMixin:
                         # owner never wakes either. Withheld only once its receipt is
                         # persisted; a failed write (locked board) wakes as before.
                         _noise = dict(d.get("wake_noise") or {})
-                        if _noise and (wake_agent or _defer_pending):
+                        if _noise and (wake_agent or wake_downgrade):
                             for ev in d["events"]:
                                 if ev.id in _noise and ev.kind in _WAKE_KINDS and ev.id not in _self_ids \
                                         and not await _to_thread_process_service(
@@ -3029,17 +2988,11 @@ class GatewayKanbanWatchersMixin:
                             }
                             # t_b7b31563: a deferred wake builds its text here
                             # too; it is parked (not delivered) further down.
-                            if (wake_agent or _defer_pending)
-                            # load-exempt: only the auto events, for the child; the
-                            # rest still go nowhere (cleared below if no claim takes them).
-                            else ({ev.id: ev.kind for ev in d["events"] if ev.id in d["auto"]
-                                   and ev.kind in _WAKE_KINDS and ev.id not in _self_ids
-                                   and ev.id not in _suppressed_ids and ev.id not in _noise}
-                                  if _ah_load_exempt else {})
+                            if (wake_agent or wake_downgrade) else {}
                         )
                         from gateway import kanban_wake_freshness as _fresh
                         _wake_kinds = await _fresh.live_kinds(board_slug, sub["task_id"], d["events"], _wake_evs)
-                        await _defer.settle_filtered(d, _wake_evs, _wake_kinds, recorded, wake_downgrade, _defer_pending)
+                        await _defer.settle_filtered(d, _wake_evs, _wake_kinds)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
                                 "kanban notifier: wake skipped for %s on %s/%s: %s",
@@ -3165,36 +3118,23 @@ class GatewayKanbanWatchersMixin:
                             _wake_kinds = await _ah.notifier_dispatch(
                                 self, d, sub, board_slug, task, _wake_kinds, _synth,
                             )
+                            if not _wake_kinds:     # a helper has all of it
+                                await _defer.retire(self, d)
                             if d.get("held"):
                                 await _settle.withhold_claimed(d)
                                 await finish_wakes(d, "handled", {i for i, kind in _wake_evs.items()
                                     if kind not in _wake_kinds or d["suppressed"].get(i) == "boomerang-claimed"})
-                        if _ah_load_exempt and not (wake_agent or _defer_pending):
-                            # whatever no claim took stays a notify, as today (INV-6 at load)
-                            _wake_kinds = set()
-
-                        if _defer_pending and _wake_kinds and not wake_agent:
-                            # t_b7b31563: park the downgraded human-owner
-                            # wake; kanban_wake_defer.tick fires it when the
-                            # gate clears or the ceiling passes. The passive
-                            # line above was delivered as usual.
+                        if wake_downgrade and _wake_kinds:
+                            # t_b7b31563, t_3df05052: park the downgraded wake;
+                            # kanban_wake_defer.tick fires it when the gate
+                            # clears or the ceiling passes. The passive line
+                            # above was delivered as usual.
                             try:
-                                await _defer.record(
-                                    self, board=board_slug, sub=sub,
-                                    wake_refs=list(d.get("held", {}).values()),
-                                    sub_profile=sub_profile or None,
-                                    cursor=int(d["cursor"]), kinds=_wake_kinds,
-                                    text=_synth, reason=str(wake_downgrade),
-                                    owner=str(_defer_owner),
-                                    # Only a session verified to be the human
-                                    # owner's; the creator may be the agent.
-                                    home_sid=await asyncio.to_thread(
-                                        _defer.read_verified_home_sid, _kb, board_slug,
-                                        str(_defer_owner),
-                                        getattr(task, "session_id", None) if task else None,
-                                    ),
+                                await _defer.park(
+                                    self, d, _kb, task=task, sub_profile=sub_profile or None, text=_synth,
+                                    waking={i: k for i, k in _wake_evs.items() if k in _wake_kinds},
+                                    reason=str(wake_downgrade), owner=_defer_owner, for_human=_defer_pending,
                                     session_key=_session_key,
-                                    event_ts=max((ev.created_at for ev in d["events"]), default=None),
                                 )
                             except OSError as _persist_exc:
                                 # The deferred wake is not durable: do not
@@ -3208,7 +3148,6 @@ class GatewayKanbanWatchersMixin:
                                 await finish_wakes(d, "retry")
                                 await _settle.put_back(self, d)
                                 continue
-                            d.get("held", {}).clear()  # record committed the generations
                             _wake_kinds = set()
 
                         async def _failed_wake(label, exc):
@@ -3244,6 +3183,7 @@ class GatewayKanbanWatchersMixin:
                                         wake_kind="kanban",
                                     )
                                 _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
+                                await _defer.retire(self, d)
                                 logger.info(
                                     "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                     sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
@@ -3284,6 +3224,7 @@ class GatewayKanbanWatchersMixin:
                                     _seen = _ow_home.runner_state(self).red_seen
                                     for _rid in _red_ids:
                                         _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
+                                await _defer.retire(self, d)
                                 return
 
                             _source, _wake_identity = await off_loop(
@@ -3335,6 +3276,7 @@ class GatewayKanbanWatchersMixin:
                                 ) else "result",
                             )
                             _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
+                            await _defer.retire(self, d)
                             logger.info(
                                 "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                 sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
@@ -3453,12 +3395,12 @@ class GatewayKanbanWatchersMixin:
 
     @staticmethod
     def _kanban_artifact_paths(adapter, event_payload: Optional[dict], task) -> list:
-        """Existing, delivery-safe artifact paths of a handoff: the payload
-        ``artifacts`` list, then paths in the summary, then the legacy
-        ``task.result``. Deduplicated; missing files are skipped."""
+        """Existing, delivery-safe artifact paths of a handoff: the payload ``artifacts`` list, then paths in the
+        summary, then the legacy ``task.result``. Deduplicated; missing files are skipped. A payload a chat member
+        typed (``deliver_files`` False) names none."""
         raw_paths: list[str] = []
         prose_paths: list[str] = []
-        if isinstance(event_payload, dict):
+        if isinstance(event_payload, dict) and event_payload.get("deliver_files") is not False:
             raw = event_payload.get("artifacts")
             if isinstance(raw, (list, tuple)):
                 raw_paths += [item for item in raw if isinstance(item, str)]
@@ -3605,7 +3547,9 @@ class GatewayKanbanWatchersMixin:
             logger.error("kanban dispatcher: %s", _missing)
 
         try:
+            from hermes_cli import kanban_board_ref as _refs
             from hermes_cli import kanban_db as _kb
+            from hermes_cli.kanban_db_boards import listed_db_path
             # Upstream decomposed the facade without re-exports: dispatch helpers live here.
             from hermes_cli import kanban_db_dispatch as _kbd
         except Exception:
@@ -3932,12 +3876,7 @@ class GatewayKanbanWatchersMixin:
             str, tuple[tuple[str, int | None, int | None], float]
         ] = {}
 
-        def _board_db_fingerprint(slug: str) -> tuple[str, int | None, int | None]:
-            # Called once per board per dispatch tick — enumeration, not
-            # addressing. Unscoped this is the single loudest source of pin
-            # contradiction warnings on the dispatcher's own path.
-            with _kb.enumerating_boards():
-                path = _kb.kanban_db_path(slug)
+        def _board_db_fingerprint(path: Path) -> tuple[str, int | None, int | None]:
             try:
                 resolved = str(path.expanduser().resolve())
             except Exception:
@@ -3951,7 +3890,7 @@ class GatewayKanbanWatchersMixin:
         def _board_quarantined(slug: str) -> bool:
             # Same rule as the dispatch tick: same fingerprint, inside the retry window.
             q = disabled_corrupt_boards.get(slug)
-            return (q is not None and q[0] == _board_db_fingerprint(slug)
+            return (q is not None and q[0] == _board_db_fingerprint(listed_db_path(slug))
                     and time.monotonic() - q[1] < CORRUPT_BOARD_RETRY_AFTER_SECONDS)
 
         def _kba_sidecar_identity(db_path: str) -> str:
@@ -3975,10 +3914,10 @@ class GatewayKanbanWatchersMixin:
                 or "database disk image is malformed" in msg
             )
 
-        def _tick_once_for_board(slug: str, budget_cache: "Optional[dict]" = None, spawn_paused: "Optional[str]" = None, spawn_limit: "Optional[int]" = None, requeue_note: "Optional[str]" = None, spillover=None) -> "Optional[object]":
+        def _tick_once_for_board(ref: "_refs.BoardRef", budget_cache: "Optional[dict]" = None, spawn_paused: "Optional[str]" = None, spawn_limit: "Optional[int]" = None, requeue_note: "Optional[str]" = None, spillover=None) -> "Optional[object]":
             """Run one dispatch_once for a specific board.
 
-            Runs in a worker thread via `asyncio.to_thread`. `board=slug`
+            Runs in a worker thread via `asyncio.to_thread`. `board=ref.slug`
             is passed through `dispatch_once` so `resolve_workspace` and
             `_default_spawn` see the right paths. The per-board DB is
             opened explicitly so concurrent boards never share a
@@ -3987,7 +3926,8 @@ class GatewayKanbanWatchersMixin:
             conn = None
             from hermes_cli import kanban_tick_steps as _kts
             _open_t0 = time.monotonic()
-            fingerprint = _board_db_fingerprint(slug)
+            slug = ref.slug
+            fingerprint = _board_db_fingerprint(ref.db_path)
             disabled_entry = disabled_corrupt_boards.get(slug)
             if disabled_entry is not None:
                 disabled_fingerprint, disabled_at = disabled_entry
@@ -4011,7 +3951,7 @@ class GatewayKanbanWatchersMixin:
                     )
                 disabled_corrupt_boards.pop(slug, None)
             try:
-                conn = _kb.connect(board=slug)
+                conn = _kb.connect(board=ref)
                 _requeue_host_transient_on(conn, slug, requeue_note)
                 _kts.add("board_open", (time.monotonic() - _open_t0) * 1000.0)
                 # `connect()` runs the schema + idempotent migration on
@@ -4113,7 +4053,10 @@ class GatewayKanbanWatchersMixin:
             # through the end of the board loop, on this thread's CPU clock.
             _t_cpu0, _t_wall0 = time.thread_time(), time.perf_counter()
             from hermes_cli import kanban_tick_steps as _kts
-            with _kbc_tick.count_statements() as _queries, _kts.tick_scope() as _steps:
+            # Each board is opened through its handle; pin-first is for the board names the gate build and
+            # ``dispatch_once`` still resolve: a name from the sweep is no claim on a board the pin contradicts.
+            with _kb.pin_first_board_resolution(), _kbc_tick.count_statements() as _queries, \
+                    _kts.tick_scope() as _steps:
                 out = _tick_body(boards)
             _series_tick["steps"] = _steps
             _write_gate_series(boards, out, time.thread_time() - _t_cpu0,
@@ -4149,8 +4092,8 @@ class GatewayKanbanWatchersMixin:
             _demand_t0 = time.monotonic()
             if _allowance is not None and not _spawn_paused:
                 _review_on = _kbd.review_dispatch_enabled()
-                for b in _kb.enumerating_each(boards):
-                    slug = b.get("slug") or _kb.DEFAULT_BOARD
+                for ref in _refs.swept(boards):
+                    slug = ref.slug
                     # A board quarantined as corrupt (same fingerprint, inside
                     # its retry window) is not opened by the demand pre-scan
                     # either: the dispatch tick below skips it, so a probe
@@ -4158,14 +4101,14 @@ class GatewayKanbanWatchersMixin:
                     _q = disabled_corrupt_boards.get(slug)
                     if (
                         _q is not None
-                        and _q[0] == _board_db_fingerprint(slug)
+                        and _q[0] == _board_db_fingerprint(ref.db_path)
                         and time.monotonic() - _q[1] < CORRUPT_BOARD_RETRY_AFTER_SECONDS
                     ):
                         _demand.append((slug, 0))
                         continue
                     _dconn = None
                     try:
-                        _dconn = _kb.connect(board=slug)
+                        _dconn = _kb.connect(board=ref)
                         _n = _kb.count_spawnable_demand(
                             _dconn,
                             default_assignee=default_assignee,
@@ -4195,13 +4138,8 @@ class GatewayKanbanWatchersMixin:
                 else max(0, _allowance - sum(q or 0 for q in _quotas.values()))
             )
             _board_stats: dict = {}
-            # Enumeration extent spans the whole per-board tick body, not just
-            # the fingerprint's path resolve: `_tick_once_for_board` also calls
-            # `connect(board=slug)`, which re-resolves internally. Scoping only
-            # the resolve left the tick emitting a burst of contradiction
-            # warnings that then silenced later single-board misreadings.
-            for b in _kb.enumerating_each(boards):
-                slug = b.get("slug") or _kb.DEFAULT_BOARD
+            for ref in _refs.swept(boards):
+                slug = ref.slug
                 _quota = _quotas.get(slug, 0) or 0
                 _limit = None if _allowance is None else _quota + (_spare or 0)
                 _paused = _spawn_paused
@@ -4214,7 +4152,7 @@ class GatewayKanbanWatchersMixin:
                 # paused): the LOCAL budget only (I-11). Boards tick strictly
                 # sequentially in this thread: the shared plan is unlocked (I-12).
                 res = _tick_once_for_board(
-                    slug, budget_cache, _paused,
+                    ref, budget_cache, _paused,
                     None if _allowance is None else (0 if _paused else _limit),
                     requeue_note=_requeue_note,
                     spillover=_tick.remote_plan,
@@ -4313,12 +4251,10 @@ class GatewayKanbanWatchersMixin:
             # fire a false "dispatcher stuck" warning that never clears. Shares
             # the exact gate the dispatcher uses so the two can't drift.
             _review_probe = _kbd.review_dispatch_enabled()
-            boards = _kb.sweep_boards()
-            for b in _kb.enumerating_each(boards):
-                slug = b.get("slug") or _kb.DEFAULT_BOARD
+            for ref in _refs.swept(_kb.sweep_boards()):
                 conn = None
                 try:
-                    conn = _kb.connect(board=slug)
+                    conn = _kb.connect(board=ref)
                     if _kbd.has_spawnable_ready(conn):
                         return True
                     if _review_probe and _kbd.has_spawnable_review(conn):
@@ -4376,12 +4312,13 @@ class GatewayKanbanWatchersMixin:
             successes = 0
             # Enumeration: sweeps every board on disk looking for triage cards.
             # S7 D4: the board is named explicitly and scoped with a ContextVar for
-            # this thread only; never an os.environ flip (process-global, M6).
-            for b in _kb.enumerating_each(boards):
-                slug = b.get("slug") or _kb.DEFAULT_BOARD
+            # this thread only; never an os.environ flip (process-global, M6). The
+            # decomposer resolves that name itself, pin-first as every sweep here.
+            for ref in _refs.swept(boards):
+                slug = ref.slug
                 if attempted >= auto_decompose_per_tick:
                     break
-                with _kb.scoped_current_board(slug):
+                with _kb.pin_first_board_resolution(), _kb.scoped_current_board(slug):
                     try:
                         triage_ids = _decomp.list_triage_ids(board=slug)
                     except Exception as exc:

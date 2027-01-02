@@ -25,6 +25,8 @@ from session_rules.turns import coalesce_tool_call_id, tool_call_id_variants, to
 from agent.cache_bounds import publish_lru
 from agent.agent_init_session import agent_interface
 from agent.gateway_notice import insert_gateway_notice
+from agent.interrupt_control import drained_steer_parts, notify_steer_drained, requeue_drained_steer
+from agent.turn_author import join_turn_messages
 from agent.voice_turn_route import spoken_steer_row
 from agent.tool_dispatch_helpers import _trajectory_normalize_msg, make_tool_result_message
 from tools.connectors.effects import ApprovalSnapshot, approvals_checked, enforcing
@@ -1242,10 +1244,12 @@ def restore_primary_runtime(agent, *, _policy_decision=None, _failed_class=None)
                     _append_route_change,
                     _emit_fallback_announce,
                 )
+                from agent.fallback_notice import lane_name, per_hop_line_on
+                _to_name = lane_name(rt)
                 # Durable sink line always (gate-independent).
                 _append_route_change(
                     "recovery", _from_provider, _from_model,
-                    _to_route[0], _to_route[1],
+                    _to_name, _to_route[1],
                     old_effort=_old_reasoning_config,
                     new_effort=getattr(agent, "reasoning_config", None),
                 )
@@ -1254,25 +1258,17 @@ def restore_primary_runtime(agent, *, _policy_decision=None, _failed_class=None)
                 _recovery_row = _fbe.build_row(
                     agent, "recovery",
                     from_provider=_from_provider, from_model=_from_model,
-                    to_provider=_to_route[0], to_model=_to_route[1],
+                    to_provider=_to_name, to_model=_to_route[1],
                     consume=False, extra=_fbe.policy_fields(_policy_row),
                 )
                 agent._fallback_restore_refused_logged = False
-                _rec_announce = False
-                try:
-                    from hermes_cli.config import read_raw_config
-                    _raw = read_raw_config() or {}
-                    _mcfg = _raw.get("model", {}) if isinstance(_raw, dict) else {}
-                    _rec_announce = bool(_mcfg.get("announce_recovery", False))
-                except Exception:
-                    pass  # config read failure → default-off (silent)
                 try:
                     _emit_fallback_announce(
-                        agent, _from_model, _to_route[1], _to_route[0],
+                        agent, _from_model, _to_route[1], _to_name,
                         old_provider=_from_provider,
                         old_effort=_old_reasoning_config,
                         new_effort=getattr(agent, "reasoning_config", None),
-                        announce_enabled=_rec_announce,
+                        announce_enabled=per_hop_line_on("announce_recovery"),
                         record_event=False,
                         kind="recovery",
                         recovery_via="restore",
@@ -3705,7 +3701,6 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
     messages.insert(at, spoken_steer_row(agent, steer_text))  # the user's words stay next to the tool result
     note_steer_injected(agent, steer_text)
     _ra().logger.info("Delivered /steer to agent after tool batch (%d chars) as new user message", len(steer_text))
-    from agent.interrupt_control import notify_steer_drained
     notify_steer_drained(agent, steer_text, "after_tools")
 
 
@@ -3763,7 +3758,7 @@ def note_steer_injected(agent, text) -> None:
     exits first (an interrupt right after the tool batch) leaves it unsettled: a ``missed_steer``.
     Agents without an inject sink keep the immediate delivery note.
     """
-    agent._turn_message = None   # the turn is no longer one message's (``gateway.inbound_record.turn_message``)
+    join_turn_messages(agent, drained_steer_parts(agent, text))
     sink = getattr(agent, "_steer_inject_sink", None)
     if not callable(sink):
         note_steer_delivered(agent, text)
@@ -3792,8 +3787,6 @@ def requeue_pending_steer(agent, text) -> None:
     (``_steer_requeue_sink``) performs the put-back itself, under its lock,
     so the batch keeps its acceptance identity.
     """
-    from agent.interrupt_control import requeue_drained_steer
-
     def _put_back() -> None:
         requeue_drained_steer(agent, text)  # restores the tickets of the parts it drained
 

@@ -463,21 +463,38 @@ def forward_board(link: Link) -> None:
         _record_kanban_budget_exhausted=lambda _task, used, limit, _logger: quiet("budget", used=used, max=limit))
 
 
-def send_transcript_home(link: Link, home: Path) -> None:
-    """Send a snapshot of the per-run store over ``link`` for the stub to import. Never raises: a store that was not
-    imported stays on this host, at the path in the card's ``loop_host_started`` event."""
+def pack_store(store: Path) -> str:
+    """A snapshot of the per-run ``store`` as the stub imports it (``import_transcript``), packed for a JSON line."""
+    from persistence_assembly import AdminUnsupported, open_store_admin
+    admin = open_store_admin(store)
+    with tempfile.TemporaryDirectory(prefix="transcript-", dir=store.parent) as tmp:
+        copy = Path(tmp) / "state.db"           # one file: the live store keeps recent rows in its WAL
+        if isinstance(admin, AdminUnsupported) or not admin.backup_to(copy):
+            raise OSError("no snapshot of the store")
+        return base64.b64encode(gzip.compress(copy.read_bytes())).decode()
+
+
+def pack_turns(home: Path) -> dict[str, Any]:
+    """The run's recorded turns (tokens and dollars per call), as the fields the board's host takes (``import_turns``):
+    ``turns``, packed for a JSON line, None when the run has none; or ``turns_unread``, why they could not be read, so
+    that the run still owes them. Never raises: what cannot be read must not keep the transcript here."""
+    try:
+        from plugins.blackbox.move import pack
+        data = pack(home)
+        return {"turns": None if data is None else base64.b64encode(gzip.compress(data)).decode()}
+    except Exception as exc:  # health: allow BLE001 -- sent to the board's host, which has them fetched again
+        return {"turns_unread": f"{type(exc).__name__}: {exc}"}
+
+
+def send_transcript_home(link: Link, home: Path, **shown: Any) -> None:
+    """Send a snapshot of the per-run store, and the run's turns, over ``link`` for the stub to import. Never raises: a
+    store that was not imported stays on this host, and the dispatcher fetches it (``kanban_loop_transcript``).
+    ``shown``: a helper's grant."""
     store = home / "state.db"
     if not store.exists():
         return
     try:
-        from persistence_assembly import AdminUnsupported, open_store_admin
-        admin = open_store_admin(store)
-        with tempfile.TemporaryDirectory(prefix="transcript-", dir=home) as tmp:
-            copy = Path(tmp) / "state.db"           # one file: the live store keeps recent rows in its WAL
-            if isinstance(admin, AdminUnsupported) or not admin.backup_to(copy):
-                raise OSError("no snapshot of the store")
-            packed = base64.b64encode(gzip.compress(copy.read_bytes())).decode()
-        why = "" if link.request("transcript", store=packed) else "the stub refused it"
+        why = "" if link.request("transcript", store=pack_store(store), **pack_turns(home), **shown) else "the stub refused it"
     except Exception as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why:
@@ -497,6 +514,8 @@ def make_home(start: dict, runs: Path) -> Path:
     slots.write_text(json.dumps({"slots": start["slots"]}), encoding="utf-8")
     if start.get("meta"):       # which model is a flagship (``registry_tier``), and each model's window and price
         (slots.parent / "model-meta.json").write_text(json.dumps({"models": start["meta"]}), encoding="utf-8")
+    for name, view in start.get("plugin_views", {}).items():    # the lane plugins' model lists (``PLUGIN_VIEWS``)
+        (slots.parent / name).write_text(json.dumps(view), encoding="utf-8")
     if start["registry"]:       # none on the Studio: what this host declares itself (``pool-faces.json``) still counts
         (slots.parent / REGISTRY).write_text(start["registry"], encoding="utf-8")
     return home

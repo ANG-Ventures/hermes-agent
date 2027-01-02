@@ -71,9 +71,11 @@ from storage_user_copy import error_type_name
 from agent.model_metadata import estimate_messages_tokens_rough, estimate_request_tokens_rough
 from agent.session_persistence import origin_parts, record_origin_parts, replace_context_note, settle_origin_spans
 from agent.session_activity import ActivityProvenance, compaction_persists_session_activity, normalize_activity_provenance
+from agent.stream_diag import note_model_call_started
 from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
-from session_rules.origin import stamp as stamp_origin
+from session_rules.origin import reading, stamp as stamp_origin
+from session_rules.turns import is_compaction_summary_message, opened_turn
 from session_rules.session_ids import new_session_id as mint_session_id
 from session_rules.shared_turns import each_shared_row_marked, mark_rewritten, private_rows
 from agent.conversation_compression_watermark import held_archive_watermark, held_history_predates_commit
@@ -2293,6 +2295,12 @@ def _is_real_user_message(message: Any) -> bool:
     return not ContextCompressor._is_synthetic_compression_user_turn(message)
 
 
+def _is_turn_request(message: Any) -> bool:
+    """``_is_real_user_message``, or the row a wake or a continuation opened a turn with: what a compaction keeps for
+    the turn to work on, whoever wrote it. Never ask this to say that a person wrote something."""
+    return _is_real_user_message(message) or opened_turn(message)
+
+
 _STEER_FALLBACK_OPEN = "[OUT-OF-BAND USER MESSAGE"
 _STEER_FALLBACK_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
 
@@ -2434,7 +2442,7 @@ def _insert_real_user_anchor(messages: list, anchor: dict) -> CompressedUserTurn
 
 def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) -> CompressedUserTurnOutcome:
     """Preserve human intent, not merely a synthetic user-role placeholder."""
-    if any(_is_real_user_message(message) for message in compressed) or _compressed_has_busy_steer(compressed):
+    if any(_is_turn_request(message) for message in compressed) or _compressed_has_busy_steer(compressed):
         return "already_present"
     # Post-commit contract (#98450, mirrors _sync_micro_compact_to_db): archive_and_compact just durably
     # wrote every dict in `compressed` as the new active set, but compress() returned marker-swept COPIES
@@ -2448,15 +2456,17 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
         return "already_present"
     # One reversed scan over BOTH kinds (#100053), a real ``role=user`` turn or a steer marker inside a ``role=tool``
     # result: scanning steer then user would let an older consumed steer outrank a newer real request and replay it.
+    from agent.conversation_compression_reply_anchor import _continuation_marker_outcome, _ended_on_a_finished_reply
     for message in reversed(original_messages):
-        if _is_real_user_message(message):
+        if _is_turn_request(message):
+            if is_compaction_summary_message(message) and _ended_on_a_finished_reply(original_messages):
+                break  # a summary restated this request and it was answered since: not put back
             return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message))
         if not isinstance(message, dict) or message.get("role") != "tool":
             continue
         steer_text = _extract_steer_text_from_message(message)
         if steer_text:
             return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text, "origin": "steer"})
-    from agent.conversation_compression_reply_anchor import _continuation_marker_outcome
     outcome = _continuation_marker_outcome(original_messages, compressed)
     if outcome == "placeholder_appended":
         stamp_origin(compressed[-1], "continuation")
@@ -3169,10 +3179,9 @@ def _run_summary_dispatch(
     # Publish progress to the commit fence so hosts extend deadlines while tokens
     # flow. Any active hook (even no-op) selects the streamed path: the timeout is
     # inactivity-based and a byte-trickling provider hits the stream total ceiling.
-    from agent.auxiliary_client import aux_cost_sink, aux_interrupt_protection, aux_progress_hook
+    from agent.auxiliary_client import _aux_dispatch, _aux_thread_local_hook, aux_cost_sink, aux_interrupt_protection, aux_progress_hook
     from agent.conversation_compression_deadline import compression_deadline_scope
     def _progress_hook() -> None:
-        agent._model_call_started = True  # a summary token came back: not stuck before a first call
         if commit_fence is not None:
             commit_fence.touch_progress()
     # Return leg: cancel frees the owner but the provider daemon streams on to its own larger
@@ -3207,9 +3216,9 @@ def _run_summary_dispatch(
             compressed = messages
         else:
             with (
-                aux_progress_hook(_progress_hook), compression_deadline_scope(commit_fence),
+                aux_progress_hook(_progress_hook), compression_deadline_scope(commit_fence), aux_cost_sink(cost_sink),
+                _aux_thread_local_hook(_aux_dispatch, lambda: note_model_call_started(agent)),  # the summary request goes out
                 aux_interrupt_protection(cancel_check=_compression_cancel_requested, cancel_event=_aux_cancel_signal),
-                aux_cost_sink(cost_sink),
             ):
                 # Working attempt now: later no-op claims (sit-outs, gates, the skip above) can't supersede it (#112482).
                 _mark_compressor_working_attempt(agent.context_compressor, attempt_generation)
@@ -3281,7 +3290,7 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             _stripped = _strip_stale_todo_snapshot(_tail.get("content"))
             _probe = {key: value for key, value in _tail.items() if key != "content"}
             _probe["content"] = _stripped
-            if _is_real_user_message(_probe):
+            if _is_turn_request(_probe):
                 _snapshot_text = f"\n\n{todo_snapshot}" if isinstance(_stripped, str) and _stripped else todo_snapshot
                 replace_context_note(_tail, _stripped, _append_text_to_content(_stripped, _snapshot_text), todo_snapshot)
                 merged = True
@@ -3551,7 +3560,7 @@ def _publish_rotated_compaction(
     if compressed_user_turn_outcome in {"inserted", "merged"}:
         # Stamp the anchor source row itself, not the (drifted, possibly out-of-range)
         # persist index; don't match the HANDOFF row — for `merged` it is a superset.
-        _compressed_anchor_source = next((m for m in reversed(messages) if _is_real_user_message(m)), None)
+        _compressed_anchor_source = next((m for m in reversed(messages) if _is_turn_request(m)), None)
         if isinstance(_compressed_anchor_source, dict):
             _compressed_anchor_source[_DB_PERSISTED_MARKER] = True
             _session_messages = getattr(agent, "_session_messages", None)
@@ -5023,20 +5032,20 @@ def compress_context(
         # themselves around the tail, so the reply has to be back in its chronological slot before they look.
         from agent.conversation_compression_reply_anchor import _ensure_compressed_keeps_last_assistant_reply
 
-        # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
-        # separately: the head's last assistant is an OLD reply the user explicitly asked to
-        # fold, not the just-delivered one (which lives in the verbatim tail), so the guard
-        # must not undo the compression it was asked for.
-        reinserted_reply = None if verbatim_tail else _ensure_compressed_keeps_last_assistant_reply(
-            messages, compressed, session_id=agent.session_id,
-        )
-        if reinserted_reply is not None:
-            logger.info(
-                "Compression: engine folded away the just-delivered assistant reply; reinserted it into the "
-                "active set (session=%s).", agent.session_id or "none",
-            )
-        _fold_todo_snapshot(agent, compressed)
-        compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
+        with reading(compressed, agent.session_id):  # its new rows are not stored yet
+            # `/compress here N` hands only the HEAD in as `messages` and carries the kept tail
+            # separately: the head's last assistant is an OLD reply the user explicitly asked to
+            # fold, not the just-delivered one (which lives in the verbatim tail), so the guard
+            # must not undo the compression it was asked for.
+            reinserted_reply = None if verbatim_tail else _ensure_compressed_keeps_last_assistant_reply(
+                messages, compressed, session_id=agent.session_id)
+            if reinserted_reply is not None:
+                logger.info(
+                    "Compression: engine folded away the just-delivered assistant reply; reinserted it into the "
+                    "active set (session=%s).", agent.session_id or "none",
+                )
+            _fold_todo_snapshot(agent, compressed)
+            compressed_user_turn_outcome = _ensure_compressed_has_user_turn(messages, compressed)
         settle_origin_spans(compressed)
         from agent.turn_context import carry_turn_sidecar_into_compacted
         carry_turn_sidecar_into_compacted(agent, compressed)

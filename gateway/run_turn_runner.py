@@ -20,6 +20,7 @@ from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from agent.fallback_notice import lane_name
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
@@ -911,20 +912,20 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         hint = "" if platform == Platform.LOCAL or has_skip_button(self._status_adapter_now()) else f"\n{t('gateway.clarify.skip_hint')}"
         for index, entry in enumerate(questions):
             question = f"{entry['question']}{hint}"
-            self._asked = Asked([entry])
+            self._asked, raw, answered = Asked([entry]), CANCELLED, False  # CANCELLED: also when asking raises
             try:
                 raw, answered = self._ask_clarify_question(
                     question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
             finally:
-                self._asked.closed()
+                undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
+                ended = answered or undelivered or raw == CANCELLED  # else the wait timed out: he is still reached about it
+                (self._asked.closed if ended else self._asked.expired)()
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
             if not answered:
-                # The surface's own no-answer text ("could not be delivered", "did not respond
-                # within Nm") rides along as ``notice``: blank answers alone read as user
-                # inactivity, which is the misreport #112684 describes for an undelivered card.
-                undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
+                # The surface's own no-answer text ("could not be delivered", "did not respond within Nm") rides along
+                # as ``notice``: blank answers alone read as user inactivity (#112684, an undelivered card).
                 reply.update(outcome="undelivered" if undelivered else "timed_out", notice=raw)
                 break
             answers[entry["qid"]] = None if raw == SKIPPED else raw
@@ -1443,7 +1444,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if _accepts_keyword(agent.run_conversation, "turn_author"):
                 # Sent on every transport: a provider gating durable writes needs the bot flag in a DM too.
                 from gateway.inbound_record import turn_author, turn_message, turn_writers
-                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled, agent._turn_uncounted), agent._turn_message = turn_author(api, ctx.source), turn_writers(ctx.source), turn_message(api, ctx.inbound_message_id)
+                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled, agent._turn_uncounted), agent._turn_messages = turn_author(api, ctx.source), turn_writers(ctx.source), [(None, turn_message(api, ctx.inbound_message_id))]
             if ctx.title_user_message is not None:
                 kwargs["title_user_message"] = ctx.title_user_message
             if persist_user_message is not None:
@@ -1747,9 +1748,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         state = peek(key) if key else None
         return is_persistent_config(getattr(getattr(state, "conversation", None), "reasoning_override", None))
 
-    def _announce_served_route(self, model, provider, result, final_response) -> None:
+    def _announce_served_route(self, model, provider, result, final_response):
         from gateway.route_episode import announce_served_route
-        announce_served_route(self, model, provider, result, final_response)
+        return announce_served_route(self, model, provider, result, final_response)
 
     def _run_sync_scoped(self):
         """Executor-thread body of the turn; returns the gateway result dict.
@@ -1900,10 +1901,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Set every turn (None clears it): a cached agent must not keep a login failure that resolved.
         from agent.primary_auth_fallback import attach_primary_auth_failure
         attach_primary_auth_failure(agent, pending_primary_auth)
-        self._wire_turn_agent_callbacks(
-            agent, turn_route, reasoning_config, stream_delta_cb, interim_cb, want_interim,
-            reused_cached_agent=reused_cached_agent,
-        )
+        self._wire_turn_agent_callbacks(agent, turn_route, reasoning_config, stream_delta_cb, interim_cb, want_interim,
+                                        reused_cached_agent=reused_cached_agent)
+        from gateway.display_config import arm_progress_notes
+        arm_progress_notes(agent, runner, ctx, platform_key)
         if turn_abandoned(ctx):  # agent_holder[0] is published: a later close interrupts it instead
             raise TurnAbandoned(ctx.session_key)
         from gateway.run_turn_progress import local_viewer_turn
@@ -1982,6 +1983,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "output_tokens": getattr(agent, "session_completion_tokens", 0) if has_comp else 0,
             "model": resolved_model,
             "provider": resolved_provider,
+            # The footer's name for the route: a ``providers:`` entry runs as provider ``custom``.
+            "provider_label": lane_name(agent) if agent else None,
             "reasoning_config": getattr(agent, "reasoning_config", None) if agent else None,
             "context_length": (getattr(comp, "context_length", 0) or 0) if has_comp else 0,
             # The rest of the `-z --usage-file` ledger (hermes_cli/oneshot._USAGE_KEYS): a finite
@@ -2020,7 +2023,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "error": result.get("error"),
             # e.g. "safeguard_refusal": the transcript-skip log names the real class (t_438a9c74).
             "error_code": result.get("error_code"),
-            **{key: result[key] for key in ("silence_turn_id", "input_joined_at") if key in result},
+            **{key: result[key] for key in ("silence_turn_id", "input_joined_at", "refused_turn_boundary_row_id") if key in result},
             **{key: result[key] for key in _FAILURE_DESCRIPTOR_KEYS if key in result},
             "compression_exhausted": result.get("compression_exhausted", False),
             "compression_deferred": result.get("compression_deferred", False),
@@ -2038,7 +2041,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             **usage,
             **({"persisted_turn": persisted_turn} if persisted_turn else {}),
         }
-        self._announce_served_route(resolved_model, resolved_provider, result, final_response)
+        final_response = self._announce_served_route(resolved_model, resolved_provider, result, final_response)
         previewed = result.get("response_previewed", False)
         viewer_meta = {}
         if local_sinks is not None:

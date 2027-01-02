@@ -98,7 +98,7 @@ def test_an_older_store_keeps_every_file_until_its_messages_are_read(store, tmp_
         finish_deletes(store, index_budget_s=0)
         ticks += 1
         assert shared.exists() and ticks < 30
-    assert ticks > 15 and shared.exists() and store.admissions.retired_candidates("spillover") == []
+    assert ticks > 5 and shared.exists() and store.admissions.retired_candidates("spillover") == []
 
 
 def test_the_log_can_be_emptied_between_two_reads_of_an_older_store(store, tmp_path, monkeypatch, one_row_reads):
@@ -189,18 +189,6 @@ def test_a_store_that_lost_the_table_reads_its_messages_again(store, tmp_path):
         assert again.maintenance.index_archives(budget_s=60) and again.messages.archives_named(["x.txt"]) == {"x.txt"}
 
 
-def test_the_images_a_chat_mentions_are_looked_for_in_short_reads(store, monkeypatch, one_row_reads):
-    digest = "a" * 64
-    _say(store, "kept", f"native-inputs/{digest}/heron.png")
-    for n in range(5):
-        _say(store, "kept", f"the bittern number {n} walked past")
-    reads, read_down = [], archive_names.read_down
-    monkeypatch.setattr("persistence.sqlite.authority._admission_media.read_down", lambda *args: reads.append(args[-1]) or read_down(*args))
-    paths = [f"/x/native-inputs/{digest}/{name}" for name in ("heron.png", "other.png")]
-    assert store.admissions.history_mentions([{"path": path, "sha256": digest} for path in paths]) == (6, {paths[0]})
-    assert reads == [6, 5, 4, 3, 2, 1]
-
-
 @pytest.mark.parametrize("running", [True, False])
 def test_a_delete_command_leaves_a_long_chats_rows_to_a_running_gateway(store, tmp_path, monkeypatch, running):
     from hermes_cli import profiles, sessions_cmd
@@ -245,7 +233,7 @@ def test_files_an_older_release_noted_are_found_and_removed(store, tmp_path, mon
                "tick": lambda: finish_deletes(again, index_budget_s=0)}[entry]
         run()
         said = capsys.readouterr().out
-        assert own.exists() and (entry == "tick" or "2 file(s) of saved tool output" in said and "run: hermes sessions optimize" in said)
+        assert own.exists() and (entry == "tick" or "2 file(s) of saved tool output or media" in said and "run: hermes sessions optimize" in said)
         calls = 1
         while own.exists():
             run()

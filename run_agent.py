@@ -92,7 +92,7 @@ def _gateway_origin_json(agent: "AIAgent") -> Optional[str]:
 
 
 from agent.iteration_budget import IterationBudget
-from agent.turn_author import is_notice, turn_is_shared, turn_speakers
+from agent.turn_author import is_notice, joined_messages, turn_is_shared, turn_speakers
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 
@@ -1092,7 +1092,7 @@ class AIAgent(
         is almost certainly a retry of the same intent, and a prefetch keyed on the interrupted turn would
         fire against stale context. See #15218.
         """
-        turn_message = vars(self).pop("_turn_message", None)   # this turn's alone: the gateway sets it per turn
+        turn_message = joined_messages(said for _part, said in vars(self).pop("_turn_messages", ()))   # this turn's alone
         if interrupted or not (self._memory_manager and final_response and original_user_message):
             return
         # Flatten multimodal parts to text (newline-joined for memory).

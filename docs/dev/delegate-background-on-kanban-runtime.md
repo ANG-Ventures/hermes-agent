@@ -380,6 +380,8 @@ receipts refuse the second copy, but only the newest 50 receipts are kept.
 One delivery path for "owner gateway still up" and "owner gateway restarted". The card is the
 signal; the registry stays the delivery truth (RD-3).
 
+- **A child that fails while its siblings run.** The runner writes a `delegation_child_failed` event on its card; the
+  watcher's next pass sends the parent the early failure notice and records `delegation_child_failed_told`.
 - **Card-end watcher.** In the existing idle delivery loop `_async_delegation_watcher`
   (`gateway/run_notifications.py:2054`, 2 s interval), throttled to every 5 s, once per served
   profile under `_each_secondary_ledger`'s scope binding (the launch profile in its own): ONE
@@ -518,7 +520,8 @@ is not consulted, so writing keys into another board's `board.json` changes noth
   foreign lane never has its unit card worked by that lane (pass-2 RC-2). Shape mirrors the
   native-worker branch (`kanban_db.py::_native_worker_argv`).
 - **K2 No respawn.** For the `delegations` slug, every path that would return a running card to
-  `ready` (crash, rate-limited exit, cohort death, stale-heartbeat reclaim, max-runtime) sets it
+  `ready` (crash, rate-limited exit, cohort death, stale-heartbeat reclaim, max-runtime,
+  `kanban reclaim`, which the worker-sweep cron calls) sets it
   `blocked` instead, with the original outcome in the event.
 - **K3 `spawn_now(conn, task_id, *, board)`.** The per-card body of `dispatch_once`'s spawn step,
   extracted (not copied) so both callers share it. Calls `_default_spawn(placement=None)`, skips the
@@ -732,7 +735,9 @@ handoff. "Tick" = `kanban.dispatch_interval_seconds`, default 60 s.
 - Privilege: tools run as the gateway's uid, as today's in-process child's do (I5). The
   `kanban.local_worker_uid` boundary is a kanban-card policy; extending it to background units is a
   separate decision, not part of C.
-- Logs: worker stdout/stderr in the board's `logs/<task>.log`; registry lifecycle events
+- Logs: worker stdout/stderr in the board's `logs/<task>.log`, with one `start step=` line and its
+  seconds per step from process start to the first child (`cli`, `load_code`, `read_card`, `hooks`,
+  `parent`, `session_store`, `first_child`); registry lifecycle events
   `kanban_spawned`, `kanban_card_ended`; gateway log lines `async_delegation_kanban_spawn_failed`,
   `async_delegation_kanban_drained delegation_id= event_id=`.
 - Rollback: knob to `in_process` (I7). Reverting P2 code is safe only once no record has
@@ -740,8 +745,9 @@ handoff. "Tick" = `kanban.dispatch_interval_seconds`, default 60 s.
 
 ## 12. Risks
 
-- **R1 Boot cost under load.** 3-5 s measured at load1 10-18; the slow tail at higher load is
-  unmeasured. AT-9 thresholds catch it.
+- **R1 Boot cost under load.** 3-5 s measured at load1 10-18; the slow tail: process
+  start to the first heartbeat took p50 18 s, p99 603 s, max 1,364 s over 3,006 units (to 2026-12-31,
+  worst in the 2026-12-26 host overload). AT-9 thresholds catch it.
 - **R2 Memory.** 82 units/day peak; with `max_concurrent_children` 32 the worst case is 32 x
   ~250 MB = 8 GB on a 512 GB Studio. Smaller hosts: the same cap applies; no new limit.
 - **R3 `kanban.db` write load.** One card + ~1 heartbeat/min per unit; at the 82/day peak this is

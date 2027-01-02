@@ -345,7 +345,7 @@ def test_has_platform_message_id_counts_every_visibility_within_the_session(back
 
 
 def test_has_gateway_input_owner_predicate(backend, scope_a):
-    """CONTRACT: a user row, not observed, active or compaction-archived (never rewound), whose display_metadata.gateway_input_owner equals the owner."""
+    """CONTRACT: a user row, not observed, active or compaction-archived (never rewound, unless ``taken_back``), whose display_metadata.gateway_input_owner equals the owner."""
     store_a = backend.open(scope_a)
     repo = backend.open(scope_a).messages
     store_a.sessions.create(NewSession(session_id=SESSION, source="cli"))
@@ -361,6 +361,33 @@ def test_has_gateway_input_owner_predicate(backend, scope_a):
     rewound = repo.append(SESSION, new("user", "d", 3, display_metadata={"gateway_input_owner": "peer-D"}))
     rewind_from(repo, SESSION, rewound)
     assert repo.has_gateway_input_owner(SESSION, "peer-D") is False
+    assert repo.has_gateway_input_owner(SESSION, "peer-D", taken_back=True) is True      # taken out, and still known
+    assert repo.has_gateway_input_owner(SESSION, "peer-B", taken_back=True) is False     # an observed row never owns
+
+
+def test_append_unless_input_owner_writes_the_row_of_a_mark_once(backend, scope_a):
+    """CONTRACT: None and no row when the session, or one it continues after a compression, has a row ``has_gateway_input_owner`` finds; else ``append``. A reset fork of a compressed session continues nothing."""
+    store = backend.open(scope_a)
+    repo = store.messages
+
+    def write(session, owner, **how):
+        return repo.append_unless_input_owner(SESSION if session is None else session,
+                                              new("user", "x", 5, display_metadata={"gateway_input_owner": owner}), owner, **how)
+    store.sessions.create(NewSession(session_id=SESSION, source="cli"))
+    first = write(None, "peer-A")
+    assert first is not None and write(None, "peer-A") is None
+    assert totals(backend, scope_a, SESSION).message_count == 1
+    undone = write(None, "peer-B")
+    rewind_from(repo, SESSION, undone)
+    assert write(None, "peer-B", taken_back=True) is None
+    assert write(None, "peer-B") is not None
+    store.sessions.end(SESSION, "compression")
+    store.sessions.create(NewSession(session_id="continued", source="cli", parent_session_id=SESSION))
+    store.sessions.create(NewSession(session_id="reset", source="cli", parent_session_id=SESSION,
+                                     model_config={"_reset_from": SESSION}))
+    assert write("continued", "peer-A") is None
+    assert write("reset", "peer-A") is not None
+    assert write("continued", "peer-C") is not None
 
 
 def test_gateway_input_owner_row_is_the_newest_active_marked_user_row(backend, scope_a):

@@ -42,6 +42,7 @@ from gateway.run_shutdown_home_notice import (
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.run_shutdown_tool_sweep import GatewayToolSweepMixin
 from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
+from utils.gil import short_switch_interval
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -1385,8 +1386,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
     def _increment_restart_failure_counts(self, strikes) -> None:
         """Count each interrupted turn in *strikes* (``{key: (conversation, turn_token)}`` or bare keys) and
         break every other session's streak; the replay-loop breaker's state in the same file survives."""
-        from gateway.stuck_loop_counts import increment_restart_failure_counts
-        increment_restart_failure_counts(self._stuck_loop_counts_path(), strikes)
+        from gateway.stuck_loop_counts import count_stop_strikes
+        count_stop_strikes(self, strikes)
 
     def _suspend_stuck_loop_sessions(self) -> int:
         """Suspend sessions active across too many restarts (startup, AFTER crash-turn recovery)."""
@@ -2054,7 +2055,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                 await _spool()
             except Exception:
                 logger.debug("adapter follow-up spool sweep failed", exc_info=True)
-        for _key in list(self.__dict__.get("_sessions") or {}):   # pending mid-turn settings: dropped, never replayed
+        for _key in list(self.__dict__.get("_sessions") or {}):   # pending mid-turn settings: dropped, never replayed (a quick command is spooled above)
             if (_st := self._peek_session_state(_key)) is not None and _st.conversation.deferred_settings:
                 logger.info("Shutdown: dropping %d pending setting(s) for %s", len(_st.conversation.deferred_settings), _key)
         self.adapters.clear()
@@ -2395,11 +2396,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
     async def _stop_impl(self) -> None:
         """Run every ``_stop_*`` phase under the thread-based shutdown watchdog."""
         from gateway.run import GatewayRunner
-        # Thread-based watchdog (asyncio timeouts cannot recover a frozen loop): dumps stacks and
-        # os._exit past drain+grace so the service manager revives us. Skipped under pytest.
-        # Arm a plain OS thread at the start of stop(); if teardown never finishes within drain+grace it
-        # dumps faulthandler stacks and os._exit so KeepAlive/systemd can revive. Skip under pytest so
-        # stop()-driving unit tests don't get a delayed hard-exit in the worker. See #66892.
+        # Plain OS thread (asyncio timeouts cannot recover a frozen loop): past drain+grace it dumps stacks and
+        # os._exits so the service manager revives us. Not under pytest: no delayed hard exit there. See #66892.
         _watchdog_done = threading.Event()
         self._shutdown_watchdog_done = _watchdog_done
         # Shutdown-path doubles may lack the deferred-worker counter.
@@ -2427,7 +2425,9 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         # because that tail has unbounded waits. CancelledError too: the fatal-adapter path awaits stop()
         # under a detach-on-deadline wrapper whose cancel reaches this task mid-phase (t_e3510105).
         try:
-            with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
+            # Turns still run: each read, write and thread hop of the stop waits a switch interval per busy thread.
+            with (disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self),
+                  short_switch_interval()):
                 await GatewayRunner._stop_begin_teardown(self, ctx)
                 timeout = effective_stop_drain_timeout(self)
                 if timeout < self._restart_drain_timeout:

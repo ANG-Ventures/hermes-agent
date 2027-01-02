@@ -35,7 +35,7 @@ def verdict(action="surface", summary="read it"):
     return ("Delegation ID " + req["delegation_id"] + "\\n<<<BOOMERANG-VERDICT nonce=" + nonce + ">>>\\n"
             + json.dumps({"action": action, "evidence": ["x -> y"], "summary": summary}) + "\\n<<<END-VERDICT>>>")
 def write(**record):
-    return ask("write", req["board"], event_id=req["event_id"],
+    return ask("write", req["board"], event_id=req["event_id"], grant=req["grant"],
                record={"delegation_id": req["delegation_id"], "host": "pool-1", **record}, **at)
 def answer(action="surface", summary="read it"):
     return write(ok=True, final=verdict(action, summary), **{k: card[k] for k in ("as_of", "status", "pr", "head")})
@@ -126,7 +126,7 @@ def test_the_answer_is_applied_by_the_executor_once(rig):
     assert _claim()["outcome"] == "acknowledge"
     with kb.connect_closing() as conn:
         kinds = [e.kind for e in kb.list_events(conn, tid)]
-    assert kinds.count(ah.RECEIPT_KIND) == 1 and kinds.count(rec.KIND) == 1
+    assert kinds.count(ah.RECEIPT_KIND) == kinds.count(rec.KIND) == kinds.count(rec.GRANT) == 1
 
 
 def test_a_token_in_an_answer_is_masked_on_the_card_and_the_answer_still_applies(rig):
@@ -193,6 +193,45 @@ def test_a_start_that_was_cut_before_it_began_is_made_by_the_next_gateway(rig):
     assert _claim()["outcome"] == "acknowledge"
 
 
+def test_a_second_start_of_one_claim_leaves_the_helper_at_work_its_grant(rig):
+    """It minted a newer grant before it found the lock taken, and the answer of the helper at work was then refused
+    (77db510ac1b4)."""
+    rig["helper"]("wait('go'); answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        entry = _claim()
+        await async_wait_until(lambda: pool._at_work(entry))
+        with contextlib.suppress(OSError):
+            pool._start(entry, ah.BoomerangWakeState(), None)
+        (rig["files"] / "go").touch()
+        await _settle()
+    asyncio.run(go())
+    assert _claim()["outcome"] == "acknowledge"
+    with kb.connect_closing() as conn:
+        assert [e.kind for e in kb.list_events(conn, tid)].count(rec.GRANT) == 1
+
+
+def test_a_start_that_finds_another_ones_helper_waits_for_its_answer(rig):
+    """Both looked before either had started one. The later one closed the event with \"could not be started\"."""
+    rig["helper"]("wait('go'); answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+    real = pool._start
+
+    def twice(*args):
+        real(*args)
+        (rig["files"] / "go").touch()
+        real(*args)
+    rig["mp"].setattr(pool, "_start", twice)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        await _settle()
+    asyncio.run(go())
+    assert _claim()["outcome"] == "acknowledge"
+
+
 def test_a_helper_that_cannot_be_started_says_why_and_leaves_no_files(rig):
     rig["helper"]("")
     rig["mp"].setattr(pool, "argv", lambda _request: ["/no/such/python"])
@@ -241,21 +280,27 @@ def _comment(tid, author, body="I took this one"):
         kb.add_comment(conn, tid, author, body)
 
 
-def test_both_settings_are_the_gateways_own_also_for_a_chat_of_another_profile(rig, tmp_path):
-    from hermes_constants import get_hermes_home_override, reset_hermes_home_override, set_hermes_home_override
-    own = {"placement": {"main_train": "pool"}, "pool_profile": "default"}
-    rig["mp"].setattr("gateway.kanban_wake_child_route.wake_child_cfg", lambda *_a: {} if get_hermes_home_override() else own)
+def _chat_of_another_profile(rig, home):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     class Runner(type(rig["runner"])):
         @staticmethod
         @contextlib.asynccontextmanager
         async def _async_profile_scope_for_source(_source):
-            token = set_hermes_home_override(str(ah.state_path().parents[1]))
+            token = set_hermes_home_override(str(home))
             try:
                 yield
             finally:
                 reset_hermes_home_override(token)
     rig["runner"].__class__ = Runner
+
+
+def test_both_settings_are_the_gateways_own_also_for_a_chat_of_another_profile(rig, tmp_path):
+    from hermes_constants import get_hermes_home_override
+    own = {"placement": {"main_train": "pool"}, "pool_profile": "default"}
+    rig["mp"].setattr("gateway.kanban_wake_child_route.wake_child_cfg", lambda *_a: {} if get_hermes_home_override() else own)
+
+    _chat_of_another_profile(rig, ah.state_path().parents[1])
     _go(rig, "answer('acknowledge', 'nothing to do')")
     assert _claim()["outcome"] == "acknowledge"
 
@@ -354,6 +399,48 @@ def test_a_gateway_restart_mid_run_loses_nothing_and_applies_once(rig, ends):
         assert [e.kind for e in kb.list_events(conn, tid)].count(ah.RECEIPT_KIND) == 1
 
 
+def test_two_gateways_past_the_same_check_apply_one_answer_once(rig):
+    """t_c8e96ae5: the other gateway's whole write lands after this one looked for a receipt and before it writes."""
+    real = ah._write_action
+
+    def late(kb_, conn, entry, verdict):
+        with kb.connect_closing() as other:
+            real(kb_, other, entry, verdict)
+        return real(kb_, conn, entry, verdict)
+    rig["mp"].setattr(ah, "_write_action", late)
+    tid = _go(rig, "answer('acknowledge', 'nothing to do')")
+    with kb.connect_closing() as conn:
+        assert [e.kind for e in kb.list_events(conn, tid)].count(ah.RECEIPT_KIND) == 1
+        assert [c.author for c in kb.list_comments(conn, tid)].count(ah.AUTHOR) == 1
+    assert _claim()["outcome"] == "acknowledge" and not _turns(rig)
+
+
+@pytest.mark.parametrize("other_profile", [False, True])
+def test_the_files_of_a_gateway_killed_after_the_outcome_go_on_the_next_tick(rig, tmp_path, other_profile):
+    """t_c8e96ae5: and those of a helper that works on stay, whatever profile the chat has."""
+    if other_profile:
+        _chat_of_another_profile(rig, tmp_path / "profiles" / "chat")
+    settled = pool._settled
+    rig["mp"].setattr(pool, "_settled", lambda _entry: None)        # killed right before it
+    _go(rig, "answer('acknowledge', 'nothing to do')")
+    done = _claim()["delegation_id"]
+    assert {p.name for p in rig["files"].iterdir()} == {f"{done}{s}" for s in (".json", ".lock", ".log")}
+    rig["mp"].setattr(pool, "_settled", settled)
+    rig["helper"]("wait('go'); answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        (works,) = [c for c in _claims().values() if c["delegation_id"] != done]
+        await async_wait_until(lambda: pool._at_work(works))
+        await ah.reconcile(rig["runner"])
+        assert {p.stem for p in rig["files"].iterdir()} == {works["delegation_id"]}
+        (rig["files"] / "go").touch()
+        await _settle()
+    asyncio.run(go())
+    assert [p.name for p in rig["files"].iterdir()] == ["go"]
+
+
 def test_an_unread_board_keeps_the_claim_for_the_next_tick(rig):
     rig["helper"]("answer('acknowledge', 'nothing to do')")
     tid, eid = _start(rig)
@@ -395,6 +482,14 @@ def test_every_other_type_and_setting_is_todays_path(rig, placement, payload):
     assert "runs_on" not in entry and "event_type" not in entry
 
 
+@pytest.mark.parametrize("own, boxed", [(pool.OWN_TEXT, False), (frozenset(), True)])
+def test_a_helper_keeps_the_hosts_login_only_for_text_of_our_own_ci(rig, own, boxed):
+    rig["mp"].setattr(pool, "OWN_TEXT", own)
+    _go(rig, "write(ok=False, why=str(req['boxed']))")
+    (turn,) = _turns(rig)
+    assert f"no helper answer: {boxed}" in turn
+
+
 def test_on_studio_the_board_is_not_asked_for_the_type(rig):
     rig["cfg"]["placement"] = {"main_train": "studio"}
     rig["mp"].setattr(rec, "ask", lambda *_a, **_k: pytest.fail("asked"))
@@ -413,8 +508,10 @@ def test_the_helpers_model_is_never_a_flagship(rig, monkeypatch):
 
 def test_one_record_per_event_and_what_matters(rig):
     tid, eid = _start(rig)
-    assert rec.ask("write", None, task_id=tid, event_id=eid, record={"ok": True, "final": "a" * (rec.FINAL_MAX + 9)})
-    assert not rec.ask("write", None, task_id=tid, event_id=eid, record={"ok": False})
+    at = dict(task_id=tid, event_id=eid)
+    grant = rec.ask("mint", None, **at, seconds=60)
+    assert rec.ask("write", None, **at, grant=grant, record={"ok": True, "final": "a" * (rec.FINAL_MAX + 9)})
+    assert not rec.ask("write", None, **at, grant=grant, record={"ok": False})
     assert len(rec.ask("read", None, task_id=tid, event_id=eid)["final"]) == rec.FINAL_MAX
 
     def newest(*kinds):
@@ -424,7 +521,7 @@ def test_one_record_per_event_and_what_matters(rig):
                     kb._append_event(conn, tid, kind, {})
         return rec.ask("state", None, task_id=tid)["as_of"]
     at = newest()
-    assert newest("heartbeat", "allocation_wait", "placement_reroute", rec.KIND) == at
+    assert newest("heartbeat", "allocation_wait", "placement_reroute", rec.KIND, rec.GRANT) == at
     for kind in ("changes_requested", "blocked", "completed"):
         assert newest(kind) > at
         at = newest()

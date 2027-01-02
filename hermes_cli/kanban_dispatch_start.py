@@ -35,7 +35,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional, cast
 
 from hermes_cli import kanban_db_dispatch as _kbd
 from hermes_cli import kanban_tick_steps as _kts
-from hermes_cli.kanban_records import one_card
+from hermes_cli.kanban_records import count_failure, one_card
 
 @dataclass(frozen=True)
 class Tick:
@@ -222,7 +222,7 @@ def _failed(conn, tick: Tick, row: Row, exc: Exception, state, joined, done: Don
             claimed.id, exc,
         )
     refused = isinstance(exc, _kbd._AliasPinRefused)
-    auto = _kbd._count_failure(
+    auto = count_failure(
         conn, claimed.id, str(exc),
         outcome="spawn_failed", release_claim=True, end_run=True,
         force_trip=refused,

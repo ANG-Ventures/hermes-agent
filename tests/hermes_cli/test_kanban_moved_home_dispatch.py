@@ -19,6 +19,7 @@ from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_loop_host as loop_host
+from hermes_cli import kanban_move_fit as fitness
 
 from tests.hermes_cli.test_agent_start_line import load  # noqa: F401  (fixture)
 from tests.hermes_cli.test_kanban_loop_host import _profile, _provider, _switch
@@ -181,14 +182,14 @@ def test_a_review_the_fleet_pause_holds_is_bound_to_its_origin_and_its_origin_is
         assert loop_host.origin_bound(conn, row, _plan(), None, {}) is True and asked == [review]
 
 
-def _door_7002_only_on_ace_ai(moved, monkeypatch) -> None:
+def _door_7002_only_on_one_host(moved, monkeypatch) -> None:
     """Both pool hosts can run a loop; the relay door alpha's provider calls answers on ace-ai only."""
     _switch(moved, monkeypatch, "ci-box", "ace-ai", default="studio", also="Also answers: 7002 (cpa) on ace-ai\n")
     _profile(moved, config=_provider(key_env="RIG_KEY", base_url="http://127.0.0.1:7002/v1"))
 
 
 def test_a_review_bound_to_a_host_without_its_providers_door_holds_no_budget(moved, monkeypatch):
-    _door_7002_only_on_ace_ai(moved, monkeypatch)
+    _door_7002_only_on_one_host(moved, monkeypatch)
     monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"continuation": "enforce"}})
     with kb.connect_closing() as conn:
         review = kb.create_task(conn, title="r", assignee="alpha", body=HOSTED, priority=9)
@@ -204,7 +205,7 @@ def test_a_review_bound_to_a_host_without_its_providers_door_holds_no_budget(mov
 def test_a_review_holds_budget_for_a_host_exactly_when_its_launch_there_runs_the_loop(moved, monkeypatch):
     """The reservation (``review_start_wait``, the pre-filter's one rule) and the launch check
     (``passes_start_line``) for one card and the host it is bound to, on a home the board moved to."""
-    _door_7002_only_on_ace_ai(moved, monkeypatch)
+    _door_7002_only_on_one_host(moved, monkeypatch)
     seen = []
     with kb.connect_closing() as conn:
         host_loop = functools.partial(loop_host.passes_start_line, conn, lane_of=lambda assignee: None, now=0, capped=False)
@@ -249,9 +250,9 @@ def test_the_move_does_not_count_the_new_home_itself_among_its_pool_hosts(tmp_pa
     key.write_text("k")
     monkeypatch.setattr(kco, "_run", lambda argv, **kw: SimpleNamespace(returncode=0))      # no ssh to a pool host
     _this_computer_is_pool_host(tmp_path, "h1", str(key))
-    assert kco.fit(tmp_path)["pool_hosts"] == 0
+    assert fitness.fit(tmp_path)["pool_hosts"] == 0
     (tmp_path / "fleet" / "ci-hosts.json").unlink()         # h1 is another computer
-    assert kco.fit(tmp_path)["pool_hosts"] == 1
+    assert fitness.fit(tmp_path)["pool_hosts"] == 1
 
 
 def test_a_native_lane_that_runs_on_its_pool_host_still_starts_from_a_moved_home(moved, monkeypatch):
@@ -290,18 +291,18 @@ def test_a_move_to_a_home_without_a_pool_is_refused_unless_it_is_the_boards_firs
     old = {"host": "linux-1", "commit": "1" * 40, "pool_hosts": 0}
     bare = {"host": "linux-2", "commit": "1" * 40, "pool_hosts": 0, "pool_off": "", "problems": []}
     with pytest.raises(kco.MoveRefused, match="nothing was changed: its dispatcher would start no card.*name none there"):
-        kco._refuse_unfit(old, bare)                                # a first move, to a computer with no pool
+        fitness.refuse_unfit(old, bare)                                # a first move, to a computer with no pool
     with pytest.raises(kco.MoveRefused, match="would start no card.*name none there"):
-        kco._refuse_unfit(old, bare, "the-studio")                  # between two homes that are not the first
+        fitness.refuse_unfit(old, bare, "the-studio")                  # between two homes that are not the first
     off = {**bare, "pool_hosts": 3, "pool_off": "kanban.worker_pool.enabled is false"}
     with pytest.raises(kco.MoveRefused, match=r"would start no card.*\(kanban.worker_pool.enabled is false\)"):
-        kco._refuse_unfit(old, off, "the-studio")
-    kco._refuse_unfit(old, {**bare, "pool_hosts": 3}, "the-studio")  # a pool: cards start there
-    kco._refuse_unfit(old, bare, "linux-2")                         # back to the first home: it starts its own cards
+        fitness.refuse_unfit(old, off, "the-studio")
+    fitness.refuse_unfit(old, {**bare, "pool_hosts": 3}, "the-studio")  # a pool: cards start there
+    fitness.refuse_unfit(old, bare, "linux-2")                         # back to the first home: it starts its own cards
     pooled = {**old, "pool_hosts": 1}                               # the home it returns from places cards on a pool host
-    kco._refuse_unfit(pooled, bare, "linux-2")                      # and the first home's only pool entry is itself
+    fitness.refuse_unfit(pooled, bare, "linux-2")                      # and the first home's only pool entry is itself
     with pytest.raises(kco.MoveRefused, match="name none there"):
-        kco._refuse_unfit(pooled, bare, "the-studio")
+        fitness.refuse_unfit(pooled, bare, "the-studio")
 
 
 def test_a_moved_home_that_waits_for_the_first_homes_files_blocks_no_card_for_its_origin(moved, monkeypatch):

@@ -25,8 +25,8 @@ import logging
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, MutableMapping, NamedTuple, Optional
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Iterable, Mapping, MutableMapping, NamedTuple, Optional, Sequence
 
 from session_rules import turns
 from session_rules.turns import ORIGIN
@@ -35,7 +35,7 @@ ORIGINS = (
     "human",         # a person typed or said it
     "steer",         # a person, during a running turn
     "client",        # sent by an API client as history; authorship unproven
-    "wake",          # internal event that started a turn
+    "wake",          # internal event that started a turn (or, typed ``gateway_notice``, was handed to a running one)
     "cron",          # a cron job: its prompt, or its delivered report
     "continuation",  # nudge, goal loop, verification or length continuation
     "branch_task",   # instruction given to a branch or child run
@@ -48,6 +48,9 @@ HUMAN = frozenset({"human", "steer"})
 # stamp does not say whether such a row opens a task (a client also sends handoffs back, a cron report is ``cron`` too),
 # so every reader answers for it as for a row without a stamp.
 REQUESTS = frozenset({"client", "branch_task", "cron"})
+# A row nobody typed can open a turn: the turn works on it, but no reader that names an author takes it for a person's.
+OPENERS = frozenset({"wake", "continuation"})
+HOSTS = frozenset({"summary", "context_note"})  # what the host put around a request: never sent again with it
 _A_PERSONS = HUMAN | {"client"}
 _MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/fork_ext/bridge_envelope.py``)
 
@@ -56,6 +59,11 @@ _MAY_BE_A_PERSONS = _A_PERSONS | {None}  # the bridge envelope's rule (``agent/f
 # the one before it by another number of line feeds (0 or 1) has that number as its fourth entry.
 ORIGIN_SPANS = "origin_spans"
 JOIN = 2
+
+# The note a gateway resumes a cut turn with (``gateway.run``, a layer above: a test builds the real ones). It points at the
+# request before it, except the handoff a session wrote for itself, which names the work.
+_RESUME_NOTE_OPENING = "[System note: The previous turn was interrupted by "
+_SELF_RESUME = "Resume kind=self"
 
 # Exact texts and openings of harness rows stored without an origin. The first match wins, so a narrower opening
 # precedes a wider one. These are the entries of the wording lists in ``session_rules.turns``,
@@ -316,6 +324,9 @@ def is_human(msg: Any) -> bool:
 
 # Application entry points supply a resolver, never a mode captured from the first profile.
 _mode: Callable[..., str] | None = None
+_session: Callable[[], str] | None = None  # the session whose turn runs on this thread
+# For the mismatch line only: the session whose rows are being read, and its transcript.
+_reading: ContextVar[tuple[str, Sequence]] = ContextVar("message_origin_reading", default=("", ()))
 _batch_mode: ContextVar[str | None] = ContextVar("message_origin_mode", default=None)
 _batch_facts: ContextVar[dict | None] = ContextVar("message_origin_facts", default=None)
 # Mismatches already logged. A long-lived process in ``shadow`` adds one per differing row, so it stops at the cap.
@@ -324,9 +335,20 @@ SEEN_MAX = 20_000
 _lock = threading.Lock()
 
 
-def bind_reader(mode: Callable[..., str]) -> None:
-    global _mode
-    _mode = mode
+def bind_reader(mode: Callable[..., str], session: Callable[[], str] | None = None) -> None:
+    global _mode, _session
+    _mode, _session = mode, session or _session
+
+
+@contextmanager
+def reading(rows: Sequence, session: str | None = None):
+    """Name what is read inside the block, for the mismatch line: *rows* is the transcript of *session* (``None``: the
+    enclosing block's). A row that is not stored yet has only its place in it."""
+    token = _reading.set((session or _reading.get()[0], rows))
+    try:
+        yield
+    finally:
+        _reading.reset(token)
 
 
 @contextmanager
@@ -357,17 +379,20 @@ class Authorship:
         if self.mode == "on":
             return new
         if old != new:
-            uid = msg.get("message_uid") or msg.get("id") or msg.get("_row_id") or id(msg)
-            key = (reader, str(msg.get("session_id", "")), str(uid))
+            stored = msg.get("message_uid") or msg.get("id") or msg.get("_row_id")
+            key = (reader, str(stored) if stored else id(msg))
             with _lock:
                 if key not in _seen and len(_seen) < SEEN_MAX:
                     _seen.add(key)
                     if len(_seen) == SEEN_MAX:
                         logging.getLogger(__name__).warning(
                             "record_mismatch name=message_origin: %d logged, no more until a restart", SEEN_MAX)
+                    session, rows = _reading.get()
+                    at = None if stored else next((i for i, row in enumerate(rows, 1) if row is msg), None)
                     logging.getLogger(__name__).warning(
-                        "record_mismatch name=message_origin reader=%s session=%s id=%s old=%s new=%s",
-                        *key, old, new)
+                        "record_mismatch name=message_origin reader=%s session=%s id=%s origin=%s old=%s new=%s", reader,
+                        msg.get("session_id") or session or (_session() if _session else "") or "-",
+                        stored or (f"row:{at}/{len(rows)}" if at else "-"), msg.get(ORIGIN) or "-", old, new)
         return old
 
 
@@ -431,6 +456,35 @@ def _read(msg: dict, mode: str | None) -> Authorship | None:
     return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
 
 
+def _points_back(text: Any) -> bool:
+    """Whether *text* is only a gateway's resume note: the request its turn works on is the one the restart cut."""
+    text = text.strip() if isinstance(text, str) else ""
+    return text.startswith(_RESUME_NOTE_OPENING) and text.endswith("]") and _SELF_RESUME not in text
+
+
+def as_request(msg: dict[str, Any], facts: Authorship) -> Authorship:
+    """*facts* for a reader that asks what a turn works on, not who wrote it: the row a wake or a continuation opened a
+    turn with reads as a person's would, without a summary or the host's own notes. Any other row keeps *facts*.
+
+    Both stamps are also on rows that join a running turn, and those are no request: a gateway notice has its display
+    kind, a nudge one of the wordings or flags ``turns.is_mid_turn_nudge`` knows. Nor is a note that only says to go on
+    with the request before it (``_points_back``)."""
+    if facts.human or facts.kinds.isdisjoint(OPENERS) or msg.get("display_kind") == turns.GATEWAY_NOTICE_DISPLAY_KIND:
+        return facts
+    parts = parts_of(msg) or ()
+    if "wake" not in facts.kinds:
+        texts = [part.text for part in parts if part.origin == "continuation"] or [facts.content]
+        # The summary flag of a joined row is about the summary in it, not about the part read here.
+        row = {**msg, turns.COMPRESSED_SUMMARY_METADATA_KEY: False} if parts else msg
+        if all(_points_back(text) or turns.is_mid_turn_nudge({**row, "content": text}) for text in texts):
+            return facts
+    asked = _picked(list(parts), lambda part: part.origin not in HOSTS)
+    content = join_parts(asked) if parts else facts.content
+    if turns._is_blank_user_turn({"role": "user", "content": content}):
+        return facts
+    return replace(facts, human=True, content=content, parts=asked)
+
+
 def record_rest(view: dict[str, Any], facts: Authorship) -> dict[str, Any]:
     """*view* is a row that lost its summary: say who wrote what is left, and drop the layout of the whole."""
     origins = {part.origin for part in facts.parts}
@@ -455,10 +509,18 @@ def human_answer(msg, name, old):
 @reader_batch()
 def human_count(messages, name) -> int:
     """How many rows a person wrote; reader *name*."""
-    return sum(human_answer(m, name, m.get("role") == "user") for m in messages)
+    with reading(messages):
+        return sum(human_answer(m, name, m.get("role") == "user") for m in messages)
 
 
 @reader_batch()
-def user_indices(messages: list[dict[str, Any]]) -> list[int]:
-    """Indices of the user-originated turns, which undo and rewind count by."""
-    return [i for i, m in enumerate(messages) if turns.user_originated_turn_view(m) is not None]
+def user_indices(messages: list[dict[str, Any]], retry: bool = False, requests: bool = False) -> list[int]:
+    """Indices of the user-originated turns, which undo and rewind count by. *requests*: also those a wake or a
+    continuation opened (``as_request``), which /retry counts by. *retry*: these, up to the one /retry sends again.
+    An imported background review's prompt is not that one: with the switch off it still counts as a turn, but sent
+    again it would lose the stamp that hides it."""
+    with reading(messages):
+        found = [i for i, m in enumerate(messages) if turns.user_originated_turn_view(m, requests or retry) is not None]
+    while retry and found and origin_of(row := messages[found[-1]]) == "review" and not is_human(row):
+        found.pop()
+    return found

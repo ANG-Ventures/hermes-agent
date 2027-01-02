@@ -184,7 +184,7 @@ def _profile_model_request(cfg: Mapping[str, Any]) -> dict[str, Any]:
         return request
     startup = resolve_startup_model_route(
         model, current_provider=cfg_provider.lower(), user_providers=cfg.get("providers"),
-        custom_providers=cfg.get("custom_providers"), alias_config=dict(cfg))
+        custom_providers=cfg.get("custom_providers"), alias_config=dict(cfg), saved=True)
     if startup is not None:
         request = {"target_model": startup.model, "requested": startup.provider or None,
                    "explicit_base_url": startup.base_url or None, "explicit_api_key": startup.api_key or None}

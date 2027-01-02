@@ -324,12 +324,12 @@ class GatewayInboundMixin(
         return False
 
     def _hm_estop_gate(
-        self, event: MessageEvent, source: SessionSource, is_internal: bool
+        self, event: MessageEvent, source: SessionSource, is_internal: bool, *, held: bool = False
     ) -> Optional[str]:
         """Global emergency-stop (`hermes pause`) notice when this turn must be blocked, else None.
-        Placed after auth so unauthorized senders can't probe pause state. A synthetic heartbeat that
-        slipped past the poller's pause check gets "" (blocked, nothing sent): nobody typed it, and
-        settle_heartbeat_attempt leaves its tick due for after resume."""
+        Placed after auth so unauthorized senders can't probe pause state. An internal event passes, but a
+        goal's own turn never gets here as one (``_pause_gate`` holds it). A synthetic heartbeat that
+        slipped past the poller's pause check gets "" (nothing sent): its tick stays due for after resume."""
         if is_internal:
             return None
         try:
@@ -337,7 +337,7 @@ class GatewayInboundMixin(
         except ImportError:
             return None
         _paused_notice = _estop_paused_reply()
-        if _paused_notice is None or self._hm_estop_turn_allowed(event, source):
+        if _paused_notice is None or (not held and self._hm_estop_turn_allowed(event, source)):
             return None
         if self._mute_drops(event):
             return ""  # blocked, and a muted chat gets no pause notice either
@@ -1059,6 +1059,8 @@ class GatewayInboundMixin(
             _handled, _result = await self._busy_skill_turn(event, source, _quick_key)
         if _handled:
             return _result
+        if not self._draining and self._waits_for_idle(event):
+            return self._defer_quick_command(_quick_key, event)
 
         effective_busy_input_mode = ("interrupt" if self._clarify_takeover(event, _quick_key)
                                      else replay_busy_mode(event, self._effective_busy_input_mode(source)))
@@ -1292,7 +1294,7 @@ class GatewayInboundMixin(
         if op.kind == "run":
             return True, await queue_mgmt.release(self, _quick_key, source, adapter, busy=False)
         if op.is_management:
-            return True, queue_mgmt.apply_management(self, op, _quick_key, adapter, by=event)
+            return True, await queue_mgmt.manage(self, op, _quick_key, adapter, by=event)
         has_media = bool(getattr(event, "media_urls", None))
         if not op.text and not has_media:
             return True, t("gateway.queue.usage")
@@ -1684,7 +1686,7 @@ class GatewayInboundMixin(
         # lane shares — Discord interaction passthrough builds its own MessageEvent and calls handle_message directly, so
         # a teardown on the relay's inbound handler left those turns muted.
 
-        _paused_notice = self._hm_estop_gate(event, source, is_internal)
+        _paused_notice = await self._pause_gate(event, source, is_internal)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if _paused_notice is not None:
             return _paused_notice
 
@@ -1714,6 +1716,7 @@ class GatewayInboundMixin(
         if self._is_session_running(_quick_key):
             await evict_reaped_agent_off_loop(self, _quick_key)
         if self._is_session_running(_quick_key) and not is_internal:
+            self.expand_busy_alias(event)
             await self._hm_wait_for_stop_to_settle(event, _quick_key)
         if self._is_session_running(_quick_key):
             return await self._hm_handle_running_session_message(event, source, _quick_key)
@@ -1901,7 +1904,7 @@ class GatewayInboundMixin(
                     "rejected turn moved to the held store instead of being dropped",
                     _quick_key, moved,
                 )
-                reply = reply + "\n" + t("gateway.stop.queue_held", count=held)
+                reply = reply + "\n" + queue_mgmt.held_notice(self, queue_mgmt.held_list(self, _quick_key) or [])
         except Exception:
             logger.warning("queue hold skipped on lease rejection for %s", _quick_key, exc_info=True)
         return reply

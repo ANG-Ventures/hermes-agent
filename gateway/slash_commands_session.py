@@ -621,9 +621,9 @@ class GatewaySessionCommandsMixin:
         """Handle /retry command - re-send the last user message."""
         # The canonical projection skips bookkeeping rows (role=user + display_kind) and pure
         # handoffs while still recognizing a real ask embedded in a compaction carrier.
+        from session_rules.retry import plan_retry
         from session_rules.turns import (
             history_before_user_originated_turn, retryable_user_text, split_user_originated_turn,
-            user_originated_turn_view,
         )
 
         source = event.source
@@ -634,22 +634,28 @@ class GatewaySessionCommandsMixin:
         try:
             pinned = owned and await asyncio.to_thread(
                 _authority_store(owned).messages.active_message_ids, session_entry.session_id)
-            history = await self.async_session_store.load_transcript(session_entry.session_id)
+            load = self.async_session_store.load_transcript  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            history = await load(session_entry.session_id)
+            rows = await load(session_entry.session_id, repair_alternation=False)
         except TranscriptReadError:
             return history_unreadable()
         except Exception:
             logger.debug("/retry could not read the active rows of %s", session_entry.session_id, exc_info=True)
             return history_unreadable()
-        last_user_idx = next((i for i in range(len(history) - 1, -1, -1)
-                              if user_originated_turn_view(history[i]) is not None), None)
-        if last_user_idx is None:
+        planned = plan_retry(history, rows)
+        if planned is None:
             return t("gateway.retry.no_previous")
+        history, last_user_idx, kept = planned
         # Resolve text + scaffold-preserving prefix BEFORE any write; messaging retries cannot
         # reconstruct attachments, so media/unknown content is rejected with the session untouched.
         try:
-            truncated, live_view = history_before_user_originated_turn(history, last_user_idx)
+            truncated, live_view = history_before_user_originated_turn(history, last_user_idx, requests=True)
             last_user_msg = retryable_user_text(live_view.get("content"))
-            handoff, _ = split_user_originated_turn(history[last_user_idx])
+            truncated += kept
+            handoff, _ = split_user_originated_turn(history[last_user_idx], requests=True)
+            # The rewind takes every row after the carrier; with rows to keep, the rewrite stores the scaffold
+            # and archives the old exchange as the rewind does.
+            rewind, archive = handoff is not None and not kept, handoff is not None
         except ValueError as exc:
             return t("gateway.retry.unsafe", error=exc)
         note = "[The user sent an image"  # run_inbound._enrich_message_with_vision
@@ -666,9 +672,9 @@ class GatewaySessionCommandsMixin:
 
         if owned:
             return (await self._retry_in_admission(
-                event, session_entry, owned, pinned, truncated, last_user_msg, handoff is not None,
-                history[last_user_idx])) or ""
-        if handoff is not None:
+                event, session_entry, owned, pinned, truncated, last_user_msg, rewind,
+                history[last_user_idx], archive=archive)) or ""
+        if rewind:
             # Composite carrier (one row = retained summary + live ask): the carrier-aware rewind
             # archives it and inserts the pure scaffold atomically, reselecting the latest carrier
             # on the same snapshot so a concurrent newer turn is never removed for stale text.
@@ -684,7 +690,8 @@ class GatewaySessionCommandsMixin:
             last_user_msg = rewind_result["target_text"]
         # active_only preserves the active=0/compacted=1 archive left by in-place compaction.
         elif not await self.async_session_store.rewrite_transcript(
-            session_entry.session_id, truncated, active_only=True, reject_active_turn_lease=True):
+            session_entry.session_id, truncated, active_only=True, reject_active_turn_lease=True,
+            archive_dropped=archive):
             return t("gateway.retry.failed_unchanged")
         session_entry.last_prompt_tokens = 0  # transcript was truncated
         self._record_model_friction("retry", source, session_entry.session_id)
@@ -715,7 +722,8 @@ class GatewaySessionCommandsMixin:
         return authority if owner is not None and store is not None and store.scope == owner.scope else None
 
     async def _retry_in_admission(self, event, session_entry, authority, pinned, truncated, resend_text,
-                                  composite: bool, retried: Optional[dict] = None) -> Optional[str]:
+                                  composite: bool, retried: Optional[dict] = None, *,
+                                  archive: bool = False) -> Optional[str]:
         """Plan the rewrite, bind it to the re-send and let ``admit_native`` commit both in one write
         (``gateway.session_retry_admission``). A refusal leaves the transcript as it was; a
         transcript changed since the read refuses both."""
@@ -747,6 +755,7 @@ class GatewaySessionCommandsMixin:
             from session_rules.recovery import without_projected_orphans
             planned = ActiveReplace(
                 session_id, tuple(dict(m) for m in without_projected_orphans(truncated)), tuple(pinned),
+                archive_dropped=archive,
             )
 
         def committed():
@@ -1189,11 +1198,11 @@ class GatewaySessionCommandsMixin:
         # Never trust path separators from chat input; the filename is only echoed to the platform.
         filename = parts[1] if len(parts) > 1 else default_save_filename(session_id, fmt)
         filename = os.path.basename(filename) or default_save_filename(session_id, fmt)
-        from persistence.core.errors import ExportTooLarge
+        from persistence.core.errors import ExportTooLarge, SessionFileRefused
         try:
             # One off-loop hop for the cap check + read; the helper is shared with the CLI and TUI /save.
             export_data = await asyncio.to_thread(load_save_snapshot, store, session_id, fmt, persistence=store)
-        except ExportTooLarge as e:
+        except (ExportTooLarge, SessionFileRefused) as e:
             return str(e)
         if not export_data:
             return t("gateway.save.no_messages", session_id=session_id)

@@ -552,9 +552,9 @@ def is_interrupt_close_row(msg: Any) -> bool:
     )
 
 
-def provider_owns_transcript(provider: Any) -> bool:
+def provider_owns_transcript(provider: Any, model: Any = None) -> bool:
     """Whether the provider profile for ``provider`` opts out of receiving
-    interrupt-close rows (``ProviderProfile.owns_transcript``).
+    interrupt-close rows for ``model`` (``ProviderProfile.owns_transcript_for``).
 
     A relay over a resident CLI session keeps its own transcript and refuses
     to resume when the client history carries an assistant reply it never
@@ -566,9 +566,9 @@ def provider_owns_transcript(provider: Any) -> bool:
         from providers import get_provider_profile
 
         profile = get_provider_profile(str(provider or ""))
+        return profile is not None and bool(profile.owns_transcript_for(model))
     except Exception:
         return False
-    return bool(getattr(profile, "owns_transcript", False))
 
 
 # finish_reason wire normalization. Some OpenAI-compatible gateways fronting

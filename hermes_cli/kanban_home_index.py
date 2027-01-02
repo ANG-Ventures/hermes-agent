@@ -112,7 +112,8 @@ SELECT t.id, t.session_id, t.status, t.title, t.home_kind, t.home_conversation_i
        (SELECT c.body FROM task_comments c WHERE c.task_id = t.id
          ORDER BY c.created_at DESC, c.id DESC LIMIT 1) AS last_comment,
        MAX(t.created_at,
-           COALESCE((SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id = t.id), 0),
+           COALESCE((SELECT MAX(e.created_at) FROM task_events e
+                      WHERE e.task_id = t.id AND e.kind != 'attachment_read'), 0),
            COALESCE((SELECT MAX(c.created_at) FROM task_comments c WHERE c.task_id = t.id), 0)
        ) AS last_activity,
        COALESCE((SELECT MAX(e.id) FROM task_events e WHERE e.task_id = t.id), 0) AS ev
@@ -538,3 +539,21 @@ def open_cards(session_ids: Sequence[str], *, caller: Optional[str] = None, time
         raise IndexUnavailable(f"unreadable: {exc}") from exc
     finally:
         conn.close()
+
+
+def next_scheduled_wake(session_ids: Iterable[str], now: float) -> Optional[int]:
+    """The earliest wake still ahead among the scheduled cards homed at ``session_ids``, or None. The index names the
+    cards; the time is read from their own boards. Raises :class:`IndexUnavailable` when either cannot be read."""
+    from hermes_cli.kanban_db_graph import scheduled_wakes
+
+    by_board: dict[str, list[str]] = {}
+    for card in open_cards(sorted(session_ids)):
+        if card["status"] == "scheduled":
+            by_board.setdefault(card["board"], []).append(card["id"])
+    paths, wakes = dict(board_dbs()), []
+    for board, ids in by_board.items():
+        try:
+            wakes += scheduled_wakes(paths[board], ids, now)
+        except (KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
+            raise IndexUnavailable(f"board {board} unreadable: {exc}") from exc
+    return min(wakes, default=None)

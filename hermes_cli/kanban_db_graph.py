@@ -1,9 +1,12 @@
 """Task graph initialization and atomic decomposition persistence."""
 from __future__ import annotations
+from contextlib import closing
+from pathlib import Path
 import sqlite3
 import time
 from typing import Any, Optional
 from hermes_cli import kanban_db as _kb
+from hermes_cli.kanban_board_ref import BoardRef
 from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
 from hermes_cli.kanban_loop_host import BOOKED, STOP_WAIT, question_block, stop_wait
 
@@ -292,7 +295,7 @@ def decompose_triage_task(
 _LANE_STATUSES = ("todo", "ready", "running", "review", "blocked")
 
 
-def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
+def lane_cards(board: str | BoardRef, assignee: str) -> list[dict[str, Any]]:
     """``assignee``'s open cards on ``board`` that wait on no other card, each with ``waiting``: the titles of
     the open cards it holds back. Read-only."""
     from hermes_cli.kanban_db_connect import connect_closing
@@ -375,6 +378,22 @@ def question_to_answer(conn: sqlite3.Connection, task_id: str, run_id: int, read
     return asked
 
 
+def add_run_event(board: str, task_id: str, run_id: int, kind: str, **payload: Any) -> None:
+    """Write one event on a run of the board whose file is ``board``, in a transaction of its own."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(Path(board)) as conn, _kb.write_txn(conn):
+        _kb._append_event(conn, task_id, kind, payload, run_id=run_id)
+
+
+def board_run_event(board: str, run_id: int, kind: str) -> dict:
+    """:func:`newest_run_event` of the board whose file is ``board``."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(Path(board), readonly=True) as conn:
+        return newest_run_event(conn, run_id, kind)
+
+
 def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:
     """Payload of the run's newest event of ``kind``; empty when it has none."""
     row = conn.execute("SELECT payload FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
@@ -435,3 +454,11 @@ def claim_by_hand(conn: sqlite3.Connection, task_id: str, **kw: Any) -> Optional
     if stop_wait(conn, task_id, int(time.time()), detail):
         raise HostRunLives(f"cannot claim {task_id}: {STOP_WAIT}, {detail.get('hold')}")
     return _kb.claim_task(conn, task_id, **kw)
+
+
+def scheduled_wakes(board_db: Path, task_ids: list[str], now: float) -> list[int]:
+    """The wake times still ahead of those of ``task_ids`` that are scheduled on the board at ``board_db``."""
+    with closing(_kb.connect_readonly(board_db)) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT next_eligible_at FROM tasks WHERE status='scheduled' AND next_eligible_at>? "
+            f"AND id IN ({','.join('?' * len(task_ids))})", (int(now), *task_ids))]

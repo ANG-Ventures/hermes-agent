@@ -117,6 +117,23 @@ def test_long_row_map_after_the_summary_is_not_a_stall(engine, monkeypatch):
     assert len(result) < len(messages)
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_stored_row_identities_are_kept_for_one_compaction_only(engine, monkeypatch, fails):
+    """One long chat kept 408 MB of them for as long as its engine lived (t_540bc1fe)."""
+    kept_while_running = []
+
+    def condense(**_kw):
+        kept_while_running.append(len(engine._stored_row_identity_cache))
+        if fails:
+            raise RuntimeError("condense failed")
+
+    monkeypatch.setattr(engine, "_maybe_condense", condense)
+    engine.compress(_messages(), current_tokens=190_000)
+    assert kept_while_running == [60], "a later map call of the same compaction has nothing to reuse"
+    assert engine._last_compression_status == ("degraded_fail_open" if fails else "compacted")
+    assert engine._stored_row_identity_cache == {}
+
+
 def test_slow_steps_that_each_advance_commit_and_are_timed(engine, monkeypatch, caplog):
     for owner, name in ((engine._store, "get_time_bounds"), (engine._dag, "add_node"),
                         (engine, "_maybe_condense"), (engine, "_assemble_context")):

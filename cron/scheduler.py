@@ -47,6 +47,7 @@ from cron.env_settings import cron_env_setting
 from cron.scheduler_failure_copy import (
     cron_output_dir_display, runner_failure_line, script_display, without_captured_output)
 from cron.script_findings import failure_key, findings_in_lines, script_exit
+from agent.fallback_notice import lane_name
 from agent.inactivity_watch import (
     POLL_INTERVAL_SECONDS,
     build_activity_diagnostic,
@@ -982,7 +983,7 @@ from cron import job_args as _job_args, run_outcome, store_health
 from cron.runs_on import rows_for_this_host
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
-    FIRER_FINISHED_STATES, _TERMINAL_STATES, HAND_RUN_SOURCE, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
+    CLAIM_LOST, FIRER_FINISHED_STATES, _TERMINAL_STATES, HAND_RUN_SOURCE, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
     recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import (
@@ -2286,28 +2287,31 @@ def _shared_scripts_dir(home: Path) -> Optional[Path]:
         return None
 
 
-def _script_path_admitted(
-    path: Path, lexical: Path, scripts_dir: Path, home: Path
-) -> bool:
-    """Whether a resolved cron script path passes the scripts-dir guard.
+def _judge_script_path(raw: Path, scripts_dir: Path, home: Path) -> tuple[Path, Path, bool]:
+    """``(path, resolved scripts dir, admitted)``: the scripts-dir guard for *raw*.
 
-    *path* is the fully resolved target, *lexical* the absolute, ``..``
-    normalised but NOT symlink-resolved path. Admitted when the realpath is
-    inside the profile's own scripts dir, or when the entry sits lexically in
-    that dir and resolves (via symlink) into the fleet-shared
-    ``<root>/scripts``. ``..`` traversal, absolute paths and symlinks
-    pointing anywhere else stay refused.
+    Admitted when the realpath is inside the profile's own scripts dir, or when
+    the entry sits lexically in that dir and resolves (via symlink) into the
+    fleet-shared ``<root>/scripts``. ``..`` traversal, absolute paths and
+    symlinks pointing anywhere else stay refused.
+
+    A deploy moves the link behind ``scripts`` at any moment (t_c3ac8fde), so the
+    dir is resolved ONCE and an entry under it is resolved from that result. A
+    profile's symlink goes through the shared link by itself, so that link is
+    read before and after: the entry went through one of the two.
     """
-    scripts_dir_resolved = scripts_dir.resolve()
-    if _path_within(path, scripts_dir_resolved):
-        return True
-    shared = _shared_scripts_dir(home)
-    if shared is None or shared == scripts_dir_resolved:
-        return False
-    lexically_in_profile = _path_within(
-        lexical, Path(os.path.abspath(scripts_dir))
-    ) or _path_within(lexical, scripts_dir_resolved)
-    return lexically_in_profile and _path_within(path, shared)
+    resolved_dir = scripts_dir.resolve()
+    shared_before = _shared_scripts_dir(home)
+    entry = scripts_dir / raw  # an absolute raw replaces scripts_dir
+    under_dir = _path_within(entry, scripts_dir)
+    path = (resolved_dir / entry.relative_to(scripts_dir) if under_dir else entry).resolve()
+    if _path_within(path, resolved_dir):
+        return path, resolved_dir, True
+    lexical = Path(os.path.abspath(entry))  # ``..`` normalised, symlinks kept
+    in_profile = _path_within(lexical, Path(os.path.abspath(scripts_dir))) or _path_within(lexical, resolved_dir)
+    admitted = in_profile and any(
+        shared is not None and _path_within(path, shared) for shared in (shared_before, _shared_scripts_dir(home)))
+    return path, resolved_dir, admitted
 
 
 # Fleet default GitHub lane for cron script children (t_f0780685). A plain script
@@ -3724,7 +3728,7 @@ def run_job(
             # No agent existed when the primary was refused: record the switch for the fallback alert.
             agent._last_fallback_event = {
                 "old_provider": job.get("provider"), "old_model": jc.model,
-                "new_provider": setup.runtime.get("provider"), "new_model": setup.model,
+                "new_provider": lane_name(setup.runtime), "new_model": setup.model,
                 "reason_label": fable_refusal.REASON}
         _audit = _FireAudit(job, job_id, model)
         prompt = _bind_cron_delivery_target_hint(prompt, _resolve_delivery_target(job))
@@ -5799,8 +5803,7 @@ def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
             job["execution_id"], job["id"], f"Fire claim failed: {type(exc).__name__}: {exc}")
         raise
     if not claimed:
-        finish_execution(
-            job["execution_id"], success=False, error="Fire claim lost; execution was not started.")
+        finish_execution(job["execution_id"], success=False, error=CLAIM_LOST)
         return True
     # CAS returns the persisted record; bool fallback only for older test doubles.
     claimed_job = dict(claimed) if isinstance(claimed, dict) else dict(job)

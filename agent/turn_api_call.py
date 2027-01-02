@@ -19,7 +19,7 @@ from agent.interrupt_control import note_model_dispatch
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.message_metadata import append_message
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
-from agent.stream_diag import bind_turn_trace
+from agent.stream_diag import bind_turn_trace, note_model_call_started
 from agent.turn_failure_copy import site_copy, stamp_failure
 from agent.turn_interrupt_exit import save_unfinalized_turn, unfinalized_result
 from agent.turn_usage import flush_pending_moa_usage, record_response_usage
@@ -171,6 +171,9 @@ def perform_api_call(
             from tools.delegate_tool_sign_grant import revoke_on_model_drift
 
             revoke_on_model_drift(agent, _call_route["model"])
+        # A ``pre_api_request`` hook can stop the turn. Only the streaming call looks before it sends.
+        if agent._interrupt_requested:
+            raise InterruptedError("Agent interrupted before API call")
         agent._inflight_request_route = _dispatch_route_snapshot(agent, _call_route)
         # Past here the request may reach the provider: no steer row it carries can be handed back.
         # Not before the byte check above: a request it refuses was never sent.
@@ -250,7 +253,7 @@ def perform_api_call(
             api_call_count=api_call_count, middleware_trace=list(_llm_middleware_trace),
         )
         note_model_dispatch(agent)  # a middleware's own reply (no dispatch above) answers the steer rows too
-        agent._model_call_started = True  # ... and the child has its answer: it is not stuck before its first call
+        note_model_call_started(agent)  # ... and the child has its answer: it is not stuck before its first call
     finally:
         agent._inflight_request_route = None
         with _bracket:

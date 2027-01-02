@@ -114,6 +114,36 @@ def _card(task_id):
         return kb.get_task(conn, task_id)
 
 
+def test_each_start_step_is_logged_with_its_seconds(unit, monkeypatch, capsys):
+    """A unit slow before its first child names the step: process start and code load are steps too."""
+    from tools import delegate_pool_placement, delegation_code_pin
+
+    def factory(record, parent):
+        def runner():
+            for _ in range(2):  # two children: the first one ends the start
+                delegate_pool_placement.child_host_recorder(delegate_pool_placement.Outcome("h", False, None))
+            return {"status": "completed", "summary": "ok", "api_calls": 1}
+        return runner
+
+    class Clock:
+        ahead = 0.0
+        __getattr__ = staticmethod(lambda name: getattr(time, name))
+
+        def time(self):
+            return time.time() + self.ahead
+
+    run, clock = duw.run, Clock()
+    monkeypatch.setattr(duw, "time", clock)
+    monkeypatch.setattr(delegation_code_pin, "pin_code", lambda **_kw: setattr(clock, "ahead", 754.0))
+    monkeypatch.setattr(duw, "run", lambda **kw: run(runner_factory=factory, parent_factory=_parent, **kw))
+    assert duw.cmd_delegation_unit(None) == 0
+    lines = [dict(field.split("=") for field in line.split()[2:])
+             for line in capsys.readouterr().out.splitlines() if "start step=" in line]
+    assert [x["step"] for x in lines] == ["cli", "load_code", "read_card", "hooks", "parent", "first_child"]
+    assert float(lines[0]["seconds"]) > 0 and float(lines[1]["seconds"]) >= 754
+    assert float(lines[-1]["total"]) >= float(lines[0]["total"]) + 754
+
+
 def test_runner_writes_the_terminal_unqueued_and_completes_the_card(unit):
     model = Model()
     assert duw.run(runner_factory=model.factory, parent_factory=_parent) == 0
@@ -945,3 +975,67 @@ def test_the_signal_record_wait_ends_before_the_kernel_kills(monkeypatch):
                                     signal_fn=lambda pid, sig: sent.append((sig, sum(slept))))
     assert [sig for sig, _ in sent] == [signal.SIGTERM, signal.SIGKILL]
     assert duw.SIGNAL_RECORD_SECONDS <= sent[1][1] - 1
+
+
+def test_a_failed_child_reaches_the_parent_while_its_siblings_run(home, unit, monkeypatch):
+    """The unit runs the real delegate_task join in its own process; the gateway's pass over the cards tells the
+    parent, once, and the unit goes on (t_c524f8b0: a child blocked at 99 s was heard of after three hours)."""
+    import queue
+
+    import agent.subagents.spawn as dt
+    from terminal_backends.process_registry import process_registry
+    from tests.tools.test_delegate_dispatch_truth import _parent as truth_parent
+
+    monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
+    release, goals = threading.Event(), ["inspect module a", "inspect module b"]
+
+    def build(**kw):
+        from unittest.mock import MagicMock
+        child = MagicMock()
+        child._delegate_role, child._delegate_depth, child._interrupt_requested = "leaf", 1, False
+        child._subagent_id, child._parent_subagent_id, child._credential_pool = f"sa-{kw['task_index']}", None, None
+        child.model, child.prefill_messages = "m", None
+        return child
+
+    def run_child(task_index, goal, child=None, parent_agent=None, **kw):
+        entry = {"task_index": task_index, "status": "completed", "summary": "ok", "api_calls": 1,
+                 "duration_seconds": 1.0, "model": "m", "exit_reason": "completed"}
+        if task_index == 1:
+            release.wait(30)
+            return entry
+        return {**entry, "status": "failed", "summary": "Blocked on h", "error": "Blocked on h: no /mnt"}
+
+    monkeypatch.setattr(dt, "_build_child_agent", build)
+    monkeypatch.setattr(dt, "_run_single_child", run_child)
+    creds = {"model": "m", "provider": None, "base_url": None, "api_key": None, "api_mode": None, "command": None,
+             "args": None}
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    ad._records[unit.did] = {
+        "delegation_id": unit.did, "status": "running", "goals": goals, "goal": "2 parallel subagents",
+        "session_key": "k", "parent_session_id": "parent-1", "dispatched_at": time.time(), "kanban_unit": True,
+        "kanban_task_id": unit.task_id, "registry_profile_home": str(home), "is_batch": True}
+
+    def factory(record, parent):
+        record["source"] = {"kind": "batch", "tasks": [{"goal": g, "role": "leaf"} for g in goals]}
+        return dt.build_recovered_delegation_runner({**record, "live_delegation_id": unit.did}, None, truth_parent())
+
+    runner = threading.Thread(target=duw.run, kwargs={"runner_factory": factory, "parent_factory": _parent}, daemon=True)
+    runner.start()
+    try:
+        deadline = time.monotonic() + 30
+        while process_registry.completion_queue.empty() and time.monotonic() < deadline:
+            akb.drain_profile(home, BOOT, scan=lambda _t: [])
+            time.sleep(0.1)
+        notice = process_registry.completion_queue.get_nowait()
+        assert runner.is_alive() and _record(unit.did)["state"] == "running"
+        assert notice["task_failure_notice"] is True and notice["n_tasks"] == 2
+        assert notice["results"][0]["task_index"] == 0 and "no /mnt" in notice["results"][0]["error"]
+        akb.drain_profile(home, BOOT, scan=lambda _t: [])
+        assert process_registry.completion_queue.empty(), "the same failure was told twice"
+    finally:
+        release.set()
+        runner.join(30)
+    akb.drain_profile(home, BOOT, scan=lambda _t: [])
+    final = process_registry.completion_queue.get_nowait()
+    assert not final.get("task_failure_notice") and [r["status"] for r in final["results"]] == ["failed", "completed"]

@@ -166,7 +166,8 @@ class GatewayGoalManager(_Remote):
         s = self._state
         if resuming:  # also refresh the mirrored round before a local queue entry runs
             return self._rpc("is_waiting", resuming=True) is not False
-        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until):
+        if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None and not s.waiting_until
+                         and s.waiting_on_owner is None):
             return False
         return bool(self._rpc("is_waiting"))
 
@@ -228,8 +229,8 @@ class GatewayLoopManager(_Remote):
     def abandon_tick(self):
         self._rpc("abandon_tick")
 
-    def complete_tick(self, last_response):
-        decision = self._rpc("complete_tick", last_response or "")
+    def complete_tick(self, last_response, *, no_evidence=False):
+        decision = self._rpc("complete_tick", last_response or "", **({"no_evidence": True} if no_evidence else {}))
         return decision if isinstance(decision, dict) else {"status": None, "stopped": False,
                                                              "reason": "gateway unavailable", "message": ""}
 

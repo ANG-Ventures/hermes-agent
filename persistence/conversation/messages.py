@@ -1200,6 +1200,10 @@ class MessageRepository(Protocol):
         """Append one row and bump the session counters in one transaction; returns its id. With ``turn_lease_holder`` the turn lease on the session's conversation must still name that holder (an expired row that still names it is renewed for ``turn_lease_ttl_seconds``), else ``TurnLeaseLost``; ``None`` or an empty holder appends unfenced. A live compression lock never blocks an append. A session ended by compression raises ``CompressionClosed`` and a missing session row ``SessionRowMissing``."""
         ...
 
+    def append_unless_input_owner(self, session_id: SessionId, message: NewMessage, owner: str, *, taken_back: bool = False) -> Optional[MessageId]:
+        """``append`` (unfenced), unless the session or one it continues after a compression has a row ``has_gateway_input_owner`` finds for ``owner`` and ``taken_back``: then nothing is written and the answer is ``None``. The look and the insert are one transaction, so two callers cannot both write the row."""
+        ...
+
     def append_outside_turn(self, session_id: SessionId, role: str, content: str) -> Optional[MessageId]:
         """Append one row that no turn wrote (the mirror of a message sent to the chat) and return its id, with the refusals of an unfenced ``append``. While a live turn lease is held on the conversation the row waits instead (``None``): the release of that lease appends the waiting rows, in the order they came, behind the turn's own rows on the live continuation, so history the turn already sent to the model never changes. Rows a dead turn left waiting go in before the next row appended here."""
         ...
@@ -1464,8 +1468,8 @@ class MessageRepository(Protocol):
         """Whether a ``user`` row carries the platform message id inside the gateway steer origin envelope (``session_rules.fork_markers.STEER_ORIGIN_HEADER``), in its content or, on a steer row, its ``api_content``."""
         ...
 
-    def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
-        """Whether an unobserved active or compaction-archived ``user`` row of the session carries ``display_metadata.gateway_input_owner == owner``."""
+    def has_gateway_input_owner(self, session_id: SessionId, owner: str, *, taken_back: bool = False) -> bool:
+        """Whether an unobserved active or compaction-archived ``user`` row of the session carries ``display_metadata.gateway_input_owner == owner``. With ``taken_back`` also an inactive one (deactivated or rewound)."""
         ...
 
     def gateway_input_owner_row(self, session_id: SessionId, owner: str) -> Optional[MessageId]:

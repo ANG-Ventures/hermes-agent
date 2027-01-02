@@ -75,6 +75,15 @@ def carrier_session(tmp_path):
     db.close()
 
 
+@pytest.fixture(params=["off", "shadow", "on"])
+def origin_switch(request, monkeypatch):
+    """``records.message_origin``, for a test whose answer must hold in every mode."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: request.param)
+    return request.param
+
+
 def _dispatch(sid: str, name: str) -> dict:
     return server._methods["command.dispatch"](
         "request-id",
@@ -108,7 +117,7 @@ def _assert_scaffold_preserved(
 
 
 @pytest.mark.parametrize("origin", ["wake", "human", None])
-def test_a_retried_row_keeps_its_writer(carrier_session, origin):
+def test_a_retried_row_keeps_its_writer(carrier_session, origin, origin_switch):
     """The client sends /retry's text back as its next prompt. It is whoever wrote the retried row, not the person."""
     from tui_gateway.server import _write_submit_user_row
 
@@ -121,7 +130,38 @@ def test_a_retried_row_keeps_its_writer(carrier_session, origin):
     assert _write_submit_user_row(session, "a new ask", None)["origin"] == "human"
 
 
-def test_a_retried_ask_keeps_its_writer_without_its_summary(carrier_session):
+def test_retry_passes_over_an_imported_review(carrier_session, origin_switch):
+    """Sent again, a review's prompt would lose the stamp that hides it."""
+    _db, install = carrier_session
+    review = [{"role": "user", "content": "look back", "origin": "review"}, {"role": "assistant", "content": "noted"}]
+    sid, _key, session = install(
+        [{"role": "user", "content": "ship it", "origin": "human"}, {"role": "assistant", "content": "done"}, *review])
+    assert _dispatch(sid, "retry")["result"] == {"type": "send", "message": "ship it"}
+    assert session["history"] == []
+    sid, key, session = install(review)
+    before = list(session["history"])  # with the switch on a loaded conversation leaves a review out
+    assert "no previous user message" in _dispatch(sid, "retry")["error"]["message"]
+    assert session["history"] == before and len(transcript_rows(_db, key)) == 2
+
+
+@pytest.mark.parametrize("name, sent, left", [("retry", "card done", 2), ("undo", "ship it", 0)])
+def test_retry_sends_the_last_turn_and_undo_takes_back_the_persons(carrier_session, monkeypatch, name, sent, left):
+    """Switch on. A nudge inside the wake's turn is not the turn, and /undo counts only what a person sent."""
+    from session_rules import origin
+    from session_rules.turns import LATE_LSP_NOTE_OPENING
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: "on")
+    db, install = carrier_session
+    sid, key, session = install([
+        {"role": "user", "content": "ship it", "origin": "human"}, {"role": "assistant", "content": "shipped"},
+        {"role": "user", "content": "card done", "origin": "wake"}, {"role": "assistant", "content": "draft"},
+        {"role": "user", "content": LATE_LSP_NOTE_OPENING + "]", "origin": "continuation"},
+        {"role": "assistant", "content": "failed"}])
+    assert _dispatch(sid, name)["result"]["message"] == sent
+    assert len(session["history"]) == len(conversation(db, key)) == left
+
+
+def test_a_retried_ask_keeps_its_writer_without_its_summary(carrier_session, origin_switch):
     """One resend uses the note up, in this process or in the compute host that runs the turn."""
     from gateway.written import take_host_prompt
     from tui_gateway.server import _compute_host_turn_frame, _write_submit_user_row

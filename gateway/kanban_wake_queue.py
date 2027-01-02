@@ -46,6 +46,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from agent.daemon_pool import DaemonThreadPoolExecutor
+from gateway import kanban_wake_carry as wake_carry
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 from hermes_cli.kanban_identity import actor_evaluation
@@ -68,10 +69,12 @@ _PASSABLE = frozenset({"commented", "edited", "attached", "mechanical_wake", "re
 HOUSEKEEPING_KINDS = frozenset({
     "heartbeat", "claim_extended",                                  # the worker that held the card still lives
     "loop_host_ended", "orphans_reaped", "worker_leftovers_reaped",  # processes of a run that is over
+    "loop_host_transcript_owed", "loop_host_transcript_tried", "loop_host_transcript",  # its session store, fetched later
     "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
     "allocation_wait",                                              # no host is free yet: the card stays ready
     "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
-    "boomerang_helper_answer",                                      # another event's helper answered
+    "boomerang_helper_grant", "boomerang_helper_answer",            # another event's helper started, or answered
+    "attachment_read",                                              # someone was handed a file's bytes
     "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
 _CHECK_TRIES, _CHECK_RETRY_S = 3, 2.0
@@ -201,10 +204,11 @@ class ChildRun:
         self._routes: list[str] = []
         self._ids: dict[str, str] = {}   # a planned route that names a slot -> the same route with its model id
         self._mode = ""
+        self.moved_to: Optional[str] = None   # where the last helper's own fallback list took it
 
     def trying(self, route: str, mode: str) -> None:
         self._routes.append(route)
-        self._mode = mode
+        self._mode, self.moved_to = mode, None
         self._note_tried()
 
     def _note_tried(self) -> None:
@@ -223,7 +227,8 @@ class ChildRun:
             return result
         on, planned = result.get("route") or {}, self._routes[-1]
         if on.get("fallback_activated"):   # its own chain took over: the route it ended on
-            self._routes.append(f"{on.get('provider') or '?'}/{on.get('model') or '?'}")
+            self.moved_to = f"{on.get('provider') or '?'}/{on.get('model') or '?'}"
+            self._routes.append(self.moved_to)
         elif result.get("model"):
             self._ids[planned] = f"{planned.partition('/')[0]}/{result['model']}"
         self._note_tried()
@@ -243,6 +248,11 @@ def child_run(route: str, mode: str) -> ChildRun:
     run = CHILD_RUN.get() or ChildRun()
     run.trying(route, mode)
     return run
+
+
+def moved_to() -> Optional[str]:
+    run = CHILD_RUN.get()
+    return run.moved_to if run else None
 
 
 def child_seen(record: dict) -> dict:
@@ -391,14 +401,14 @@ def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     from gateway import kanban_boomerang_wake as ah
 
     state = ah.BoomerangWakeState()
-    rows = ah._row_mode(state)   # they are on the board, also when the file is gone
-    if not event_ids or not (rows or state.path.exists()):
+    if not event_ids:
         return {}
-    if rows:   # the closed ones are read by event
-        claims = state.claims_of([ah.claim_key(board, task_id, i) for i in event_ids])
-    else:
-        with ah._LOCK:
-            claims = state._claims_of(state._read(shared=True))
+    if ah._row_mode(state):
+        return state.claim_outcomes(board, task_id, event_ids)
+    if not state.path.exists():
+        return {}
+    with ah._LOCK:
+        claims = state._claims_of(state._read(shared=True))
     owned = {i: claims.get(ah.claim_key(board, task_id, i)) for i in event_ids}
     return {i: claim.get("outcome") for i, claim in owned.items() if isinstance(claim, dict)}
 
@@ -543,11 +553,13 @@ def merge_hold_stop_file_path() -> Path:
     return get_hermes_home() / "state" / MERGE_HOLD_STOP_FILE
 
 
-def merge_hold(task_id: str, read_comments: Callable[[], list]) -> bool:
+def merge_hold(task_id: str, read_comments: Callable[[], list], row_open: Callable[[], bool]) -> bool:
     """An operator's ``merge-hold: <reason>`` comment is active on the card, by the lander's own rule (hermes-home
     ``land_on_approve.merge_hold_reason``): the newest line of an operator writing outside a worker run wins, and
-    ``merge-hold: release`` lifts it. Comments that cannot be read count as a hold. False while the row's stop file
-    is present."""
+    ``merge-hold: release`` lifts it. A comment is stored without its indent, so an indented release, which is an
+    example, reads here like a real one: ``row_open`` (``kanban_records_pr_state.card_held``) also holds the card. A card
+    held before it had rows goes by its comments alone. What cannot be read counts as a hold. False while the row's
+    stop file is present."""
     from hermes_cli.kanban_close_on_guard import comment_can_hold
 
     if merge_hold_stop_file_path().exists():
@@ -558,15 +570,18 @@ def merge_hold(task_id: str, read_comments: Callable[[], list]) -> bool:
             lines = _MERGE_HOLD_RE.findall(c.body or "")
             if lines and c.run_id is None and comment_can_hold(c.author, c.body):
                 held = lines[-1].strip().lower() != "release"
+        return held or row_open()
     except Exception as exc:  # health: allow BLE001 -- unread comments may hold a hold: the owner reads the PR
         logger.warning("kanban boomerang-wake: comments of %s not read for a merge-hold (%s); surfacing", task_id, exc)
         return True
-    return held
 
 
-def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health: Any, memo: dict) -> Any:
-    """The disposition of one card event against ``task`` as given (blocking: PR health)."""
+def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health: Any, memo: dict,
+                 hold_open: Optional[bool] = None) -> Any:
+    """The disposition of one card event against ``task`` as given (blocking: PR health). ``hold_open``: the card's
+    hold row, when the caller read it; else it is read on ``conn``."""
     from gateway import kanban_boomerang_wake as ah
+    from hermes_cli.kanban_records_pr_state import card_held
 
     payload = ev.payload
     if ev.kind == "review_requested":
@@ -575,7 +590,8 @@ def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health
                                     pr_health, memo)
         payload["human_reviewer"] = ah.human_reviewer(ev.payload, task)
         payload["operator_read"] = ah.operator_read(task)
-        payload["merge_hold"] = merge_hold(tid, lambda: kb.list_comments(conn, tid))
+        payload["merge_hold"] = merge_hold(tid, lambda: kb.list_comments(conn, tid),
+                                           lambda: card_held(conn, tid) if hold_open is None else hold_open)
         payload["park_return"] = ah.park_return(ev.payload, task)
     return ah.classify_event(ev.kind, payload, task, retries)
 
@@ -682,9 +698,9 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
         return StartCheck("drop", "the review was answered", home)
     # A crash wake already counted its own retry when it was claimed.
     retries = 0 if claim.get("row") == "crash_first_occurrence" else state.retries(tid)
-    # The review's own run and the comments are all the classifier reads from the board: they are on ``card``.
+    # The review's own run, the comments and the hold row are all the classifier reads from the board: they are on ``card``.
     read = SimpleNamespace(get_run=lambda _conn, _run_id: card.run, list_comments=lambda _conn, _tid: card.comments)
-    disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {})
+    disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {}, card.hold_open)
     switched = disp.row in (ah.ROW_REVIEW_DEADMAN, ah.ROW_MECHANICAL_WAKE) and not ah.row_enabled(disp.row)
     if disp.verdict != AUTO or switched:
         return StartCheck("surface", f"the card is now the owner's to read (row {disp.row}{', off' if switched else ''})", home)
@@ -883,6 +899,9 @@ async def send_part(runner: Any, state: Any, handback: dict, part: str, failure:
     try:
         if part == ah.PART_TURN:
             return await ah.resurface(runner, handback, handback.get("turn"))
+        if handback.get("carry") and not await wake_carry.keep(runner, handback):
+            failure["error"] = "line not kept for the chat's next message"
+            return False
         if handled:
             refused = turn_failure is not None or bool(handback.get("turn_failed"))
             return await ah._deliver_handled_line(runner, handback, handback, turn_failed=refused)

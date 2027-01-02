@@ -1,6 +1,7 @@
 """``review_steps``: what each event did to a card's review, kept by the board file and read instead of the events."""
 from __future__ import annotations
 
+import contextlib
 import json
 import random
 import sqlite3
@@ -10,8 +11,10 @@ import pytest
 
 from gateway import kanban_boomerang_wake as wake
 from tests.hermes_cli import kanban_records_board as rec
+from tests.hermes_cli.test_kanban_db_init import _make_legacy_db, _setup_home
 from tests.hermes_cli.test_kanban_records_prs import _cli
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_records_reviews as krv
 from hermes_cli import kanban_records_schema as krs
 from hermes_cli import record_switch
@@ -119,6 +122,67 @@ def test_the_verbs_leave_steps_that_answer_as_their_events_do(conn):
             raise ZeroDivisionError
 
 
+def _raw(conn, tid, status, who=None):
+    conn.execute("UPDATE tasks SET status = ?, assignee = COALESCE(?, assignee) WHERE id = ?", (status, who, tid))
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_a_raw_return_to_review_is_with_the_reviewer_it_names(home, conn, mode):
+    """The cycle is written inside the insert of the hand-off, before the file's own trigger has run."""
+    _mode(home, mode)
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    assert kb.claim_task(conn, tid) and kb.request_review(conn, tid, summary="s", reviewer="human:one", force=True)
+    assert kb.assign_task(conn, tid, "human:two")
+    _raw(conn, tid, "todo")
+    _raw(conn, tid, "review", "human:three")
+    assert kb._latest_review_provenance(conn, tid) == "human:three"
+    assert [r[0] for r in conn.execute("SELECT reviewer FROM review_cycles WHERE task_id = ?", (tid,))] == ["human:three"]
+
+
+VERBS = {
+    "assign": lambda conn, tid, who: kb.assign_task(conn, tid, who),
+    "block": lambda conn, tid, who: kb.block_task(conn, tid, kind="needs_input", reason="wait"),
+    "unblock": lambda conn, tid, who: kb.unblock_task(conn, tid),
+    "hand": lambda conn, tid, who: kb.request_review(conn, tid, summary="s", reviewer=who, force=True),
+    "comment": lambda conn, tid, who: kb.add_comment(conn, tid, "worker", "note"),
+    "send back": lambda conn, tid, who: kb.request_sendback(conn, tid, payload={"source": "ci-red", "reason": "r", "summary": "s"}),
+    "raw review": lambda conn, tid, who: _raw(conn, tid, "review", who),
+    **{f"raw {s}": lambda conn, tid, who, s=s: _raw(conn, tid, s) for s in ("todo", "blocked", "ready")},
+}
+
+
+def _recorded(conn, history):
+    """The card's cycles and its reviewer after each move. Events are counted from the card's first."""
+    tid, seen = kb.create_task(conn, title="t", assignee="worker"), []
+    first = conn.execute("SELECT min(id) FROM task_events WHERE task_id = ?", (tid,)).fetchone()[0]
+    for act, who in history:
+        with contextlib.suppress(ValueError, RuntimeError):   # a verb that refuses the move
+            VERBS[act](conn, tid, who)
+        cycles = [(r[0], r[1], r[2] and r[2] - first, r[3] and r[3] - first, r[4]) for r in conn.execute(
+            "SELECT implementer, reviewer, open_event, close_event, outcome FROM review_cycles WHERE task_id = ? ORDER BY id", (tid,))]
+        seen.append((act, who, kb.get_task(conn, tid).status, kb._latest_review_provenance(conn, tid), cycles))
+    return seen
+
+
+def _history(seed):
+    pick = random.Random(seed)
+    return [(pick.choice(tuple(VERBS)), f"human:{n}") for n in range(20)]
+
+
+@pytest.mark.parametrize("history", [
+    [("raw review", "human:1"), ("raw todo", ""), ("assign", "human:2"), ("raw review", "human:3")],
+    [("raw review", "human:1"), ("assign", "human:2"), ("raw todo", ""), ("raw review", "human:3")],
+    [("hand", "human:1"), ("block", ""), ("raw todo", ""), ("assign", "human:2"), ("unblock", ""), ("raw review", "human:3")],
+    [("hand", "human:1"), ("block", ""), ("unblock", ""), ("raw todo", ""), ("assign", "human:2"), ("raw review", "human:3")],
+    *map(_history, range(40))])
+def test_the_stored_cycles_are_those_the_events_give(home, conn, monkeypatch, history):
+    """The writers ask the reader in the middle of a statement: compare what they stored, not only what it says later."""
+    _mode(home, "on")
+    recorded = _recorded(conn, history)
+    monkeypatch.setattr(krv, "cycle_steps", kb._event_cycle_scan)
+    assert recorded == _recorded(conn, history)
+
+
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 def test_each_mode_reads_its_own_source(home, conn, caplog, mode):
     _mode(home, mode)
@@ -141,6 +205,16 @@ def test_a_raw_shell_and_an_older_build_leave_their_steps_too(home, conn):
     assert [tuple(r) for r in conn.execute("SELECT kind, phase, source FROM review_steps")] == [("review_requested", "in", "event")]
 
 
+def test_a_board_with_text_ids_has_its_triggers_back_after_the_migration(tmp_path, monkeypatch):
+    """The migration drops the old ``task_events``, and the triggers of a table go with it."""
+    path = _setup_home(tmp_path, monkeypatch)
+    _make_legacy_db(path)
+    with kbc.connect_closing(path) as conn:
+        event = _event(conn, "task-1", "review_requested", {})
+        conn.execute("UPDATE task_events SET payload = '{\"review_exit_id\": 7}' WHERE id = ?", (event,))
+        assert [tuple(r) for r in conn.execute("SELECT event_id, phase, exit_id FROM review_steps")] == [(event, "in", 7)]
+
+
 def test_a_rebuild_fills_what_is_missing_and_undo_takes_only_that(conn):
     old, new = kb.create_task(conn, title="old"), kb.create_task(conn, title="new")
     _event(conn, old, "review_requested", {"reviewer": "argus"})
@@ -152,6 +226,18 @@ def test_a_rebuild_fills_what_is_missing_and_undo_takes_only_that(conn):
     assert conn.execute("SELECT count(*) FROM review_steps WHERE source = 'rebuilt'").fetchone()[0] == 2
     assert _cli(*base, "--undo", "--apply") == 0
     assert [r[0] for r in conn.execute("SELECT task_id FROM review_steps")] == [new]
+
+
+def test_undo_leaves_a_step_that_a_live_event_has_changed(conn):
+    """Its own event may be pruned since: no rebuild would bring the step back."""
+    tid = kb.create_task(conn, title="t")
+    entered = _event(conn, tid, "review_requested", {"source": "lifecycle_entry_repair"})
+    conn.execute("DELETE FROM review_steps")
+    krs.fill_review_steps(conn, tid)
+    _event(conn, tid, "unblocked", {"status": "review"})
+    conn.execute("DELETE FROM task_events WHERE id = ?", (entered,))
+    assert _cli("--board", "default", "records", "rebuild", "--undo", "--apply") == 0
+    assert conn.execute("SELECT resumed FROM review_steps WHERE event_id = ?", (entered,)).fetchone()[0] == 1
 
 
 def test_the_steps_go_with_the_card_and_with_a_rollback(conn):

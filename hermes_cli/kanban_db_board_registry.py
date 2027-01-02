@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -207,11 +208,10 @@ def board_named_by_pin(raw: str, *, home: Optional[Path] = None) -> str:
         foreign = home is not None
         pin = Path(raw).expanduser()
         found = PINNED_SLUG
-        with _kb.enumerating_boards():
-            for slug, path in (board_db_layout(home) if foreign else board_db_layout()):
-                if _kb._pin_file_agrees(path, pin):
-                    found = slug
-                    break
+        for slug, path in (board_db_layout(home) if foreign else board_db_layout()):
+            if _kb._pin_file_agrees(path, pin):
+                found = slug
+                break
         _PINNED_BOARD_ERRORS.pop(raw, None)
         return found
     except Exception as exc:  # RC-11: total; the pin still routes every open.
@@ -263,11 +263,10 @@ def board_for_conn(conn: sqlite3.Connection) -> Optional[str]:
             return _kb._same_path(here, path)
 
         found: Optional[str] = None
-        with _kb.enumerating_boards():
-            for slug, path in board_db_layout():
-                if owns(path):
-                    found = slug
-                    break
+        for slug, path in board_db_layout():
+            if owns(path):
+                found = slug
+                break
         if found is None and raw and owns(Path(raw).expanduser()):
             # No layout board owns ``here`` and ``here`` IS the pin's file, so it is the pinned
             # board. Never re-resolve ``raw``: a pin alias swapped since the compare would name a
@@ -285,6 +284,41 @@ def _unreadable(slug: str, exc: BaseException) -> KanbanBoardUnreadable:
     )
 
 
+# What the unblock_when sweep reads of a parked card: its latest park, the comments since, and a scheduled card's body.
+# ``+kind`` keeps SQLite on the card's own events; on (kind, created_at) it walks every park of the board per card.
+_PARK_TEXT_SQL = """
+SELECT t.id, e.payload, CASE t.status WHEN 'scheduled' THEN t.body END,
+       (SELECT group_concat(c.body, char(10)) FROM task_comments c
+        WHERE c.task_id = t.id AND c.created_at >= COALESCE(e.created_at, 0))
+FROM tasks t LEFT JOIN task_events e ON e.id = (
+    SELECT MAX(id) FROM task_events WHERE task_id = t.id AND +kind = t.status)
+WHERE t.status IN ('blocked', 'scheduled') ORDER BY t.id"""
+
+
+def parked_on(kind: str, target: str) -> list[str]:
+    """The parked cards of every live board whose park names ``<kind>:<target>`` (``card_done`` or ``obligation_resolved``
+    and an id); one of another board than the default as ``board:id``. Which of several predicates is in force is the sweep's to say (hermes-home
+    ``kanban-unblock-when-sweep.py``). Any mention counts here: a park that waits on it is never missed, and one that
+    was re-pointed can be named too. An unreadable board raises :class:`KanbanBoardUnreadable`."""
+    from hermes_cli import kanban_db_waits as waits
+    from hermes_cli.kanban_records import _layout
+
+    _kb = _facade()
+    names = re.compile(rf"{kind}:(?:[\w-]+:)?{re.escape(target)}(?!\w)", re.IGNORECASE)
+    found: list[str] = []
+    for slug, path in _layout():
+        try:
+            with _kb.connect_closing(path, readonly=True) as conn:
+                rows = waits.find_open(conn, kind=kind, scope="park") if waits.mode() != "off" else ()
+                typed = {w.task_id for w in rows if names.fullmatch(f"{kind}:{w.target}")}
+                found += [tid if slug == _kb.DEFAULT_BOARD else f"{slug}:{tid}"
+                          for tid, *texts in conn.execute(_PARK_TEXT_SQL)
+                          if tid in typed or any(names.search(text or "") for text in texts)]
+        except Exception as exc:
+            raise _unreadable(slug, exc) from exc
+    return found
+
+
 def board_of_task(task_id: str) -> str:
     """The ONE board holding ``task_id``, probed read-only across every board on disk.
 
@@ -299,27 +333,26 @@ def board_of_task(task_id: str) -> str:
     if not tid:
         raise KanbanCardNotFound("kanban: a card id is required to derive its board.")
     hits: list[str] = []
-    with _kb.enumerating_boards():
-        boards, archived, leftovers = searched_boards()
-        for slug, path in boards:
-            if not path.exists():
-                continue
-            # One indexed SELECT per board on a ``mode=ro`` open (never creates, never migrates).
-            # A file without a ``tasks`` table (0-byte phantom, foreign sqlite) fails it with
-            # ``no such table``: the same not-a-board verdict as ``connect_readonly``'s
-            # ``assert_is_board_db``, without its second query per board (RC-2 cost).
-            try:
-                conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-            except Exception as exc:
-                raise _unreadable(slug, exc) from exc
-            try:
-                row = conn.execute("SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (tid,)).fetchone()
-            except sqlite3.Error as exc:
-                raise _unreadable(slug, exc) from exc
-            finally:
-                conn.close()
-            if row is not None:
-                hits.append(slug)
+    boards, archived, leftovers = searched_boards()
+    for slug, path in boards:
+        if not path.exists():
+            continue
+        # One indexed SELECT per board on a ``mode=ro`` open (never creates, never migrates).
+        # A file without a ``tasks`` table (0-byte phantom, foreign sqlite) fails it with
+        # ``no such table``: the same not-a-board verdict as ``connect_readonly``'s
+        # ``assert_is_board_db``, without its second query per board (RC-2 cost).
+        try:
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        except Exception as exc:
+            raise _unreadable(slug, exc) from exc
+        try:
+            row = conn.execute("SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (tid,)).fetchone()
+        except sqlite3.Error as exc:
+            raise _unreadable(slug, exc) from exc
+        finally:
+            conn.close()
+        if row is not None:
+            hits.append(slug)
     if not hits:
         skipped = f"; skipped {archived} archived, pass --board <slug> to read one" if archived else ""
         skipped += "".join(f"; ignored {d}: empty kanban.db, no board.json" for d in leftovers)
@@ -338,8 +371,7 @@ def locate(task_id: str) -> tuple[str, str]:
     if raw:
         return board_named_by_pin(raw), raw
     slug = board_of_task(task_id)
-    with _kb.enumerating_boards():
-        return slug, str(_kb._board_db_path_ignoring_pin(slug))
+    return slug, str(_kb._board_db_path_ignoring_pin(slug))
 
 
 def worker_scope_refusal(own_task: str, target: str) -> str:

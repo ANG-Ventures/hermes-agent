@@ -42,7 +42,8 @@ from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.import_record import protected_destination, record_plain_restore_start
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROFILE_HISTORY_STORES, PROVIDER_PLUGIN_SNAPSHOT_PARTS,
-    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_import_staging, is_proxy_token_path, profile_root_entry)
+    SECRET_CACHE_FILES, external_lands_on_proxy_token, is_import_staging, is_proxy_token_path, maintenance_folders,
+    profile_root_entry)
 from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
 from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
@@ -61,11 +62,10 @@ from hermes_cli.backup_restore import (
     _is_store_file, copy_not_kept, copy_out_run, is_session_file, keeping_copy, quick_snapshot_entries, restorable_store_copy,
     named_snapshot_faults, snapshot_restorable, unrestorable_copies, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
-    _restore_auth_json, _restore_snapshot_entry,
-    _safe_restore_db, _set_config_path_value,
+    _restore_auth_json, _safe_restore_db, _set_config_path_value,
     _validate_backup_zip, _is_database_member, quick_walk, without_listed_sidecars,
 )
-from hermes_cli.backup_session_files import SnapshotSessionFiles, ZippedSessionFiles, beside_live, in_a_shard, whose_side
+from hermes_cli.backup_session_files import HeldSessionFiles, SnapshotSessionFiles, ZippedSessionFiles, beside_live, in_a_shard, not_in_trash_yet, restore_beside, whose_side
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +218,7 @@ _EXCLUDED_ROOT_PATH_GLOBS = (
     ("var", "graphify"),                    # code-graph builds (rebuilt from the repos)
     ("mirrors",),                           # bare git mirrors of GitHub repos (`kanban clone` objects)
     ("runtime", "hermes-agent"),           # deploy checkout of the fork, advanced by fleet/deploy.sh
+    ("runtime", "hermes-agent-commits"),   # one checkout per deployed commit, built again from git (commit_folders)
     ("kanban", "workspaces-aside"),         # parked kanban scratch workspaces (same class as workspaces/)
     ("state", "test-gate", "cache"),        # test-gate PASS cache, keyed by tree hash
     # 2026-10-18 (Apollo ruling, t_5bea54fb): 420.6 GiB of sub-VPS failure evidence, 59 % of the post-fix full. Its
@@ -251,7 +252,7 @@ _EXCLUDED_ROOT_PATH_GLOBS = (
 # ROOT-anchored FILE globs: one fnmatch pattern per path component and the same length as the path, so
 # ``var/oneshot/*.tgz`` matches only files directly in var/oneshot/. 2026-10-25 (t_7da95544):
 _EXCLUDED_ROOT_FILE_PATH_GLOBS = (
-    ("var", "oneshot", "*.tgz"),            # land-home-pr.sh `git archive` exports shipped to ACE-AI (~190 MB each,
+    ("var", "oneshot", "*.tgz"),            # land-home-pr.sh `git archive` exports shipped to a pool host (~190 MB each,
                                             # 176 of them = 28 GiB); regenerable from the PR ref
     ("state", "gitconfig-watch", "*.ndjson"),  # gcw_es / backstop_poller append-only event logs (22 GiB); the
                                             # restic machine lane excludes them for the same reason
@@ -1274,15 +1275,15 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
 def _import_skipped(rel: str, root: Path = Path()) -> bool:
     """Skip runtime and host-managed state, PM roots and SQLite sidecars. At publication,
     *root* also lets us check the actual destination of import state. A ``.db`` member is
-    page-restored into the live file, and a sidecar from a different image would replay a foreign
-    WAL on next open (older archives may ship these)."""
+    page-restored into the live file, and a sidecar from a different image (in any case: a Mac's disk
+    opens ``one.DB-WAL`` as the live WAL) would replace its last turns or replay a foreign WAL."""
     try:
         parts = tuple(normalize_archive_parts(rel))
     except ValueError:
         return False  # A rejected traversal is still reported by the import itself.
     return (parts[-1] in _IMPORT_SKIP_NAMES or parts[0] in HOST_MANAGED_ROOT_DIRS or
             profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS or is_proxy_token_path(parts) or
-            rel.endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts) or protected_destination(root.joinpath(*parts)))
+            parts[-1].casefold().endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts) or protected_destination(root.joinpath(*parts)))
 
 
 def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
@@ -1494,7 +1495,7 @@ def _import_members(
         rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
         if member.startswith(_EXTERNAL_PREFIX) or is_profile_staging(parts := Path(rel).parts):
             continue  # restored under $HOME, outside every runtime authority; a staging tree is never restored
-        if len(parts) >= 3 and parts[0] == "profiles":
+        if len(parts) >= 3 and parts[0].casefold() == "profiles":
             home = hermes_root / parts[0] / parts[1]
             if home.resolve().is_relative_to(root_res):
                 homes.add(home)
@@ -1502,7 +1503,7 @@ def _import_members(
             continue  # restored as a pair under the cron store's own lock
         target = hermes_root / rel
         if target.suffix == ".db" and target.resolve().is_relative_to(root_res) and not session_file_place(parts):
-            homes.update([target.absolute().parent, target.resolve().parent])  # a session file's folder is no home
+            homes.update(maintenance_folders(target))  # a session file's folder is no home
     homes.update(keep_host.homes() if keep_host else ())
     with exclusive_maintenance(homes):
         if not keep_host:
@@ -1559,9 +1560,9 @@ def _import_members_exclusive(
     # would otherwise create newly restored files as 0600.
     new_file_mode = _default_new_file_mode()
     live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
-    session_files = SessionFileMembers(zf, hermes_root)  # folded into their state.db, never written into a home
+    session_files, held = SessionFileMembers(zf, hermes_root), HeldSessionFiles(hermes_root)  # folded into their state.db, never written into a home
 
-    for member in members:
+    for member in not_in_trash_yet(zf, members, prefix, hermes_root):
         # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
         if member.startswith(_EXTERNAL_PREFIX):
             if not member[len(_EXTERNAL_PREFIX):]:
@@ -1609,7 +1610,7 @@ def _import_members_exclusive(
             continue
 
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            held.make_way(target)
             if target.suffix == ".db" or _is_database_member(zf, member):
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.
@@ -2304,7 +2305,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             continue  # restored with jobs.json under the cron store's own lock
         entry = _entry_paths(rel)
         if entry and entry[1].suffix == ".db" and not is_session_file(rel):  # a session file's home is ``home``
-            homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
+            homes.update(maintenance_folders(entry[1]))
     with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
@@ -2337,7 +2338,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
                 continue  # a session file is never written into a home: restored_snapshot_state folded it into state.db
             entry = _entry_paths(rel)  # None, or a failure below, only for what changed after snapshot_restorable passed it
-            if entry and _restore_snapshot_entry(rel, state.source(rel, entry[0]), beside_live(rel, entry[1]), snap_dir):
+            if entry and restore_beside(rel, entry, state, snap_dir):
                 restored += 1
                 state_restored = state_restored or rel == "state.db"
             else:

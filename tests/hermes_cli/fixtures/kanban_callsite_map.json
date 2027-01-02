@@ -65,8 +65,6 @@
    "hermes_cli.kanban_boomerang_default.wake_route",
    "hermes_cli.kanban_db.apply_batch_route_writes",
    "hermes_cli.kanban_db.arm_review_stale_alerts",
-   "hermes_cli.kanban_db.backfill_notify_sub_user_ids",
-   "hermes_cli.kanban_db.backfill_unhomed",
    "hermes_cli.kanban_db.card_home_fields",
    "hermes_cli.kanban_db.card_records",
    "hermes_cli.kanban_db.clear_all_lane_model_overrides",
@@ -74,12 +72,12 @@
    "hermes_cli.kanban_db.clear_pin_flagship_reason",
    "hermes_cli.kanban_db.created_skills_auto_added",
    "hermes_cli.kanban_db.dedupe_notify_subs",
-   "hermes_cli.kanban_db.find_homeless_open_tasks",
    "hermes_cli.kanban_db.find_stranded_by_triage",
    "hermes_cli.kanban_db.get_lane_model_override",
    "hermes_cli.kanban_db.list_lane_model_overrides",
    "hermes_cli.kanban_db.own_cards",
    "hermes_cli.kanban_db.pin_flagship_reason",
+   "hermes_cli.kanban_db.record_attachment_read",
    "hermes_cli.kanban_db.reset_stranded_workspace",
    "hermes_cli.kanban_db.review_awaiting_human",
    "hermes_cli.kanban_db.review_claim_run_for_session",
@@ -251,8 +249,6 @@
   "hermes_cli.kanban_db.archive_task": "record",
   "hermes_cli.kanban_db.arm_review_stale_alerts": "local_only",
   "hermes_cli.kanban_db.assign_task": "record",
-  "hermes_cli.kanban_db.backfill_notify_sub_user_ids": "local_only",
-  "hermes_cli.kanban_db.backfill_unhomed": "local_only",
   "hermes_cli.kanban_db.block_task": "record",
   "hermes_cli.kanban_db.board_identity_matches": "local_policy",
   "hermes_cli.kanban_db.board_stats": "record",
@@ -273,7 +269,6 @@
   "hermes_cli.kanban_db.edit_task": "record",
   "hermes_cli.kanban_db.enforce_operator_flag_gate": "local_policy",
   "hermes_cli.kanban_db.explain_complete_refusal": "record",
-  "hermes_cli.kanban_db.find_homeless_open_tasks": "local_only",
   "hermes_cli.kanban_db.find_stranded_by_triage": "local_only",
   "hermes_cli.kanban_db.gated_claim": "claim_liveness",
   "hermes_cli.kanban_db.get_attachment": "record",
@@ -301,6 +296,7 @@
   "hermes_cli.kanban_db.reassign_task": "record",
   "hermes_cli.kanban_db.reclaim_task": "claim_liveness",
   "hermes_cli.kanban_db.recompute_ready": "record",
+  "hermes_cli.kanban_db.record_attachment_read": "local_only",
   "hermes_cli.kanban_db.release_unbound_review_claim": "claim_liveness",
   "hermes_cli.kanban_db.reopen_review_task": "record",
   "hermes_cli.kanban_db.reopen_task": "record",
@@ -963,7 +959,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
-     "count": 5,
+     "count": 4,
      "kind": "handle",
      "mode": "positional"
     },
@@ -1057,7 +1053,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.get_task",
-     "count": 3,
+     "count": 2,
      "kind": "store"
     },
     {
@@ -1094,18 +1090,6 @@
    ],
    "_cmd_home_lint": [
     {
-     "callee": "hermes_cli.kanban_db.backfill_unhomed",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.find_homeless_open_tasks",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
      "callee": "hermes_cli.kanban_open_pr.find_done_with_open_pr",
      "count": 1,
      "kind": "handle",
@@ -1113,7 +1097,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.connect_closing",
-     "count": 2,
+     "count": 1,
      "kind": "open"
     }
    ],
@@ -1369,19 +1353,6 @@
     {
      "callee": "hermes_cli.kanban_db_connect.connect_closing",
      "count": 1,
-     "kind": "open"
-    }
-   ],
-   "_cmd_notify_repair": [
-    {
-     "callee": "hermes_cli.kanban_db.backfill_notify_sub_user_ids",
-     "count": 2,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.connect_closing",
-     "count": 2,
      "kind": "open"
     }
    ],
@@ -2717,6 +2688,12 @@
    "_handle_attachment_read": [
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.record_attachment_read",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

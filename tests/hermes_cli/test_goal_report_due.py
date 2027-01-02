@@ -114,11 +114,23 @@ def test_an_undispatched_report_wake_is_given_back(mgr):
 
 
 def test_a_paused_goal_and_an_abandoned_goal_are_not_woken(mgr):
-    mgr.clock["t"] += goals._IDLE_WAKE_HORIZON_S + 60
+    mgr.clock["t"] += goals.status_due.IDLE_WAKE_HORIZON_S + 60
     assert mgr.idle_wake_prompt() is None
-    mgr.clock["t"] -= goals._IDLE_WAKE_HORIZON_S - 3600
+    mgr.clock["t"] -= goals.status_due.IDLE_WAKE_HORIZON_S - 3600
     mgr.pause()
     assert mgr.idle_wake_prompt() is None
+
+
+def test_a_park_longer_than_the_idle_horizon_still_ends(mgr):
+    """A goal parked to a dated read a day out was taken for an abandoned one and never woken (t_949fdec4)."""
+    mgr.set_report_minutes(0)
+    mgr.wait_for_seconds(24 * 3600, reason="the dated read")
+    mgr.clock["t"] += 24 * 3600 - 1
+    assert mgr.idle_wake_prompt() is None
+    mgr.clock["t"] += goals.status_due.IDLE_WAKE_HORIZON_S + 2
+    assert goals.GoalManager("sess").idle_wake_prompt() is None     # nobody polled for 6 h after it: abandoned
+    mgr.clock["t"] -= goals.status_due.IDLE_WAKE_HORIZON_S
+    assert goals.GoalManager("sess").idle_wake_prompt()
 
 
 def _race(mgr, monkeypatch, write):
@@ -203,7 +215,7 @@ def test_cli_and_tui_keep_a_quiet_made_in_the_turn_they_just_ran(mgr, monkeypatc
 @pytest.mark.parametrize("surface", ["cli", "tui"])
 def test_a_quality_gate_retry_is_the_loops_own_turn(mgr, monkeypatch, surface):
     """Prism 44332e22d7bb: the retry prompt has its own header; as a real event it ended the quiet."""
-    monkeypatch.setattr(goals, "_gate_workspace", lambda: (None, None))
+    monkeypatch.setattr(goals, "gate_workspace", lambda: (None, None))
     monkeypatch.setattr(goals, "run_gate", lambda gate, cwd=None: (False, 1, "red"))
     mgr.add_gate("make test")
     mgr.quiet_reports()

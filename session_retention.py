@@ -34,7 +34,7 @@ CALLER_ROWS_BUDGET_S = 2.0
 #: Seconds one gateway tick spends on the message rows a deleted chat left behind; half of it is spent waiting.
 ROWS_BUDGET_S = 10.0
 
-#: Seconds a delete itself spends on finding out which archives other chats name, in a store that cannot tell yet. The
+#: Seconds a delete itself spends on finding out which files other chats name, in a store that cannot tell yet. The
 #: gateway's tick does the rest, and the files wait for it.
 CALLER_ARCHIVES_BUDGET_S = 1.0
 
@@ -260,21 +260,22 @@ def _scrub_wal(store, *, settle: bool) -> None:
         logger.warning("state.db-wal still holds the text of the deleted session(s): %s", exc)
 
 
-def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_budget_s: float = ROWS_BUDGET_S) -> bool:
+def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_budget_s: float = ROWS_BUDGET_S) -> Optional[bool]:
     """Run the hooks of a delete, of any process, that died before it did, and take the text of deleted chats out of the
     API server's stores and ``state.db-wal`` when it did not get to that or was stopped by a reader or a lock, out of the
     context engine's store (for *index_budget_s* seconds too), and the message rows a large chat left behind; then their
-    words out of the search index, which no delete does itself -> whether the index is done. It also reads what an older
-    store's messages name of archived files, once, and removes those that waited for it. A read each when nothing is
-    due. Raises, at the end, what keeps a chat's rows or files there."""
+    words out of the search index, which no delete does itself -> whether the index is done, None when it is large and
+    waits for its weekly pass. It also reads what an older store's messages name of archived files and retained inputs,
+    once, and removes those that waited for it. A read each when nothing is due. Raises, at the end, what keeps a chat's rows or files there."""
     finish_hooks(store)
     _finish_due(store)
     with _bound_to_profile_of(store.scope.profile_dir) as (home, _profile):
         _forget_in_context_engine(store, home, budget_s=index_budget_s)
     failure = None
     try:
-        if store.maintenance.index_archives(budget_s=index_budget_s):
-            collect_retired_spillover(store, store.scope.profile_dir)
+        waiting = store.admissions.history_mentions(()) is None  # then so do the images and documents of deleted chats
+        store.maintenance.index_archives(budget_s=index_budget_s)
+        (collect_retired_media if waiting else collect_retired_spillover)(store, store.scope.profile_dir)
     except Exception as exc:  # health: allow BLE001 -- the files stay, and that holds up nothing else
         failure = exc
     try:
@@ -285,13 +286,13 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
         return False  # the index pass would start over once the last row is gone
     if rows_gone:  # the last row that pointed at a file is gone too
         collect_retired_media(store, store.scope.profile_dir)
-    done = False
+    done: Optional[bool] = False
     try:
         done = store.maintenance.scrub_index(budget_s=index_budget_s)
     finally:
-        if not done:  # also when the disk filled up: what the pass wrote to the log is given back
+        if done is False:  # also when the disk filled up: what the pass wrote to the log is given back
             store.maintenance.scrub_wal(settle=False)
-    if done:
+    if done is not False:
         _finish_due(store)
     if failure is not None:
         raise failure
@@ -299,19 +300,24 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
 
 
 def finish_archives(store, *, budget_s: float) -> int:
-    """Remove the files of deleted chats that wait until it is known which archives the other chats name; what is left to
+    """Remove the files of deleted chats that wait until it is known which files the other chats name; what is left to
     read for that is read for about *budget_s* seconds -> ``waiting_archives`` after it. What was read stays read."""
-    if store.maintenance.index_archives(budget_s=budget_s):
-        collect_retired_spillover(store, store.scope.profile_dir)
+    store.maintenance.index_archives(budget_s=budget_s)
+    collect_retired_media(store, store.scope.profile_dir)
     return waiting_archives(store)
 
 
 def waiting_archives(store) -> int:
-    """How many files of deleted chats are still to be checked and removed, whoever noted them, older releases included."""
+    """How many files of deleted chats are still to be checked and removed, whoever noted them, older releases included.
+    An image or a document that another chat holds stays noted: it counts only while that is not known."""
     from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR
     home = Path(store.scope.profile_dir)
-    return sum((home / (ref if ref.startswith(PRUNED_SUBDIR + "/") else f"{SPILLOVER_SUBDIR}/{ref}")).exists()
-               for _key, ref in store.admissions.retired_candidates("spillover"))
+    waiting = [Path(reference["path"]) for _key, reference in store.admissions.retired_candidates("media")]
+    if waiting and store.admissions.history_mentions(()) is not None:
+        waiting = []
+    waiting += [home / (ref if ref.startswith(PRUNED_SUBDIR + "/") else f"{SPILLOVER_SUBDIR}/{ref}")
+                for _key, ref in store.admissions.retired_candidates("spillover")]
+    return sum(path.exists() for path in waiting)
 
 
 def finish_hooks(store) -> None:
@@ -503,12 +509,14 @@ def collect_retired_spillover(store, store_home) -> None:
 
 
 def collect_retired_media(store, store_home) -> None:
-    """Release retired media candidates no admission or retained transcript row owns, and drop the candidates whose file is gone; spillover candidates first. Synchronous store reads and writes: async callers run it off the event loop."""
+    """Release retired media candidates no admission or retained transcript row owns, and drop the candidates whose file is gone; not known who does: all stay, and ``finish_deletes`` comes back to them; spillover candidates first. Synchronous store reads and writes: async callers run it off the event loop."""
     from gateway.session_ingress_media import release_unheld_media
     collect_retired_spillover(store, store_home)
     rows = store.admissions.retired_candidates("media")
     if rows:
-        release_unheld_media(store, [reference for _key, reference in rows])
+        store.maintenance.index_archives(budget_s=CALLER_ARCHIVES_BUDGET_S)  # at once in a store that is through with it
+        with _bound_to_profile_of(store_home):  # only files of the bound profile are released, and a tick has none bound
+            release_unheld_media(store, [reference for _key, reference in rows])
         gone = [key for key, reference in rows if not Path(reference["path"]).exists()]
         if gone:
             store.admissions.drop_retired_candidates(gone)

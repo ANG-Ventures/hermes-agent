@@ -307,17 +307,24 @@ async def test_gateway_retry_replaces_last_user_turn_in_transcript(tmp_path, mon
     ]
 
 
+@pytest.mark.parametrize("mode, asked_by", [("off", None), ("off", "wake"), ("on", "wake")])
 @pytest.mark.asyncio
 async def test_gateway_retry_redispatches_live_carrier_text_and_keeps_scaffold(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, mode, asked_by
 ):
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
+    head = len(_composite_carrier()["content"]) - len("\n\nREAL ASK")
+    stamped = {"origin": "summary", "display_metadata": {
+        "origin_spans": [["summary", None, head], [asked_by, None, len("REAL ASK")]]}} if asked_by else {}
     config = GatewayConfig()
     store = SessionStore(sessions_dir=tmp_path, config=config)
     session_id = "retry-carrier-session"
     seed_session(store.persistence, session_id, "test")
     seed_messages(store.persistence, session_id, {"role": "user", "content": "older ask"})
     seed_messages(store.persistence, session_id, {"role": "assistant", "content": "older answer"})
-    seed_messages(store.persistence, session_id, {"role": "user", "content": _composite_carrier()["content"]})
+    seed_messages(store.persistence, session_id, {**_composite_carrier(), **stamped})
     seed_messages(store.persistence, session_id, {"role": "assistant", "content": "failed answer"})
 
     gw = GatewayRunner.__new__(GatewayRunner)

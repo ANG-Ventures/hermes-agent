@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from agent.interrupt_compat import _accepts_keyword
 from gateway.channel_pin import pin_drops
 from gateway.config import Platform
+from gateway.kanban_wake_freshness import log_steer_dropped
 from gateway.run_shutdown import _log_suppressed
 from gateway.run_turn_setup_guard import (
     DurableCleanupKey, await_bounded_durable_cleanup, cancel_preagent_setup,
@@ -610,6 +611,7 @@ class GatewayAgentCacheMixin:
         # Turn boundary: a running-agent slot was just released; persist the new (lower) in-flight count
         # so the dashboard readout stays current. Preserves gateway_state (see _persist_active_agents).
         self._persist_active_agents()
+        self._start_deferred_setting(session_key)
         if getattr(self, "_draining", False):
             # Another shutdown already owns this bounce: leave submitted SELF intent for the mandatory
             # cross-boot reconciliation; arming here would create a new shutdown task during teardown.
@@ -731,7 +733,13 @@ class GatewayAgentCacheMixin:
             from gateway.queue_mgmt import AUTO_RESET_REASONS
             # An automatic reset keeps mid-turn settings (no reply target); a person's reset drops them.
             _carry_settings = state.conversation.deferred_settings if reason in AUTO_RESET_REASONS else []
+            # A wake's producer never retries (#114456): one behind the head outlives the boundary as the head does.
+            from hermes_cli.goals import is_goal_synthetic_event
+            _queued = state.conversation.queued_events
+            _carry_wakes = [e for e in (_queued if isinstance(_queued, list) else ())
+                            if getattr(e, "internal", False) and not is_goal_synthetic_event(e)]
             state.conversation.clear()
+            state.conversation.queued_events.extend(_carry_wakes)
             state.conversation.deferred_settings.extend(_carry_settings)
             if _carry_held:
                 state.conversation.held_queue.extend(_carry_held)
@@ -1071,6 +1079,7 @@ class GatewayAgentCacheMixin:
                     if _internal or self._held_steer_is_a_command(_text):
                         logger.info("Discarding the unread steer of %s on %s (internal or a command)",
                                     session_key, _take_reason)
+                        log_steer_dropped(_meta, f"unread at {_take_reason}")
                     else:
                         _event = self._leftover_steer_event(_text, _meta, _turn_ctx.source,
                                                             getattr(_turn_ctx, "channel_prompt", None))
@@ -1173,7 +1182,7 @@ class GatewayAgentCacheMixin:
                     and self._session_state(session_key).persistent.run_generation == _generation_at_interrupt):
                 # Catch arrivals during the interrupt awaits; no runnable wake survives /stop.
                 from gateway import queue_mgmt
-                queue_mgmt.hold_user_items(self, session_key, adapter)
+                await queue_mgmt.hold_and_save(self, session_key, adapter)
             elif adapter and not _reason.startswith("stop_command") and hasattr(adapter, "get_pending_message"):
                 # Discard a stale human follow-up (the slot held only user text when /stop started doing
                 # this, 59575d6a917) — but an internal wake (async-delegation completion, notify+wake)

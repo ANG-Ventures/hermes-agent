@@ -187,6 +187,19 @@ def test_an_edit_of_the_result_alone_keeps_the_authors(conn):
     assert krp.own_work(conn, tid) == [PR]
 
 
+@pytest.mark.parametrize("number", [2**63, 99999999999999999999])
+def test_a_number_no_row_can_hold_does_not_refuse_the_hand_back(conn, number):
+    """Somebody else's PR, mistyped: the hand-back is taken, and the PR beside it gets its row, now and in a rebuild."""
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    _run(conn, tid, "worker", {"pr": f"other/repo#{number}", "pr_url": PR})
+    assert kb.edit_task(conn, tid, result="r", metadata={"pr": f"other/repo#{number}", "pr_url": PR})
+    assert krp.authored(conn, ["worker"], tid, []) == {(tid, REPO, 11)}
+    conn.execute("DELETE FROM pr_authors")
+    assert _cli("--board", "default", "records", "rebuild", "--apply") == 0
+    assert _cli("--board", "default", "records", "rebuild", "--check") == 0
+    assert krp.authored(conn, ["worker"], tid, []) == {(tid, REPO, 11)}
+
+
 def test_a_routed_run_from_before_own_prs_is_an_author_for_signing_only(conn):
     tid = kb.create_task(conn, title="t", assignee="worker")
     _run(conn, tid, "worker", {"note": "x"})

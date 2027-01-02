@@ -1,5 +1,6 @@
 """Tests for tools/terminal_hints.py — output-pattern failure hints."""
 
+import json
 import shlex
 import subprocess
 from unittest.mock import patch as mock_patch
@@ -7,7 +8,8 @@ from unittest.mock import patch as mock_patch
 import pytest
 
 from terminal_backends.environment_session_env import _wrap_command_script
-from tools.terminal_hints import annotate_failure, annotate_masked_success
+from tools import terminal_hints
+from tools.terminal_hints import annotate_failure, annotate_masked_success, process_limit_note
 
 
 class TestAnnotateFailureBasics:
@@ -263,3 +265,77 @@ class TestMaskedSuccess:
             )
             is None
         )
+
+
+class TestProcessLimit:
+    """A fork refused by the session's own process limit is named as that, with the numbers and the way to raise it."""
+
+    REFUSED = "bash: fork: retry: Resource temporarily unavailable"
+
+    def _session(self, tmp_path, monkeypatch, refused=3, limit="8192"):
+        own = open("/proc/self/cgroup", encoding="utf-8").read().strip().removeprefix("0::").strip("/")
+        scope = tmp_path / own
+        scope.mkdir(parents=True, exist_ok=True)
+        for name, value in (("pids.max", limit), ("pids.events", f"max {refused}"), ("pids.peak", "8192")):
+            (scope / name).write_text(value + "\n")
+        monkeypatch.setattr(terminal_hints, "_CGROUPS", tmp_path)
+        monkeypatch.setenv("HERMES_REAL_HOME", str(tmp_path))
+
+    @pytest.mark.platforms("linux")
+    def test_names_the_limit_the_count_and_the_raise_command(self, tmp_path, monkeypatch):
+        self._session(tmp_path, monkeypatch)
+        tool = tmp_path / ".hermes-worker/repo/scripts/worker-process-limit.py"
+        assert "raise" not in process_limit_note(self.REFUSED)      # no such tool on this machine
+        tool.parent.mkdir(parents=True)
+        tool.touch()
+        note = process_limit_note("x" * 9000 + self.REFUSED)        # a storm's own output comes first
+        assert "8192 processes" in note and "highest count 8192" in note and f"{tool} raise 16384" in note
+
+    @pytest.mark.platforms("linux")
+    @pytest.mark.parametrize("session, output", [
+        ({"refused": 0}, REFUSED), ({"limit": "max"}, REFUSED),
+        ({"limit": "634292"}, REFUSED),          # a login slice that only counts another session's refusals
+        ({}, "error: something else")])
+    def test_says_nothing_when_the_limit_was_not_the_cause(self, tmp_path, monkeypatch, session, output):
+        self._session(tmp_path, monkeypatch, **session)
+        assert process_limit_note(output) is None
+
+    @pytest.mark.platforms("linux")
+    def test_a_command_on_another_machine_is_not_told_this_machines_limit(self, tmp_path, monkeypatch):
+        from tools.terminal_tool_result import _failure_hint
+
+        self._session(tmp_path, monkeypatch)
+        assert "process limit" in _failure_hint("make", 254, self.REFUSED, None, "local")
+        for env_type in ("ssh", "docker"):
+            assert "process limit" not in (_failure_hint("make", 254, self.REFUSED, None, env_type) or "")
+
+    @pytest.mark.platforms("linux")
+    @pytest.mark.parametrize("action, key", [("poll", "output_preview"), ("log", "output"), ("wait", "output")])
+    def test_a_background_process_gets_the_note_only_in_this_sessions_group(self, tmp_path, monkeypatch, action, key):
+        from tools import process_manage_tool as pm
+        from terminal_backends.process_registry import ProcessSession
+
+        self._session(tmp_path, monkeypatch)
+        session = ProcessSession(id="proc_0123456789ab", command="make", task_id="t", exited=True, exit_code=254,
+                                 output_buffer=self.REFUSED)
+        monkeypatch.setitem(pm.process_registry._finished, session.id, session)
+
+        def hint():
+            result = json.loads(pm._handle_process({"action": action, "session_id": session.id}, task_id="t"))
+            assert self.REFUSED in result[key]
+            return result.get("hint") or ""
+
+        assert "process limit: 8192" in hint()
+        session.systemd_unit = "hermes-bg-1.scope"      # its own group, so its own limit
+        assert not hint()
+        session.systemd_unit, session.pid_scope = "", "sandbox"
+        assert not hint()
+
+    @pytest.mark.platforms("linux")
+    def test_execute_code_gets_the_note(self, tmp_path, monkeypatch):
+        from tools.code_execution_tool import execute_code
+
+        self._session(tmp_path, monkeypatch)
+        for code in ("raise BlockingIOError(11, 'Resource temporarily unavailable')", f"print({self.REFUSED!r})"):
+            assert "process limit: 8192" in json.loads(execute_code(code, task_id="limit-note", enabled_tools=[]))["hint"]
+        assert "hint" not in json.loads(execute_code("print('fine')", task_id="limit-note", enabled_tools=[]))

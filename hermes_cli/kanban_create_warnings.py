@@ -3,8 +3,8 @@
 ``scope_warning``: prose paths silently became the handback scope (``kanban_db.inferred_scope_warning``).
 ``skill_warning``: the assignee runs without the skills index (``agent.prompt_trim``, agent/prompt_trim.py), so the card
 is where its worker learns which skill it needs, and this one names none.
-``operator_read_warning``: the body says ``operator-read: required``, which holds only a PR that changes a kept path, with
-or without a reason (t_04971c38).
+``operator_read_warning``: the body says ``operator-read: required``, which holds no PR while the
+pipeline approves PRs (t_76494587).
 ``output_warning``: a scratch card asks for files and names no place to keep them (t_0aab7067).
 """
 from __future__ import annotations
@@ -27,10 +27,11 @@ _SKILLS_LINE_RE = re.compile(r"(?im)^[ \t>*-]*skills?\**:[ \t*]*[^\s*]")
 _BACKTICKED_RE = re.compile(r"`([\w./-]+)`")
 # Every worker loads it already, so naming it says nothing about the task.
 _ALWAYS_LOADED = "kanban-worker"
-# hermes-home rules t_83e7abaf and t_04971c38: the PR's changed paths decide, not the line or its reason.
-OPERATOR_READ_WARNING = ("`operator-read: required` holds only a PR that changes a kept-class path (hermes-home "
-                         "config/kept-classes.json), with or without a reason; any other PR lands without your read. To "
-                         "hold one: scripts/lib/pr_hold.py set <owner/repo> <n> --why .. --by .. --until ..")
+# hermes-home rules t_83e7abaf, t_04971c38 and t_83aa128d: the PR's changed paths and size decide, not the line.
+OPERATOR_READ_WARNING = ("`operator-read: required` holds no PR while pipeline approval is on: only the PR's changed paths "
+                         "and size do (hermes-home config/kept-classes.json); any other PR lands without your read. To "
+                         "hold this card's PRs until something else has happened, comment `merge-hold: <reason> until: "
+                         "<owner/repo>#<n> is merged` (or `t_<card> is done`, or a time) on the card now")
 
 
 def _names_a_skill(body: str, skills: Iterable[str], home) -> bool:

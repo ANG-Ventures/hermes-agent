@@ -175,12 +175,15 @@ def _truncate_head_tail(output: str) -> str:
     return truncate_head_tail(output, get_max_bytes())
 
 
-def _failure_hint(command: str, returncode: int, output: str, exit_note) -> Optional[str]:
+def _failure_hint(command: str, returncode: int, output: str, exit_note, env_type: str = "local") -> Optional[str]:
     """Recovery hints for well-known failure shapes (tools/terminal_hints.py);
     on rc=0, warn when a pipeline tail / `|| echo` may mask an upstream
     failure and the output carries strong failure indicators (advisory only)."""
     with _quiet("failure hint"):
         from tools import terminal_hints
+        # the note reads this process's own cgroup, which says nothing about a command on another machine or in a container
+        if env_type == "local" and (note := terminal_hints.process_limit_note(output)):
+            return note
         if returncode == 0:
             return terminal_hints.annotate_masked_success(command, output)
         missing = terminal_hints.missing_command(output)
@@ -292,7 +295,7 @@ def finalize_foreground_result(
     output = redact_terminal_output(output.strip(), command) if output else ""
 
     exit_note = _interpret_exit_code(command, returncode)
-    failure_hint = _failure_hint(command, returncode, output, exit_note)
+    failure_hint = _failure_hint(command, returncode, output, exit_note, env_type)
     # cwd echo when the command changed directory (gated on the observation
     # flag so an interrupted command can't echo another session's cwd).
     changed_cwd = None

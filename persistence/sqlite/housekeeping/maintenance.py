@@ -38,19 +38,20 @@ from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRI
 from .._side_checkpoint import truncating_checkpoint
 from .._state.keys import prefix_range
 from ..conversation._store.archive_names import index_archives
+from ..conversation._store.input_names import index_inputs
 from ..conversation._store.core import _delete_unreferenced_system_prompts
 from ..conversation._store.deleted_rows import (
     drop_deleted_rows, leave_rows_behind, owe_hooks, owed_deletes, retire_archives, settle_deletes, while_gone,
 )
 from ..conversation._store.retirement import (
     CONTEXT_FORGET_PREFIX, FILE_STORES, INDEX_SCRUB_DUE, RETIRED_PREFIX, WAL_SCRUB_DUE, _local_conversations,
-    mark_context_forget_due, retire_prunable,
+    mark_context_forget_due, refuse_in_files, retire_prunable,
 )
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
-from ._index_scrub import CHECKPOINT_STEPS, room_for_steps, scrub_index_step
+from ._index_scrub import CHECKPOINT_STEPS, pass_waits, room_for_steps, scrub_index_step
 from ._portability import SessionPortability
 from ._retirement import prune_retired_tombstones
 from ._settled_results import compact_settled_results, settled_results_due
@@ -665,7 +666,8 @@ class SQLiteSessionMaintenance(SessionPortability):
 
     def index_archives(self, *, budget_s: float) -> bool:
         with translated():
-            return index_archives(self._store.holder(), budget_s)
+            holder, deadline = self._store.holder(), time.monotonic() + budget_s
+            return index_archives(holder, deadline) and index_inputs(holder, deadline)
 
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         with translated():
@@ -686,20 +688,29 @@ class SQLiteSessionMaintenance(SessionPortability):
                     "DELETE FROM state_meta WHERE key=? AND value=?", (WAL_SCRUB_DUE, due)))
             return True
 
-    def scrub_index(self, *, budget_s: float) -> bool:
+    def scrub_index(self, *, budget_s: float) -> Optional[bool]:
         with translated():
             holder = self._store.holder()
             if holder.get_meta_committed(INDEX_SCRUB_DUE) is None:
                 return True
             if holder._fts_stale:  # set aside as damaged: its rebuild drops the words, and no merge may touch it
                 return False
-            steps, done = _scrub_steps(holder, budget_s)
+            waits = False
+
+            def step(conn) -> bool:
+                nonlocal waits
+                waits = pass_waits(conn)  # again in each step: the pass can end, here or in another process
+                return waits or scrub_index_step(conn)
+            with holder._read_ctx() as conn:  # first without the write lock and the checkpoint that steps begin with
+                if pass_waits(conn):
+                    return None
+            steps, done = _scrub_steps(holder, budget_s, step)
             holder._index_scrub_stalled = 0 if steps or done else holder._index_scrub_stalled + 1
             if holder._index_scrub_stalled == INDEX_SCRUB_STALLED_CALLS:
                 logger.warning("The words of deleted sessions are still in the search index of %s: clearing them got nowhere "
                                "in %d tries in a row, because other connections keep the store busy or the disk is short of "
                                "room. It goes on by itself when that ends", holder.db_path, INDEX_SCRUB_STALLED_CALLS)
-            return done
+            return None if waits else done
 
     def context_forget_due(self) -> dict[SessionId, str]:
         with translated():
@@ -880,6 +891,8 @@ class SQLiteSessionMaintenance(SessionPortability):
         message_count = int(row[0] if row else 0)
         if message_count > max_messages:
             raise ExportTooLarge(session_id, message_count, max_messages)
+        with translated():
+            refuse_in_files(self._store.holder(), [session_id])
         return message_count
 
     def session_projection_revision(self, *, busy_timeout_s: float = 0.05) -> Optional[tuple[int, int]]:

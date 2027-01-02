@@ -1,6 +1,6 @@
 """Gateway service-definition writes belong to the home the definition pins (t_8749a807).
 
-2026-10-04: a kanban worker started a scratch E2E gateway on ACE-AI with
+2026-10-04: a kanban worker started a scratch E2E gateway on a pool host with
 ``HERMES_HOME=/srv/ci/scratch/...``. Its service name collided with the host's bare
 ``hermes-gateway`` unit and the on-boot refresh rewrote that unit (WorkingDirectory and
 HERMES_HOME pointed at the scratch dir), so every later restart died ``200/CHDIR``.

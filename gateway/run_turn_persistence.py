@@ -11,13 +11,14 @@ import os
 import queue
 import threading
 import time
+import uuid
 from agent.i18n import t
 from agent.memory_manager import group_capture_off
 from agent.turn_failure_copy import failed_turn_notice
 from session_rules.shared_turns import mark_shared
 from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE
 from agent.session_activity import format_iteration_progress
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import copy_context
 from gateway import inbound_record
 from gateway.bot_peer_notices import automatic_notices_allowed
@@ -37,7 +38,7 @@ from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from utils import base_url_hostname
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -46,6 +47,26 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+
+#: How long an error reply waits for the row of the follow-up it is about. The write goes on behind it.
+FOLLOWUP_ROW_WAIT_S = 1.0
+
+
+@contextmanager
+def named_if_it_fails(event: Any, prepared: Any) -> Iterator[str]:
+    """Around the run of the queued follow-up *event*, which runs inside the turn it waited behind: yields its mark
+    for the row its agent writes. An error that leaves it gets the error reply of the turn around it, whose event then
+    names the follow-up the error began in (``_hmwa_record_failed_followup``)."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    around = _SESSION_TURN_EVENT.get()
+    prepared.persistence_owner = uuid.uuid4().hex
+    try:
+        yield prepared.persistence_owner
+    except Exception:
+        if around is not None:
+            around.failed_followup = getattr(event, "failed_followup", None) or (event, prepared)
+        raise
 
 
 def _acp_launch(runner, source) -> bool:
@@ -378,7 +399,7 @@ class GatewayTurnPersistenceMixin:
             return _bfl(
                 user_config=_footer_cfg,
                 platform_key=_platform_config_key(source.platform), model=agent_result.get("model"),
-                provider=agent_result.get("provider"),
+                provider=agent_result.get("provider_label") or agent_result.get("provider"),
                 context_tokens=_footer_context_tokens(agent_result),
                 context_estimated=bool(agent_result.get("context_tokens_estimated")),
                 context_length=agent_result.get("context_length") or None,
@@ -437,6 +458,10 @@ class GatewayTurnPersistenceMixin:
     def _hmwa_failed_turn_notice(self, agent_result):
         """Choose retry guidance without assuming completed tool effects can be repeated safely."""
         from gateway.media_repair import _current_turn_messages
+        if "user_row_written" in agent_result:
+            # The turn was sent to a pool computer (only ``fabric_turn`` says so): its tool rows are there, not in
+            # this result, so that none is seen here does not say that none ran.
+            return PARTIAL_FAILED_TURN_NOTICE
         # Compaction resets the persistence offset to zero to rewrite history, not to
         # attribute retained tool calls to this turn. Prefer the agent's result anchor.
         messages = agent_result.get("messages") or []
@@ -916,6 +941,9 @@ class GatewayTurnPersistenceMixin:
         un-stick leaves the chat locked, and that is the one outcome worth a visible signal.
         """
         from agent.turn_failure_copy import CONTENT_REFUSED_NOTICE
+        if boundary_row_id is None:
+            logger.warning("content-policy refusal: the refused turn of %s names no row; its newest user turn is "
+                           "taken out instead, which can be an earlier message", sid)
         try:
             outcome = await self.async_session_store.retain_refused_turn_for_display(
                 sid, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=boundary_row_id)
@@ -1126,6 +1154,7 @@ class GatewayTurnPersistenceMixin:
         status_code = getattr(e, "status_code", None)
         from gateway.run_turn_context_overflow import is_content_policy_exception, is_context_overflow_exception
         last_prompt_tokens = getattr(session_entry, "last_prompt_tokens", 0)
+        followup = getattr(event, "failed_followup", None)
         if is_context_overflow_exception(e, prepared.history, last_prompt_tokens):
             # Context overflow / payload too large: a deterministic rejection (#107567), and the same
             # no-grow rule as the persist path (#1630) — nothing is written into an oversized session.
@@ -1133,23 +1162,25 @@ class GatewayTurnPersistenceMixin:
             from gateway.session_results import record_unexecuted_failure
             return record_unexecuted_failure(_context_overflow_reply())
         if is_content_policy_exception(e, prepared.history, last_prompt_tokens):
+            event, prepared = followup or (event, prepared)   # the refused message: the turns before it ended
             return await self._hmwa_content_policy_error_reply(e, event, source, session_entry, session_key, prepared)
         # Replay can coalesce inputs; only this input's durable marker establishes ownership.
         try:
             if prepared.message_text is not None and session_entry is not None:
                 # A turn on a pool computer wrote this input when it was sent, under the mark its event names.
                 _placed = getattr(event, "placed_input_owner", None)
-                _owned = await self.async_session_store.has_input_owner(
-                    *((session_entry.session_id, _placed) if _placed
-                      else (prepared.persistence_session_id, prepared.persistence_owner)))
-                if not _owned:
-                    await self.async_session_store.append_to_transcript(
-                        session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),
-                    )
+                await self.async_session_store.append_input(
+                    session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),
+                    unless=_placed or prepared.persistence_owner, taken_back=False,
+                    sent_to=None if _placed else prepared.persistence_session_id)
                 # Tool effects are unknown after an exception.
                 await self._hmwa_close_failed_turn(session_entry.session_id, PARTIAL_FAILED_TURN_NOTICE)
         except Exception:
-            logger.debug("Failed to persist inbound user message after agent exception", exc_info=True)
+            logger.warning("Failed to persist inbound user message after agent exception", exc_info=True)
+        if followup is not None and session_entry is not None:
+            _recording = asyncio.create_task(self._hmwa_record_failed_followup(session_entry.session_id, *followup))
+            self._retain_background_task(_recording)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            await asyncio.wait({_recording}, timeout=FOLLOWUP_ROW_WAIT_S)
         # Never expose raw exception types/messages to end users (info-leakage risk).
         _hint_key = self._STATUS_HINTS.get(status_code)
         status_hint = t(_hint_key) if _hint_key and status_code != 401 else ""
@@ -1190,6 +1221,24 @@ class GatewayTurnPersistenceMixin:
         return record_unexecuted_failure(self._hmwa_add_failed_turn_notice(
             t("gateway.errors.generic_failed_with_hint", hint=status_hint), PARTIAL_FAILED_TURN_NOTICE,
         ), error=local_error)
+
+    async def _hmwa_record_failed_followup(self, session_id, event, prepared):
+        """Write the row of the queued follow-up that ended in an error (``named_if_it_fails``) if it has none, and
+        close its turn. A look that fails is made again by the write (``append_input``): what fails a follow-up
+        before its agent is made is often the same database. One sent to a pool computer is left to ``fabric_turn``, which
+        keeps its message."""
+        if prepared.message_text is None or getattr(event, "placed_input_owner", None):
+            return
+        store = self.async_session_store  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        try:
+            row = await self._hmwa_masked_user_entry(event, prepared, time.time())
+            if await store.append_input(session_id, row, unless=prepared.persistence_owner):
+                logger.warning("A queued follow-up of session %s ended in an error before its row was written; "
+                               "the error reply recorded it", session_id)
+                await self._hmwa_close_failed_turn(session_id, PARTIAL_FAILED_TURN_NOTICE)
+        except Exception:
+            logger.warning("A queued follow-up of session %s that ended in an error could not be recorded",
+                           session_id, exc_info=True)
 
     async def _hmwa_content_policy_error_reply(self, e, event, source, session_entry, session_key, prepared):
         """An escaped safety-filter block: the same outcome as a refusal the agent stamps itself. The

@@ -10,6 +10,9 @@ claimed like any other, and :func:`send` closes the claim with one line of facts
 goes out as a helper's surfaced result does: kept in the wake state until the chat took it, through the window
 (``kanban_wake_window``), and dropped at release when it was overtaken (``kanban_wake_freshness``). An event dropped here
 or there has its reason in the claim's ledger row.
+
+With ``kanban.wake_window.sendback_line_only`` on, the line of a send-back whose worker is on it again stays in the window
+and starts no turn by itself (t_0671a813): :func:`worker_on_it` answers for the card, the window asks and keeps the line.
 """
 from __future__ import annotations
 
@@ -19,7 +22,7 @@ import re
 import time
 from typing import Any, Callable, NamedTuple, Optional
 
-from gateway.kanban_wake_freshness import GONE, STRAIGHT, is_stale
+from gateway.kanban_wake_freshness import FINAL_STATUSES, GONE, STRAIGHT, _refuse_the_copy_left_behind, is_stale
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +34,9 @@ _PRS_MAX = 2
 _TAG = re.compile(r"\A\[[a-z-]+\] ")
 _RC = re.compile(r"\brc=(-?\d+)")
 _LAST_LOG_LINE = re.compile(r"Last log line: (.*?)(?:\. Log: |\Z)", re.S)
+#: The event types that tell the chat of a send-back, and the run outcomes that answer one.
+SENDBACKS = frozenset({"changes_requested", "prism-sendback"})
+_ANSWERED = frozenset({"review_requested", "completed"})
 
 
 class Event(NamedTuple):
@@ -118,6 +124,33 @@ TYPES: dict[str, tuple[str, Callable[[dict], str]]] = {
 }
 
 
+def is_sendback_line(card: dict) -> bool:
+    """Whether the card entry of a wake can be a send-back's line; :func:`worker_on_it` reads which event it is."""
+    return (card.get("handback_action") == STRAIGHT and bool(card.get("claim_key"))
+            and card.get("kinds") in (["changes_requested"], ["mechanical_wake"]))
+
+
+def worker_on_it(card: dict) -> tuple[bool, str]:
+    """Whether the worker took up the send-back of this line, and the facts for the ledger (blocking; raises when the
+    board cannot be read). True while the card's newest worker run since the send-back is open, and after that run
+    handed the work back. False for any other end of it (crash, timeout, block, reclaim), with no run yet, on a closed
+    card, and for an event that is no send-back."""
+    from hermes_cli.kanban_db_notify import read_sendback
+
+    event_id = int(card["claim_key"].partition("#")[0].rpartition("|")[2])
+    _refuse_the_copy_left_behind()
+    now = read_sendback(card["task_id"], event_id, board=card.get("board") or None)
+    if event_type(now.kind, now.payload) not in SENDBACKS:
+        return False, "no send-back"
+    if now.status is None or now.status in FINAL_STATUSES:
+        return False, f"the card is {now.status or GONE}"
+    if now.run_id is None:
+        return False, "no worker run yet"
+    if now.run_open:
+        return True, f"worker run {now.run_id} is open"
+    return now.run_outcome in _ANSWERED, f"worker run {now.run_id} ended ({now.run_outcome or 'no outcome'})"
+
+
 def _pr_facts(entry: dict, payload: dict) -> str:
     """The PRs the event names, else the card's own, with state and head as GitHub has them now."""
     from gateway import kanban_boomerang_wake as ah
@@ -138,15 +171,18 @@ def _pr_facts(entry: dict, payload: dict) -> str:
     return "".join(said) + (f"; {len(refs) - _PRS_MAX} more PRs" if len(refs) > _PRS_MAX else "")
 
 
+def cut(text: str) -> str:
+    return text if len(text) <= LINE_MAX else text[:LINE_MAX - len(_MORE)].rstrip() + _MORE
+
+
 def line(entry: dict, event: Event) -> str:
     """The event as the chat reads it, facts first, so that a cut takes only the event's own words (blocking)."""
     label, detail = TYPES.get(event.type, (event.type, _said))
     title = str(entry.get("title") or "")
     title = title if len(title) <= _TITLE_MAX else title[:_TITLE_MAX - 1] + "…"
     facts = f"card {entry.get('status')}, {entry.get('assignee') or 'no assignee'}{_pr_facts(entry, event.payload)}"
-    text = " ".join(f"[card event] {entry['task_id']} \"{title}\": {label}. At {time.strftime('%H:%M')}: {facts}. "
-                    f"{detail(event.payload)}".split())
-    return text if len(text) <= LINE_MAX else text[:LINE_MAX - len(_MORE)].rstrip() + _MORE
+    return cut(" ".join(f"[card event] {entry['task_id']} \"{title}\": {label}. At {time.strftime('%H:%M')}: {facts}. "
+                        f"{detail(event.payload)}".split()))
 
 
 async def send(runner: Any, entry: dict, state: Any, event: Event) -> None:

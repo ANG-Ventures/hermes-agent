@@ -410,6 +410,48 @@ def test_worker_bridge_stamps_progress_and_wait_tickers_do_not(board, monkeypatc
     assert kb._run_progress_at(board, tid, task.current_run_id) == int(agent._last_progress_ts)
 
 
+@pytest.mark.parametrize("wire", ["streaming", "non_streaming", "local_load"])
+def test_a_worker_waiting_in_silence_is_stalled_while_its_wait_tickers_run(board, monkeypatch, silent_server, fake_cpu, wire):
+    """The real wait tickers keep the heartbeat fresh and leave ``progress_at``, so the detector reclaims the run."""
+    import run_agent
+    from types import SimpleNamespace
+
+    from agent import chat_completion_local
+    from agent.chat_completion_nonstream import _NonStreamRequest
+    from agent.chat_completion_stream_monitor import StreamingWaitMonitor
+    from agent.chat_completion_wait_notice import WaitNoticeState
+    from tools import kanban_tools
+
+    now = int(time.time())
+    tid = _running(board, now, _in_flight_worker(silent_server, fake_cpu).pid, progress_at=now - 1500)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(kb.get_task(board, tid).current_run_id))
+    monkeypatch.setattr(kanban_tools, "inject_new_comments_from_env", lambda agent: None)
+    agent = object.__new__(run_agent.AIAgent)
+    agent.api_mode, agent.model, agent.provider, agent.base_url = "chat_completions", "m", "p", "https://example.com/v1"
+    agent._last_progress_ts = agent._last_progress_event_ts = float(now - 1500)
+
+    if wire == "non_streaming":
+        call = _NonStreamRequest(agent, {"model": "m", "messages": []})
+        ticks = [lambda s=s: call._emit_wait_notice(s) for s in (30.0, 60.0, 90.0)]
+    else:
+        call = object.__new__(StreamingWaitMonitor)
+        call.agent, call.api_kwargs, call._stream_stale_timeout = agent, {"model": "m"}, float("inf")
+        call.last_chunk_time = {"t": now - 1500.0}
+        call._mon = SimpleNamespace(last_heartbeat=0.0, last_load_poll=0.0, load_notice_shown=False, load_notice_misses=0,
+                                    wait_notice_started_ts=None, wait_notice=WaitNoticeState())
+        ticks = [lambda s=s: call._heartbeat(s) for s in (30, 60, 90)]
+        if wire == "local_load":
+            monkeypatch.setattr(chat_completion_local, "_managed_local_load_notice", lambda *_a: "loading")
+            ticks = [lambda: call._poll_local_load_notice(float(now))]
+    for tick in ticks:
+        monkeypatch.setattr(kanban_tools, "_auto_heartbeat_last_attempt", float("-inf"))
+        tick()
+    assert agent._last_activity_ts >= now  # liveness moved
+    assert agent._last_progress_ts == agent._last_progress_event_ts == now - 1500
+    assert kb.detect_progress_stalls(board, stall_seconds=900, reclaim_seconds=1500) == [tid]
+
+
 def test_first_auto_heartbeat_is_not_dropped_on_a_freshly_booted_host(tmp_path):
     """The limiter's MODULE DEFAULT must not swallow the first write when
     time.monotonic() (uptime on Linux) is still below the 60 s interval.

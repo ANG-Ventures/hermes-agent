@@ -30,8 +30,8 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from hermes_cli import kanban_db, kanban_needs_you, kanban_workflow
-from hermes_cli.kanban_identity import safe_comment_provenance
+from hermes_cli import kanban_db, kanban_needs_you, kanban_studio_browser_pin, kanban_workflow
+from hermes_cli.kanban_identity import safe_comment_provenance, signed_in_user
 from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
@@ -58,11 +58,6 @@ _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
 
 # --- Attribution ------------------------------------------------------------
 
-#: Login providers whose Session is a shared credential rather than a person
-#: (``plugins/dashboard_auth/session_token``: ``HERMES_DASHBOARD_SESSION_TOKEN``).
-_NON_PERSON_LOGIN_PROVIDERS = frozenset({"session-token"})
-
-
 def _dashboard_author(request: Request, client_author: Optional[str] = None) -> str:
     """Author for a write made through the dashboard API.
 
@@ -79,15 +74,7 @@ def _dashboard_author(request: Request, client_author: Optional[str] = None) -> 
     session token's ``Session`` names a shared credential, not a person, so a caller
     on it is treated like loopback.
     """
-    session = getattr(request.state, "session", None)
-    if session is not None and getattr(session, "provider", "") not in _NON_PERSON_LOGIN_PROVIDERS:
-        # Comments are worker task context sent to model providers: never an email address.
-        # Self-hosted OIDC falls back to the email for display_name, so strip any to its local part.
-        for attr in ("display_name", "user_id"):
-            value = str(getattr(session, attr, "") or "").strip().partition("@")[0].strip()
-            if value:
-                return value
-    return (client_author or "").strip() or _host_user() or "dashboard"
+    return signed_in_user(getattr(request.state, "session", None)) or (client_author or "").strip() or _host_user() or "dashboard"
 
 
 def _host_user() -> str:
@@ -678,6 +665,7 @@ def create_task(payload: CreateTaskBody, request: Request, board: Optional[str] 
         # CreateTaskBody field names match create_task's keyword parameters.
         fields = payload.model_dump()
         fields["session_id"] = (fields.get("session_id") or "").strip() or None
+        kanban_studio_browser_pin.check_body(payload.body)
         mark = _linear_mark(conn)
         task_id = kanban_db.create_task(conn, created_by=_dashboard_author(request), board=board, **fields)
         task = kanban_db.get_task(conn, task_id)
@@ -747,7 +735,7 @@ async def upload_task_attachment(
 
 
 @router.get("/attachments/{attachment_id}")
-def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
+def download_attachment(attachment_id: int, request: Request, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
         att = kanban_db.get_attachment(conn, attachment_id)
         if att is None:
@@ -761,13 +749,15 @@ def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
             raise HTTPException(status_code=404, detail="attachment file unavailable")
         if not stored.is_file():
             raise HTTPException(status_code=404, detail="attachment file missing on disk")
+        # Last, so a refused download leaves none; before the reply, so no bytes go out unrecorded.
+        kanban_db.record_attachment_read(conn, att.task_id, att.id, by="dashboard", user=signed_in_user(getattr(request.state, "session", None)))
         return FileResponse(path=str(stored), filename=att.filename, media_type=att.content_type or "application/octet-stream")
 
 
 @router.delete("/attachments/{attachment_id}")
 def remove_attachment(attachment_id: int, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
-        if kanban_db.delete_attachment(conn, attachment_id) is None:
+        if kanban_db.delete_attachment(conn, attachment_id, board=board) is None:
             raise HTTPException(status_code=404, detail="attachment not found")
         return {"ok": True, "id": attachment_id}
 
@@ -864,18 +854,13 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
     (field names only — values never leave the DB via this payload)."""
     with kanban_db.write_txn(conn):
-        sets, vals, old = [], [], kanban_db.body_before(conn, task_id)
-        if payload.title is not None:
-            if not payload.title.strip():
-                raise HTTPException(status_code=400, detail="title cannot be empty")
-            sets.append("title = ?")
-            vals.append(payload.title.strip())
-        if payload.body is not None:
-            sets.append("body = ?")
-            vals.append(payload.body)
-        vals.append(task_id)
-        conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
-        fields = [f for f in ("title", "body") if getattr(payload, f) is not None]
+        old = kanban_db.body_before(conn, task_id)
+        if payload.title is not None and not payload.title.strip():
+            raise HTTPException(status_code=400, detail="title cannot be empty")
+        new = {"title": payload.title and payload.title.strip(), "body": payload.body}
+        fields = [f for f, value in new.items() if value is not None]
+        conn.execute(f"UPDATE tasks SET {', '.join(f'{f} = ?' for f in fields)} WHERE id = ?",
+                     (*(new[f] for f in fields), task_id))
         if payload.body is not None:
             kanban_db.sync_body(conn, task_id, payload.body, old)
         kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
@@ -888,6 +873,8 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         task = _require_task(conn, task_id)
         if _review_exit_refused(task.status, payload.status) or _claimed_review_exit_refused(conn, task_id, payload.status):
             raise _conflict(_REVIEW_EXIT_REFUSAL)
+        with _value_error_400():    # before any other field of this patch is written
+            kanban_studio_browser_pin.check_body(payload.body, task.body)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
@@ -939,7 +926,7 @@ class CommentBody(BaseModel):
 def add_comment(task_id: str, payload: CommentBody, request: Request, board: Optional[str] = Query(None)):
     if not payload.body.strip():
         raise HTTPException(status_code=400, detail="body is required")
-    with _board_conn(board) as (board, conn):
+    with _board_conn(board) as (board, conn), _value_error_400():
         _require_task(conn, task_id)
         run_id, session_ref = safe_comment_provenance(task_id)
         mark = _linear_mark(conn)
@@ -1473,10 +1460,10 @@ def get_assignees(board: Optional[str] = Query(None)):
 def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_000), board: Optional[str] = Query(None)):
     """Worker stdout/stderr log. ``tail`` caps the response bytes; 404 if the
     task never spawned. On-disk log rotates at 2 MiB with one ``.log.1`` kept."""
-    with _board_conn(board) as (board, conn):
+    with _board_conn(board) as (board, conn), _value_error_400():
         _require_task(conn, task_id)
+        log_path = kanban_db.worker_log_path(task_id, board=board)
     content = kanban_db.read_worker_log(task_id, tail_bytes=tail, board=board)
-    log_path = kanban_db.worker_log_path(task_id, board=board)
     size = log_path.stat().st_size if log_path.exists() else 0
     return {
         "task_id": task_id, "path": str(log_path), "exists": content is not None,
@@ -1665,9 +1652,8 @@ def list_boards(include_archived: bool = Query(False)):
     with _value_error_400():
         boards = kanban_db.list_boards(include_archived=include_archived)
     project_name = _project_names()
-    # Enumeration: this enrich loop asks every board on disk for its counts; the extent spans the
-    # body so a per-board call added here later is covered without anyone remembering.
-    for b in kanban_db.enumerating_each(boards):
+    # Each row reads the board's own file: no open here may go by name, which a pin on another board refuses.
+    for b in boards:
         b["counts"] = _board_counts(b["slug"])
         # Live cards only — archived tasks are hidden from every default board view,
         # so counting them in the switcher badge would visibly disagree.

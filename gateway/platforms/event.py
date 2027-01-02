@@ -117,8 +117,9 @@ class MessageEvent:
     source: SessionSource = _UNSET_SOURCE
     raw_message: Any = None
     message_id: Optional[str] = None
-    # What the platform names this delivery by, from an adapter that sets no ``message_id``. Only to know the same one
-    # again (``gateway.typed_restart_approval``): never a message to reply or react to.
+    # What the platform names this delivery by, from an adapter that sets no ``message_id``; beside one, which version
+    # of that message it is (Slack: as sent, or which edit). Only to know the same one again (``gateway.typed_restart_approval``,
+    # ``gateway.fabric_turn``): never a message to reply or react to.
     delivery_id: Optional[str] = field(default=None, kw_only=True)
     # Delivery-ledger identity for the final send, when it differs from ``message_id``. A queued
     # (/queue) chain answers the LAST message of the chain, so its final send has to be ledgered
@@ -227,6 +228,8 @@ class MessageEvent:
     # A person's leftover steer (requeued at turn end or held by /stop): it runs with its text as-is.
     # Carried across a restart in the spool record (restart_followups.CARRIED_FLAGS, t_1eb0a176).
     _leftover_steer: bool = field(default=False, init=False, repr=False, compare=False)
+    # The internal wakes whose text that steer also holds: their release rows say so when the event is dropped.
+    _steered_wakes: tuple = field(default=(), init=False, repr=False, compare=False)
     # An internal item that absorbed a person's message (goal_chain.note_absorbed_person_input):
     # a person item for pick, hold and release (queue_mgmt.is_person_item). Carried like _leftover_steer.
     _absorbed_person_input: bool = field(default=False, init=False, repr=False, compare=False)
@@ -235,6 +238,9 @@ class MessageEvent:
     # The restart follow-up files whose messages this event holds: its own, and those of messages merged into it.
     # Not annotated, so not a field: the paths mean nothing to the next process and are never stored.
     _followup_files = ()
+    # ``(reason, text, time it sorts by)`` as ``queue_mgmt.save_queue`` has it on disk: held by /stop, or changed by /queue edit.
+    _queue_saved = None
+    _queue_edited = False  # /queue edit changed the text and it is not on disk yet
     # The files of the platform updates it is made of (``gateway.update_files``), in the same way.
     _update_files = ()
     _spooled_updates = ()  # ids of those it was made of before the restart spool took it over
@@ -281,6 +287,8 @@ class MessageEvent:
     # What its sender said in this message, for session_model's consent (``inbound_record.Said``, t_73b5f25b). An
     # init field, so every copy (``dataclasses.replace``, a restart replay) keeps it.
     _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # The platform messages this event is made of (``inbound_record.Sent``); None: itself alone, not noted yet.
+    _made_of: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``inbound_merged``, yet ``_said`` still holds each message's own words in order (``join_message``), so consent
     # reads them one by one (``inbound_record.words_mixed``).
     _said_apart: bool = field(default=False, kw_only=True, repr=False, compare=False)
@@ -288,9 +296,12 @@ class MessageEvent:
     _written: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(id, name)`` of each sender once several messages merged into this one (``inbound_record.mark_merged``).
     _senders: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
-    # False: from a stored row or a connector's frame that does not say it holds one platform message, or its text was
-    # replaced by ``/queue edit`` (``inbound_record.one_message``).
+    # False: from a stored row or a connector's frame that does not say its text is as its platform message, or messages
+    # (``_made_of``), said it, or its text was replaced by ``/queue edit`` (``inbound_record.one_message``, ``as_sent``).
     _one_message: bool = field(default=True, kw_only=True, repr=False, compare=False)
+    # ``inbound_record.chat_message`` of each unread steer this event's text joins, None for one that names none
+    # (``leftover_contributions``). None: no steer became this event, which is then asked itself.
+    _contributions: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(senders, text)`` of each unread steer this event's text joins (``inbound_record.leftover_writers``).
     _parts: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # Whether the gateway put a ``[Name]`` in front of the text its turn runs with; None before that step.
@@ -379,6 +390,10 @@ class MessageEvent:
             event = getattr(event, "_rewritten_from", None)
         return None
 
+    def record_sender(self, **sent: Any) -> None:
+        """The adapter's account of who sent this message (``inbound_record.event_record``), for its transcript row."""
+        self.metadata = {**self.metadata, inbound_record.KEY: inbound_record.event_record(self, **sent)}
+
     def record_said(self, typed: Any, own_media: Any = (), *, forwarded: Any = False) -> None:
         """The adapter's note of what this message's sender said in it (``inbound_record.said``). *typed* may be a
         function that reads it. A failure here records nothing (no consent) and never costs the message."""
@@ -397,6 +412,9 @@ class MessageEvent:
         said = (*(first._said or ()), *(second._said or ()))   # each message's own words; a forward has none
         parts = written.merged(first, (second,))
         inbound_record.mark_merged(self, other)
+        if leads and self._made_of:
+            own = len(self._made_of) - len(inbound_record.sent(other))
+            self._made_of = (*self._made_of[own:], *self._made_of[:own])
         self._said, self._written, self._said_apart = said, parts, True
 
     def accept_interrupt(self) -> None:
@@ -544,6 +562,12 @@ def idle_command_word(text: Optional[str], allow_gateway_control: bool = True) -
     starts a turn with this text. A word: it does not; it runs, replies or rewrites (built-in, alias, quick command,
     plugin, skill, unknown-command reply). Queue-side code asks this one function; the word is for the log."""
     return MessageEvent(text=text or "", allow_gateway_control=allow_gateway_control).get_command() or None
+
+
+class TextReply(str):
+    """Handler reply sent as the text it is: the send path attaches no file or image it names. For a
+    reply quoting text whose writer may not have files of this machine sent. A ``str``, like
+    ``EphemeralReply``, so everything that treats handler results as text still does."""
 
 
 def shared_sender_suffix(event: MessageEvent) -> str:

@@ -31,6 +31,34 @@ rows are named classes in the S7 §7 reconciliation
 tokens.ace figure disagrees with a Blackbox sum, check which recorder is
 primary for that lane before treating it as a Blackbox bug.
 
+## Duet amounts that arrive late
+
+Claude Duet bills dollars per Duet turn, and only the last step's receipt has the
+amount (`duet_late.py`). When a turn ends without it, the turn's row stays
+`unknown` or `partial` and the shim is asked again. Each relay host runs its own
+shim and keeps only its own amounts, so list the others' loopback links:
+
+```yaml
+blackbox:
+  duet_late_urls: [http://127.0.0.1:49024/v1]
+```
+
+A kanban worker's process ends with its turn. So the process that runs the kanban
+dispatcher (the default profile's gateway) also asks for the workers' Duet turns of the
+last two days, in its own store and in those of all live profiles. It does so every ten
+minutes, for at most five, with or without Duet turns of its own, and it is that
+profile's `duet_late_urls` that count for them.
+
+Twenty minutes after a turn ended, a step that still has no amount says why in
+`turns.cost_receipts_json`:
+
+- `in_later_turn`: the Duet turn went on into a later turn of the same room,
+  whose amount includes this step. No money is missing; the split is not known.
+- `never_reported`: no shim asked had an amount and no later turn has one. Duet
+  states a cost only when its turn ends, so a room that was lost first has none.
+- `no_receipt`: the process ended before it stored the turn, so the row was
+  rebuilt from its calls, which hold no receipt.
+
 ## Named custom endpoints
 
 A `providers:` entry dispatches as provider `custom`. Its turn and call rows
@@ -43,9 +71,11 @@ and an entry named like a subscription lane (`claude-bridge`, `cpa`) on a host t
 is neither its vendor's nor this machine. A child delegated to such an entry is
 recorded as `custom` too.
 
-In `state.db` the same name is `session_model_usage.billing_name`, which the
-dashboard's Models page and `hermes insights` read; the route columns of that
-table and of `sessions` stay `custom`, because a resume reads them.
+`state.db` has the same name in `billing_provider`, in `sessions` and in
+`session_model_usage`. Rows from before 2027-01-02 say `custom` there, with the
+name in `session_model_usage.billing_name`. A resume uses the name only while the
+entry still serves the row's `billing_base_url`; otherwise it reads the row as
+`custom` at that address.
 
 ## Which route a turn row names
 

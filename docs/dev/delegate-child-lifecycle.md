@@ -35,10 +35,13 @@ Every hang verdict on this path reads progress. None of them reads liveness.
 
 - **Liveness**: the process is alive. `_last_activity_ts` advances on every
   `_touch_activity` call, including the periodic tickers that run while one
-  call blocks: the non-streaming wait ticker (`progress=False`), the streaming
-  wait ticker and `_emit_wait_notice`, an Anthropic `ping` / Codex keepalive
-  frame, a content-free Chat Completions chunk (`{"delta": {}}` with no
-  finish_reason or usage, `_chat_chunk_is_progress`), the tool-activity
+  call blocks: the non-streaming and streaming wait tickers, the local-model
+  loading ticker, `_emit_wait_notice` and a stale-call kill (all `progress=False`; the retry after
+  a kill is progress), an Anthropic `ping`, a Codex keepalive,
+  `created`, `queued` or `in_progress` frame or empty delta
+  (`_codex_event_is_progress`), a content-free Chat Completions chunk
+  (`{"delta": {}}` with no finish_reason or usage,
+  `_chat_chunk_is_progress`), the tool-activity
   heartbeat, and `touch_activity_if_due` inside a running tool
   (`heartbeat=True`). The gateway inactivity watchdog and the parent heartbeat
   read this clock.
@@ -65,7 +68,7 @@ Hang ceilings:
 | Where | Ceiling | Applies when |
 |---|---|---|
 | owner wait in `_run_single_child` (`_wait_child_turn`) | `delegation.hung_child_seconds` (default 900, floor 60, `0` disables) | always, including `child_timeout_seconds: 0`. A hang is a liveness fault, not a budget. Reaped as `status=timeout`, `timeout_phase=no_progress` |
-| owner wait, before the first model call starts | `delegation.first_call_seconds` (default 600, floor 60, `0` disables) | no model request has gone out yet (`model_call_started`, not the iteration counter). Counted from the turn's start; no progress event restarts it. `status=error`, `timeout_phase=before_first_llm_call`; the error names the last step |
+| owner wait, before the first model call starts | `delegation.first_call_seconds` (default 600, floor 60, `0` disables) | no model request has gone out yet (`model_call_started`, not the iteration counter). Counted from the turn's start; no progress event restarts it. A compaction summary request counts as a model request when it is sent. The log line `delegate_task first_request` gives the seconds each child took. `status=error`, `timeout_phase=before_first_llm_call`; the error names the last step |
 | owner wait, `timed_out_running` check | `child_timeout` | `child_timeout_seconds > 0` |
 | late thread (`_supervise_child_future`) | `min(child_timeout, hung_child_seconds)` | `child_timeout_seconds > 0`; the wall cap (`child_max_wall_seconds`) still applies |
 
@@ -75,6 +78,17 @@ completions, each an upper bound on one progress-free stretch: p50 11.5 s,
 p90 67 s, p99 270 s, p99.9 600 s, max 606 s. 34 intervals exceeded 300 s,
 including legitimate non-streaming calls that returned 12k to 37k output
 tokens after 398 to 588 s. None exceeded 900 s.
+
+Measured again for t_1e682de4 (2026-12-17 to 2026-12-31), when the wait tickers
+stopped counting as progress. Send to first byte in `agent.log` (66,158 calls):
+longest 749 s, on `claude-alr` in the 2026-12-26 host overload; 302 s on any
+other lane. Send to first content passed 900 s in 3 calls, all in that same hour:
+a child in such a call is now ended.
+
+Measured for t_8c42c17d (2026-12-18 to 2027-01-01), when a Codex keepalive
+stopped counting as progress. Time from one finished Codex call to the next in
+`turns.db`, an upper bound on any stretch of keepalives: 5,254 calls, longest
+515 s, none over 900 s.
 
 ## Actors
 

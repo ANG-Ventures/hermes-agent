@@ -25,7 +25,7 @@ Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty 
 With ``gateway.owner_inbox.reach`` the default profile's gateway also times the blocking asks filed in the approvals
 ledger (``<root>/scripts/approvals/approve.py``), each from its filing or, when it was filed before
 this process listened, from the moment it did: after a restart an open ask gets a new silent window. Whatever he did, and
-any text or call by hand, since the filing still cancels it. One that was texted
+any text or call by hand about it (``_names``), since the filing still cancels it. One that was texted
 or that something other than an "unknown" ended (his event, a hand call) stays ended. One that a call
 read out before its text still gets the text, but no call of its own. The ledger is read on every tick
 and says which are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask
@@ -80,6 +80,7 @@ _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was s
 INBOX_READ_CAP_S = 2.0
 CHAT_LINK_CAP_S = 10.0
 WAKE_CAP_S = 120.0  # ``wake-agent`` only queues a job, which then retries for 20 minutes
+_EXPIRED = " The buttons have expired: type your answer in the chat."
 _HE_SAID = "HE SAID: "
 _ANSWERED = re.compile(r"RESULT: ANSWERED Echo call (\w+)")
 _NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
@@ -101,6 +102,7 @@ class _Question:
     session_key: str = ""
     texted: bool = False
     busy: bool = False
+    expired: bool = False  # its wait timed out, so its buttons do nothing any more
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
     ask: dict = field(default_factory=dict)  # that ask as ``approve.py show`` printed it
     called: bool = False  # a call that read out the open asks was placed before this one's text
@@ -116,6 +118,12 @@ class _Question:
 def _one_line(text: str, limit: int) -> str:
     text = " ".join(text.replace('"', "'").split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _worded(q: _Question, words: str, kind: str) -> str:
+    """What the door is given to say about ``q``. ``q.text`` stays as asked: ``_names`` compares it."""
+    note = _EXPIRED if q.expired else ""
+    return _one_line(words or q.text, MAX_CHARS[kind] - len(note)) + note
 
 
 def _other_link(platform: str, chat_id: str, message_id: Optional[str]) -> str:
@@ -171,7 +179,7 @@ class OwnerReach:
         self._tasks: set[asyncio.Task] = set()
         self.inbox = inbox and self.profile == "default"  # the asks are the host's: one gateway alone reaches him
         self._inbox_seen: set[str] = set()
-        self._inbox_down = False  # the last read of the asks failed
+        self._inbox_down_since: Optional[float] = None  # monotonic: when the asks could first not be read, until they can
         self._inbox_calling = False
 
     def _event_before_the_start(self) -> Optional[dict]:
@@ -261,7 +269,7 @@ class OwnerReach:
             return ""
 
     def withdraw(self, key: str) -> None:
-        """The question is no longer open (answered, cancelled or timed out). Runs on the agent thread."""
+        """The question is no longer open: see ``Asked.closed``. Runs on the agent thread."""
         if self.questions.pop(key, None) is not None:
             self._note("cancelled", key, why="the question was closed")
 
@@ -370,13 +378,24 @@ class OwnerReach:
         return float(beat["heard_until"])
 
     def _hand_contact(self, q: _Question) -> str:
-        """Somebody texted or called him by hand since the question: never add to that."""
+        """Somebody texted or called him by hand about this question since it was asked: never add to that."""
         contacts = [r for r in _rows(self.root / "state" / "ace-attention" / "ledger.jsonl") if r["ts"] >= q.since]
         ours = {row["send"] for row in _rows(self.ledger) if "send" in row}
         for row in contacts:
-            if row.get("send_id") not in ours:
+            if row.get("send_id") not in ours and self._names(row, q):
                 return f"hand {row.get('kind')} since the question"
         return ""
+
+    @staticmethod
+    def _names(row: dict, q: _Question) -> bool:
+        """This row of the door's ledger is about ``q``: it holds its ask id, its link or its words. A row with no
+        question and no link (an old one) is about none."""
+        said, link, limit = row.get("question") or "", row.get("link") or "", MAX_CHARS.get(row.get("kind"), MAX_CHARS["text"])
+        if q.ask_id and re.search(rf"(?<![\w-]){re.escape(q.ask_id)}(?!\w)", said):  # "MS-A2" is not ask A2
+            return True
+        if link and q.link and (link == q.link or q.ask_id and link.startswith(f"{q.link}/")):  # an ask has its own forum post
+            return True
+        return bool(said) and _one_line(said, limit) == _one_line(q.text, limit)  # one of several in a message: not the others
 
     def _reserve(self, kind: str, q: _Question, text: str, send: str, asks: Sequence[_Question] = ()) -> str:
         """Write the send down first, under today's text cap across gateways. Returns why not, or ``""``."""
@@ -415,11 +434,14 @@ class OwnerReach:
                         if ask["blocking"] and f"inbox-{ask_id}" not in ended:
                             await self._time_ask(ask, listening, f"inbox-{ask_id}" in called)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):  # TimeoutError is an OSError
-            if not self._inbox_down:
+            if self._inbox_down_since is None:
                 logger.warning("owner reach: the filed asks could not be read; none is sent until they can", exc_info=True)
-            self._inbox_down = True
+                self._inbox_down_since = self.monotonic()
             return False
-        self._inbox_down = False
+        if self._inbox_down_since is not None:
+            logger.info("owner reach: the filed asks can be read again, %.0f s after the first failed read",
+                        self.monotonic() - self._inbox_down_since)
+            self._inbox_down_since = None
         for q in list(self.questions.values()):
             if q.ask_id and q.ask_id not in open_ids:
                 await self._drop(q, "the ask is no longer open")
@@ -549,14 +571,14 @@ class OwnerReach:
                 if not words:
                     return  # the next tick reads the ledger again and decides
             send = uuid.uuid4().hex
-            why = await asyncio.to_thread(self._reserve, kind, q, _one_line(words or q.text, MAX_CHARS[kind]), send, asks)
+            why = await asyncio.to_thread(self._reserve, kind, q, _worded(q, words, kind), send, asks)
             if why:
                 await self._drop(q, why)
                 return
             self._check_clock()
             why, heard_until = await asyncio.to_thread(self._survey, q)  # he may have written, or OFF appeared, meanwhile
             with self._close_lock:  # worded only now: some of its questions may have been closed meanwhile
-                is_open, text = self._open(q), _one_line(words or q.text, MAX_CHARS[kind])
+                is_open, text = self._open(q), _worded(q, words, kind)
             if why or not is_open:
                 await self._log(f"{kind}_refused", q.key, why="cancelled before the send")
                 await self._drop(q, why)
@@ -863,6 +885,7 @@ class Asked:
         self.questions: list[dict] = []
         self.session_key = session_key
         self.key, self.since = uuid.uuid4().hex, time.time()
+        self.timed_out = False
         self._read(questions)
 
     @_hook
@@ -886,10 +909,20 @@ class Asked:
         _active.close(self.session_key)  # what the agent closed while the message was being sent
         if not self.questions:  # closed meanwhile, on the agent thread
             self.closed()
+        elif self.timed_out:  # likewise
+            self.expired()
+
+    @_hook
+    def expired(self) -> None:
+        """The wait timed out: he is still reached about it, and told that its buttons are dead."""
+        self.timed_out = True
+        if _active is not None and (question := _active.questions.get(self.key)):
+            question.expired = True
 
     @_hook
     def closed(self) -> None:
-        """The question is no longer open: answered, cancelled or timed out."""
+        """The question is answered, cancelled or undelivered. One whose wait timed out is not closed: he has not seen
+        it, so its text and call still come."""
         self.questions = []
         if _active is not None:
             _active.withdraw(self.key)

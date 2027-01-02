@@ -16,17 +16,21 @@ import contextlib
 import json
 import logging
 import os
+import secrets
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from agent.proxy_bypass import is_loopback_host
+from gateway import inbound_record
 from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.session import SessionSource
 from gateway.relay.descriptor import CapabilityDescriptor
 from gateway.relay.holder_switch import discord_holder
+from gateway.relay.link_seal import FORWARDED, GATEWAY, LINK_VERSION, PROOF_WAIT_S, LinkSeal, NotSealed, tcp_link
 from gateway.relay.redial_backoff import DEFAULT_FIRST_WINDOW_S, DEFAULT_MAX_WINDOW_S, RedialBackoff
 from gateway.relay.transport import InboundHandler, RedeliveryNeeded, RelayCredentialsMissing
 from hermes_cli.urllib_security import require_tls_or_loopback
@@ -63,6 +67,8 @@ class _TlsOrLoopbackHops(_ClientConnection):  # type: ignore[misc,valid-type]
         await super().handshake(*args, **kwargs)
 
 _HANDSHAKE_TIMEOUT_S = 30.0
+#: How often a held ACK asks whether the turn that took its message in has ended.
+_TURN_POLL_S = 0.25
 _OUTBOUND_TIMEOUT_S = 30.0
 _WAKE_RECONNECT_WAIT_S = 5.0
 # Bridge a restart only for user-facing deliveries. Control traffic (typing,
@@ -229,6 +235,21 @@ def _media_filenames_from_wire(raw: dict[str, Any]) -> list[str]:
     return [clean_attachment_filename(n) for n in _per_url_from_wire(raw, "filename")]
 
 
+def _made_of_from_wire(raw: dict[str, Any]) -> Optional[tuple]:
+    """``made_of``: the platform messages the connector made the event of (``MessageEvent._made_of``), or None."""
+    urls, messages = raw.get("media_urls") or [], raw.get("made_of")
+    if not isinstance(messages, list) or not all(isinstance(one, dict) for one in messages):
+        return None
+
+    def message(one: dict[str, Any]) -> inbound_record.Sent:
+        named = (str(one[name]) if one.get(name) else None for name in ("message_id", "revision", "delivery_id"))
+        places = one.get("files")
+        return inbound_record.Sent(*named, words=str(one.get("words") or ""), files=tuple(
+            urls[place] for place in (places if isinstance(places, list) else ())
+            if type(place) is int and 0 <= place < len(urls)))
+    return tuple(message(one) for one in messages) or None
+
+
 def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
     """Rebuild a MessageEvent from the connector's normalized inbound payload (§3).
     Unknown platforms fall back to RELAY, unknown message types to TEXT."""
@@ -289,6 +310,7 @@ def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
 
     reply_to = raw.get("reply_to") or {}
     prompt_response = raw.get("prompt_response")
+    record = raw.get(inbound_record.KEY)
     return MessageEvent(
         text=text,
         message_type=msg_type,
@@ -311,6 +333,10 @@ def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
         prompt_response=dict(prompt_response) if isinstance(prompt_response, dict) else None,
         # A connector joins split texts and albums under one message id; only its word says that this is one message.
         _one_message=raw.get("one_message") is True,
+        _made_of=_made_of_from_wire(raw),
+        # The adapter's account of the sender, as it made it. No other metadata is read off the wire: the gateway
+        # acts on some of its keys.
+        metadata={inbound_record.KEY: record} if isinstance(record, dict) else {},
     )
 
 
@@ -418,6 +444,9 @@ class WebSocketRelayTransport:
         reconnect: bool = False,
         reconnect_backoff_s: float = DEFAULT_FIRST_WINDOW_S,
         reconnect_max_backoff_s: float = DEFAULT_MAX_WINDOW_S,
+        to_holder: bool = False,
+        forwarded: bool = False,
+        named_url: str = "",
     ) -> None:
         if not WEBSOCKETS_AVAILABLE:
             raise RuntimeError(
@@ -425,6 +454,15 @@ class WebSocketRelayTransport:
                 "(a hermes-agent core dependency)."
             )
         self._url = _ws_dial_url(url)
+        self._named_url = _ws_dial_url(named_url or url)  # as configured: what queued turns are bound to
+        # The other end is a Discord holder: both prove themselves on each link before anything else is said on
+        # it (``link_seal``). *forwarded*: an ssh forward or a proxy carries the link.
+        self._to_holder, self._forwarded = to_holder, forwarded
+        self._offered: Optional[LinkSeal] = None  # this dial's, once the gateway has proved itself
+        self._seal: Optional[LinkSeal] = None  # the same, once the holder has too: the link is in use
+        self._link_proven = asyncio.Event()
+        self._holder_version: Optional[int] = None  # what this dial's challenge named (0: none); None before it
+        self._files_checked = False  # the holder said under this link's seal that it checks each file's SHA-256
         self._platform = platform
         self._bot_id = bot_id
         # Every (platform, bot_id) this gateway fronts on this one WS: one `hello`
@@ -507,8 +545,6 @@ class WebSocketRelayTransport:
         # again. Generation-based (not a flag) so a descriptor-then-4401 on the
         # retry connection still counts as the refusal of the fresh token.
         self._dial_generation = 0
-        self._challenged_generation = 0  # the latest dial whose connector asked for a ``link_proof``
-        self._unchallenged_said = False
         self._auth_retry_generation: Optional[int] = None
         # Set by a provisional 4401; consumed by the next dial whose token
         # reaches an auth outcome (upgrade accepted → that generation is the
@@ -549,6 +585,8 @@ class WebSocketRelayTransport:
         headers = self._upgrade_headers()
         if not headers and not self._handshake_succeeded and self._url in _CREDENTIALS_REQUIRED_URLS:
             raise RelayCredentialsMissing(_credentials_missing_message())
+        if self._to_holder and not headers:  # with no secret, anyone could make the holder's proof
+            raise ConnectionError("the Discord holder was not dialed: GATEWAY_RELAY_SECRET is not set or not readable")
         if headers:
             try:
                 require_tls_or_loopback(self._url)
@@ -565,6 +603,9 @@ class WebSocketRelayTransport:
         # descriptor per hello, so stale descriptors must not survive.
         self._descriptor = None
         self._descriptors_by_platform = {}
+        self._offered = self._seal = self._holder_version = None
+        self._files_checked = False
+        self._link_proven.clear()
         # WAN-friendly keepalive: the library default (20s pong deadline) produces
         # spurious `1011 keepalive ping timeout` closes under transient latency /
         # event-loop stalls; 60s tolerates them while detecting a dead link ~90s.
@@ -590,6 +631,8 @@ class WebSocketRelayTransport:
             self._auth_retry_generation = self._dial_generation
             self._auth_retry_pending = False
         self._reader = asyncio.create_task(self._read_loop(), name="relay-ws-reader")
+        if self._to_holder:
+            await self._await_link_proven(self._ws, self._reader)
         # One hello PER fronted identity; the connector accumulates them (first
         # sets the session default). The FIRST descriptor resolves handshake().
         for platform, bot_id in self._identities:
@@ -622,6 +665,47 @@ class WebSocketRelayTransport:
             if self._refused_without_credentials():
                 raise self._credentials_missing()
             raise ConnectionError("relay ws closed during hello")
+
+    async def _await_link_proven(self, ws: Any, reader: asyncio.Task[None]) -> None:
+        """Until the Discord holder on *ws* has proved that it is the holder. Raises when it does not."""
+        proven = asyncio.create_task(self._link_proven.wait())
+        try:
+            await asyncio.wait((proven, reader), timeout=PROOF_WAIT_S, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            proven.cancel()
+        if self._seal is None:
+            await _await_bounded(ws.close())
+            raise ConnectionError(
+                f"whoever listens at {self._url} did not prove that it is the Discord holder (close code "
+                f"{ws.close_code}, {ws.close_reason or 'no reason given'}): nothing was sent to it or taken from it"
+                + self._older_holder(ws.close_code))
+
+    def _older_holder(self, close_code: Optional[int]) -> str:
+        """What to say of a holder that is probably of an older version than this gateway: its log and its close
+        reason say only that the gateway is not authorized."""
+        asked, refused = self._holder_version is not None, close_code == _RELAY_UNAUTHORIZED_CLOSE_CODE
+        older = self._holder_version == 0 if asked else not refused  # refused unasked: the bearer was not good
+        return (". If it is your holder, it is of an older version than this gateway: update the two together"
+                if older else "")
+
+    @property
+    def to_holder(self) -> bool:
+        """Whether the other end is a Discord holder: the lines of the link are sealed."""
+        return self._to_holder
+
+    def link_proven(self) -> bool:
+        """Whether the holder's link is up right now, as far as this side knows."""
+        return self._ws is not None and self._seal is not None and getattr(self._ws, "close_code", None) is None
+
+    def takes_files(self) -> bool:
+        """Whether the holder's link is up and the holder checks the files it is given. One that does not would post
+        whatever a program in the way put in their place."""
+        return self.link_proven() and self._files_checked
+
+    @property
+    def endpoint(self) -> tuple[str, Optional[str], Optional[str]]:
+        """Where this link is dialled, and with what: the URL, the gateway's id and the secret."""
+        return self._url, self._gateway_id, self._upgrade_secret
 
     def _refused_without_credentials(self) -> bool:
         """This uncredentialed pre-handshake dial targets a URL the connector refused so."""
@@ -868,8 +952,7 @@ class WebSocketRelayTransport:
             if discord_holder() is None or link is None or link is not self._ws:
                 return
             error = failure if isinstance(failure, str) else f"{type(failure).__name__}: {failure}"
-            self.write_attempts += 1
-            await link.send(json.dumps({"type": "inbound_failed", "bufferId": buffer_id, "error": error[:300]}) + "\n")
+            await self._send({"type": "inbound_failed", "bufferId": buffer_id, "error": error[:300]})
         except Exception:  # health: allow BLE001 -- as the ACK beside it: the frame stays unacknowledged either way
             logger.debug("relay: inbound_failed send failed for %s", buffer_id, exc_info=True)
 
@@ -985,10 +1068,11 @@ class WebSocketRelayTransport:
 
     # ── wire I/O ─────────────────────────────────────────────────────────
     async def _send(self, frame: dict[str, Any]) -> None:
-        if self._ws is None:
+        if self._ws is None or (self._to_holder and self._seal is None):
             raise RuntimeError("relay transport not connected")
         self.write_attempts += 1
-        await self._ws.send(json.dumps(frame) + "\n")
+        line = json.dumps(frame)
+        await self._ws.send((self._seal.seal(line) if self._seal is not None else line) + "\n")
 
     async def _read_loop(self) -> None:
         # Bind the socket this reader serves: the finally must only clear _ws if
@@ -1017,6 +1101,8 @@ class WebSocketRelayTransport:
                         if line.strip():
                             await self._handle_frame(line)
             except Exception as exc:
+                if isinstance(exc, NotSealed):
+                    await _await_bounded(ws.close())
                 if self._mark_if_credentials_required(exc):
                     # A connector that requires credentials refused an upgrade that
                     # carried none. Only provisioning can change that, so stop dialing
@@ -1029,7 +1115,10 @@ class WebSocketRelayTransport:
                 # mid-dial makes that routine), so the first one is provisional —
                 # re-dial once, now, with a fresh token. Reason "expired" is never a
                 # revocation.
-                if self._close_code_of(exc) == _RELAY_UNAUTHORIZED_CLOSE_CODE and self._handshake_succeeded:
+                # Not from a Discord holder: whoever took its port can close with any code, and a gateway that
+                # stopped dialing for it would stay deaf after that program was gone.
+                if (self._close_code_of(exc) == _RELAY_UNAUTHORIZED_CLOSE_CODE and self._handshake_succeeded
+                        and not self._to_holder):
                     reason = self._close_reason_of(exc)
                     if reason == _RELAY_EXPIRED_CLOSE_REASON:
                         if not self._closing:
@@ -1251,10 +1340,15 @@ class WebSocketRelayTransport:
 
     # ── inbound frame dispatch ───────────────────────────────────────────
     async def _handle_frame(self, line: str) -> None:
+        if self._seal is not None:
+            line = self._seal.open(line)
         try:
             frame = json.loads(line)
         except json.JSONDecodeError:
             logger.warning("relay: skipping malformed frame")
+            return
+        if self._to_holder and self._seal is None:
+            await self._on_login_frame(frame)
             return
         # hello/outbound/interrupt are gateway->connector; ignored if echoed.
         handler = self._FRAME_HANDLERS.get(frame.get("type"))
@@ -1264,6 +1358,9 @@ class WebSocketRelayTransport:
     async def _on_descriptor(self, frame: dict[str, Any]) -> None:
         descriptor = CapabilityDescriptor.from_json(json.dumps(frame.get("descriptor", {})))
         platform = descriptor.platform
+        # Read here, not from the challenge: that line has no seal, and a program in the way could write a version in.
+        version = frame.get("link_version")
+        self._files_checked = self._seal is not None and isinstance(version, int) and version >= LINK_VERSION
         newly_ready = self._bot_id_for(platform) is not None and platform not in self._descriptors_by_platform
         # One descriptor per hello'd identity, keyed by platform for per-chat caps.
         if descriptor.platform:
@@ -1274,12 +1371,6 @@ class WebSocketRelayTransport:
             self._descriptor = descriptor
         # Upgrade auth passed at least once: a LATER 4401 is a revocation.
         self._handshake_succeeded = True
-        if self._challenged_generation != self._dial_generation and not self._unchallenged_said \
-                and discord_holder() is not None:
-            self._unchallenged_said = True
-            logger.warning("relay: the Discord holder at %s asked for no proof that this gateway has the secret: it "
-                           "is of an older version, and a process that caught the login token can use it there. "
-                           "Update the holder", self._url)
         # Time this connection: only one that stays up resets the re-dial ladder.
         self._redial.connection_up(self._dial_generation)
         if newly_ready:
@@ -1319,6 +1410,11 @@ class WebSocketRelayTransport:
             # the ones it has no ACK for: admitted now, it would run before them.
             return
         setattr(event, "_relay_link", link)
+        if self._to_holder:
+            setattr(event, "_relay_media_sha256", _per_url_from_wire(frame.get("event", {}), "sha256"))
+        if buffer_id:
+            given: Any = event
+            given._relay_ack = partial(self._ack_now, str(buffer_id), event, link)
         try:
             with relay_callback(self, event):
                 admitting = await self._inbound(event)
@@ -1338,12 +1434,27 @@ class WebSocketRelayTransport:
                 admitting.cancel()
                 return
             # Admitted off this reader (plugin hooks may await a send only this reader answers).
-            admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id, event.source, link))
+            admitting.add_done_callback(lambda done: self._ack_admitted(done, buffer_id, event.source, link, event))
         elif buffer_id:
-            await self._send_inbound_ack(str(buffer_id))
+            from gateway.session_ingress_live_turn import only_in_memory
+            if only_in_memory(event):  # a command given again on a new link while it still waits
+                self._ack_later(str(buffer_id), event, link)
+            else:
+                await self._send_inbound_ack(str(buffer_id))
+
+    def _ack_later(self, buffer_id: str, event: Any, link: Any) -> None:
+        ack = asyncio.create_task(self._ack_when_kept(buffer_id, event, link))
+        self._inbound_acks.add(ack)
+        ack.add_done_callback(self._inbound_acks.discard)
+
+    async def _ack_now(self, buffer_id: str, event: Any, link: Any) -> None:
+        """ACK a frame ahead of its handler's end, once (``session_ingress_live_turn.let_go``)."""
+        if not getattr(event, "_relay_acked", False) and link is self._ws:
+            event._relay_acked = True
+            await self._send_inbound_ack(buffer_id)
 
     def _ack_admitted(self, admission: asyncio.Task, buffer_id: Optional[str], source: SessionSource,
-                      link: Any = None) -> None:
+                      link: Any = None, event: Any = None) -> None:
         """ACK a frame once its off-reader admission committed (or was permanently refused); a
         cancelled or failed one stays unacknowledged, as above, so the connector redelivers it. A holder is told
         of every such end of a buffered frame, with its reason, on the frame's own *link*."""
@@ -1367,9 +1478,24 @@ class WebSocketRelayTransport:
                 told.add_done_callback(self._inbound_acks.discard)
             return
         if buffer_id:
-            ack = asyncio.create_task(self._send_inbound_ack(str(buffer_id)))
-            self._inbound_acks.add(ack)
-            ack.add_done_callback(self._inbound_acks.discard)
+            self._ack_later(str(buffer_id), event, link)
+
+    async def _ack_when_kept(self, buffer_id: str, event: Any, link: Any) -> None:
+        """ACK a frame, but not while its text is only in this process's memory: a holder keeps no copy after the
+        ACK, and a gateway killed then lost the message. The chat's later frames do not wait for this. Once its
+        *link* has ended a holder is sent no ACK: it gives the frame again on the next link, which ACKs it, and a holder
+        with a new file may use this id for another message."""
+        from gateway.session_ingress_live_turn import given_again, kept_elsewhere
+
+        if event is not None:
+            given_again(event)
+        while event is not None and not await kept_elsewhere(event):
+            if self._closing:
+                return  # the holder gives it to the next process, which asks the transcript first
+            await asyncio.sleep(_TURN_POLL_S)
+        if getattr(event, "_relay_acked", False) or (link is not self._ws and discord_holder() is not None):
+            return
+        await self._send_inbound_ack(buffer_id)
 
     async def _report_failed(self, buffer_id: Optional[str], failure: BaseException | str, link: Any,
                              drop: Any) -> None:
@@ -1410,16 +1536,28 @@ class WebSocketRelayTransport:
             with relay_callback(self, fwd):
                 await self._passthrough_handler(fwd, frame.get("bufferId"))
 
-    async def _on_link_challenge(self, frame: dict[str, Any]) -> None:
-        """A connector that asks for proof, on this socket, that the gateway has the secret (a Discord holder)."""
-        self._challenged_generation = self._dial_generation
-        if self._upgrade_secret:
-            from gateway.relay.auth import link_proof
-            await self._send({"type": "link_proof", "proof": link_proof(str(frame.get("nonce") or ""),
-                                                                        self._upgrade_secret)})
+    async def _on_login_frame(self, frame: Any) -> None:
+        """A frame of a Discord holder's link before both sides have proved themselves (``link_seal``): the
+        holder's challenge, then its own proof. Anything else ends the link."""
+        kind, ws = frame.get("type") if isinstance(frame, dict) else None, self._ws
+        if kind == "link_challenge" and self._offered is None and ws is not None:
+            link = FORWARDED if self._forwarded else tcp_link(ws.local_address, ws.remote_address)
+            nonce, version = secrets.token_hex(16), frame.get("version")
+            self._holder_version = version if isinstance(version, int) else 0
+            self._offered = LinkSeal(self._upgrade_secret or "", self._gateway_id or "", str(frame.get("nonce") or ""),
+                                     nonce, link, GATEWAY)
+            await ws.send(json.dumps({"type": "link_proof", "nonce": nonce, "link": link,
+                                      "proof": self._offered.proof()}) + "\n")
+        elif kind == "link_proven" and self._offered is not None and self._offered.proves(frame.get("proof")):
+            self._seal = self._offered
+            self._link_proven.set()
+            if (self._holder_version or 0) < LINK_VERSION:
+                logger.warning("relay: the Discord holder at %s is of an older version than this gateway: no "
+                               "attachment is taken from it or given to it. Update the two together", self._url)
+        else:
+            raise NotSealed(f"a {str(kind)[:40]!r} frame from {self._url}, which has not proved that it is the Discord holder")
 
     _FRAME_HANDLERS = {
-        "link_challenge": _on_link_challenge,
         "descriptor": _on_descriptor,
         "inbound": _on_inbound,
         "going_idle_ack": _on_going_idle_ack,

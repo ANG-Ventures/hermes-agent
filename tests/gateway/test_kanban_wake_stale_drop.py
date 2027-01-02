@@ -8,6 +8,7 @@ and drives the real code path for that stage.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from pathlib import Path
 
@@ -390,3 +391,17 @@ def test_notifier_drops_a_review_wake_when_changes_land_between_claim_and_send(e
 ])
 def test_is_stale_notice(status, kind, stale):
     assert fresh.is_stale_notice(status, kind) is stale
+
+
+def test_a_held_card_that_is_none_does_not_stop_the_wakes_of_the_others(request):
+    """Prism 56d7ddc71eae: the tick read it outside its per-card handler, so nothing at all went out."""
+    rig = request.getfixturevalue("env")
+    tid = _card(rig)
+    item = {"event_id": 1, "kind": "blocked", "actor_sid": "", "trigger": "needs_input", "reason": "held ask", "queued_at": 999.0}
+    held = {"board": "default", "task_id": tid, "home_sid": rig["owner"].session_id, "title": "card", "items": [item]}
+    path = ow.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"cursors": {"default": 10**6}, "pending": {
+        "default|t_bad": None, "default|t_events": {**held, "items": [{"event_id": 2}]}, f"default|{tid}": held}}))
+    assert asyncio.run(ow.tick(rig["runner"], now=1000.0, state=ow.WakeState(path))) == 1
+    assert "held ask" in rig["adapter"].handled[-1].text

@@ -475,10 +475,13 @@ def away_fields(agent: Any, row: Any, head_label: Optional[str], from_route: tup
     or None; ``cause`` is ``why`` as the note the model reads says it), kept on
     ``_last_fallback_event["away"]``. A later hop (the fallback failed too) keeps the first hop's
     answer: its own failure is not why the expected route is not answering."""
+    from agent.fallback_notice import lane_name
     from agent.fallback_policy import should_arm
     from agent.fallback_wiring import primary_route
 
-    if isinstance(getattr(agent, "_primary_runtime", None), dict) and not should_arm(from_route, primary_route(agent)):
+    runtime = getattr(agent, "_primary_runtime", None)
+    provider, model = primary_route(agent)
+    if isinstance(runtime, dict) and not should_arm(from_route, (lane_name({**runtime, "provider": provider}), model)):
         prior = getattr(agent, "_last_fallback_event", None)
         return prior.get("away") if isinstance(prior, dict) else None
     if not isinstance(row, dict):

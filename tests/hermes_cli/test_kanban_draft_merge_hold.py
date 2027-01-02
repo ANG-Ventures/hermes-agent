@@ -612,3 +612,40 @@ def test_an_until_pr_hold_accepts_is_held(real_writer, answer, until):
     _event_pr_hold(root, install, answer)
     assert _hand_back(f"waits. until: {until}") == "review"
     assert len(_ledger(root)) == 1 and flips == [("o/r", 5)]
+
+
+# hermes-home#23948: write() shortens an --until that mixes an operator's read with another PR's merge.
+_SHORTENS = """
+def open_sets(repo, pr, root=None):
+    with open(os.path.join(_root(root), LEDGER), encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
+_write = write
+def write(action, repo, pr, why, by, until=None, **kw):
+    try:
+        return _write(action, repo, pr, why, by, **kw)
+    finally:
+        path = os.path.join(_root(), LEDGER)
+        *rest, row = open_sets(repo, pr)
+        row["until"] = until.split(" and the operator")[0]
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\\n" for r in [*rest, row])
+"""
+
+
+@pytest.mark.parametrize("label_fails", [False, True])
+@pytest.mark.parametrize("until,dropped", [("o/r#6 is merged and the operator has read it", True), ("o/r#6 is merged", False)])
+def test_the_handback_names_what_pr_hold_dropped_from_the_until(real_writer, monkeypatch, label_fails, until, dropped):
+    root, install, _ = real_writer
+    _event_pr_hold(root, install, "None")
+    with open(root / "scripts" / "lib" / "pr_hold.py", "a", encoding="utf-8") as f:
+        f.write(_SHORTENS)
+    if label_fails:
+        monkeypatch.setenv("FAKE_PR_HOLD_LABEL_FAIL", "1")
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        kb.complete_task(conn, tid, summary=f"done {PR_URL}", metadata={"pr_url": PR_URL}, expected_run_id=run,
+                         draft_ok=f"waits. until: {until}")
+        summary = kb.latest_run(conn, tid).summary
+    assert ("label add failed" in summary) is label_fails
+    assert (f'it ends when "o/r#6 is merged"; the rest of your "until: {until}" was dropped' in summary) is dropped
+    assert ("dropped" in summary) is dropped

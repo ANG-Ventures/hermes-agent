@@ -162,21 +162,6 @@ def _mark_internal_notification(text: str) -> str:
     return text + "\n\n" + INTERNAL_NOTIFICATION_FOOTER
 
 
-def _held_reason(source, platform: str, multiplexed: bool) -> str:
-    """Why a completion has no transport, naming what is actually missing: the saved receiving bot
-    is down, or the route never saved one (a row older than the column), which no reconnect fixes."""
-    from gateway.session_identity import identity_of
-    identity = identity_of(source)
-    runtime = getattr(source, "profile", None) or "default"
-    if identity is not None and identity.multiplexed and not identity.transport_inferred:
-        return (f"the {platform} bot of profile {identity.transport_profile!r} that received this chat "
-                f"(runtime profile {runtime!r}) is not connected; the row stays pending until it reconnects")
-    if multiplexed:
-        return (f"the {platform} route of profile {runtime!r} has no saved receiving bot and no shared bot "
-                f"covers it; the row stays pending until a new message in that chat records the bot")
-    return f"no live {platform} transport for profile {runtime!r}; the row stays pending until it connects"
-
-
 def _raw_process_event_session_id(evt: dict) -> str:
     """Recognize API routes, not malformed structured or partial messaging routes."""
     session_key = str(evt.get("session_key") or "").strip()
@@ -954,8 +939,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         # primary's for a shared-bot satellite; a disconnected bot fails closed to ``{}``.
         from gateway.session_identity import identity_of
         identity = identity_of(source)
-        pinned = (identity is not None and identity.multiplexed and not identity.transport_inferred
-                  and self._restored_transport_trusted(source, identity))
+        pinned = identity is not None and self._names_receiving_bot(source, identity)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         adapters = self._adapters_for_profile(
             identity.transport_profile if pinned else getattr(source, "profile", None))
         try:
@@ -1264,8 +1248,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             evt["_no_transport"] = True  # stays durable; a restart wait does not hold for it
             if key is not None and key not in warned:
                 warned.add(key)
-                logger.warning("Async completion held: %s", _held_reason(
-                    source, platform, getattr(getattr(self, "config", None), "multiplex_profiles", False)))
+                reason = self._held_reason(source, platform)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                logger.warning("Async completion held: %s", reason)
             return False
         warned.discard(key)
         evt.pop("_no_transport", None)

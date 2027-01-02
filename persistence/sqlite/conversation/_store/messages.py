@@ -7,15 +7,16 @@ import os
 import sqlite3
 import sys
 import time
-from typing import Any, MutableMapping, Optional
+from typing import Any, Callable, MutableMapping, Optional
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY, steer_origin_names
+from session_rules.origin import reading
 from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turns import (
     _DB_PERSISTED_MARKER as _DB_PERSISTED_MARKER_KEY, MODEL_ONLY_DISPLAY_METADATA_KEY, split_user_originated_turn,
     sanitize_context, MESSAGE_UID, TOOL_CALL_UIDS, index_tool_call_uids, message_uid_or_none, resolve_tool_call_uid,
     COMPRESSED_SUMMARY_METADATA_KEY, INFLIGHT_TASK_RESTATEMENT, _INFLIGHT_TASK_REPLAY_HEADER,
-    restates_inflight_request, sidecar_steer_text, stamp_message_uid, STEER_DISPLAY_KIND, WITHHELD_PROMPT,
+    repair_message_sequence, restates_inflight_request, sidecar_steer_text, stamp_message_uid, STEER_DISPLAY_KIND, WITHHELD_PROMPT,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
 from persistence.sqlite._holder import ReadHolder, StoreHolder
@@ -27,7 +28,7 @@ from persistence.sqlite._schema_ddl import (
 )
 from persistence.sqlite.conversation._store.deleted_rows import drop_rows_set_aside, set_rows_aside
 from persistence.sqlite.conversation._store.sql_common import (
-    _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _placeholders,
+    _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _last_active_in_savepoint, _placeholders,
 )
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import (
@@ -379,12 +380,14 @@ def append_message(
     api_content: Optional[str] = None, display_kind: Optional[str] = None,
     display_metadata: Optional[dict[str, Any]] = None, compression_lock_holder: Optional[str] = None,
     turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0,
-    message_uid: Optional[str] = None, origin: Optional[str] = None) -> int:
+    message_uid: Optional[str] = None, origin: Optional[str] = None,
+    unless: Optional[Callable[[Any], bool]] = None) -> int:
     """Append one message; returns the row id and bumps the session counters. ``platform_message_id``:
     the platform's own id. ``api_content``: byte-fidelity sidecar, the exact string sent to the API when
     it differed from ``content``, stored as sent except lone surrogates. ``message_uid``: the id a caller
     that keeps the message as a live dict already stamped on it (``stamp_message_uid``); minted when
-    absent, but then only the row carries it. ``origin``: who wrote it (``session_rules.origin``)."""
+    absent, but then only the row carries it. ``origin``: who wrote it (``session_rules.origin``).
+    ``unless``: asked in the insert's own transaction; when it says so nothing is written and the answer is 0."""
     msg = dict(locals())  # every keyword above is a message-dict field of the same name
     # Encode outside the write txn (display metadata first: log-order parity).
     msg["display_metadata"] = _encode_display_metadata(display_metadata)
@@ -397,6 +400,8 @@ def append_message(
     def _do(conn):
         _check_transcript_write_guards(holder, conn, session_id, compression_lock_holder,
             turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
+        if unless is not None and unless(conn):
+            return 0
         msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
         _new_occurrence_slot(conn, msg_id)
         _bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
@@ -455,25 +460,19 @@ def _append_messages_in_transaction(holder: StoreHolder, conn, session_id, messa
         conn, session_id, messages, encode_content_fn=_encode_content, decode_content_fn=_decode_content,
         serialize_message_fn=lambda msg, timestamp: _serialized_message_row(holder, session_id, msg, timestamp),
         decode_row_fn=partial(_decoded_repair_row, holder))
-    inserted, tool_calls_total = (_insert_message_rows(holder, conn, session_id, inserted_rows)
-        if batch_index is None and seed_tail is None else _insert_message_rows(holder, conn, session_id, inserted_rows, batch_index=batch_index, seed_tail=seed_tail))
+    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, inserted_rows,
+        batch_index=batch_index, seed_tail=seed_tail, bump_last_active=not recompute_last_active)
     for msg in inserted_rows:
         _new_occurrence_slot(conn, msg["_row_id"])
     _bump_session_counters(conn, session_id, inserted, tool_calls_total, unit=False)
-    if recompute_last_active:
-        _recompute_last_active_best_effort(conn, session_id)
+    if recompute_last_active and not _recompute_last_active_best_effort(conn, session_id) and inserted_rows:
+        newest = max(m["timestamp"] for m in inserted_rows)
+        _last_active_in_savepoint(conn, lambda: _bump_effective_last_active_for_message(conn, session_id, newest, inserted))
     return inserted
 
 
-def _recompute_last_active_best_effort(conn, session_id: str) -> None:
-    """Denorm recompute inside the caller's txn; a failure rolls back only itself (savepoint)."""
-    conn.execute("SAVEPOINT recompute_last_active")
-    try:
-        _recompute_effective_last_active_for_session(conn, session_id)
-    except Exception as e:  # health: allow BLE001 -- the rows matter more than the list order
-        conn.execute("ROLLBACK TO recompute_last_active")
-        logger.warning("Session DB effective_last_active recompute failed: %s", e)
-    conn.execute("RELEASE recompute_last_active")
+def _recompute_last_active_best_effort(conn, session_id: str) -> bool:
+    return _last_active_in_savepoint(conn, lambda: _recompute_effective_last_active_for_session(conn, session_id))
 
 
 _ROW_STATE_KEYS = ("_row_id", DB_ROW_SNAPSHOT, "timestamp")
@@ -642,11 +641,11 @@ def get_message_role(holder: StoreHolder, session_id: str, row_id: int) -> Optio
 def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
                          originals: Optional[dict] = None, prune_checkpoints: bool = True,
                          batch_index: Optional[MutableMapping[str, Any]] = None,
-                         seed_tail: Optional[bool] = None) -> tuple[int, int]:
+                         seed_tail: Optional[bool] = None, bump_last_active: bool = True) -> tuple[int, int]:
     """Insert *messages* as fresh active rows in the caller's txn -> ``(inserted, tool_call_count)``.
     Never touches sessions.* counters (callers reconcile differently); reasoning kept for assistant rows.
     A caller that re-archives some rows afterwards passes ``prune_checkpoints=False`` and prunes once they
-    are archived again (:meth:`_prune_shadowed_checkpoints`)."""
+    are archived again (:meth:`_prune_shadowed_checkpoints`). ``bump_last_active=False``: the caller sets the recency."""
     now_ts = time.time()
     inserted = tool_calls_total = 0
     batch_tool_index = {} if batch_index is None else batch_index
@@ -678,9 +677,10 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
         if cur.lastrowid is not None:
             msg["_row_id"] = cur.lastrowid
         inserted += 1
-        _bump_effective_last_active_for_message(conn, session_id, message_timestamp)
         tool_calls_total += _tool_calls_count(tool_calls)
         now_ts = max(now_ts, message_timestamp) + _TIMESTAMP_EPS
+    if bump_last_active and inserted:
+        _bump_effective_last_active_for_message(conn, session_id, max(m["timestamp"] for m in messages), inserted)
     if prune_checkpoints:
         _prune_shadowed_checkpoints(holder, conn, session_id, messages)
     # Every inserter (flush, compaction clone, replace, rotation handoff, import) gets the new rows' own
@@ -1949,12 +1949,11 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
     # session_id) plus its curator reply, and bare tool-call marker content ("[memory]") persisted as an answer.
     messages = _strip_stale_tool_call_markers(_strip_background_review_harness(messages))
     if repair_alternation and messages:
-        from session_rules.turns import repair_message_sequence
-        repaired = repair_message_sequence(None, messages, store_read=True)
+        with reading(messages, session_id):
+            repaired = repair_message_sequence(None, messages, store_read=True)
         if repaired:
-            logger.info("Repaired %d message-alternation violation(s) while "
-                "restoring session %s — durable transcript kept them, "
-                "see repair_message_sequence", repaired, session_id)
+            logger.info("Repaired %d message-alternation violation(s) while restoring session %s — durable transcript "
+                "kept them, see repair_message_sequence", repaired, session_id)
     if not include_timestamp:  # last: the lineage dedupe above keys on it
         for message in messages:
             message.pop("timestamp", None)
@@ -2090,7 +2089,7 @@ def _split_rewind_target(holder: StoreHolder, target_row: dict[str, Any], expect
         raise ValueError("rewind target is not active")
     handoff, live_view = split_user_originated_turn({
         **target_row, "content": _decode_content(target_row.get("content")),
-        "display_metadata": _decode_display_metadata(target_row.get("display_metadata"))})
+        "display_metadata": _decode_display_metadata(target_row.get("display_metadata"))}, requests=True)
     if live_view is None:
         raise ValueError("rewind target is not a user-originated turn")
     live_content = live_view.get("content")
@@ -2148,26 +2147,6 @@ def message_count(holder: StoreHolder, session_id: str | None = None) -> int:
            f"SELECT (SELECT COUNT(*) FROM messages) - ({DELETED_ROWS_COUNT_SQL})")
     row = holder._read_one(sql, (session_id,) if session_id else ())
     return int(row[0]) if row is not None else 0
-
-
-def has_gateway_input_owner(holder: StoreHolder, session_id: str, owner: str) -> bool:
-    """Probe the accepted-input marker without allocating message bodies or archives."""
-    return holder._read_one(
-        "SELECT 1 FROM messages WHERE session_id = ? AND role = 'user' "
-        "AND observed = 0 AND (active = 1 OR compacted = 1) "
-        "AND CASE WHEN json_valid(display_metadata) "
-        "THEN json_extract(display_metadata, '$.gateway_input_owner') END = ? LIMIT 1",
-        (session_id, owner)) is not None
-
-
-def gateway_input_owner_row(holder: StoreHolder, session_id: str, owner: str) -> Optional[int]:
-    """Row id of the newest active, unobserved ``user`` row carrying the accepted-input marker, or ``None``."""
-    row = holder._read_one(
-        "SELECT id FROM messages WHERE session_id = ? AND role = 'user' AND observed = 0 AND active = 1 "
-        "AND CASE WHEN json_valid(display_metadata) "
-        "THEN json_extract(display_metadata, '$.gateway_input_owner') END = ? ORDER BY id DESC LIMIT 1",
-        (session_id, owner))
-    return None if row is None else int(row[0])
 
 
 def has_platform_message_id(holder: StoreHolder, session_id: str, platform_message_id: str,

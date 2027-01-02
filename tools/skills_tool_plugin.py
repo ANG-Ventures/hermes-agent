@@ -1,14 +1,17 @@
 """Plugin-provided skill serving for ``skill_view`` (``plugin:skill`` names) plus the JSON /
 file-serving helpers shared with the local-skill path. Helpers tests patch on the origin module
-(``_is_skill_disabled``, ``_parse_frontmatter``, ``skill_matches_platform``) resolve lazily."""
+(``_is_skill_disabled``, ``_parse_frontmatter``) resolve lazily."""
 
 import json
 import logging
+import os
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Dict, List
 
+from agent import skill_utils
 from tools.skills_tool_setup import SkillReadinessStatus
+from hermes_cli.kanban_loop_attach import FENCE_ENV
 
 logger = logging.getLogger("tools.skills_tool")
 
@@ -34,6 +37,24 @@ def _read_skill_text(path: Path) -> str:
     """utf-8-sig + errors="replace": user-authored SKILL.md may carry a Notepad BOM or stray
     bytes; pinning UTF-8 keeps skill_view deterministic across host locales."""
     return path.read_text(encoding="utf-8-sig", errors="replace")
+
+
+def _for_this_os(name: str, content: str, frontmatter: dict) -> tuple[str, str | None]:
+    """``(content, refusal)`` for a skill by its ``platforms:``. A skill for another OS is refused, except in a worker
+    loop on a pool host: the dispatcher places a card by capability, not by the OS of the skills it names, and most of
+    those describe work done over ssh. There the text gets one line on top of its body: where its commands run."""
+    if skill_utils.skill_matches_platform(frontmatter):
+        return content, None
+    if not os.environ.get(FENCE_ENV):
+        return content, _fail(f"Skill '{name}' is not supported on this platform.",
+                              readiness_status=SkillReadinessStatus.UNSUPPORTED.value)
+    platforms = frontmatter.get("platforms")
+    names = ", ".join(map(str, platforms if isinstance(platforms, list) else [platforms]))
+    where = ("the Mac Studio (`ssh -n studio '<command>'`)" if any(n in names.lower() for n in ("macos", "darwin"))
+             else f"a {names} host")
+    body = skill_utils.parse_frontmatter(content)[1]
+    return (f"{content[:len(content) - len(body)]}\n[This skill is for {names}. Its commands run on {where}, "
+            f"not on this host.]\n{body}"), None
 
 
 def _truncate_description(description: str) -> str:
@@ -140,9 +161,9 @@ def _serve_plugin_skill(
     parsed_frontmatter = _safe_frontmatter(content=content)
     if _st._is_skill_disabled(qualified_name):
         return _fail(f"Skill '{qualified_name}' is disabled.")
-    if not _st.skill_matches_platform(parsed_frontmatter):
-        return _fail(f"Skill '{qualified_name}' is not supported on this platform.",
-                     readiness_status=SkillReadinessStatus.UNSUPPORTED.value)
+    content, refusal = _for_this_os(qualified_name, content, parsed_frontmatter)
+    if refusal:
+        return refusal
     if file_path:
         return _serve_skill_file(skill_md.parent, file_path, qualified_name, read_error_prefix=True)
     if any(p in content.lower() for p in _INJECTION_PATTERNS):

@@ -8,6 +8,7 @@ turn's result came back."""
 import asyncio
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -40,17 +41,18 @@ def chat(tmp_path, monkeypatch, steps):
         runner = Runner(store, rig.hosts)
         rig.computer("host-b")
 
-        def turn(text, history, message_id="m1"):
+        def turn(text, history, message_id="m1", persist=None, pictures=()):
+            runner.pictures = pictures
             return asyncio.ensure_future(fabric_turn.run_off_host(
-                runner, history=history, event_message_id=None, scheduled_heartbeat=False, message=text,
+                runner, history=history, event_message_id=None, scheduled_heartbeat=False, message=text, persist=persist,
                 inbound_message_id=message_id, source=ALICE, session_id=entry.session_id,
                 session_key=entry.session_key, run_generation=1, context_prompt=""))
         await steps(rig, store, entry.session_key, entry.session_id, turn)
     asyncio.run(run())
 
 
-async def sent_to(rig, waiting, count=1):
-    there = rig.conns["host-b"]
+async def sent_to(rig, waiting, count=1, host="host-b"):
+    there = rig.conns[host]
     await async_wait_until(lambda: waiting.done() or sum(m["op"] == "turn" for m in there.sent) >= count)
     assert not waiting.done(), waiting.result()
     return [m for m in there.sent if m["op"] == "turn"][-1]
@@ -88,6 +90,69 @@ def test_a_message_sent_to_a_pool_computer_is_in_the_gateways_record_before_its_
         history = await async_wait_until(lambda: users(store.load_transcript(session_id)) and store.load_transcript(session_id))
         assert users(history) == ["the code word is BANANA"]
         assert [row.get("message_id") for row in history if row.get("role") == "user"] == ["m1"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+async def stopped_while_its_send_returns(rig, turn, stop=lambda: None):
+    """host-b has the message "pay the invoice once" and its send returns after the turn was stopped."""
+    returns, there = threading.Event(), rig.conns["host-b"]
+    send = there.send
+
+    def late(message):
+        send(message)
+        if message["op"] == "turn":
+            returns.wait(30)    # a hang guard: set below
+    there.send = late
+    waiting = turn("pay the invoice once", [])
+    await sent_to(rig, waiting)
+    stop()
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    returns.set()
+
+
+def test_a_turn_the_user_stops_while_its_send_returns_is_in_the_gateways_record(tmp_path, monkeypatch):
+    """Card t_e2cd020c. The row's write was begun only by the turn's own task, which the stop ends, and `/stop` lets
+    the waiting copy go: host-b had the message and the gateway had it nowhere."""
+    async def steps(rig, store, _key, session_id, turn):
+        current = [True]
+        monkeypatch.setattr(Runner, "_run_still_current_fn", lambda *_a: lambda: current[0])
+        await stopped_while_its_send_returns(rig, turn, lambda: current.__setitem__(0, False))
+        await async_wait_until(lambda: users(store.load_transcript(session_id)), what="the sent message's row")
+        assert users(store.load_transcript(session_id)) == ["pay the invoice once"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_late_row_that_cannot_be_written_leaves_the_waiting_copy(tmp_path, monkeypatch):
+    """The gateway's stop ended the turn, so no end of it writes the row: the copy on disk is the only one."""
+    def fails(*_args):
+        raise OSError("the disk is full")
+
+    async def steps(rig, _store, _key, session_id, turn):
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))      # what is asked last runs last
+        monkeypatch.setattr(fabric_turn, "_write_held", fails)
+        await stopped_while_its_send_returns(rig, turn)
+        left = await asyncio.to_thread(fabric_turn.waiting, tmp_path, session_id)
+        assert [entry["message"] for entry in left] == ["pay the invoice once"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("still_waits", [False, True])
+def test_a_turn_goes_on_when_what_follows_its_send_fails(tmp_path, monkeypatch, still_waits):
+    """The row's write runs with the send: an OSError of it is not "the connection ended, nothing ran". Nor does the
+    waiting file's own fault cost the chat the reply."""
+    def fails(*_args):
+        raise OSError("the disk is full")
+
+    async def steps(rig, _store, _key, session_id, turn):
+        monkeypatch.setattr(fabric_turn, "_write_held", fails)
+        if still_waits:
+            monkeypatch.setattr(fabric_turn, "release", fails)
+        result = await answered(rig, turn("hello", []))
+        assert result["final_response"] == "host-b answers" and result["user_row_written"] is False
+        assert bool(fabric_turn.waiting(tmp_path, session_id)) is still_waits
     chat(tmp_path, monkeypatch, steps)
 
 
@@ -163,6 +228,20 @@ def test_a_message_the_provider_refused_is_not_sent_to_the_model_again(tmp_path,
                                  reply="The provider refused that message.", result=verdict, count=2)
         history = await persisted(store, key, session_id, refused)
         assert spoken_rows(history) == [("user", "hello"), ("assistant", "host-b answers")]
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("result", [{"already_ran": True}, {"stopped": "its lease ended"}, {"failed": True, "error": "x"}],
+                         ids=["it ran there before", "the lease stopped it", "it gave no reply"])
+def test_a_message_a_pool_computer_was_sent_is_never_called_not_processed(tmp_path, monkeypatch, result):
+    """The record closed such a turn with "Your request was not processed. Send it again", though its tools may have
+    run on the computer: a model that reads the record once the chat runs here again is told to expect a repeat."""
+    from agent.turn_failure_copy import PARTIAL_FAILED_TURN_NOTICE
+
+    async def steps(rig, store, key, session_id, turn):
+        ended = await answered(rig, turn("pay the invoice", []), reply="", result=result)
+        history = await persisted(store, key, session_id, ended)
+        assert spoken_rows(history) == [("user", "pay the invoice"), ("assistant", PARTIAL_FAILED_TURN_NOTICE)]
     chat(tmp_path, monkeypatch, steps)
 
 
@@ -329,9 +408,9 @@ def test_a_line_a_kill_cut_short_does_not_take_the_next_message_with_it(tmp_path
 
 
 @pytest.mark.parametrize("next_message", ["", "and the next one"], ids=["the restart resumes", "the user writes again"])
-def test_a_message_whose_row_is_written_is_not_sent_again_after_a_kill(tmp_path, monkeypatch, next_message):
-    """The second read (half of Prism 9fbd1cc49104): a gateway killed after it wrote the sent message's row and
-    before it took the waiting line away sent the pool computer that message a second time after the restart."""
+def test_a_message_that_ran_is_sent_by_its_name_and_is_one_row_after_a_kill(tmp_path, monkeypatch, next_message):
+    """Half of Prism 9fbd1cc49104: a gateway killed after the sent message began and before it took the waiting line
+    away. It cannot tell that from a kill before the begin, so the computer is asked by the message's name."""
     async def steps(rig, store, key, session_id, turn):
         release, fabric_turn.release = fabric_turn.release, lambda *_a: None    # the kill comes before the line is removed
         try:
@@ -341,8 +420,11 @@ def test_a_message_whose_row_is_written_is_not_sent_again_after_a_kill(tmp_path,
         # what that kill leaves: the message's row in the record, and its line still in the waiting file
         assert users(history) == ["pay the invoice once"]
         assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["pay the invoice once"]
+        [waited] = fabric_turn.waiting(tmp_path, session_id)
         resumed = turn(next_message, history, message_id="m2" if next_message else None)
-        assert (await sent_to(rig, resumed, count=2))["message"] == next_message
+        sent = (await sent_to(rig, resumed, count=2))["deliveries"]
+        assert sent[0]["id"] == waited["owner"] and [d["message"] for d in sent[1:]] == [next_message] * bool(next_message)
+        rig.hosts._answer(rig.conns["host-b"], {"op": "began", "turn": rig.conns["host-b"].sent[-1]["turn"]})
         await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [])
         assert users(store.load_transcript(session_id, repair_alternation=False)) == [
             "pay the invoice once", *([next_message] if next_message else [])]
@@ -449,14 +531,14 @@ def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
     class Store:
         rows: list = []
 
-        def has_input_owner(self, _session_id, _owner):
-            return False
-
-        def append_to_transcript(self, _session_id, row):
+        def append_input(self, _session_id, row, *, unless):
             if row["content"] == "two":
                 raise RuntimeError("the store is gone")
             self.rows.append(row)
+            return True
     with pytest.raises(RuntimeError):
-        fabric_turn._write_held(Store(), tmp_path, "s1", [one, two])
+        let_go = fabric_turn._LetGo(tmp_path, "s1")
+        let_go.began()
+        fabric_turn._write_held(Store(), "s1", [one, two], let_go.written)
     assert [row["content"] for row in Store.rows] == ["one"]
     assert fabric_turn.waiting(tmp_path, "s1") == [two]

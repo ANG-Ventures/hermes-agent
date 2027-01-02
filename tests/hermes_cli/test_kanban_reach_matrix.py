@@ -368,7 +368,7 @@ def test_known_ssh_hosts_adds_every_alias_a_matrix_row_ever_reached(tmp_path):
     assert kwp.known_ssh_hosts(fleet, ssh_config=tmp_path / "missing") is None
 
 
-def test_burst_card_pinned_to_ci_box_places_on_a_members_reach_nothing_matrix(kanban_home):
+def test_burst_card_pinned_to_a_host_places_on_a_members_reach_nothing_matrix(kanban_home):
     """t_696a9a06 RED ON BASE, the live shape: every pool member reaches
     nothing, only the Studio row is green; a ci-box-pinned burst card spawns
     on ci-box while an ``ssh ace-ai`` card is still held."""
@@ -655,7 +655,7 @@ def _live_shape(fleet: Path, extra=None, logins=SELF_LOGINS) -> kwp.PoolConfig:
                                        "ace-media-ubuntu": "ace-media"})
 
 
-def test_a_card_reading_ci_box_is_placed_on_ci_box(tmp_path):
+def test_a_card_reading_a_host_is_placed_on_that_host(tmp_path):
     """t_b58d9b08's target, ci-box by its second name. No row probes ci.ace, so
     before t_8c580b20 no pool host reached it and the card needed a Studio
     override (host_reach). ci-box reaches itself AS THE WORKER ACCOUNT: the alias

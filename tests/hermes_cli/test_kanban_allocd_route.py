@@ -761,14 +761,12 @@ def test_dispatch_off_worker_placed_has_no_route_marker(home, monkeypatch):
                               spillover=plan, reconcile_orphans=False)
             payload = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
                                               (tid, "worker_allocated")).fetchone()[0])
-            run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
             kb.complete_task(conn, tid, summary="done")
         _join_start_reports()
     finally:
         loud.close()
     assert kh.RESERVATION_KEY in payload and kh.RESERVATION_VIA_KEY not in payload
-    # booked in-process: the one request is the start report
-    assert loud.requests == [("/started", {"reservation_id": payload[kh.RESERVATION_KEY], "start_ref": f"{tid}:{run_id}"})]
+    assert loud.requests == []      # booked in-process: its start is reported there too
 
 
 
@@ -914,7 +912,6 @@ def test_a_pinned_runs_peak_is_recorded_like_any_other(home, allocd, monkeypatch
 
     monkeypatch.setattr(kh, "measure_run_footprint", measure)
     conn, tid, run_id = _dispatch_pinned(home)
-    rid = kh.run_reservation(conn, tid, run_id)[0]
     try:
         kb.complete_task(conn, tid, summary="done")
     finally:
@@ -925,8 +922,7 @@ def test_a_pinned_runs_peak_is_recorded_like_any_other(home, allocd, monkeypatch
     assert row["class"] == placement.job_class_for("kanban")
     assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
     _join_start_reports()
-    # still booked and released in-process: the one request is the start report
-    assert allocd.requests == [("/started", {"reservation_id": rid, "start_ref": f"{tid}:{run_id}"})]
+    assert allocd.requests == []    # booked, reported started and released in-process
 
 
 @pytest.mark.parametrize("measured_on,logged", [(None, "carries no actual"), ("some-other-box", "actual not recorded")])

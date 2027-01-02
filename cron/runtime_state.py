@@ -61,6 +61,7 @@ import logging
 from datetime import datetime, timezone
 from functools import lru_cache
 import os
+import shlex
 import sqlite3
 import threading
 import time
@@ -87,9 +88,10 @@ DEFAULT_MIRROR_INTERVAL_S = 30.0
 #       last_outcome, canonical_completions, manual_run_at, manual_run_prompt, preflight_alerted, last_fire_error,
 #       restart_requeue_count, interval_fire_at, interval_fire_tick, repeat.completed
 #   cron/unreachable_retry.py plan_retry / clear_state           unreachable_retry
-#   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr
+#   cron/quota_hold.py plan_hold / clear_state                   quota_hold_until, quota_hold_cron_expr, quota_hold_deadline
 #   request_restart_requeue / _apply_restart_requeue             restart_requeue, restart_requeue_count
-#   trigger_job                                                  manual_run_at, manual_run_prompt
+#   trigger_job                                                  manual_run_at, manual_run_prompt, manual_run_restore_at
+#   cron/extra_fire.py, cron/occurrence_store.py, _apply_restart_requeue  manual_run_restore_at (null: no slot under it)
 #   cron/scheduler_delivery.py (update_job per delivery)         last_delivery_unverified,
 #                                                                last_delivery_queued
 #   cron/monitor.py check_monitor                                monitor_state
@@ -103,10 +105,10 @@ RUNTIME_FIELDS = frozenset({
     "fire_claim", "run_claim", "pending_slot", "last_dispatch",
     "last_run_at", "next_run_at", "last_status", "last_error", "last_failure", "last_delivery_error",
     "last_delivery_unverified", "last_delivery_queued", "last_fire_error",
-    "failure_streak", "error_repeat_streak", "manual_run_at", "manual_run_prompt",
+    "failure_streak", "error_repeat_streak", "manual_run_at", "manual_run_prompt", "manual_run_restore_at",
     "preflight_alerted", "restart_requeue", "restart_requeue_count", "interval_fire_at",
     "interval_fire_tick",
-    "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "monitor_state",
+    "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "quota_hold_deadline", "monitor_state",
     "replay_pending", "next_run_expr",
     # per-run fields of the merged upstream scheduler (hermes-home 19632)
     "last_run_silent", "last_delivery_reached_none", "last_delivery_reached_none_execution_id",
@@ -421,6 +423,8 @@ def _owner(claim: Any) -> Optional[str]:
 # path -> (connection, owning pid, (st_dev, st_ino))
 _anchors: Dict[str, tuple] = {}
 _anchors_lock = threading.Lock()
+# path -> held while this process opens that database, see ``_open_unchanged``
+_opening: Dict[str, threading.Lock] = {}
 _MAX_ANCHORS = 16
 
 BUSY_TIMEOUT_S = 30.0  # how long a connection to the database waits for another one's lock
@@ -551,12 +555,13 @@ def connect(cron_dir: Path, *, create: bool = True,
     conn = _take_kept(path, busy_ms)
     fresh = conn is None
     if conn is None:
-        conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=busy_ms,
-                       synchronous_full=True, row_factory=None)
+        with _opening.setdefault(str(path), threading.Lock()):
+            conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=busy_ms,
+                           synchronous_full=True, row_factory=None)
+            _ensure_anchor(path)
     keep = False
     try:
         if fresh:
-            _ensure_anchor(path)
             conn.isolation_level = None  # explicit BEGIN/COMMIT only (see ``transaction``)
             _bring_up_schema(conn)
         ident = _file_identity(path)
@@ -591,14 +596,27 @@ def _schema_is_current(conn: sqlite3.Connection) -> bool:
 
 
 def _open_unchanged(path: Path) -> sqlite3.Connection:
-    """Read-only; ``rw`` only when SQLite must first recover the file (a hot journal), which ``ro`` cannot."""
+    """Read-only, and no file beside *path* appears or changes: a plain read-only connection to a WAL database nobody
+    has open creates its -wal and -shm, and rebuilds the -shm a killed process left. Once this process has the
+    database open (``_anchors``), its shared memory is in use anyway and a plain connection is the cheap one.
+    ``_opening``: a writer that opens the file while this process has the shared memory read-only could not write."""
+    from cron import traceless_db  # late: readers load this file by path
+    with _opening.setdefault(str(path), threading.Lock()):
+        with _anchors_lock:
+            entry = _anchors.get(str(path))
+        if entry is None or entry[1:] != (os.getpid(), _file_identity(path)):
+            for _ in range(3):
+                try:
+                    if (conn := traceless_db.open_traceless(path)) is not None:
+                        return conn
+                except (OSError, sqlite3.OperationalError) as exc:
+                    if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY:
+                        raise  # it has waited its 30 s
+    # ``rw`` only when SQLite must first recover the file (a hot journal), which ``ro`` cannot.
     for mode in ("ro", "rw"):
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode={mode}", uri=True, timeout=30.0, isolation_level=None)
         try:
-            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-            return conn
+            return traceless_db.open_uri(path, f"mode={mode}")
         except sqlite3.Error as exc:
-            conn.close()
             if mode == "rw" or not isinstance(exc, sqlite3.OperationalError):
                 raise
     raise AssertionError("unreachable")
@@ -652,21 +670,30 @@ def _rows_of(conn: sqlite3.Connection) -> Dict[str, Dict[str, Any]]:
     return _rows_and_unreadable(conn)[0]
 
 
+def _stored_fields(conn: sqlite3.Connection, where: str = "", args: tuple = ()) -> List[tuple]:
+    """``[(job_id, fields, stored text)]``; fields None: no JSON object, or not UTF-8, which would fail every row."""
+    conn.text_factory = _text_or_bytes
+    try:
+        stored = conn.execute(f"SELECT job_id, fields FROM job_runtime {where}", args).fetchall()
+    finally:
+        conn.text_factory = str
+    out = []
+    for job_id, text in stored:
+        if isinstance(job_id, _NotUtf8):
+            raise sqlite3.OperationalError("Could not decode to UTF-8 column 'job_id' of job_runtime")
+        try:  # not the bytes: json.loads guesses their encoding
+            value = None if isinstance(text, _NotUtf8) else json.loads(text)
+        except (TypeError, ValueError, RecursionError):
+            value = None
+        out.append((str(job_id), value if isinstance(value, dict) else None, text))
+    return out
+
+
 def _rows_and_unreadable(conn: sqlite3.Connection) -> tuple:
     """``(rows, unreadable_ids)``: every row that parses to a JSON object, and the ids of the rows
     that do not (counted, never silently dropped by a caller that deletes afterwards)."""
-    out: Dict[str, Dict[str, Any]] = {}
-    bad: List[str] = []
-    for job_id, fields in conn.execute("SELECT job_id, fields FROM job_runtime").fetchall():
-        try:
-            value = json.loads(fields)
-        except (TypeError, ValueError):
-            value = None
-        if isinstance(value, dict):
-            out[str(job_id)] = value
-        else:
-            bad.append(str(job_id))
-    return out, sorted(bad)
+    stored = _stored_fields(conn)
+    return {jid: row for jid, row, _ in stored if row is not None}, sorted(jid for jid, row, _ in stored if row is None)
 
 
 def row_texts(conn: sqlite3.Connection) -> Dict[str, str]:
@@ -702,14 +729,7 @@ def published_token(conn: sqlite3.Connection) -> Optional[int]:
 
 
 def read_row(conn: sqlite3.Connection, job_id: str) -> Optional[Dict[str, Any]]:
-    row = conn.execute("SELECT fields FROM job_runtime WHERE job_id=?", (str(job_id),)).fetchone()
-    if row is None:
-        return None
-    try:
-        value = json.loads(row[0])
-    except (TypeError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
+    return next((row for _, row, _ in _stored_fields(conn, "WHERE job_id=?", (str(job_id),))), None)
 
 
 def read_all(cron_dir: Path) -> Dict[str, Dict[str, Any]]:
@@ -730,10 +750,11 @@ def upsert_rows(
     current: Optional[Dict[str, Dict[str, Any]]] = None,
     dirty: bool = True,
 ) -> int:
-    """Upsert *rows* and delete *delete_ids* on *conn* (caller owns the transaction). Rows equal to
-    *current* (when given) are skipped. Returns the number of rows written. Any write marks the
-    jobs.json mirror dirty unless *dirty* is False (rows adopted FROM the file)."""
+    """Upsert *rows* and delete *delete_ids* on *conn* (caller owns the transaction), skipping rows equal to *current*;
+    the number written. Any write marks the mirror dirty unless *dirty* is False (rows adopted FROM the file)."""
     global UPSERT_COUNT
+    from cron import damaged_rows  # late: readers load this file by path
+    damaged_rows.keep(conn, rows)
     now = time.time()
     written = 0
     for job_id, fields in rows.items():
@@ -887,6 +908,10 @@ def pending_gens(conn: sqlite3.Connection) -> List[str]:
     return [r[0] for r in conn.execute("SELECT DISTINCT gen FROM pending_runtime").fetchall()]
 
 
+# What reading a damaged value raises.
+UNREADABLE = (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError)
+
+
 class _NotUtf8(bytes):
     """A TEXT value SQLite cannot return as ``str``."""
 
@@ -921,7 +946,7 @@ def _unreadable_pending(conn: sqlite3.Connection) -> List[tuple]:
                 put_unreadable_entries(scratch, [entry])
                 for gen in pending_gen_ages(scratch):
                     apply_pending(scratch, gen)
-            except (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
+            except UNREADABLE:
                 bad.append((rowid, entry))
             scratch.execute("ROLLBACK")
     return bad
@@ -1197,15 +1222,18 @@ def _report_bad_record(table, jid, text):
     logging.getLogger(__name__).error("Unreadable %s for cron job %s; skipping record", table, jid)
 
 
-def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
-    """Every record. Raises (``sqlite3.Error`` / ``ValueError``) when one cannot be read: a caller must
-    never take an unreadable pause for "no pause". A database without the tables has no records."""
+def read_records(conn: sqlite3.Connection, *, isolate=False, job_id: Optional[str] = None) -> Records:
+    """Every record (with *job_id*, only that job's). Raises (``sqlite3.Error`` / ``ValueError``) when one cannot
+    be read: a caller must never take an unreadable pause for "no pause". A database without the tables has no
+    records."""
     out = Records()
     if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN"
                     " ('job_override', 'job_local', 'job_retired')").fetchone()[0] == 0:
         return out
     out.live = bool(_state(conn, "overrides_live"))
-    for jid, at, cleared, reason in conn.execute("SELECT job_id, at, cleared_at, reason FROM job_retired"):
+    only, args = ("1", ()) if job_id is None else ("job_id=?", (job_id,))
+    for jid, at, cleared, reason in conn.execute(
+            f"SELECT job_id, at, cleared_at, reason FROM job_retired WHERE {only}", args):
         out.retirements.add((jid, at))
         if cleared is None:
             out.standing.add(jid)
@@ -1215,7 +1243,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
         else:
             out.cleared[jid] = max(cleared, out.cleared.get(jid, ""))
     for jid, group, value, reason, at, digest in conn.execute(
-            'SELECT job_id, "group", value_json, reason, at, base_digest FROM job_override'):
+            f'SELECT job_id, "group", value_json, reason, at, base_digest FROM job_override WHERE {only}', args):
         try:
             if group not in LIVE_GROUPS:
                 raise ValueError(f"job_override {jid!r} has an unknown group {group!r}")
@@ -1236,7 +1264,7 @@ def read_records(conn: sqlite3.Connection, *, isolate=False) -> Records:
             "reason": reason, "at": at, "base_digest": digest}
     for jid, text, at in conn.execute(
             "SELECT job_id, definition_json, at FROM job_local WHERE job_id NOT IN"
-            f" {STANDING} ORDER BY rowid"):
+            f" {STANDING} AND {only} ORDER BY rowid", args):
         try:
             definition = _json_object(text, f"job_local {jid!r}")
             if not jid or definition.get("id") != jid:
@@ -1445,13 +1473,18 @@ RESTORABLE_TABLES = ("job_runtime", *_RESTORED_TABLES)
 SALVAGED_TABLES = (*RESTORABLE_TABLES, "pending_runtime")
 
 
+# The ``occ:`` rows of mirror_state, which say for which jobs the occurrences decide: they go with the occurrences.
+_OCC_MARKERS = "mirror_state"
+
+
 def restorable_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
-    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in RESTORABLE_TABLES}
+    return {**{t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in RESTORABLE_TABLES},
+            _OCC_MARKERS: conn.execute("SELECT * FROM mirror_state WHERE k GLOB 'occ:*'").fetchall()}
 
 
 def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
     for table, rows in tables.items():
-        conn.execute(f"DELETE FROM {table}")
+        conn.execute(f"DELETE FROM {table}" + (" WHERE k GLOB 'occ:*'" if table == _OCC_MARKERS else ""))
         for row in rows:
             conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
 
@@ -1493,6 +1526,9 @@ def stage_restored_rows(conn: sqlite3.Connection, gen: str, shown: Dict[str, Lis
     shown = {table: shown.get(table, []) for table in restored}
     _put_rows(conn, shown)
     changed = {t: restored[t] for t in _RESTORED_TABLES if restored[t] != shown[t]}
+    # Also unchanged ones: applying the generation takes the marker of each job in it. Also none: *shown* has some.
+    if restored[_OCC_MARKERS] or shown[_OCC_MARKERS]:
+        changed[_OCC_MARKERS] = restored[_OCC_MARKERS]
     stage_pending(conn, gen, rows, {row[0] for row in shown["job_runtime"]} - rows.keys(),
                   records={"restored": changed} if changed else None)
 
@@ -1600,6 +1636,21 @@ def known_job_ids(conn: sqlite3.Connection) -> tuple:
     return (rows | set(records.overrides) | set(records.local)) - records.standing, records
 
 
+def every_job_id(cron_dir: Path) -> set:
+    """Each job id any table still gives, whatever became of the job (removed, or only in a save that never
+    finished): for an error that names what is there."""
+    found: set = set()
+    with contextlib.suppress(sqlite3.Error), reading(cron_dir) as conn:
+        if conn is None:
+            return found
+        for table in (*_RECORD_TABLES, "job_runtime", "pending_runtime"):
+            conn.text_factory = _text_or_bytes
+            with contextlib.suppress(sqlite3.Error):  # a damaged page: the ids before it count
+                for jid, in conn.execute(f"SELECT job_id FROM {table}"):
+                    found.add(jid)
+    return {str(jid) for jid in found if jid and not isinstance(jid, bytes)} - {_RECORDS_ENTRY}
+
+
 def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
     """One retired.json entry, its text fields as text and ``retired_at`` in one spelling per instant (UTC).
     Raises KeyError, TypeError, ValueError or OverflowError when it cannot be used."""
@@ -1622,12 +1673,13 @@ def retired_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
 def no_definition_message(job_id: str, jobs_file: Path) -> str:
     """Why a retirement cannot be cleared, and how to get the definition: an import brings no ``jobs.runtime.json``,
     where a sender with records off had the only copy outside git."""
-    rel = f"cron/{jobs_file.name}"
-    return (f"nothing to restore: no definition of job {job_id} is left here, it is only in git. In the repository that "
-            f"tracks {rel}, `git log -1 --format=%H -S'{job_id}' -- {rel}` names the commit that removed the job and "
-            f"`git show <commit>^:{rel}` has its entry (on the agent it was imported from, {RUNTIME_MIRROR_NAME} may "
-            f"too). Add that entry to the jobs list of {jobs_file}, then clear the retirement again; it stands and "
-            "nothing was written")
+    rel = f"./cron/{jobs_file.name}"  # "./": from the home, which may be a folder inside its repository
+    find = f"git log -1 --format=%H {shlex.quote(f'-S{job_id}')} -- {rel}"
+    return (f"nothing to restore: no definition of job {job_id} is left here, it is only in git. In the agent home whose "
+            f"{rel} is in git, `git show HEAD:{rel}` still has its entry if the removal was not committed. If not, "
+            f"`{find}` names the commit that removed the job and `git show <commit>^:{rel}` has its entry (on the agent "
+            f"it was imported from, {RUNTIME_MIRROR_NAME} may too). Add that entry to the jobs list of {jobs_file}, "
+            "then clear the retirement again; it stands and nothing was written")
 
 
 def import_retirements(conn: sqlite3.Connection, entries: Iterable[Dict[str, Any]],
@@ -1777,8 +1829,6 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
         try:
             conn.execute("BEGIN")
             if complete:
-                if has_authoritative_open_occurrences(conn, jobs_file.parent.parent):
-                    raise OpenOccurrencesNotPortable(OPEN_OCCURRENCES_HINT)
                 records = _portable_records(conn)
             for job_id, fields in conn.execute(
                     "SELECT job_id, fields FROM job_runtime").fetchall():
@@ -1830,10 +1880,6 @@ OPEN_OCCURRENCES_HINT = ("open occurrences under row authority: set records.cron
                          "scan once on each owning host, then export")
 
 
-class OpenOccurrencesNotPortable(ValueError):
-    """The fields alone cannot represent the authoritative slots yet."""
-
-
 def has_authoritative_open_occurrences(conn: sqlite3.Connection, home: Path) -> bool:
     from hermes_cli.record_switch import profile_mode
 
@@ -1851,7 +1897,8 @@ def fold_staged_copy(cron_dir: Path) -> bool:
     """For a STAGED copy of a cron dir (profile export): rewrite its jobs.json as the merged view
     and delete the database + sidecars, so the archive carries runtime text only inside jobs.json,
     where the export's secret scrubber reads it. Never call on a live store (no lock taken).
-    Raises OpenOccurrencesNotPortable when an open slot is still authoritative.
+    The occurrences go into it too, under ``occurrence_store.SNAPSHOT_KEY``; ``store_pair`` puts them back on the
+    other side. Raises ``occurrence_store.SnapshotRefused``, nothing written, when they are damaged or ambiguous.
     All or nothing (Prism 93002a296759): returns False (database kept, nothing written) when it
     cannot fold EVERY row: no definitions, the database cannot be read in full, a row is not a
     JSON object, or a row's job is not in jobs.json (dropping the db would lose it, and keeping it
@@ -1859,6 +1906,8 @@ def fold_staged_copy(cron_dir: Path) -> bool:
     The copy holds the jobs this store would run, with their overrides. A retirement does not follow a
     job to another home, cleared or not; raises ``RetiredJobsNotPortable``, nothing written, when
     dropping one would lose the definition or overrides it keeps."""
+    from cron import occurrence_store  # late: readers load this file by path
+
     cron_dir = Path(cron_dir)
     jobs_file = cron_dir / "jobs.json"
     if not db_path(cron_dir).exists():
@@ -1879,14 +1928,22 @@ def fold_staged_copy(cron_dir: Path) -> bool:
         # complete=True: resolves a pending generation the file names, raises on any row it
         # cannot place.
         merged = merged_jobs(jobs_file, complete=True)
-    except (RetiredJobsNotPortable, OpenOccurrencesNotPortable):
+        gen = data.get("runtime_gen") if isinstance(data, dict) else None
+        # Settled: a save that stopped before its rows followed leaves the decision to the fields.
+        with reading(cron_dir, settle=True, file_gen=gen if isinstance(gen, str) else None) as conn:
+            assert conn is not None  # the database is there
+            occurrences = occurrence_store.snapshot(conn, merged)
+    except (RetiredJobsNotPortable, occurrence_store.SnapshotRefused):
         raise
     except (OSError, ValueError, sqlite3.Error):
         return False
     payload = dict(data) if isinstance(data, dict) else {}
-    for key in ("runtime_gen", MIRROR_SEQ_KEY, MIRROR_EPOCH_KEY):  # they describe the dropped db
+    # The first three describe the dropped db. An older copy of the occurrences: the store ran from its database.
+    for key in ("runtime_gen", MIRROR_SEQ_KEY, MIRROR_EPOCH_KEY, occurrence_store.SNAPSHOT_KEY):
         payload.pop(key, None)
     payload["jobs"] = merged
+    if occurrences is not None:
+        payload[occurrence_store.SNAPSHOT_KEY] = occurrences
     tmp = jobs_file.with_name(FOLD_TMP_NAME)
     try:
         # Never through a preserved entry at that name (a symlink would truncate its target

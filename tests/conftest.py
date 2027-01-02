@@ -36,7 +36,7 @@ from pathlib import Path
 import pytest
 
 # 5. **Bounded Tokio runtime.** The NeMo Relay plugin builds a Tokio runtime with one worker thread per CPU; on a
-#    256-thread host (ci-box) the first ``initialize()`` inside a test never completes and the 60 s wall kills it,
+#    256-thread host (a CI host) the first ``initialize()`` inside a test never completes and the 60 s wall kills it,
 #    while the same tests pass in ~12 s with a small pool (measured 2026-10-19, handoff gilded-inlet-8d4c). Set it
 #    before ANY nemo_relay import; an explicit caller value still wins (setdefault).
 os.environ.setdefault("TOKIO_WORKER_THREADS", "4")
@@ -70,7 +70,7 @@ _version_info._cached_version_info = _SEEDED_VERSION_INFO
 # later importers get a brand-new module object, so a subsequent test patches an
 # orphaned copy while the code under test imports a different one.
 # Opt out with @pytest.mark.allow_sys_modules_purge (and say why).
-pytest_plugins = ["tests.sys_modules_leak_gate", "tests._fixtures.lane_table", "tests._fixtures.record_switch"]
+pytest_plugins = ["tests.sys_modules_leak_gate", "tests._fixtures.lane_table", "tests._fixtures.record_switch", "tests._fixtures.git_env"]
 
 
 def _strip_nonsandbox_file_handlers(sandbox_prefix=None):
@@ -527,7 +527,7 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
         hermes_constants, "_get_platform_default_hermes_home", isolated_platform_default
     )
     # The CI runners are Docker containers (/.dockerenv), so the canonical container signal
-    # made every owner-only chmod a no-op there and the 0600/0700 tests red on ci-box/ace-ai only.
+    # made every owner-only chmod a no-op there and the 0600/0700 tests red on the pool hosts only.
     # Like HERMES_CONTAINER (blanked in step 2), the runner's own container-ness is not a test
     # input; tests of the container policy set it explicitly (t_b56f9e1e).
     monkeypatch.setattr(hermes_constants, "_detect_container", lambda: False)
@@ -878,7 +878,7 @@ def _isolate_relay_capacity(monkeypatch):
 
 
 # ── Lane-door connect guard (t_cb24c786) ─────────────────────────────────────────────────────────────
-# On every pool host where the suite runs (ci-box, ACE-AI, ACE-MEDIA, nas-fleet) these loopback ports are
+# On every pool host where the suite runs these loopback ports are
 # PRODUCTION lane doors: a connect reaches a live relay or bridge (t_3fb51b9e measured 2,213 attempts from 60
 # files; t_152f0500 saw 13 requests reach the production Gemini Bridge from one run). Private, link-local and
 # shared (100.64.0.0/10, the tailnet) addresses reach fleet hosts and their relays. Both are refused for the whole
@@ -1935,7 +1935,7 @@ def _state_db_write_guard(request, monkeypatch):
 # shared CI/worker host other jobs' ``python -m hermes_cli`` children (runner
 # containers, other users) are exactly that, so a test's private tmp state.db
 # read as "held" whenever one happened to be alive: 0/3/6/6/8 failures across
-# identical runs on ace-media (t_9b59804a). A process the test did not spawn
+# identical runs on a pool host (t_9b59804a). A process the test did not spawn
 # cannot hold a fresh tmp_path DB, so its argv is withheld from the scan
 # (``None`` = "not identifiable", the scan's own answer for an unreadable
 # cmdline). Descendants of this pytest process — the real holders the tests
@@ -2684,7 +2684,7 @@ def pytest_runtest_call(item):
 
     ``bounded_call`` is the per-test wall-clock + RSS watchdog (t_69572750: a
     monkeypatched ``os.kill`` turned a poll loop into a 34.6 GiB allocation that
-    hard-reset ACE-AI; see ``tests/_fixtures/bounds.py``).
+    hard-reset a pool host; see ``tests/_fixtures/bounds.py``).
     """
     try:
         with bounded_call(item):

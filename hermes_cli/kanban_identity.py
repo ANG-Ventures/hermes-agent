@@ -56,6 +56,23 @@ def _harness_named(session_id: Optional[str]) -> Optional[str]:
     return match.group(1) if match else None
 
 
+#: Login providers whose Session is a shared credential rather than a person
+#: (``plugins/dashboard_auth/session_token``: ``HERMES_DASHBOARD_SESSION_TOKEN``).
+_NON_PERSON_LOGIN_PROVIDERS = frozenset({"session-token"})
+
+
+def signed_in_user(session: object) -> str:
+    """The name of a dashboard's verified login, or ``""`` when nobody signed in (loopback, or a shared credential)."""
+    if session is not None and getattr(session, "provider", "") not in _NON_PERSON_LOGIN_PROVIDERS:
+        # Comments are worker task context sent to model providers: never an email address.
+        # Self-hosted OIDC falls back to the email for display_name, so strip any to its local part.
+        for attr in ("display_name", "user_id"):
+            value = str(getattr(session, attr, "") or "").strip().partition("@")[0].strip()
+            if value:
+                return value
+    return ""
+
+
 def audit_author(session_ids: Iterable[str], profile: Optional[str]) -> str:
     """Who signs the board's own comment about a mutation. A harness session signs as its harness: the profile it was
     started from may be an operator's, and an operator's comment counts as a ruling (``find_ruled_parent``)."""
@@ -270,10 +287,9 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
     try:
         from hermes_cli import kanban_db as kb
 
-        with kb.enumerating_boards():
-            paths = {str(kb._board_db_path_ignoring_pin(b["slug"]))
-                     for b in [*kb.list_boards(include_archived=False, skip_refused=True), *kb.refused_boards()]
-                     if b.get("slug")}
+        paths = {str(kb._board_db_path_ignoring_pin(b["slug"]))
+                 for b in [*kb.list_boards(include_archived=False, skip_refused=True), *kb.refused_boards()]
+                 if b.get("slug")}
         try:
             paths.add(str(kb.kanban_db_path()))
         except Exception:

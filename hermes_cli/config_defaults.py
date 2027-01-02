@@ -6,7 +6,7 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
-from hermes_cli.config_defaults_operator import OPERATOR_DEFAULTS
+from hermes_cli.config_defaults_operator import BOOMERANG_DEFAULTS, GOALS_DEFAULTS, OPERATOR_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
@@ -191,11 +191,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # api_modes (fixes Gemini/Claude "stops after stating intent"); false = never; or a list of
         # model-name substrings.
         "intent_ack_continuation": "auto",
-        # Anti-stall guards: (1) identical-call loop breaker appends a notice when the same tool is
-        # called 3+ times with identical args AND results (never blocks; pollers like `process`
-        # exempt); (2) continue-intent extension of empty-response recovery re-prompts once when the
-        # model says it will continue but takes no action. False disables both.
+        # Anti-stall guards: (1) identical-call loop breaker appends a notice when the same tool is called 3+ times with
+        # identical args AND results (never blocks; pollers like `process` exempt); (2) continue-intent extension of
+        # empty-response recovery re-prompts once when the model says it will continue but takes no action. False = off.
         "stall_guards": True,
+        "refuse_masked_arguments": True,  # claude-duet: refuse a tool call whose arguments hold "[REDACTED-PAN]"
         # "Finish the job" prompt block for all models: don't stop at a stub, never fabricate output
         # when the real path is blocked. ~80 cached tokens. False disables.
         "task_completion_guidance": True,
@@ -1157,13 +1157,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Vi/vim keybindings in the CLI input composer (config-only, no slash command).
         # Off by default, preserving prompt_toolkit's standard emacs bindings.
         "vim_mode": False,
-        "user_message_preview": {  # CLI: submitted user-message lines echoed to scrollback
-            "first_lines": 2,
-            "last_lines": 2,
-        },
+        "user_message_preview": {"first_lines": 2, "last_lines": 2},  # CLI: submitted lines echoed to scrollback
         # Gateway: natural mid-turn assistant status messages. Desktop: keep mid-turn narration
         # between tool calls instead of collapsing to the final message.
         "interim_assistant_messages": True,
+        # Messaging: post the notes newer Claude models write between tool calls (they arrive as thinking,
+        # not text) as interim messages. Never reasoning. One chat: display.channels.<platform>.<chat_id>.
+        "progress_notes": False,
         # Engine warning/failure notifications stay visible unless an operator opts in.
         # Does not suppress task results, manual commands, or existing logs.
         "suppress_warning_notifications": False,
@@ -1653,7 +1653,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
         # does, waits pool_wait_seconds, then fails. A finished child's workspace stays on its host workspace_retention_days (>= 1).
         "pool_placement": "off", "pool_wait_seconds": 600, "workspace_retention_days": 3,
-        "surface_child_process_notifications": False, "storage_retry": False,
+        "surface_child_process_notifications": False, "storage_retry": False, "boomerang": BOOMERANG_DEFAULTS,
         "resumable_ttl_hours": 48, "max_resumable": 32, "auto_resume": False, "auto_resume_deadline_minutes": 360,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of
@@ -1662,24 +1662,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Goals — persistent cross-turn /goal loop: after each turn an aux-model judge checks if the
     # goal is satisfied, else a continuation prompt re-enters the session until done, budget
     # exhausted, or paused. Judge failures fail OPEN; the budget is the backstop.
-    "goals": {
-        # Max continuation turns before auto-pause (/goal resume) — guards against judge false
-        # negatives and unbounded spend.
-        "max_turns": 20,
-        # Gateway: a turn whose tool calls were all reads (or none: a NO_REPLY, a page answered in
-        # chat) and that the user did not author queues no continuation; the idle check-in is the
-        # next nudge. True restores a continuation after every judged-continue turn.
-        "nudge_on_read_only_turns": False,
-        # Gateway: true lets a continuation the goal queued itself queue the next one (old behaviour).
-        # False: the next goal turn is a message, a completion event or the idle check-in.
-        "self_chain": False,
-        # Gateway: true posts the routine "↻ Continuing toward goal (n/m)" line in chat after every
-        # judged-continue turn. False (default) keeps it in the log; pauses, parks and completions post.
-        "announce_continuations": False,
-        # Gateway: once an hour, an ACTIVE goal/loop whose session no routed key holds and that
-        # was idle this many days is retired as ``orphaned`` (/goal resume restores). 0 = off.
-        "orphan_gc_days": 7,
-    },
+    "goals": GOALS_DEFAULTS,
     # Loops — /loop re-runs a prompt or slash command on a cadence in-session. Fixed interval fires
     # on the user's clock; self-paced (no interval) starts at the floor and backs off exponentially
     # while replies stop changing.
@@ -2291,8 +2274,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
-    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
-    # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
+    # Background sub-agent units and worker stubs start from a folder that holds one commit, not from the checkout a
+    # deploy rewrites (hermes_cli/commit_folders.py). Read from the host's root config at every start: no restart needed.
+    "commit_folders": {"enabled": False},
+    # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here). In the board owner's (root) config.yaml: off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does. prs, reviews, decisions: always written, the switch is for the readers.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
     # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
     # One key per line, A to Z, so two PRs that each add a key merge without a conflict.
@@ -2506,7 +2491,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # spawn, so a flip and its rollback are one edit. Q8 (a), t_405acdf0.
         "local_worker_uid": None,
         # Browser Sandboxes s7 join (P1-4b, t_2828292d): true = a ready card whose browser gate verdict is a
-        # ``browser:ephemeral`` lease on another host (ci-box for an ace-ai worker) gets that lease from
+        # ``browser:ephemeral`` lease on another host (the T3 host for a pool worker) gets that lease from
         # hermes-home scripts/browsers/dispatch_relay.py at spawn, into the worker's BROWSER_LEASE_* env only.
         # false = every lease plan waits ``browser_join_off``. Read per tick from the ROOT config.
         "browser_join": False,
@@ -2838,11 +2823,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "sample_seconds": 15,
         },
         # t_b7b31563 (Ace 2026-10-12 06:25): a downgraded wake for a HUMAN-owned card (human:* assignee/reviewer;
-        # review_requested / blocked / block_loop_detected) is deferred, never dropped. It fires when the gate
-        # clears or after this many seconds. wake_window: how long a chat's card wakes wait to leave as one message.
-        "wake_defer_ceiling_s": 1200,
-        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12, "straight_to_chat": []},
-        "reconcile_orphans": True,
+        # review_requested / blocked / block_loop_detected) waits, never dropped, until the gate clears or this many s.
+        # wake_window: how long a chat's card wakes wait to leave as one; wake_queue: how long in a busy chat's queue.
+        "wake_defer_ceiling_s": 1200, "wake_queue": {"fold_after": 0},
+        "wake_window": {"min_wait": 0, "per_event": 0, "max_wait": 0, "quiet_first": 0, "max_cards": 12, "straight_to_chat": [],
+                        "sendback_line_only": False}, "reconcile_orphans": True,
         # Notify subscriptions survive `done` (completion is reversible) and are removed on archive.
         # On boards that never archive, the notifier GC purges subscriptions for tasks done with no
         # activity for this many days so stale rows aren't scanned forever. 0 = off.

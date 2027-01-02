@@ -146,11 +146,13 @@ async def admit_producer(adapter, event):
         from gateway.config import Platform
         from gateway.run_inbound_consumer import POST_ADMISSION_HOOK
         from hermes_cli.lifecycle import has_hook
-        from gateway.session_ingress_live_turn import was_consumed
+        from gateway.session_ingress_live_turn import already_in_transcript, only_in_memory, was_consumed
         webhook = adapter.platform == Platform.WEBHOOK
         if not webhook:
             _check_arrival(authority, event)
-            if was_consumed(event):
+            if was_consumed(event) or only_in_memory(event):
+                return None
+            if await asyncio.to_thread(already_in_transcript, authority.runner, event):
                 return None
         hooks = [name for name in ('pre_gateway_dispatch', POST_ADMISSION_HOOK) if has_hook(name)]
         if not webhook and not hooks:

@@ -17,6 +17,7 @@ verdict says so, and the dispatcher re-checks on every tick.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 import math
@@ -24,6 +25,7 @@ import os
 import re
 import threading
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -36,6 +38,8 @@ CATALOG_TTL_SECONDS = 600
 
 _memo: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
 _memo_lock = threading.Lock()
+#: The lists read so far inside :func:`catalogs_read_once`; None outside it.
+_read_once: ContextVar[Optional[dict[tuple[str, str], tuple[str, ...]]]] = ContextVar("catalogs_read_once", default=None)
 
 
 class UnknownModel(ValueError):
@@ -122,19 +126,39 @@ def _fetch_catalog(provider: str, *, force_refresh: bool = False) -> tuple[str, 
         return ()
 
 
+@contextlib.contextmanager
+def catalogs_read_once():
+    """Each lane's list is read at most once in this block, also one that came back empty (``_memo`` keeps no
+    empty list): a writer that checks its route before it takes a lock makes no request when it checks again."""
+    token = _read_once.set({})
+    try:
+        yield
+    finally:
+        _read_once.reset(token)
+
+
 def catalog_for(provider: str, *, force_refresh: bool = False) -> tuple[str, ...]:
     """The lane's model ids (bare and ``provider/``-prefixed as served). Empty when unknown."""
     provider = (provider or "").strip().lower()
     if not provider:
         return ()
     key = _memo_key(provider)
+    seen = _read_once.get()
+    if seen is None:
+        return _memoized_catalog(key, force_refresh=force_refresh)
+    if force_refresh or key not in seen:
+        seen[key] = _memoized_catalog(key, force_refresh=force_refresh)
+    return seen[key]
+
+
+def _memoized_catalog(key: tuple[str, str], *, force_refresh: bool) -> tuple[str, ...]:
     now = time.monotonic()
     if not force_refresh:
         with _memo_lock:
             hit = _memo.get(key)
         if hit is not None and now - hit[0] < CATALOG_TTL_SECONDS:
             return hit[1]
-    ids = _fetch_catalog(provider, force_refresh=force_refresh)
+    ids = _fetch_catalog(key[1], force_refresh=force_refresh)
     if ids:
         with _memo_lock:
             _memo[key] = (now, ids)
@@ -569,6 +593,17 @@ def model_meta_to_send() -> dict[str, dict]:
     return rows | {key: {**(rows.get(key) or _meta_row(key) or {}), "tier": tier} for key, tier in tiers.items()}
 
 
+#: Views ``model-registry.py render`` writes for the fleet's lane plugins: the Claude ids each lane family serves, and
+#: the slot names the cpa serves. The plugins read them in ``<root>/config``; nothing here does.
+PLUGIN_VIEWS = ("claude-models.json", "cpa-slot-aliases.json")
+
+
+def plugin_views_to_send() -> dict[str, dict]:
+    """``{file name: content}`` of the ``PLUGIN_VIEWS`` this home has, for another computer's home (t_f2bee8f4)."""
+    views = {name: _cached_view(name, lambda data: data, None) for name in PLUGIN_VIEWS}
+    return {name: view for name, view in views.items() if isinstance(view, dict)}
+
+
 def _meta_row(model: Optional[str]) -> Optional[dict]:
     """The registry row of ``model`` (a slot resolves first), or None. A built-in id has no row: the
     built-in tables answer for it alone (:func:`agent.model_identity.model_identity`, t_856b2f96)."""
@@ -889,9 +924,11 @@ def _read_tier(rows: dict[str, str], model: str, provider: Optional[str]) -> Opt
 __all__ = [
     "CATALOG_TTL_SECONDS",
     "MODEL_TIERS",
+    "PLUGIN_VIEWS",
     "PRICING_KEYS",
     "model_meta_to_send",
     "model_meta_view",
+    "plugin_views_to_send",
     "registry_context_length",
     "registry_family",
     "registry_pricing",
@@ -903,6 +940,7 @@ __all__ = [
     "ModelResolution",
     "UnknownModel",
     "catalog_for",
+    "catalogs_read_once",
     "clear_catalog_memo",
     "invalid_pin_reason",
     "require",

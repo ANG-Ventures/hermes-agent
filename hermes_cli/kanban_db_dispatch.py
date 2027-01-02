@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 from agent.route_reasons import failover_phrase
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
-from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
+from hermes_cli import kanban_headroom as _khr, kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli import kanban_studio_allowlist as _ksallow
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
@@ -1624,10 +1624,8 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
                         return answer
                 if len(pulls) < 100:
                     break
-        except _krec.RecordsUnreadable:
-            raise
         except Exception as exc:
-            if _krec.is_refusal(exc):
+            if isinstance(exc, _krec.RecordsUnreadable) or _krec.is_refusal(exc):
                 raise
             _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
         return None
@@ -1884,18 +1882,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         handback = None
         if (handback_fn is not None and _kdb.work_policy(row).retry
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
-            try:
-                with _krec.one_card(conn, tid, "pushed hand-back") as looked:
-                    handback = handback_fn(conn, tid, int(row["active_started_at"]))
-                if looked.refused:   # to end the run now would lose its PR
-                    continue
-            except _krec.RecordsUnreadable as exc:
-                # Finish accounting for all killed workers before surfacing the failed read.
-                read_error = exc
-                error = f"{error}; handback records unreadable: {exc}"
-            except Exception as exc:
-                _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
-                handback = None
+            handback, unread, refused = _kb._krp.look_for_pushed(conn, tid, handback_fn, int(row["active_started_at"]))
+            if refused:   # to end the run now would lose its PR
+                continue
+            if unread:   # finish accounting for all killed workers before surfacing the failed read
+                read_error, error = unread, f"{error}; handback records unreadable: {unread}"
         with _krec.one_card(conn, tid, "runtime limit") as step, _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
@@ -1929,8 +1920,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     error=error,
                     metadata=payload,
                 )
-                if handback:
-                    _kb._krp.record_timeout(conn, tid, handback["pr"], run_id)
+                _kb._krp.record_timeout(conn, tid, handback, run_id)
                 _kb._append_event(
                     conn, tid, "timed_out", payload, run_id=run_id,
                 )
@@ -1938,19 +1928,16 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     _kdb.park_event(conn, tid, outcome="timed_out",
                                     retry_status=retry_status, run_id=run_id)
                 timed_out.append(tid)
-        if step.refused:
-            continue
-        if cur.rowcount == 1 and handback and _route_timed_out_handback(conn, tid, handback):
+        if step.refused or cur.rowcount != 1 or handback and _route_timed_out_handback(conn, tid, handback):
             continue
         # Outside the write_txn above because ``_record_task_failure`` opens its
         # own. If the breaker trips this flips the task to ``blocked`` and emits
         # ``gave_up`` on top of the ``timed_out`` already emitted.
-        if cur.rowcount == 1:
-            _count_failure(
-                conn, tid, error=error, outcome="timed_out",
-                release_claim=False, end_run=False, closed_run_id=run_id,
-                event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
-            )
+        _krec.count_failure(
+            conn, tid, error=error, outcome="timed_out",
+            release_claim=False, end_run=False, closed_run_id=run_id,
+            event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
+        )
     if read_error is not None:
         raise read_error
     return timed_out
@@ -3092,11 +3079,8 @@ def detect_crashed_workers(
                             # kind), yet the board UI and the retry worker's
                             # context still need the violation message + the
                             # corrective guidance it carries.
-                            conn.execute(
-                                "UPDATE tasks SET last_failure_error = ? "
-                                "WHERE id = ?",
-                                (error_text[:500], row["id"]),
-                            )
+                            conn.execute("UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                                         (error_text[:500], row["id"]))
                         crashed.append(row["id"])
                         crash_details.append(
                             (row["id"], pid, row["claim_lock"],
@@ -3190,7 +3174,7 @@ def detect_crashed_workers(
                 # ``_record_task_failure`` because the decision — including
                 # the per-task ``max_retries`` override — was already made
                 # against the violation streak above.
-                tripped = _count_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="crashed",
@@ -3207,7 +3191,7 @@ def detect_crashed_workers(
                 # (sticky; fires ``kanban_task_blocked`` → owner wake). Below that, a
                 # counted failure the respawn guard spaces like any crash.
                 _rej_streak = _kb._provider_rejected_streak(conn, tid)
-                tripped = _count_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="provider_rejected",
@@ -3223,7 +3207,7 @@ def detect_crashed_workers(
                     auto_blocked.append(tid)
                 continue
             if "terminal provider error" in error_text:
-                tripped = _count_failure(
+                tripped = _krec.count_failure(
                     conn, tid,
                     error=error_text,
                     outcome="crashed",
@@ -3244,7 +3228,7 @@ def detect_crashed_workers(
                 failure_payload["sticky"] = True
             if stderr_tail:
                 failure_payload["stderr_tail"] = stderr_tail
-            tripped = _count_failure(
+            tripped = _krec.count_failure(
                 conn, tid, error=error_text, outcome="crashed",
                 failure_limit=1 if is_systemic else None,
                 release_claim=False, end_run=False, closed_run_id=run_id,
@@ -3308,7 +3292,7 @@ def _host_fault(exc: BaseException) -> Optional[dict]:
     if isinstance(exc, _kb._kwh.RemoteWorkspaceUnavailable):
         _kb._kwh.note_board_fault(exc.host, exc.board, str(exc), exc.workspace)
         return {"board_fault": {"host": exc.host, "board": exc.board}}
-    # t_62763de9: the ssh to the pool host failed at the transport (mbp-2026 roaming off the LAN, 2026-11-30/12-01).
+    # t_62763de9: the ssh to the pool host failed at the transport (a laptop roaming off the LAN, 2026-11-30/12-01).
     # The host is skipped for HOST_FAULT_SECONDS on every board and the card spills on the next tick, uncharged.
     if isinstance(exc, _kb._kwh.RemoteHostUnreachable):
         _kb._kwh.note_host_unreachable(exc.host, str(exc))
@@ -3623,15 +3607,6 @@ def _record_task_failure(
     return blocked
 
 
-def _count_failure(conn: sqlite3.Connection, task_id: str, error: str, **how: Any) -> Optional[bool]:
-    """:func:`_record_task_failure` for a pass over many cards. False when a mandatory record refused the write: the
-    failure is then not counted and a claim it should have released stays until the sweeps take it."""
-    tripped: Optional[bool] = False
-    with _krec.one_card(conn, task_id, f"failure count ({how['outcome']})"):
-        tripped = _record_task_failure(conn, task_id, error, **how)
-    return tripped
-
-
 def _set_worker_pid(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3733,8 +3708,7 @@ def _set_worker_pid(
         _krw.started(conn, task_id, run_id, spawn_payload, recorded_by="launcher")
         _kb._append_event(conn, task_id, "spawned", spawn_payload, run_id=run_id)
         _write_placement(conn, task_id, run_id, placement)
-    from hermes_cli.kanban_headroom import report_started
-    report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
+    _khr.report_started(conn, task_id, run_id, json.loads(authorization[0]) if authorization is not None else None)
     return True
 
 
@@ -3844,6 +3818,7 @@ def adopt_worker_pid(conn: sqlite3.Connection, task_id: str, run_id: int, pid: i
         _kb._log.warning("kanban: worker %s lost run %s of %s; its registration record was not written",
                          pid, run_id, task_id, exc_info=True)
         return False
+    _khr.report_self_registered(conn, task_id, int(run_id))
     return True
 
 
@@ -5395,7 +5370,7 @@ def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         if reach is not None:
             limits.append(_khl.Limit(tuple(reach), _khl._no_route(row["body"], _targets, plan.config)))
         if cap_only:
-            limits.append(_khl.Limit(tuple(cap_only), _khl._no_capability(row["body"], _skills, caps)))
+            limits.append(_khl.Limit(tuple(cap_only), _khl._no_capability(_attrs.own_body(row), _skills, caps, req)))
         if wt_port is not None:
             limits.append(_khl.Limit(tuple(wt_port[2]), lambda host: "no mirror of the card's worktree repo"))
         return limits, _skills, _targets
@@ -5843,7 +5818,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
     manifest = _manifest_affinity(skills, assignee) if allowlisted and skills else {}
     targets = _manifest_targets(skills, assignee) if allowlisted and skills else {}
     # Studio last resort (t_e604c0f9 on top of t_c2fce87e's host_preference switch: fleet/allocation-policy.json
-    # host_preference.consumers.kanban "on" + mac-studio in last_resort; off/absent = the old rules): a bare
+    # host_preference.consumers.kanban "on" + the Studio in last_resort; off/absent = the old rules): a bare
     # `host: studio` with no requires: reason the Studio serves is dropped, and local_files is continuity only.
     _fleet_dir = _kb.kanban_home() / "fleet"
     last_resort = _studio_last_resort(_fleet_dir)
@@ -6122,7 +6097,7 @@ _last_resort_cache: dict = {}
 
 
 def _studio_last_resort(fleet_dir) -> bool:
-    """``allocation_policy.load(fleet).is_last_resort(mac-studio)`` (t_c2fce87e's ONE switch), re-read only when the
+    """``allocation_policy.load(fleet).is_last_resort(<the Studio>)`` (t_c2fce87e's ONE switch), re-read only when the
     policy file's stat changes or the env override does: ``_route_row`` asks once per ready row per tick."""
     from hermes_cli import kanban_worker_pool as _kwp
     from hermes_cli import allocation_policy as _ppol
@@ -6269,7 +6244,7 @@ def _browser_join_on() -> bool:
 
 def _relay_joinable(plans, worker_host: str, local_ephemeral=()) -> bool:
     """The s7 join this build takes: every plan is a ``browser:ephemeral`` on a Linux browserd the dispatcher
-    relays to over ssh: ci-box for a worker on any host (ci-box's own workers too, ``--source-host ci-box``,
+    relays to over ssh: the T3 host for a worker on any host (the T3 host's own workers too, ``--source-host <itself>``,
     t_36b46ab2), or the worker's own host when it is in ``browsers.local_ephemeral_hosts`` (t_2dca69d0).
     Identity leases and Studio-local ephemerals stay held."""
     from hermes_cli import kanban_browser_gate as _kbg
@@ -6457,7 +6432,7 @@ def _browser_release_lease(host: str, token: str) -> dict:
 
 def _browser_release_joined(conn, claimed, join: dict, env: Mapping[str, str], why: str) -> None:
     """A lease the join took for a worker that never ran (spawn failed, claim lost): release it now so a
-    retry does not strand one ci-box ephemeral per failed spawn. Best effort; the reaper's TTL is the floor."""
+    retry does not strand one T3 ephemeral per failed spawn. Best effort; the reaper's TTL is the floor."""
     (plan,) = join["plans"]
     try:
         r = _browser_release_lease(plan["host"], env["BROWSER_LEASE_TOKEN"])
@@ -6482,7 +6457,7 @@ def _browser_join_refused(conn, claimed, token: str, result, failure_limit) -> N
     task_id = claimed.id
     _kb._log.warning("kanban dispatch: browser join refused for %s: %s", task_id, token)
     result.placement_waits[task_id] = f"browser_refused:{token}"
-    fenced = _count_failure(conn, task_id, f"browser lease: {token}", outcome="spawn_failed",
+    fenced = _krec.count_failure(conn, task_id, f"browser lease: {token}", outcome="spawn_failed",
                             release_claim=True, end_run=True, failure_limit=failure_limit, infrastructure=True,
                             run_metadata_extra={"browser_refused": token},
                             expected_run_id=claimed.current_run_id)
@@ -7653,7 +7628,7 @@ def _dispatch_once_locked(
             _kept_reviews.append(_rrow)
         review_rows = _kept_reviews
     # A card a per-card gate deferred is not published (t_f3587344): a published card that cannot start held every
-    # later start of every other workload on its host until door_hold_max_s (ci-box 2026-12-10, t_6ded0980). The
+    # later start of every other workload on its host until door_hold_max_s (a CI host 2026-12-10, t_6ded0980). The
     # gates run below, so this publish leaves out the cards deferred when last gated, and the withdraw after both
     # loops removes a card deferred for the first time this tick. Starts keep publishing first (fault order).
     # A deferred card is left out BEFORE host selection, so it holds no host slot a passing card needs (Prism
@@ -8882,7 +8857,7 @@ def _dispatch_once_locked(
         except Exception as exc:
             if placed_host is not None:
                 spillover.release(placed_host, _rid)  # nothing launched: refund
-            auto = _count_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, f"route: {exc}", outcome="spawn_failed", release_claim=True,
                 end_run=True, failure_limit=failure_limit, expected_run_id=claimed.current_run_id,
             )
@@ -9052,7 +9027,7 @@ def _dispatch_once_locked(
             # instead of burning the whole retry budget (7 cards x 3 spawns,
             # 2026-09-20).
             permanent = None if host_fault else _kb._unusable_workspace_reason(exc)
-            auto = _count_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, permanent or f"workspace: {exc}",
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit,
@@ -9357,7 +9332,7 @@ def _dispatch_once_locked(
             # instead of burning the whole retry budget (7 cards x 3 spawns,
             # 2026-09-20).
             permanent = _kb._unusable_workspace_reason(exc)
-            auto = _count_failure(
+            auto = _krec.count_failure(
                 conn, claimed.id, permanent or f"workspace: {exc}",
                 outcome="spawn_failed", release_claim=True, end_run=True,
                 failure_limit=failure_limit,
@@ -9486,9 +9461,8 @@ def _dispatch_once_locked(
                     "kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s",
                     claimed.id, exc,
                 )
-            auto = _count_failure(
-                conn, claimed.id, str(exc),
-                outcome="spawn_failed", release_claim=True, end_run=True,
+            auto = _krec.count_failure(
+                conn, claimed.id, str(exc), outcome="spawn_failed", release_claim=True, end_run=True,
                 force_trip=isinstance(exc, _AliasPinRefused),
                 block_kind="needs_input" if isinstance(exc, _AliasPinRefused) else None,
                 failure_limit=failure_limit, infrastructure=infrastructure,
@@ -9603,6 +9577,9 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     return parsed if parsed >= minimum else default
 
 
+_STUB_MODULES = ("hermes_cli.kanban_loop_stub", "hermes_cli.kanban_native_worker")
+
+
 def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
     """Put the running install's package root on a module-form worker's path.
 
@@ -9615,7 +9592,13 @@ def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
     root is version-safe to propagate; ``hermes_cli.main``'s own bootstrap
     then owns dependency activation as usual. A resolved shim path owns its
     imports and is left alone. Same pin cron's external worker uses (#112729).
+
+    A delegation unit and a worker's stub start from their commit's folder when ``commit_folders`` is on.
     """
+    if cmd[1:3] == ["-P", "-m"] and (cmd[3] in _STUB_MODULES or cmd[-1] == "delegation-unit"):
+        from hermes_cli.commit_folders import enter
+        if enter(cmd, env):
+            return
     if cmd[1:4] != ["-P", "-m", "hermes_cli.main"]:
         return
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
@@ -10241,7 +10224,7 @@ def _default_spawn(
     env[KANBAN_OWNER_PID_ENV] = KANBAN_OWNER_PID_PENDING
     env["HERMES_KANBAN_WORKSPACE"] = workspace
     # A worker never writes the host's gateway service definitions: a scratch E2E gateway a worker
-    # started rewrote ACE-AI's real unit on boot (t_8749a807). Inherited by every child it spawns.
+    # started rewrote a pool host's real unit on boot (t_8749a807). Inherited by every child it spawns.
     from hermes_cli.gateway_service_owner import INSTALL_DISABLED_ENV
     env[INSTALL_DISABLED_ENV] = "1"
     # Tag the worker's session so it lands in state.db as `kanban`, not as an

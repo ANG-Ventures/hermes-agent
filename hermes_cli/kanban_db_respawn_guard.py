@@ -90,6 +90,11 @@ def _ledger_pr_owner_stale_skips(
             )
 
 
+_HANDED_ON = "AND kind IN ('assigned', 'changes_requested', 'sendback', 'review_reopened')"
+# With the rows on, a killed run's PR is the card's without a hand-back. Refused one, the card works on.
+_HANDED_ON_ROWS = _HANDED_ON[:-1] + ", 'timed_out_handback_refused')"
+
+
 def check_respawn_guard(
     conn: sqlite3.Connection,
     task_id: str,
@@ -426,9 +431,7 @@ def check_respawn_guard(
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
                 conn, "task_events", task_id, newest_pr_comment_at,
-                "AND kind IN ('assigned', 'changes_requested', 'sendback', 'review_reopened'"
-                # The row of a killed run's PR came without a hand-back. Refused one, the card works on.
-                + (", 'timed_out_handback_refused')" if mode == "on" else ")"),
+                _HANDED_ON_ROWS if mode == "on" else _HANDED_ON,
                 cols=", kind, payload", strict=True)):
             return finish(None)
         resolver = pr_state_resolver or _kb._PrStateResolver()

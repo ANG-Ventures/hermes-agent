@@ -14,10 +14,12 @@ import argparse
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -117,9 +119,20 @@ def one_card(conn: sqlite3.Connection, task_id: str, pass_name: str) -> Iterator
                    "cards go on, the next tick tries this one again (%s: %s)", pass_name, name, task_id, type(cause).__name__, cause)
 
 
+def count_failure(conn: sqlite3.Connection, task_id: str, error: str, **how: Any) -> Optional[bool]:
+    """``kanban_db_dispatch._record_task_failure`` for a pass over many cards. False when a mandatory record refused the
+    write: the failure is then not counted and a claim it should have released stays until the sweeps take it."""
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+
+    tripped: Optional[bool] = False
+    with one_card(conn, task_id, f"failure count ({how['outcome']})"):
+        tripped = _record_task_failure(conn, task_id, error, **how)
+    return tripped
+
+
 def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object], journals: bool) -> None:
     from hermes_cli import kanban_db_connect as dbc
-    from hermes_cli.kanban_lock_time import known_board
+    from hermes_cli.kanban_lock_time import known_board, run_last
 
     boards = known_board(conn) if journals else []   # a slow lookup: before the lock
     wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
@@ -132,7 +145,7 @@ def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable
         fn()
         _leave_room(conn, path)   # after the rows: they count, whatever their size
         if journals:
-            dbc._run_last(conn)
+            run_last(conn)
         conn.execute("COMMIT")
         dbc._post_commit_run(conn)
     finally:
@@ -192,10 +205,11 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
         return
 
     def shadow() -> None:
-        path = _main_db_file(conn)
-        if path in _DAMAGED:
-            return
+        path = None
         try:
+            path = _main_db_file(conn)
+            if path in _DAMAGED:
+                return
             if when is not None and not when():
                 return
             if in_statement and not deferred:
@@ -228,9 +242,28 @@ def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
         return None
 
 
+def guarded(name: str) -> Callable[[Callable[..., None]], Callable[..., None]]:
+    """For a function a board verb calls inside its transaction to record something. In ``shadow`` nothing it does can
+    fail the verb, also not a line outside :func:`prepare` and :func:`write`: the record is lost and logged."""
+    def wrap(record: Callable[..., None]) -> Callable[..., None]:
+        @functools.wraps(record)
+        def call(*args: Any, **kwargs: Any) -> None:
+            try:
+                with _named(name):
+                    record(*args, **kwargs)
+            except Exception as exc:
+                if _replay_proof.get() or record_switch.write_mode(name) != "shadow":
+                    raise
+                failed(name, exc)
+        return call
+    return wrap
+
+
 # The kanban journal is a file: a rollback does not take its lines back. A refused mandatory record rolls back a whole
-# board write, so a verb that journals before its record holds its lines until every write has succeeded. They go out
-# under the writer lock: after it, another process's lines could overtake them. True: only once the commit is done.
+# board write, so a verb that journals before its record holds its lines until every write has succeeded. They are queued
+# under the writer lock, which gives them their place in the commit order, and written right after COMMIT
+# (``kanban_lock_time.append_journal_line``, also for a board that is not in WAL mode).
+# True: queued only once the commit is done.
 _AT_COMMIT: contextvars.ContextVar[Any] = contextvars.ContextVar("kanban_journal_at_commit", default=False)
 _LAST = "last"
 _LEFT: contextvars.ContextVar[Optional[list]] = contextvars.ContextVar("kanban_records_left_review", default=None)
@@ -248,9 +281,10 @@ def _was_handed_over(conn: sqlite3.Connection, task_id: str) -> bool:
 
 @contextlib.contextmanager
 def journal_at_commit(conn: sqlite3.Connection, task_id: Optional[str] = None, ahead: Any = None) -> Iterator[None]:
-    """Put it around the ``write_txn`` of a verb that writes records: its journal lines wait until just before the
-    commit. Inside a caller's transaction it does what the caller does: lines it held alone would be overtaken by the
-    caller's later ones, and lines it let through would outlive the caller's refusal.
+    """Put it around the ``write_txn`` of a verb that writes records: its journal lines are queued as the last step
+    under the writer lock and written right after COMMIT. A refused write leaves none, and a line that cannot be written
+    is logged: the board write stands. Inside a caller's transaction it does what the caller does: lines it held alone
+    would be overtaken by the caller's later ones, and lines it let through would outlive the caller's refusal.
 
     Such a verb names the end of a review itself. The cards it took out of review (:func:`left_review`) are looked at
     once more after its commit, so that a verb which forgot leaves a record too.
@@ -316,14 +350,86 @@ def end_named(task_id: str) -> None:
 
 
 def journal(conn: sqlite3.Connection, line: Callable[[], object]) -> None:
-    """Write a journal line now, or at the end of the transaction (:func:`journal_at_commit`), in the same order."""
+    """Take a journal line now, or at the end of the transaction (:func:`journal_at_commit`), in the same order."""
     when = _AT_COMMIT.get()
     if not when:
         line()
         return
-    from hermes_cli.kanban_db_connect import before_commit, on_commit
+    from hermes_cli.kanban_db_connect import on_commit
+    from hermes_cli.kanban_lock_time import before_commit
 
     (before_commit if when == _LAST else on_commit)(conn, line)
+
+
+def newest_event(conn: sqlite3.Connection) -> Optional[int]:
+    """Its id; None when the file has no table of events."""
+    try:
+        return conn.execute("SELECT coalesce(max(id), 0) FROM task_events").fetchone()[0]
+    except sqlite3.OperationalError:
+        return None
+
+
+def _raw_payload(text: Any) -> dict:
+    """A raw writer's payload for a journal line, which holds only an object: anything else goes in as its text, so that
+    the event keeps its line."""
+    if text is None:
+        return {}
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        payload = text
+    return payload if isinstance(payload, dict) else {"unreadable_payload": str(text)}
+
+
+def _lines_taken(conn: sqlite3.Connection) -> dict[str, dict]:
+    """The journal lines this transaction holds for its events, by ``line_id``."""
+    from hermes_cli import kanban_db_connect as kbc, kanban_journal
+
+    held = [a for a in kbc._POST_COMMIT[id(conn)][1] if isinstance(a, kanban_journal.OpenJournal)]
+    lines = [json.loads(line) for one in held for line in one._lines]
+    return {line["line_id"]: line for line in lines if "line_id" in line}
+
+
+def line_raw_events(conn: sqlite3.Connection) -> None:
+    """Give each event of this transaction that ``_append_event`` did not write (a trigger, raw SQL) its journal line.
+    Without one the event is lost in a recovery, and as a snapshot's newest event it hides where the snapshot ends.
+
+    It runs once every other line is taken, since a handoff can take over a trigger's event until then. So an event that
+    was followed by one with a line gets its place just before that line: replay must not turn the two round."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_journal, kanban_lock_time as klt
+
+    before = kbc._POST_COMMIT[id(conn)][3]
+    if before is None:
+        return
+    try:
+        rows = conn.execute("SELECT id, task_id, run_id, kind, payload, created_at, line_id FROM task_events "
+                            "WHERE id > ? ORDER BY id", (before,)).fetchall()
+    except sqlite3.OperationalError:
+        return      # a board from before the column
+    if all(row[6] for row in rows):
+        return
+    board = klt.journal_board(conn)
+    taken, following, places = _lines_taken(conn), None, {}
+    for row in reversed(rows):
+        line = taken.get(row[6])
+        if line and (following is None or (line.get("mono", [])[1:], line["seq"])
+                     < (following.get("mono", [])[1:], following["seq"])):
+            following = line
+        places[row[0]] = following
+    for event_id, task_id, run_id, kind, payload, second, line_id in rows:
+        if line_id:
+            continue
+        line_id = "ln_" + secrets.token_hex(8)
+        conn.execute("UPDATE task_events SET line_id=? WHERE id=?", (line_id, event_id))
+        if board is kb._NO_JOURNAL_BOARD:
+            continue
+        seq, mono, wall = time.time_ns(), kanban_journal.monotonic(), time.time()
+        if (after := places[event_id]) is not None:
+            seq, wall = after["seq"] - 1, after.get("wall", after["ts"])
+            mono = [after["mono"][0], after["mono"][1] - 1] if "mono" in after else []
+        ts = max(second, min(wall, second + 0.999))      # replay takes the event's second from it
+        klt.append_journal_line(conn, board, task_id, kind, _raw_payload(payload), run_id=run_id, line_id=line_id, ts=ts,
+                                wall=wall, seq=seq, mono=mono)
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")

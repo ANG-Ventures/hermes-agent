@@ -53,7 +53,10 @@ def test_a_card_no_pool_host_can_serve_says_so_when_made_and_when_woken(root, lo
                           routed=lambda task: (False, "studio")) == [held]
         bound = [e.payload["text"] for e in kb.list_events(conn, held) if e.kind == slw.WAKE_EVENT][1]
     assert f"would run on the Studio ({door})" in text and "another model for the card" in text
-    assert "(the card is bound to the Studio)" in bound and "What moves it: the line clearing" in bound
+    assert "(the card is bound to the Studio)" in bound and "What moves it: first, " in bound
+    admit = f"hermes kanban --board default admit {held} --host any"
+    steps = ["`requires: none`", "`reach: studio`", f"edit {held} --body-file", admit, "the line clearing"]
+    assert sorted(steps, key=bound.index) == steps      # t_e448fb9e: the rewrite is the first move, not the wait
     assert "another model" not in bound and "pool host" not in bound       # Prism 2cdb7360bbb1: neither moves this card
     assert made("x\nloop: studio") is None
     _table(root, "ci-box", also="Also answers: 7002 (cpa) on ci-box\n")

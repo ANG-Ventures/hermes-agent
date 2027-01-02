@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # ``agent.subagents.config``. Mutable flag globals live only in their owning module.
 from agent.subagents import child_run as _child_run  # a run's knobs are read, and patched, there
 from agent.subagents import config as delegate_tool_config
-from agent.subagents import auth_lock_retry, results_folder
+from agent.subagents import auth_lock_retry, card_event, results_folder
 from agent.subagents import live_log  # called through its owner so a rebinding of live_log.create_live_transcripts applies
 from agent.subagents.auto_resume import refuse_waiting_duplicates
 from agent.subagents.dispatch_receipts import admit
@@ -52,7 +52,7 @@ from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.child_starter import ChildStarter
 from agent.subagents.dispatch_state import FailureNotices, dispatch_note, drop_queued_child
-from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call
+from agent.subagents.hang import ChildHung, NoFirstCall, calls_made, first_call_seconds, last_step, started_no_call, time_first_call
 from agent.subagents.progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
@@ -1440,8 +1440,8 @@ def _apply_output_schema(
     schema_valid, schema_errors = validate_output(first_text, output_schema)
     retries = 0
     # A turn stopped because its rows could not be saved gets no correction: its text is the failure's explanation,
-    # and the correction would take those rows as history, which marks them saved without writing them.
-    unsaved = str(result.get("failure_reason") or "").startswith("session_persistence_failed")
+    # and the correction would take those rows as history, which marks them saved without writing them. Nor does a host block.
+    unsaved = str(result.get("failure_reason") or "").startswith(("session_persistence_failed", "host_blocked"))
     if (
         not schema_valid
         and not unsaved
@@ -2154,7 +2154,7 @@ def _build_child_agent(
     # A route's toolset cap that names the delegation toolset is that opt-in, written by the route's author; a
     # continued child's saved toolsets carry it exactly when the child was an orchestrator. Either list without it
     # keeps the child a leaf (route_cap_error judges a cap with the same rule, agent/subagents/toolsets.py::child_role).
-    explicit_tools = toolsets or route_toolsets
+    explicit_tools = card_event.toolset_cap(parent_agent, toolsets or route_toolsets)
     if explicit_tools and (route_toolsets or session_id) and "delegation" in explicit_tools:
         requested_role = "orchestrator"
     effective_role = "leaf"
@@ -2171,8 +2171,8 @@ def _build_child_agent(
                 child_depth, max_spawn,
             )
         else:
-            effective_role = child_role(explicit_tools, orchestrator_enabled=True, child_depth=child_depth,
-                                        max_spawn=max_spawn)
+            effective_role = child_role(explicit_tools, orchestrator_enabled=not card_event.is_lean(parent_agent),
+                                        child_depth=child_depth, max_spawn=max_spawn)
 
     # One subagent_id shared by the progress callback, spawn_requested event and
     # the live registry; parent_id is set when THIS parent is itself a subagent.
@@ -2187,9 +2187,9 @@ def _build_child_agent(
     # global. Only fallback policy follows the owner of a per-call route such
     # as auxiliary.review.
     delegation_cfg = delegate_tool_config._load_config()
-    # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
-    # already refused per task in resolve_task_routes (route_cap_error).
+    # A cap applies to a fresh spawn; a continued child keeps its resolved toolsets. route_cap_error refused an empty one.
     child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(parent_agent, explicit_tools, effective_role)
+    child_toolsets = card_event.without_parent_mcp(parent_agent, child_toolsets, explicit_tools)
     child_prompt = _build_child_system_prompt(
         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth, max_iterations=max_iterations,
@@ -2261,6 +2261,8 @@ def _build_child_agent(
             rt = _fork_rt
         if reasoning_override is not None:
             rt = {**rt, "reasoning_config": copy.deepcopy(reasoning_override)}
+        if card_event.is_helper_of(parent_agent):
+            rt = {**rt, "fallback_model": card_event.without_flagships(rt.get("fallback_model"))}
         # Default path (no fork) is byte-identical: keep the historical boot-attr forward (INV-5).
         child_prefill_messages: Any = getattr(parent_agent, "prefill_messages", None)
         # Which inheritance construction ACTUALLY delivered (None = none): a sign grant needs it (Prism 8283ee6dbefe).
@@ -2317,6 +2319,8 @@ def _build_child_agent(
             rt["provider"], None if profile_home is not None else parent_agent, rt["base_url"],
             effective_requested_provider=rt.get("requested_provider"),
         )
+    if card_event.is_helper_of(parent_agent):
+        card_event.limit(child)
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
     child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)
@@ -2901,7 +2905,7 @@ def _run_single_child(
             child_task_id, getattr(child, "_delegate_placement", None),
             cancelled=lambda: getattr(child, "_interrupt_requested", False) is True,
             on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report),
-            studio_reason=getattr(child, "_delegate_studio_reason", None))
+            studio_reason=getattr(child, "_delegate_studio_reason", None), brief=getattr(child, "_delegate_brief", ""))
         child._placement_label = _pool_outcome.label
         child._placement_outcome = _pool_outcome
         if _pool_outcome.host == _dpp.NOT_STARTED:
@@ -3086,12 +3090,8 @@ def _run_single_child(
                 _release_child_thread(child)
 
         _child_context = contextvars.copy_context()
-        _child_future = _submit_turn(
-            _timeout_executor,
-            child,
-            _child_context.run,
-            _run_with_thread_capture,
-        )
+        time_first_call(child)
+        _child_future = _submit_turn(_timeout_executor, child, _child_context.run, _run_with_thread_capture)
         try:
             result = _wait_child_turn(
                 _child_future, child, child_timeout, hung_seconds
@@ -3119,7 +3119,7 @@ def _run_single_child(
             # with live handles so the caller waits/steers instead of
             # relaunching the same brief as a second concurrent tree.
             _hung = _timeout_exc if isinstance(_timeout_exc, ChildHung) else None
-            _step = last_step(child, _worker_thread_holder["t"]) if _hung else ""  # before the stop moves it
+            _step = last_step(child, _worker_thread_holder["t"]) if isinstance(_hung, NoFirstCall) else ""  # before the stop moves it
             if isinstance(
                 _timeout_exc, (FuturesTimeoutError, TimeoutError)
             ) and not _hung and not _child_future.done():
@@ -3299,7 +3299,7 @@ def _run_single_child(
         _output_schema = getattr(child, "_delegate_output_schema", None)
         _schema_valid, _schema_errors, _schema_retries = _apply_output_schema(
             child,
-            result,
+            result := _dpp.mark_blocked(_pool_lease, result),  # first: a correction would replace the words it reads
             task_index=task_index,
             child_task_id=child_task_id,
             stream_callback=_relay_child_text,
@@ -4978,8 +4978,8 @@ def _delegate_task_impl(
         durable=_batch_owned and not _backend_routed and _durable_intent_expected(cfg),
         model=creds.get("model"), task_transcripts=_task_transcripts,
         context=context, role=top_role, origin_session_id=_wake_sid)
-    failures = starter.notices = FailureNotices(
-        _batch_owned, starter.unit_id, task_list, live_paths=live_paths, show_paths=_show_paths, refused=refused)
+    failures = starter.notices = FailureNotices(_batch_owned, starter.unit_id, task_list, recovered=bool(_recovery_spec),
+                                                live_paths=live_paths, show_paths=_show_paths, refused=refused)
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:
@@ -5218,9 +5218,9 @@ def _delegate_task_impl(
             # Upstream #116000: a finished child of a detached unit is on the unit's row before the join, so an
             # owner death loses only the children still running. Boot recovery reads it.
             unit_id = getattr(children[0][2], "_delegation_unit_id", None)
-            if not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING:
-                if _batch_mod.record_unit_child(unit_id, entry) != "dropped" and siblings_live:
-                    failures.report(entry)
+            detached = not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING
+            if not (detached and _batch_mod.record_unit_child(unit_id, entry) == "dropped") and siblings_live:
+                failures.report(entry)
 
         if n_tasks == 1:
             # Single task -- run directly (no thread pool overhead)

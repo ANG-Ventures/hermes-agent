@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from bots.desktop import host_watch
 from browser import named
 from browser.supervisor import SUPERVISOR_REGISTRY
 from hermes_cli._subprocess_compat import windows_hide_flags
@@ -762,7 +763,7 @@ _SCREEN_ENV_KEYS = ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS")
 def _is_lease_cdp(cdp_url: str) -> bool:
     """t_ba46cfe3: ``cdp_url`` is the loopback port of THIS process's live identity lease. The page renders in the
     Studio's identity browser; agent-browser only has to reach the lease forwarder's port on the terminal host,
-    so no screen is needed there (a pool host with no worker desktop: mbp-2026, nas-fleet)."""
+    so no screen is needed there (a pool host with no worker desktop)."""
     from tools.browser_lease import is_lease_url
     return is_lease_url(cdp_url or "")
 
@@ -811,6 +812,8 @@ def _sandbox_wrap(cmd_parts: List[str], browser_env: Dict[str, str], task_socket
     remote_env.pop("AGENT_BROWSER_EXECUTABLE_PATH", None)  # the sandbox image's Playwright Chromium, not a host path
     remote_env["AGENT_BROWSER_PROFILE"] = sandbox_host.browser_profile_dir(env)  # persists with the container, not its tmpfs
     remote_env["TMPDIR"] = env.get_temp_dir()
+    if run := getattr(env, "control_scope", ""):
+        remote_env[host_watch.RUN_ENV] = run  # the daemon keeps it: whose it is, on a host that outlives the run
     if not getattr(env, "_bd_browser_dirs_ready", False) or (screenless and sock not in _lease_socket_dirs):
         dirs = dict.fromkeys((_sandbox_socket_dir(env), sock, f"{sandbox_host.remote_root(env)}/shots"))
         priv = " ".join(shlex.quote(d) for d in dirs)

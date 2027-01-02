@@ -464,7 +464,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def index_archives(self, *, budget_s: float) -> bool:
-        """Get the store ready to answer ``messages.archives_named`` at once -> whether it is. A store from before the verb has all its messages read for that, once: in short reads, for about ``budget_s`` seconds, and the next call, of any process, carries on."""
+        """Get the store ready to answer ``messages.archives_named`` and ``admissions.history_mentions`` at once -> whether it is. A store from before one of them has all its messages read for that, once: in short reads, for about ``budget_s`` seconds, and the next call, of any process, carries on."""
         ...
 
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
@@ -479,8 +479,8 @@ class SessionMaintenance(Protocol):
         """Take the text of deleted sessions out of the store's write-ahead log, by emptying it into the store. False when another connection's read or write stopped that: it stays due. True on a store that keeps no such log. Without ``settle`` the delete stays due all the same: something else it owes is not done."""
         ...
 
-    def scrub_index(self, *, budget_s: float) -> bool:
-        """Take the words of chats a user deleted or cleared, in any process, out of the store's search index -> whether none is left there. It works in short writes, off the write lock for as long as it was on it, and stops after about ``budget_s`` seconds; the next call, of any process, carries on. It does nothing while the disk is short of room. One that finishes makes ``scrub_due`` true again: the index's old pages are still in the write-ahead log. True at once when no delete is waiting, and on a store whose index keeps nothing of a deleted row."""
+    def scrub_index(self, *, budget_s: float) -> Optional[bool]:
+        """Take the words of chats a user deleted or cleared, in any process, out of the store's search index -> whether none is left there. It works in short writes, off the write lock for as long as it was on it, and stops after about ``budget_s`` seconds; the next call, of any process, carries on. It does nothing while the disk is short of room. One that finishes makes ``scrub_due`` true again: the index's old pages are still in the write-ahead log. True at once when no delete is waiting, and on a store whose index keeps nothing of a deleted row. None when it did nothing more because the index is large and such a run over it began less than seven days ago: the words wait until the week is over, and what was begun before is finished."""
         ...
 
     def context_forget_due(self) -> Mapping[SessionId, str]:
@@ -560,7 +560,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def assert_export_safe(self, session_id: SessionId, max_messages: int) -> int:
-        """The session's stored message rows (every visibility) counted up to ``max_messages + 1``; above ``max_messages`` raises ``ExportTooLarge(session_id, message_count, limit)``. ``max_messages == 0`` returns 0 without a read; a negative value raises ``ValueError``."""
+        """The session's stored message rows (every visibility) counted up to ``max_messages + 1``; above ``max_messages`` raises ``ExportTooLarge(session_id, message_count, limit)``. ``max_messages == 0`` returns 0 without a read; a negative value raises ``ValueError``. A session in a file of its own is refused here and by every export verb (``SessionFileRefused``, ``state``): the store lacks the turns since."""
         ...
 
     def find_foreign_import(self, origin: ForeignOrigin) -> Optional[SessionId]:

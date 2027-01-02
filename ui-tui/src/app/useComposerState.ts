@@ -249,6 +249,13 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     rowDraft.current = draft && !draft.left ? { ...draft, data: true } : dataDraft()
   }, [])
 
+  /** `text`, which the user did not type, is about to go into the draft. Without a `!` it can start no command. */
+  const markInserted = useCallback((text: string) => {
+    if (text.includes('!')) {
+      markUntyped()
+    }
+  }, [markUntyped])
+
   const inputGeneration = useRef(0)
   const setInput = useCallback((next: Parameters<StateSetter<string>>[0], fromBrowse = false) => {
     const prev = inputRef.current
@@ -607,9 +614,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         unlanded.current.add(token)
       }
 
-      if ((token ? text.replace(token.label, '') : text).includes('!')) {
-        markUntyped()
-      }
+      markInserted(token ? text.replace(token.label, '') : text)
 
       const land = (view?: ComposerView): ComposerPasteResult | null => {
         if (token) {
@@ -655,7 +660,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       return { ...insert(value, cursor), land }
     },
-    [discardToken, isFresh, markUntyped]
+    [discardToken, isFresh, markInserted]
   )
 
   /**
@@ -1212,8 +1217,8 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
         const landed = result?.land ? result.land() : result && revision === composerRevision.current ? result : null
         const next = landed ? landed.value : inputRef.current + text
 
-        if (!landed && text.includes('!')) {
-          markUntyped()
+        if (!landed) {
+          markInserted(text)
         }
 
         if (landed || text.trim()) {
@@ -1234,7 +1239,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
 
       return done
     },
-    [handleTextPaste, liveDraft, markUntyped, setInput, sys]
+    [handleTextPaste, liveDraft, markInserted, setInput, sys]
   )
 
   /** Put a submitted draft back as it was (text with its chips, and their tokens) when a send that
@@ -1364,6 +1369,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       prependQueue: prependQ,
       isRowData,
       lineUndoReset,
+      markInserted,
       restoreDraft,
       pushHistory,
       queueDraft,
@@ -1395,6 +1401,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       prependQ,
       isRowData,
       lineUndoReset,
+      markInserted,
       restoreDraft,
       pushHistory,
       queueDraft,

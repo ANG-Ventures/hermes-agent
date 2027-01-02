@@ -38,6 +38,8 @@ from gateway.wake_kind import CARD_ID_KEY, DEADMAN_WAKE_NAME, DIGEST
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
 from gateway.whatsapp_identity import canonical_whatsapp_identifier
+from gateway.wake_queue_fold import foldable_wakes, join_fold, show_whole
+from hermes_cli.goals import is_goal_synthetic_event
 from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
@@ -125,8 +127,8 @@ def _new_wake_digest(event: Any) -> MessageEvent:
 def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = False) -> Optional[str]:
     """Fold *event* into *digest* (one line per card, deduped; a no-card wake keeps its whole text);
     returns the card id, if any. *released*: both waited, *event* behind what the digest holds; it does not arrive."""
-    state = kanban_wake_freshness.carry_cards(digest, event)
     card = (getattr(event, "metadata", None) or {}).get(CARD_ID_KEY)
+    state = kanban_wake_freshness.carry_cards(digest, event, as_text=not card)
     if card:
         line = state["cards"].setdefault(card, {"text": "", "kinds": []})
         line["kinds"].append(_wake_notice_kind(event))
@@ -145,16 +147,9 @@ def _add_to_wake_digest(digest: MessageEvent, event: Any, *, released: bool = Fa
 def digest_released_wakes(events: list[Any]) -> list[Any]:
     """Operator 2026-12-07 19:53 (t_fae510f4): a /stop release of 32 system items ran as 32 turns after
     the owner's one. System items released together become ONE ``[wake digest]`` per destination
-    binding, at the position of the first one folded; a lone wake, a plugin injection, a non-internal
-    item (a goal continuation) and a wake that absorbed a person's input keep their own turn."""
-    foldable = [e for e in events if getattr(e, "internal", False) and not _is_plugin_wake(e)
-                and not getattr(e, "_absorbed_person_input", False)
-                and not getattr(e, "media_urls", None)]   # Prism d78990f79b5a: a digest carries text only
-    # Prism d78990f79b5a: only a destination with 2+ wakes saves a turn; a lone wake keeps its full text.
-    per_binding: dict[tuple, int] = {}
-    for e in foldable:
-        per_binding[_wake_binding(e)] = per_binding.get(_wake_binding(e), 0) + 1
-    foldable = [e for e in foldable if per_binding[_wake_binding(e)] >= 2]
+    binding, at the position of the first one folded; a lone wake, a plugin injection, a goal
+    continuation and a wake that absorbed a person's input keep their own turn."""
+    foldable = foldable_wakes(events)
     if not foldable:
         return list(events)
     out: list[Any] = []
@@ -213,7 +208,7 @@ def _render_wake_digest(state: dict) -> str:
     return "\n".join(lines)
 
 
-# Agent attributes for steer provenance. ``_STEER_ENTRIES_ATTR`` holds one ``(text, internal)`` entry per
+# Agent attributes for steer provenance. ``_STEER_ENTRIES_ATTR`` holds one ``(text, internal, .., wake)`` entry per
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
 # turn's context (Prism e08366573530). Every drain of the buffer MOVES those entries into
@@ -313,11 +308,11 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                 _attrs[_STEER_ENTRIES_ATTR].extend(restored)
 
         def _wipe_with_entries(wipe, _attrs=attrs, _lock=lock):
-            """A hard cancel wipes the buffer without a drain: drop the entries that described it
-            (Prism 7c35492cc023)."""
+            """A hard cancel wipes the buffer without a drain: drop the entries that described it (Prism 7c35492cc023)."""
             with _lock:
                 wipe()
-                _attrs.pop(_STEER_ENTRIES_ATTR, None)
+                wiped = _attrs.pop(_STEER_ENTRIES_ATTR, None)
+            kanban_wake_freshness.log_steer_dropped(wiped, "the turn was stopped before it read the wake")
 
         attrs["_drain_pending_steer"] = _drain_with_snapshot
         if callable(orig_steer):
@@ -341,7 +336,7 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
     inbound record (``None`` for a steer with no platform message), which the steer row then carries. The agent also
     gets the event's staged inbox note; the subagents a steer fans out to do not."""
     text = owner_inbox_note.with_staged_note(text, event)
-    record = inbound_record.display_metadata(event).get(inbound_record.KEY) if event is not None else None
+    record = inbound_record.steer_record(event) if event is not None else None
     lock = _provenance_lock(agent) if agent is not None else None
     with inbound_record.steering(event, internal), lock if lock is not None else contextlib.nullcontext():
         fresh = _steer_buffer_empty(agent)
@@ -351,10 +346,10 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         finally:
             _RECORDING.active = False
         if accepted and lock is not None:
-            consent = _steer_consent(event, internal)   # bound to the turn it arrived in
+            consent = _steer_consent(event, internal)   # bound to the turn it arrived in; no row: for the leftover alone
             row = getattr(agent, "_turn_user_row", None)
-            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent else None)   # no row: for the leftover alone
+            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record, consent=(row, *consent) if consent else None,
+                                wake=event if internal else None, made_of=inbound_record.sent(event) if event is not None and not internal else ())
     return accepted
 
 
@@ -396,9 +391,9 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
     with lock:
-        for drained_text, entries, words, shared, _parts in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
+        for drained_text, entries, words, shared, parts in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
-                return inbound_record.steer_display_metadata(drained_text, entries, words, shared)
+                return inbound_record.steer_display_metadata(drained_text, entries, words, shared, parts)
     return inbound_record.steer_display_metadata(text, ())
 
 
@@ -440,14 +435,14 @@ def take_unread_person_steer(agent: Any) -> tuple:
 
 
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
-                        consent: Optional[tuple] = None, ticket: Any = None) -> None:
+                        consent: Optional[tuple] = None, ticket: Any = None, wake: Any = None, made_of: tuple = ()) -> None:
     if not (cleaned := (text or "").strip()):
         return
     attrs = agent.__dict__
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket, wake, made_of))
     # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
     over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
     if over:
@@ -615,30 +610,21 @@ class GatewayBusySessionMixin:
         self._requeue_event_at_front(session_key, pending_event, adapter)
 
     def _followup_superseded(
-        self, session_key: Optional[str], run_generation: Optional[int], source: SessionSource,
-        pending_event: Optional[MessageEvent], pending: Optional[str],
+        self, session_key: Optional[str], run_generation: Optional[int], pending_event: Optional[MessageEvent],
     ) -> bool:
         """Has a /stop, /new or newer turn taken the session since this turn dequeued its follow-up?
 
         Every await between the drain and the follow-up's start (first-reply delivery, media
         preparation, pins, typing) lets the session move on. A superseded turn must not start or mark
         durable the follow-up it holds; it settles it as the queue's new owner would. /stop and /new
-        take queued human input out of the queue (held by /stop, dropped by /new) but keep internal wakes,
-        whose producer holds a receipt and never retries (``_interrupt_and_clear_session``, #114456): a
-        wake goes back to the FIFO head for the current owner, anything else is not started here."""
+        put it back themselves (``queue_mgmt.reclaim_inflight``); after a newer turn it is still in flight
+        and goes back here."""
         if self._run_still_current_fn(session_key, run_generation)():  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return False
-        if pending_event is not None and pending_event.internal:
-            logger.info("Handing a dequeued wake back to %s: its turn was superseded before it started",
-                        session_key or "?")
-            self._requeue_at_depth_cap(session_key, source, pending_event, pending)
-        else:
-            # Fork (D14): a queued prompt is never dropped by /stop. The invalidation already moved a marked
-            # one into the held store; one it missed (still marked in flight) goes there now.
-            from gateway import queue_mgmt
-            if pending_event is not None and session_key:
-                queue_mgmt.reclaim_inflight(self, session_key, only=pending_event)
-            logger.info("Not starting a follow-up dequeued by a superseded turn for %s", session_key or "?")
+        from gateway import queue_mgmt
+        if pending_event is not None and session_key:
+            queue_mgmt.reclaim_inflight(self, session_key, only=pending_event)
+        logger.info("Not starting a follow-up dequeued by a superseded turn for %s", session_key or "?")
         return True
 
     def _carry_over_event(self, session_key: str, source: SessionSource, text: str, meta: Any = None) -> MessageEvent:
@@ -652,7 +638,7 @@ class GatewayBusySessionMixin:
         *meta* (``leftover_steer_display_metadata``): the steer keeps its inbound record and message id. One whose chat
         was shared, or could not be counted, keeps that and its writers, also when it was meant for a private turn."""
         own = inbound_record.leftover_source(meta, source)
-        writers = {} if own is source else inbound_record.leftover_writers(meta, own)
+        writers = {"_contributions": inbound_record.leftover_contributions(meta)} if own is source else inbound_record.leftover_writers(meta, own)
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, own, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
@@ -669,17 +655,23 @@ class GatewayBusySessionMixin:
         """
         pending_slot = getattr(adapter, "_pending_messages", None) if adapter is not None else None
         if pending_slot is None:
+            self._session_state(session_key).conversation.queued_events.insert(0, event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return
         staged = pending_slot.get(session_key)
         if staged is not None:
             self._session_state(session_key).conversation.queued_events.insert(0, staged)
         pending_slot[session_key] = event
 
-    def _take_wake_admitted_before_drain(self, session_key: str, adapter: Any) -> Optional[MessageEvent]:
+    def _take_wake_admitted_before_drain(
+        self, session_key: str, adapter: Any, generation: Optional[int],
+    ) -> Optional[MessageEvent]:
         """Pop the first wake admitted before the drain began from the pending slot, else from the
         overflow FIFO, keeping the slot filled while overflow remains; every other event stays
         queued. Its producer holds a receipt and will not retry it, so a follow-up ahead of it that
-        the drain rejects must not strand it."""
+        the drain rejects must not strand it. None once a /stop, /new or newer turn owns the queue."""
+        from gateway import queue_mgmt
+        if not queue_mgmt.mark_inflight(self, session_key, None, generation=generation):   # spooled or discarded
+            return None
         slot = getattr(adapter, "_pending_messages", None)
         if slot and getattr(slot.get(session_key), "_admitted_before_drain", False) is True:
             return self._promote_queued_event(session_key, adapter, slot.pop(session_key))
@@ -1054,7 +1046,6 @@ class GatewayBusySessionMixin:
     def _is_goal_continuation_event(event_or_text: Any) -> bool:
         """True for synthetic /goal turns, continuations and idle check-ins (so pause/clear can spare
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
-        from hermes_cli.goals import is_goal_synthetic_event
         return is_goal_synthetic_event(event_or_text)
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
@@ -1651,6 +1642,7 @@ class GatewayBusySessionMixin:
             return False
         if _is_deadman_wake(event):   # Prism b618f0186631: same once-per-episode escalation as a card with its own slot
             self._record_deadman_episode(session_key, card, digest._wake_digest["cards"][card], event, "wake digest")
+        join_fold(digest, event)
         _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         logger.info("Folded %s wake for %s into its wake digest line in session %s",
@@ -1659,16 +1651,20 @@ class GatewayBusySessionMixin:
 
     def _fold_into_wake_digest(self, session_key: str, event: MessageEvent, adapter: Any) -> bool:
         """t_fae510f4: past the wake budget a wake joins ONE ``[wake digest]`` item instead of being
-        refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one
-        line (deduped by card: its newest first line and the kinds folded into it); a wake that names
-        no card keeps its whole text below the card lines, so nothing is dropped (queue ruling 1).
-        The digest is one turn when it runs. A plugin injection is never folded (False: refused as before)."""
+        refused (refusals made senders retry: 90 in 50 min on 2026-12-07). A card wake becomes one line (by
+        card: what its newest wake says, up to a length, and the kinds folded into it); one that names no card keeps
+        its whole text below them (queue ruling 1). A plugin injection is never folded (False: refused as before),
+        nor a goal continuation: at most one waits, so it takes its own slot past the budget."""
+        if is_goal_synthetic_event(event):
+            self._enqueue_fifo(session_key, event, adapter)
+            return True
         if _is_plugin_wake(event) or getattr(event, "media_urls", None):   # a digest carries text only
             return False
         digest = self._wake_digest(session_key, adapter, event)
         if digest is None:
             digest = _new_wake_digest(event)
             self._enqueue_fifo(session_key, digest, adapter)
+        show_whole(event, past_budget=True)
         card = _add_to_wake_digest(digest, event)
         event._gateway_accepted = True
         inbox_log.log_disposition("merged-into-head", session_key, event, path="wake_digest")
@@ -1901,6 +1897,7 @@ class GatewayBusySessionMixin:
                 if steered:
                     self._fold_into_running_turn(running_agent, session_key, event)
                     inbox_log.log_disposition("steered", session_key, event, path="steer")
+                    kanban_wake_freshness.log_steered(event)
                     return "steered"
                 if self._busy_steer_image_paths(event):
                     logger.info(
@@ -2011,6 +2008,7 @@ class GatewayBusySessionMixin:
                 setattr(item, queue_mgmt._AHEAD_OF_STEER, False)
         self._fold_into_running_turn(running_agent, session_key, event)
         inbox_log.log_disposition("steered", session_key, event, path="steer_queued")
+        kanban_wake_freshness.log_steered(event)
         return True
 
     @staticmethod
@@ -2558,7 +2556,8 @@ class GatewayBusySessionMixin:
                                or (event.metadata or {}).get("hermes_gateway_wake")):
             adapter = self._delivery_adapter_for(event.source)
             answer = owner_inbox_steer.is_answer(event)
-            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})):
+            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})
+                            or self._overflow_queue(session_key)):   # the depth-cap hand-back empties the slot alone
                 self._queue_or_replace_pending_event(session_key, event)
                 if answer:
                     await owner_inbox_steer.hand_over(self, event, session_key)
@@ -2596,10 +2595,15 @@ class GatewayBusySessionMixin:
         adapter = self._delivery_adapter_for(event.source)
         if not adapter:
             return False  # let default path handle it
+        self.expand_busy_alias(event, builtin=False)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         _skill, _skill_reply = await self._busy_command_turn(event, session_key, adapter)
         if _skill:
             if _skill_reply:
                 await self._send_busy_reply(event, adapter, _skill_reply)
+            return True
+        if self._waits_for_idle(event):
+            if _kept := self._defer_quick_command(session_key, event):
+                await self._send_busy_reply(event, adapter, _kept)
             return True
         # Internal synthetic events (delegation / background completions) must never interrupt or
         # steer; they surface as a NEW turn when idle. Plugin events carry untrusted payload text, so
@@ -2759,11 +2763,63 @@ class GatewayBusySessionMixin:
             dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None))
         return t("gateway.busy.setting_deferred", command=name)
 
-    def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
-        """Pop the FIRST kept setting, marked released (never appended again), or None.
-        Synchronous: the adapter starts it with no await in between."""
+    def _waits_for_idle(self, event: MessageEvent) -> bool:
+        """A person's quick command (``quick_commands``). Typed mid-turn it was steered in or queued as text, so the
+        model read it and nothing ran it."""
+        command = event.get_command() if event.allow_gateway_control and not event.internal else None
+        return bool(command) and self._hm_quick_command(command)[1] is not None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+
+    def _defer_quick_command(self, quick_key: str, event: MessageEvent) -> Optional[str]:
+        """Keep a quick command in the line of the mid-turn settings, which no photo merges into and no queued message
+        waits behind; the reply. One that was released and found another turn running goes back to the head, silent."""
+        line = self._session_state(quick_key).conversation.deferred_settings
+        event._gateway_accepted = True
+        if getattr(event, "_deferred_released", False):
+            event._deferred_released = False
+            line.insert(0, event)
+            return None
+        line.append(dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None))
+        return t("gateway.busy.command_deferred", command=event.get_command())
+
+    def _start_deferred_setting(self, session_key: str) -> None:
+        """A turn ended. An adapter's own task takes the kept settings and commands when it ends; a turn that none runs
+        (a relay's, one recovered at the start) leaves them to this. Messages waiting in the chat's queue go first, as
+        the notice said, chosen as at any turn end: the task that runs the last of them takes the kept ones."""
+        from gateway import queue_mgmt
+        from gateway.wake_queue_fold import read_fold_after
         state = self._peek_session_state(session_key)
-        if state is None or not state.conversation.deferred_settings:
+        if state is None or not state.conversation.deferred_settings or self._draining:
+            return
+
+        async def start() -> None:
+            line, fold_after = state.conversation.deferred_settings, 0
+            queued = queue_mgmt.active_items(self, session_key, self._delivery_adapter_for(line[0].source)) if line else []  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            if queued and not any(queue_mgmt.is_person_item(self, e) for e in queued):  # else nothing folds
+                fold_after = await asyncio.to_thread(read_fold_after)
+            adapter = self._delivery_adapter_for(line[0].source) if line and not self._draining else None
+            if adapter is None or session_key in adapter._active_sessions:
+                return
+            if (owner := adapter._session_tasks.get(session_key)) is not None and not owner.done():
+                return
+            if self._is_session_running(session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return
+            # The first into the slot, so that the next one takes its place there: with an empty slot the orphan rescue
+            # would run the second message ahead of the one started here.
+            queue_mgmt.rewrite_active(self, session_key, adapter, queue_mgmt.active_items(self, session_key, adapter))
+            event = self._select_and_dequeue(session_key, adapter, fold_after)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            if event is None:
+                event = self.take_deferred_setting(session_key)
+            if event is not None:
+                adapter._start_session_processing(event, session_key)
+        with contextlib.suppress(RuntimeError):  # no loop here: a release off the loop, at the stop
+            loop = asyncio.get_running_loop()
+            self._retain_background_task(loop.create_task(start()))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+
+    def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
+        """Pop the FIRST kept setting or quick command, marked released (a setting is never appended again), or None,
+        also while a turn no adapter task runs is on. Synchronous: the adapter starts it with no await in between."""
+        state = self._peek_session_state(session_key)
+        if state is None or not state.conversation.deferred_settings or self._is_session_running(session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return None
         event = state.conversation.deferred_settings.pop(0)
         event._deferred_released = True
@@ -2895,7 +2951,7 @@ class GatewayBusySessionMixin:
             return await queue_mgmt.release(self, quick_key, source, adapter, busy=True)
         if op.is_management:
             await _busy_accepted()
-            return queue_mgmt.apply_management(self, op, quick_key, adapter, by=event)
+            return await queue_mgmt.manage(self, op, quick_key, adapter, by=event)
         queued_text = op.text
         # A /queue carrying media or reply context is valid with no prompt text (image caption).
         has_media = bool(getattr(event, "media_urls", None))
@@ -3008,7 +3064,7 @@ class GatewayBusySessionMixin:
         """*event*'s turn as its own FIFO input with *text* as the prompt (``/queue``, ``/moa``)."""
         return MessageEvent(
             text=text, message_type=event.message_type if has_media else MessageType.TEXT,
-            source=event.source, raw_message=event.raw_message, message_id=event.message_id,
+            source=event.source, raw_message=event.raw_message, message_id=event.message_id, delivery_id=event.delivery_id,
             media_urls=list(getattr(event, "media_urls", []) or []),
             media_types=list(getattr(event, "media_types", []) or []),
             media_text_inlined=list(getattr(event, "media_text_inlined", []) or []),
@@ -3061,7 +3117,7 @@ class GatewayBusySessionMixin:
                 # A slash command dict carries the invocation's reply context (Slack); a platform
                 # object such as a Discord interaction is no chat message, so the turn gets none.
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
-                message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
+                message_id=event.message_id, delivery_id=event.delivery_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
                 metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply, _one_message=event._one_message, _written=written.of_command(event, steer_text),
                 reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
                 reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
@@ -3216,23 +3272,29 @@ class GatewayBusySessionMixin:
         await self._queue_command_turn(session_key, event, event, adapter, stop_epoch=epoch)
         return True, None
 
-    async def _busy_goal_command(self, event: MessageEvent, quick_key: str, source):
-        # Control verbs are safe mid-run (state only); setting new goal text is rejected so we don't
-        # race a second continuation against the current turn. wait/gate take an argument. A local
-        # slash.exec returns the kickoff for its client to queue behind the turn (#165903), and the
-        # turn that never saw the goal is not judged against it (``_post_turn_goal_continuation``).
+    @staticmethod
+    def _busy_refuses_words(name: str, args: str) -> bool:
+        """/goal and /loop act beside a turn on their control words only. A local slash.exec (the sink) is the
+        exception for /goal: its client queues the kickoff behind the turn (#165903)."""
         from gateway.session_command_sink import active_sink
         from hermes_cli.goal_command import is_goal_control
+        if name == "goal":
+            return not is_goal_control(args) and active_sink() is None
+        return name == "loop" and args.strip().lower() not in {
+            "", "status", "pause", "resume", "stop", "clear", "cancel", "off", "help", "--help", "-h"}
 
-        if is_goal_control(event.get_command_args() or "") or active_sink() is not None:
+    async def _busy_goal_command(self, event: MessageEvent, quick_key: str, source):
+        # Control verbs are safe mid-run (state only); setting new goal text is rejected so we don't
+        # race a second continuation against the current turn. wait/gate take an argument. The turn that
+        # never saw the goal is not judged against it (``_post_turn_goal_continuation``).
+        if not self._busy_refuses_words("goal", event.get_command_args() or ""):
             await _busy_accepted()
             return await self._handle_goal_command(event)
         return t("gateway.busy.reject_goal")
 
     async def _busy_loop_command(self, event: MessageEvent, quick_key: str, source):
         # Mirrors /goal: control verbs are safe mid-run; a new loop is rejected.
-        _loop_arg = (event.get_command_args() or "").strip().lower()
-        if not _loop_arg or _loop_arg in {"status", "pause", "resume", "stop", "clear", "cancel", "off", "help", "--help", "-h"}:
+        if not self._busy_refuses_words("loop", event.get_command_args() or ""):
             await _busy_accepted()
             return await self._handle_loop_command(event)
         return t("gateway.busy.reject_loop")

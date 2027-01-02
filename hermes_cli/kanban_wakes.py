@@ -3,15 +3,20 @@
 Unique on card, cause event and recipient: a second path that sees the same event finds the row. Every state change
 is a compare-and-set on ``gen``; False means another path moved it first.
 A failed read raises ``sqlite3.Error``: the caller keeps its cursor and the wake.
+
+Last, the grant and the one answer of the helper that reads a wake on a pool host, as rows of its card
+(``hermes_cli.kanban_helper_record`` is their one caller, and says what they mean).
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 _log = logging.getLogger(__name__)
@@ -125,26 +130,27 @@ def _pending_rows(profile):
     """``rows``: the deferred payloads of *profile*. ``unread``: the boards that could not be asked; they cost the
     others nothing, and the caller asks again."""
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    from hermes_cli.kanban_board_ref import swept
 
     rows, unread = [], []
-    for meta in kb.enumerating_each(kb.sweep_boards()):
+    for ref in swept(kb.sweep_boards()):
         try:
-            if not kb.kanban_db_path(meta["slug"]).exists():
+            if not ref.db_path.exists():
                 continue
-            with db.connect_closing(board=meta["slug"], readonly=True) as conn:
+            with db.connect_closing(board=ref, readonly=True) as conn:
                 if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owed_wakes'").fetchone():
                     continue
                 details = conn.execute("SELECT id, detail FROM owed_wakes WHERE state IN ('deferred','claimed') "
                                        "AND detail IS NOT NULL").fetchall()
         except (OSError, sqlite3.Error, ValueError) as exc:
-            _log.warning("kanban wakes: deferred wakes of board %s not read: %s", meta["slug"], exc)
-            unread.append(str(meta["slug"]))
+            _log.warning("kanban wakes: deferred wakes of board %s not read: %s", ref.slug, exc)
+            unread.append(str(ref.slug))
             continue
         for wid, detail in details:
             try:
                 data = json.loads(detail)
             except ValueError as exc:
-                _log.warning("kanban wakes: payload of %s on board %s cannot be read: %s", wid, meta["slug"], exc)
+                _log.warning("kanban wakes: payload of %s on board %s cannot be read: %s", wid, ref.slug, exc)
                 continue
             if isinstance(data, dict) and data.get("gateway_profile") == profile and "pending" in data:
                 rows.append(data["pending"])
@@ -168,6 +174,16 @@ def _board_slug(board):
     from hermes_cli import kanban_db as kb
 
     return None if _board_gone(board) else kb.resolve_board_alias(board or kb.DEFAULT_BOARD)
+
+
+def local_owner_checkpoint(profile, snapshot, *, seed=False):
+    """A scanner's profile-wide cursor belongs here, never on a remote board."""
+    from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
+
+    if coordinator.away() is not None:
+        return False, None
+    with kb.pin_first_board_resolution(), db.connect_closing(board="default") as conn, kb.write_txn(conn):
+        return True, _checkpoint(conn, profile, "owner", snapshot, seed=seed)
 
 
 def _card(conn, task_id):
@@ -204,7 +220,10 @@ def gateway_op(action, board=None, **args):
         if _board_gone(board):
             return None  # transient read errors must propagate
         with db.connect_closing(board=board, readonly=True) as conn:
-            return _boom_read(conn, **args)
+            found = _boom_read(conn, **args)
+        if found is None or args.get("closed") is not None or args.get("events") is not None:
+            return found
+        return [*found, kb.resolve_board_alias(board or kb.DEFAULT_BOARD)]   # its name now: a renamed board has two
     if action in ("gone", "slug"):
         slug = _board_slug(board)
         return slug is None if action == "gone" else slug
@@ -223,6 +242,11 @@ def gateway_op(action, board=None, **args):
         if action == "defer":
             return _save_pending(conn, **args)
         if action == "owner":
+            if (checkpoint := args.pop("checkpoint", None)) and kb.board_for_conn(conn) == kb.DEFAULT_BOARD:
+                try:
+                    _checkpoint(conn, checkpoint[0], "owner", checkpoint[1])
+                except sqlite3.Error:
+                    _log.warning("owner checkpoint unavailable during claim", exc_info=True)
             for event_id, kind in args["events"]:
                 owe(conn, task_id=args["task_id"], cause_event_id=event_id,
                     recipient=args["recipient"], trigger=kind)
@@ -286,9 +310,13 @@ def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=(),
 
 def _save_pending(conn, *, row, profile, refs):
     # first_seen is the first eligible gate check, not the ceiling: a clear gate fires immediately.
+    # "owner-only": the owner side may claim it meanwhile (:func:`_take`), and then it is not this payload's any more.
+    reason = "owner-only" if row.get("owner_may_claim") else row["reason"]
     for wid, gen, _ in refs:
-        if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=row["reason"]):
+        if not defer(conn, wid, expected_gen=gen, not_before=int(row["first_seen"]), reason=reason):
             raise RuntimeError("wake generation changed before defer")
+    for wid, gen, _ in row.get("replaced_refs", ()):    # a later event of the card took this wake's place
+        settle(conn, wid, expected_gen=gen, state="dropped", outcome="replaced")
     for wid, gen, _ in row["wake_refs"]:    # beside the claim of a helper that never started: no second one starts
         conn.execute("UPDATE owed_wakes SET detail=json_set(COALESCE(detail, '{}'), '$.gateway_profile', ?, '$.pending', "
                      "json(?)) WHERE id=? AND gen=? AND state='deferred'", (profile, _json(row), wid, gen))
@@ -312,10 +340,25 @@ def legacy_key(row):
     return row.get("legacy_session_key", "" if "_wake_key" in row["sub"] else row.get("session_key")) or ""
 
 
+def _refuse_other_board(row):
+    """Raise when :func:`gateway_op` would open another file than the one the payload was deferred under. A payload
+    without a pin is not checked, nor one whose board is on another computer: no pin of this one decides its file."""
+    from hermes_cli import kanban_coordinator, kanban_db as kb
+
+    pin = row.get("db_pin")
+    if not pin or kanban_coordinator.away() is not None:
+        return
+    with kb.pin_first_board_resolution():
+        opened = kb.kanban_db_path(board=row["board"] or None).expanduser().resolve(strict=False)
+    if not kb._pin_file_agrees(opened, Path(pin)):
+        raise kb.KanbanPinDivergenceError(f"deferred on {pin}, and board {row['board']!r} now opens {opened}")
+
+
 def import_pending(row, profile):
     # The conversation store belongs to the gateway, not the board coordinator.
     from hermes_cli import conversations, kanban_db_notify
 
+    _refuse_other_board(row)    # before both calls below: each opens the board by the pin of now
     row = row.copy()  # publish only after commit
     sub = row["sub"] = dict(row["sub"])
     row["legacy_session_key"] = legacy_key(row)     # the import ends has_legacy_wake, not the need for a route
@@ -364,11 +407,11 @@ def _import_pending(conn, *, row, profile):
         if wake and wake["id"] in {ref[0] for ref in refs}:
             continue
         if wake is None or wake["state"] == "owed":
-            wid, _ = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
+            wid, created = owe(conn, task_id=task, cause_event_id=cause, trigger=kind, recipient=cid)
             gen, attempts = conn.execute("SELECT gen, attempts FROM owed_wakes WHERE id=?", (wid,)).fetchone()
             row["wake_refs"] = refs + [[wid, gen + 1, attempts]]
             _save_pending(conn, row=row, profile=profile, refs=[[wid, gen, attempts]])
-            return row
+            return {**row, "_import_added": created}
         if wake["state"] in ("deferred", "claimed") and (ref := _pending_ref(wake)):
             row["wake_refs"] = refs + [ref]
             return row
@@ -378,6 +421,21 @@ def _import_pending(conn, *, row, profile):
 
 
 _BOOM_HOT = "holder='boomerang' AND state IN ('claimed','deferred','delivered','dead')"
+
+
+def _checkpoint(conn, profile, name, snapshot=None, *, seed=False):
+    if snapshot is not None:
+        conn.execute("CREATE TABLE IF NOT EXISTS wake_checkpoints (profile TEXT, name TEXT, snapshot TEXT, "
+                     "PRIMARY KEY(profile, name))")
+        conflict = "NOTHING" if seed else "UPDATE SET snapshot=excluded.snapshot"
+        saved = conn.execute(f"INSERT INTO wake_checkpoints VALUES (?,?,?) ON CONFLICT DO {conflict}",
+                             (profile, name, _json(snapshot)))
+        if saved.rowcount:
+            return None
+    elif not conn.execute("SELECT 1 FROM sqlite_master WHERE name='wake_checkpoints'").fetchone():
+        return None
+    row = conn.execute("SELECT snapshot FROM wake_checkpoints WHERE profile=? AND name=?", (profile, name)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def _boom_read(conn, *, profile, closed=None, events=None):
@@ -403,7 +461,16 @@ def _boom_read(conn, *, profile, closed=None, events=None):
         # A closed claim can be recorded beside a delivery that somebody else settled: the holder is not asked.
         return [rows("json_extract(detail,'$.handbacks') IS NOT NULL AND task_id=? AND cause_event_id=?", *key)
                 for key in closed]
-    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT)]
+    return [json.loads(marker[0] or '[]'), rows(_BOOM_HOT), _checkpoint(conn, profile, "budgets"),
+            _retired(conn, profile)]
+
+
+def _retired(conn, profile):
+    """The undelivered reports of deleted cards."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='retired_reports'").fetchone():
+        return []
+    return [json.loads(row[0]) for row in conn.execute(
+        "SELECT detail FROM retired_reports WHERE json_extract(detail,'$.gateway_profile')=?", (profile,))]
 
 
 def _boom_hot(conn, profile):
@@ -411,6 +478,11 @@ def _boom_hot(conn, profile):
     return {(task, event): [wid, gen] for task, event, wid, gen in conn.execute(
         "SELECT task_id, cause_event_id, id, gen FROM owed_wakes WHERE " + _BOOM_HOT
         + " AND json_extract(detail,'$.gateway_profile')=?", (profile,))}
+
+
+def _has_dead_letter(conn, wake_id):
+    return conn.execute("SELECT 1 FROM owed_wakes, json_each(owed_wakes.detail, '$.dead_letters') "
+                        "WHERE owed_wakes.id=? LIMIT 1", (wake_id,)).fetchone() is not None
 
 
 def _boom_recipient(conn, task, entry):
@@ -424,7 +496,7 @@ def _boom_recipient(conn, task, entry):
     return sub and sub[0]
 
 
-def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, boards=None, shadow=False):
+def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, boards=None, shadow=False, budgets=None):
     if shadow:
         # A comparison must never acquire a lease or fence a notifier/owner claim.
         conn.execute('CREATE TABLE IF NOT EXISTS boomerang_shadow (profile TEXT, task TEXT, event INTEGER, '
@@ -435,14 +507,35 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
     # Per board, the marker and the last imported delegation commit together. A partially
     # completed multi-board import resumes at the first unmarked board, before dispatch.
     conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
-    if importing and not again and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
+    # "named": the files were written with the switch off, but perhaps anew after a loss. They take over the events and
+    # counters they name, also on a marked board. A home with older code reads it as True and keeps a marked board.
+    named = importing == "named"
+    if importing and not (again or named) and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?",
+                                                           (profile,)).fetchone():
+        if budgets is not None:   # older code marked the board after its claims alone
+            _checkpoint(conn, profile, "budgets", budgets, seed=True)
         return
+    if budgets is not None:
+        if named:
+            held = _checkpoint(conn, profile, "budgets") or {}
+            budgets = {name: {**held.get(name, {}), **budgets.get(name, {})} for name in {*held, *budgets}}
+        _checkpoint(conn, profile, "budgets", budgets)
     counts = dict(open=0, handbacks=0, dead_letters=0)
-    left = _boom_hot(conn, profile) if again else {}
+    left = _boom_hot(conn, profile) if again or named else {}
+    # The files may still have the report of a deleted card as one to send: it stays retired.
+    retired = {tuple(report["claim_key"].split("|")[1:]) for item in _retired(conn, profile)
+               for part in ("handbacks", "dead_letters") for report in item[part].values()} if importing else ()
     for task, event, ref, detail in changes:
-        ref = ref or left.pop((task, event), None)
+        if (task, str(event)) in retired:
+            continue
         claim_data = detail.get('claim') or {}
         pending, dead = detail['handbacks'], detail['dead_letters']
+        if named and not (pending or dead) and (task, event) in left and (
+                claim_data.get('redispatched_as') or _has_dead_letter(conn, left[task, event][0])):
+            # The files have only the helper before a restart, and the row is its successor's. Or they lost the text of
+            # a dead letter with the mirror: nothing settles one, and the archive has its closed claim alone.
+            continue
+        ref = ref or left.pop((task, event), None)
         sample = claim_data or next(iter(pending.values() or dead.values()), {})
         phase = claim_data.get('state', 'terminal')
         status = ('deferred' if phase == 'deferred' else 'claimed' if phase != 'terminal' else
@@ -501,7 +594,7 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
                     (boot, status, attempt, 9223372036854775807 if status == 'claimed' else None,
                      due, sample.get('delegation_id'), sample.get('outcome'), _json(detail)), '1'):
             raise RuntimeError('stale boomerang generation')
-    for wid, gen in left.values():
+    for wid, gen in left.values() if again else ():
         # It ended while the files were the authority, and they have pruned it since.
         detail = json.loads(conn.execute("SELECT detail FROM owed_wakes WHERE id=?", (wid,)).fetchone()[0])
         detail.update(handbacks={}, dead_letters={})
@@ -527,6 +620,60 @@ def older_gateways():
                             check=True, timeout=lanes._GIT_TIMEOUT_S).stdout.strip()
     running = lanes.host_gateways()
     return running, [g for g in running if not lanes.code_contains_s1(g.code_sha, tree=tree, s1_sha=needed)]
+
+
+def _grant_refusal(conn: sqlite3.Connection, task_id: str, event_id: int, grant_kind: str, kind: str,
+                   digest: str) -> Optional[str]:
+    """Why ``digest`` opens nothing for the wake on ``event_id`` now, or None. Only the newest grant of an event counts."""
+    newest: dict[str, dict] = {}
+    for row in conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN (?, ?) ORDER BY id",
+                            (task_id, grant_kind, kind)):
+        payload = json.loads(row["payload"] or "{}")
+        if payload.get("claim_event_id") == event_id:
+            newest[row["kind"]] = payload
+    grant = newest.get(grant_kind)
+    if grant is None or not hmac.compare_digest(str(grant["sha256"]), digest):
+        return "no grant for this card and event"
+    if kind in newest:
+        return "its grant is spent: the event has its one answer"
+    return "its grant's time is over" if time.time() > grant["expires_at"] else None
+
+
+def mint_helper_grant(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, seconds: float, *,
+                      board: Optional[str] = None) -> None:
+    """Record the grant of the helper for the wake on ``event_id``. An event the card does not have, or one that has
+    its answer (``kind``), gets none."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board) as conn, _kb.write_txn(conn):
+        if conn.execute("SELECT 1 FROM task_events WHERE id = ? AND task_id = ?", (event_id, task_id)).fetchone() is None:
+            raise ValueError(f"event {event_id} is not one of {task_id}")
+        for row in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, kind)):
+            if json.loads(row["payload"] or "{}").get("claim_event_id") == event_id:
+                raise ValueError(f"event {event_id} has its helper's answer already")
+        _kb._append_event(conn, task_id, grant_kind, {"claim_event_id": event_id, "sha256": digest,
+                                                      "expires_at": time.time() + seconds})
+
+
+def helper_grant_refusal(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, *,
+                         board: Optional[str] = None) -> Optional[str]:
+    """:func:`_grant_refusal` on a read of its own."""
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board, readonly=True) as conn:
+        return _grant_refusal(conn, task_id, event_id, grant_kind, kind, digest)
+
+
+def write_helper_answer(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, record: dict, *,
+                        board: Optional[str] = None) -> bool:
+    """Append the one ``kind`` event that answers the wake on ``event_id``, which spends the grant ``digest`` names.
+    False, and nothing written, when that grant opens nothing: the event has its answer, or it is another's."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board) as conn, _kb.write_txn(conn):
+        if _grant_refusal(conn, task_id, event_id, grant_kind, kind, digest):
+            return False
+        _kb._append_event(conn, task_id, kind, record)
+    return True
 
 
 if __name__ == "__main__":

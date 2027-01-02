@@ -448,7 +448,7 @@ model:
 # worktree_sync: false  # Branch from local HEAD (offline / pinned base)
 
 # -----------------------------------------------------------------------------
-# Model-change announce knobs (all default TRUE / on)
+# Model-change announce knobs
 # -----------------------------------------------------------------------------
 # The gateway posts a one-line "🔀" notice to the conversation when the model or
 # reasoning effort changes, so a switch isn't silently visible only in the footer.
@@ -456,13 +456,13 @@ model:
 #
 # model:
 #   announce_switch: true         # deliberate /reasoning + /model switches (in-session)
-#   announce_route_change: true   # automatic client-side failover (opus@claude-app → opus@f3)
-#   announce_recovery: false      # recovery back to primary (green event; silent by default)
+#   announce_route_change: false  # true → also a 🔄 line at every automatic failover hop
+#   announce_recovery: false      # true → also a 🔄 line at every return to the primary
 #   announce_route_episodes: true # one line when replies leave the expected route (why, and when it is
 #                                 # tried again), one when they are back; false → neither
 #   announce_seat_names: true     # name the relay seat (sub-vps-9) in the notice rider; false → "a sub"
 #
-# Set any to false to silence that class without losing the others (e.g. a heavy
+# The values above are the defaults. Each can be set without changing the others (e.g. a heavy
 # /model user can set announce_switch: false).
 #
 # Sticky same-family fallback (a session stays on its fallback until the §4.3
@@ -1587,7 +1587,7 @@ gateway:
 # Platform Toolsets (per-platform tool configuration)
 # =============================================================================
 # Override which toolsets are available on each platform.
-# If a platform isn't listed here, its built-in default is used.
+# If a platform isn't listed here, the "*" row is used; without a "*" row, its built-in default.
 #
 # You can use EITHER:
 #   - A preset like "hermes-cli" or "hermes-telegram" (curated tool set)
@@ -1613,6 +1613,10 @@ gateway:
 #   # Restrictive: Discord gets read-only tools only:
 #   platform_toolsets:
 #     discord: [web, vision, skills, todo]
+#
+#   # Every platform without a row of its own (quote the key):
+#   platform_toolsets:
+#     "*": [web, vision]
 #
 # If not set, defaults are:
 #   cli:           hermes-cli            (everything + cronjob management)

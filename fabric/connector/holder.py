@@ -52,7 +52,8 @@ from fabric.connector.core.server import ConnectorServer
 from fabric.connector.discord.inbound import DiscordInbound, InboundEvent, discord_descriptor
 from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
 from fabric.connector.ownership import MAX_OFFERS, ChatOwnership
-from gateway.relay.holder_switch import Holder
+from gateway.relay.holder_switch import Holder, dialled
+from gateway.relay.media import file_sha256, media_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +103,10 @@ class Taken:
     def knows_platform_message_id_answerable(self, message_id: str, _adapter: object) -> tuple[bool, bool]:
         return self.has_platform_message_id_answerable("", message_id)
 
+    def owes_unanswered_notice(self, _message_id: str) -> bool:
+        """What the gateway took is the gateway's to answer or to tell."""
+        return False
+
 
 class KeptShelf(MediaShelf):
     """The server's shelf on the buffer's file: an id is good as long as an event that names it waits, however long
@@ -135,7 +140,7 @@ class DiscordHolder:
         adapter.heartbeat_race_rules = True  # no reply waits on this process's reconnect; its restart costs a link
         self._failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.server = ConnectorServer(lambda gateway_id: [secret] if gateway_id == holder.gateway_id else [],
-                                      public_url=holder.url)
+                                      public_url=media_base_url(dialled(holder.url)), forwarded=holder.forwarded)
         self.server.media = KeptShelf(buffer)
         self.server.front(holder.bot_id, discord_descriptor(adapter.MAX_MESSAGE_LENGTH, DISCORD_OPS))
         out = DiscordOutbound(adapter, self.server, chats=buffer)
@@ -164,6 +169,7 @@ class DiscordHolder:
     async def run(self) -> None:
         """Until cancelled. Raises :class:`HolderFailed` when Discord is lost for good."""
         at = urlsplit(self._holder.url)
+        await self._name_kept_files()  # before a gateway can be given one of them
         await self.server.start("127.0.0.1", at.port or (443 if at.scheme == "https" else 80))
         pages = asyncio.ensure_future(self._page_set_down(self._dead)) if self._dead is not None else None
         lost = asyncio.ensure_future(_page_until_taken(
@@ -184,6 +190,24 @@ class DiscordHolder:
                 for task in paging:
                     task.cancel()
                 await asyncio.gather(*paging, return_exceptions=True)  # each ends the pager it runs
+
+    async def _name_kept_files(self) -> None:
+        """Give each file of a message kept by a holder of an older version the SHA-256 the gateway asks for, of the
+        file as this computer has it, and the address the gateway dials now (it shows its bearer to no other). One
+        that is gone gets neither, and the gateway refuses it."""
+        for entry in self._buffer.unacked(self._buffer.chats()):
+            files, moved = [], {}
+            for file in entry.event.get("media") or ():
+                _, shelf, media_id = file["url"].rpartition("/relay/media/")
+                path = self.server.media.get(media_id) if shelf else None
+                if path is not None:
+                    moved[file["url"]] = url = f"{self.server.public_url}{shelf}{media_id}"
+                    sha256 = file.get("sha256") or await asyncio.to_thread(file_sha256, path)
+                    file = {**file, "url": url, **({"sha256": sha256} if sha256 else {})}
+                files.append(file)
+            if files != list(entry.event.get("media") or ()):
+                urls = [moved.get(url, url) for url in entry.event.get("media_urls") or ()]
+                self._buffer.rewrite(entry, {**entry.event, "media": files, "media_urls": urls})
 
     def _on_link_replaced(self, older: Any, newer: Any) -> None:
         """Two gateways with one identity swap the link back and forth, and each gets some of the messages:

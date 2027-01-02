@@ -13,7 +13,7 @@ import re
 import time
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
-from agent.error_classifier import FailoverReason
+from agent.error_classifier import FailoverReason, _error_payload, _extract_error_body
 from agent.stream_max_lifetime import StreamLifetimeExceeded
 from hermes_constants import display_hermes_home
 from persistence.conversation.messages import (
@@ -76,6 +76,24 @@ LOST_CHAT_TURN_NOTICE = (
     "not be run again. It may have partly run: check what it did before you send it again. The "
     "conversation is not paused, so your next message runs normally."
 )
+# The turn finished, but its reply was given up: its tries are spent or it is a day old. Messages a /stop held
+# were waiting for it.
+LOST_REPLY_NOTICE = (
+    "Hermes finished your last message but could not deliver the reply, and has stopped trying. The messages "
+    "you queued behind it run now. Ask again if you still need that reply."
+)
+
+
+def lost_chat_turn_text(messages: int) -> str:
+    """:data:`LOST_CHAT_TURN_NOTICE` as the chat reads it. The transcript keeps the constant (its exact text is the
+    row's marker); a turn that had taken in several messages is one line, which must say how many were dropped."""
+    if messages < 2:
+        return LOST_CHAT_TURN_NOTICE
+    return (
+        f"Hermes restarted before it finished your last {messages} messages, so those {messages} requests were "
+        "stopped and will not be run again. They may have partly run: check what they did before you send them "
+        "again. The conversation is not paused, so your next message runs normally."
+    )
 
 
 # ---- safety-refused turn, retained for display only -------------------------------------------
@@ -743,6 +761,33 @@ def content_policy_copy(*, label: str, summary: str) -> str:
         f"{label}'s safety filter refused this request, so the model didn't answer. "
         f"{CONTENT_POLICY_NEXT_STEPS}\n\nProvider said: {summary}"
     )
+
+
+_SAFEGUARD_TAG_RE = re.compile(r"^\s*\[safeguard_refusal:[^\]]*?(?:\bcategory=([\w-]+))?\]\s*")
+_SAFEGUARD_OWN_WORDS_RE = re.compile(r"^the model safeguards flagged this turn;.*?switch model on purpose\s*", re.IGNORECASE)
+
+
+def safeguard_refusal_copy(error: Any, hint: str) -> str:
+    """The chat text of a Claude bridge ``safeguard_refusal``. The bridge says "the request was flagged, rephrase
+    it" in its tag and again in its sentence, as ``hint`` does: only the vendor's own words are quoted
+    (t_48d76a72). ``result["error"]`` keeps the whole message."""
+    from agent.redact import redact_sensitive_text
+
+    said = str(_error_payload(_extract_error_body(error)).get("message") or error)
+    tag = _SAFEGUARD_TAG_RE.match(said)
+    said = _SAFEGUARD_OWN_WORDS_RE.sub("", said[tag.end():] if tag else said)
+    lead, api_error, words = said.partition("API Error: ")
+    if api_error:
+        said = words.removesuffix(")") if lead.endswith("(") else words
+    said = redact_sensitive_text(said.strip()[:300])
+    if api_error and said and said[-1] not in ".!?)":
+        said += "…"  # the bridge cuts the vendor's text
+    if tag and tag.group(1):
+        said = f"{said} (category: {tag.group(1)})".strip()
+    parts = ["⚠️  The model provider's safety filter blocked this request (not a Hermes/gateway failure)."]
+    if said:
+        parts.append(f"Provider message: {said}")
+    return "\n\n".join([*parts, hint])
 
 
 def short_detail(exc: Any, limit: int = 200) -> str:

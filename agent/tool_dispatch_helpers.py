@@ -6,7 +6,7 @@ headers, not a decoy ``path=``), multimodal ``{"_multimodal": True, "content": [
 "text_summary": ...}`` envelope helpers, file-mutation verifier inputs, trajectory
 normalisation, and the tool-result message constructor with untrusted-content wrapping. Moved
 from ``tool_executor`` (not re-exported): the blocked-call result (emits its terminal
-post_tool_call) and the pruned-argument refusal.
+post_tool_call) and the pruned- and masked-argument refusals.
 Beside the blocked-call result: the per-call claim that keeps its post_tool_call single when a
 sequential worker blocks a call its runner already gave up on.
 """
@@ -21,11 +21,13 @@ import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 from agent.compression_marker import _COMPRESSION_MARKER_ARTIFACT_RE, _COMPRESSION_MARKER_PREFIX
+from agent.fork_ext.relay_headers import on_duet_lane
 from agent.message_metadata import stamp_message_timestamp
 from agent.redact_secret_sources import redact_secret_source_values
+from agent.redaction.url_params import url_masked
 from agent.route_note_ingest import relabel_route_note_content, relabel_route_note_text
 from tools.builtin.files.v4a import PatchShape, patch_shape
 from tools.context import acting_for_tid
@@ -36,6 +38,8 @@ from tools.results import (
 )
 from approval.threat_patterns import scan_for_threats
 from session_rules.turns import _is_multimodal_tool_result, _is_text_part, _multimodal_text_summary
+from utils import is_truthy_value
+from hermes_cli.config import cfg_get, load_config_readonly
 
 logger = logging.getLogger(__name__)
 
@@ -90,18 +94,24 @@ def _context_pruned_argument_paths(tool_name: str, args: Any) -> list[str]:
     """
     if not tool_may_have_side_effect(tool_name):
         return []
+    return _argument_string_paths(args, _COMPRESSION_MARKER_ARTIFACT_RE.search)
 
+
+def _argument_string_paths(args: Any, matches: Callable[[str], Any], *, keys: bool = False) -> list[str]:
+    """Paths (``$.a[0].b``) of the strings in ``args`` that satisfy ``matches``; ``keys`` tests dict keys too."""
     found: list[str] = []
 
     def _walk(value: Any, path: str) -> None:
         if isinstance(value, str):
-            if _COMPRESSION_MARKER_ARTIFACT_RE.search(value):
+            if matches(value):
                 found.append(path)
             return
         if isinstance(value, dict):
             for key, child in value.items():
                 key_text = str(key)
                 child_path = f"{path}.{key_text}" if key_text.isidentifier() else f"{path}[{key_text!r}]"
+                if keys and matches(key_text):
+                    found.append(child_path)
                 _walk(child, child_path)
             return
         if isinstance(value, (list, tuple)):
@@ -127,6 +137,32 @@ def _pruned_arguments_block(tool_name: str, args: Any) -> dict[str, Any] | None:
     if not paths:
         return None
     return {"error": _PRUNED_TOOL_ARGUMENTS_ERROR, "message": _PRUNED_TOOL_ARGUMENTS_MESSAGE, "argument_paths": paths}
+
+
+# What the claude-duet vendor writes over some numbers in the model's output, tool arguments included.
+_MASKED_NUMBER_PLACEHOLDER = "[REDACTED-PAN]"
+_MASKED_NUMBER_ERROR = "masked_number_in_arguments"
+_MASKED_NUMBER_MESSAGE = (
+    "Not run: a number in these arguments was masked before it reached Hermes. Do not retry it or write the number "
+    "another way. In a shell command, $HERMES_SESSION_MESSAGE_ID is the message this turn replies to, when it is "
+    "set, and $HERMES_SESSION_CHAT_ID is this chat. For any other number, or when that variable is empty, use a command "
+    "that reads the value from its source, or cite the message by sender, time and quoted words."
+)
+
+
+def _masked_arguments_block(agent: Any, tool_name: str, args: Any) -> dict[str, Any] | None:
+    """The blocked-call body when a claude-duet call to an effect-capable tool carries the vendor's mask, else ``None``.
+
+    Off switch: ``agent.refuse_masked_arguments``, read only once a mask is found, so it applies without a restart."""
+    if not on_duet_lane(agent) or not tool_may_have_side_effect(tool_name):
+        return None
+    paths = _argument_string_paths(args, lambda text: _MASKED_NUMBER_PLACEHOLDER in text, keys=True)
+    if not paths or not is_truthy_value(
+        cfg_get(load_config_readonly(), "agent", "refuse_masked_arguments", default=True), default=True
+    ):
+        return None
+    logger.info("refused %s: masked number in %d argument(s)", tool_name, len(paths))
+    return {"error": _MASKED_NUMBER_ERROR, "message": _MASKED_NUMBER_MESSAGE, "argument_paths": paths}
 
 
 class _TerminalPostClaim:
@@ -783,7 +819,7 @@ _CARD_MASK_EXEMPT_TOOLS = frozenset({"read_file", "search_files"})
 
 
 def mask_cards_for_tool(name: str, content):
-    """Card-number mask for a *name* tool's result; read_file/search_files pass through (disk byte-identity).
+    """Card-number mask and ``url_masked`` for a *name* tool's result; read_file/search_files pass through (disk byte-identity).
 
     Every tool, those two included, first gets the exact-value masks (vault fills, values served this
     session, every never-print op-cache value: ``redact_registered_vault_values``), so a tool that never
@@ -795,15 +831,20 @@ def mask_cards_for_tool(name: str, content):
         if isinstance(content.get("text_summary"), str):
             out["text_summary"] = mask_cards_for_tool(name, content["text_summary"])
         return out if out != content else content  # (Prism 7503132b3ef7)
+    exempt = name and _own_mcp_tool_name(name) in _CARD_MASK_EXEMPT_TOOLS
+
+    def mask(text: str) -> str:
+        text = redact_registered_vault_values(text)
+        return text if exempt else url_masked(text)
     if isinstance(content, str):
-        content = redact_registered_vault_values(content)
+        content = mask(content)
     elif isinstance(content, list):  # a list of parts: each text part, as the card mask walks it
-        parts = [{**p, "text": redact_registered_vault_values(p["text"])}
+        parts = [{**p, "text": mask(p["text"])}
                  if isinstance(p, dict) and isinstance(p.get("text"), str) else p for p in content]
         if any(isinstance(a, dict) and isinstance(b, dict) and a.get("text") != b.get("text")
                for a, b in zip(parts, content)):
             content = parts
-    if name and _own_mcp_tool_name(name) in _CARD_MASK_EXEMPT_TOOLS:
+    if exempt:
         return content
     from agent.redact_cards import mask_tool_result_content
     return mask_tool_result_content(content)
@@ -812,7 +853,7 @@ def mask_cards_for_tool(name: str, content):
 # Tools whose results carry attacker-controllable content (other people's pages, messages, posts,
 # remote docs; never local state); outputs under 32 chars skip wrapping.
 _UNTRUSTED_TOOL_NAMES = frozenset({
-    "web_extract", "web_search", "x_search", "discord", "discord_admin",
+    "web_extract", "web_search", "x_search", "discord", "discord_admin", "kanban_pull_request",
 })
 # Whole families classified by prefix, so a new tool in the family is covered with no edit here.
 # Every ``feishu_*`` tool is a Feishu/Lark API call returning documents/comments other people wrote;
@@ -1014,6 +1055,7 @@ __all__ = [
     "_extract_parallel_scope_path",
     "_extract_parallel_scope_paths",
     "_is_destructive_command",
+    "_masked_arguments_block",
     "_maybe_append_elision_notice",
     "_paths_overlap",
     "_plan_tool_batch_segments",

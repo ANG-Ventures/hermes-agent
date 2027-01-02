@@ -25,14 +25,14 @@ import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
 from hermes_cli.kanban_archive_read import link_beside
-from hermes_cli import kanban_close_dry_run as _dry
+from hermes_cli import kanban_close_dry_run as _dry, kanban_records_schema
 from hermes_cli.kanban_board_ref import BoardRef, check_pin
 from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
 from hermes_cli.kanban_db_header import _validate_sqlite_header
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
 from pathlib import Path
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Optional
 
 # ---------------------------------------------------------------------------
 # Connection helpers
@@ -1343,6 +1343,8 @@ def _unwrap_ref(db_path, board):
     if board is not None and db_path is not None:
         raise ValueError('pass a board handle alone')
     ref = board if isinstance(board, BoardRef) else db_path
+    if ref.board_id is None:    # from a sweep: its file may not exist yet, so the open needs the name too
+        return ref.db_path, ref.slug
     if not ref.db_path.exists():
         raise FileNotFoundError(ref.db_path)
     return ref.db_path, None
@@ -1366,7 +1368,8 @@ def connect(
 
     Path resolution:
 
-    * A BoardRef in either slot names its existing file without another slug lookup.
+    * A BoardRef in either slot names its file without another slug lookup. The file must exist, unless the
+      handle came from a sweep (``kanban_board_ref.swept``).
     * ``db_path`` explicit → used as-is (legacy callers, tests).
     * ``board`` explicit → resolves to that board's DB.
     * Neither → :func:`kanban_db_path` resolves via
@@ -1961,25 +1964,20 @@ def backfill_workspace_of(conn: sqlite3.Connection) -> int:
 def _settle_open_runs(conn: sqlite3.Connection) -> None:
     if _table_exists(conn, "task_runs"):   # not on a partial board
         from hermes_cli import kanban_records_schema as _krs
+        lost = _krs.lost_run_ids(conn)   # before the cleanup clears pointers
         _krs.end_finished_runs(conn)
         # A restored board may have lost a run without losing its worker. Preserve
-        # ownership until the normal process checks prove it safe to reclaim. The worker
-        # goes on under the id it was started with: the run gets that id back, unless
-        # anything of another card has it. Those go in first, so that no new id takes one.
+        # ownership until the normal process checks prove it safe to reclaim. The runs
+        # that get their old id back go in first, so that no new id takes one.
         conn.execute("""INSERT INTO task_runs (id, task_id, profile, status, started_at, max_runtime_seconds,
                                               claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at)
-                        SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM task_runs WHERE id = tasks.current_run_id)
-                                    AND NOT EXISTS (SELECT 1 FROM tasks o WHERE o.current_run_id = tasks.current_run_id
-                                                    AND o.id <> tasks.id)
-                                    AND NOT EXISTS (SELECT 1 FROM task_events WHERE run_id = tasks.current_run_id
-                                                    AND task_id <> tasks.id)
-                                    THEN current_run_id END AS lost_id,
+                        SELECT (SELECT value FROM json_each(?) WHERE key = tasks.id) AS lost_id,
                                id, assignee, status, COALESCE(started_at, ?), max_runtime_seconds,
                                claim_lock, claim_expires, worker_pid, worker_started_at, last_heartbeat_at
                         FROM tasks WHERE status = 'running' AND claim_lock IS NOT NULL
                         AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)
                         ORDER BY lost_id IS NULL""",
-                     (int(time.time()),))
+                     (json.dumps(lost), int(time.time())))
         conn.execute("UPDATE tasks SET current_run_id = (SELECT MAX(id) FROM task_runs "
                      "WHERE task_id = tasks.id AND ended_at IS NULL) "
                      "WHERE status IN ('running') AND NOT EXISTS "
@@ -1995,7 +1993,7 @@ def _settle_open_runs(conn: sqlite3.Connection) -> None:
 # Legacy DBs used a ``TEXT PRIMARY KEY`` id (nullable ``TEXT last_event_id``
 # for ``kanban_notify_subs``); the additive migrations can't change a column
 # type, so drift requires a rebuild. Each entry pairs the canonical CREATE
-# TABLE with the indexes DROP TABLE takes down with it. ``idx_runs_one_open`` and the claim
+# TABLE with the indexes and triggers DROP TABLE takes down with it. ``idx_runs_one_open`` and the claim
 # triggers of ``task_runs`` are not listed: ``enforce_one_open_run`` puts them back after the
 # rebuild, because a board with two open runs for one card must open without the index.
 # ``test_rebuilt_schema_matches_fresh`` guards this against SCHEMA_SQL drift.
@@ -2014,7 +2012,7 @@ _REBUILD_SPECS = {
         " payload TEXT, created_at INTEGER NOT NULL)",
         (
             "CREATE INDEX idx_events_task ON task_events(task_id, created_at)",
-            "CREATE INDEX idx_events_run ON task_events(run_id, id)",
+            "CREATE INDEX idx_events_run ON task_events(run_id, id)", *kanban_records_schema.STEP_TRIGGERS,
         ),
     ),
     "task_comments": (
@@ -2192,7 +2190,7 @@ def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
 # mirrors is durable, never while the transaction can still roll back. An entry
 # exists ONLY while an outer ``write_txn`` is open on that connection (created
 # at BEGIN, popped at COMMIT/ROLLBACK), so nothing can outlive the transaction
-# it was queued in (Prism 907d56fc45e5). Held strongly: its id cannot be reused. Third: ``journal_board``'s answer.
+# it was queued in (Prism 907d56fc45e5). Held strongly: its id cannot be reused. Third: ``journal_board``'s answer, then ``newest_event``'s.
 _POST_COMMIT: dict = {}
 
 
@@ -2213,30 +2211,8 @@ def on_commit(conn: sqlite3.Connection, fn) -> None:
     entry[1].append(fn)
 
 
-def before_commit(conn: sqlite3.Connection, fn) -> None:
-    """Like :func:`on_commit`, but ``fn()`` is the transaction's last step: every write in it has succeeded and the
-    writer lock is still held, so what it appends to a file is in commit order across processes."""
-    entry = _POST_COMMIT.get(id(conn))
-    if conn.in_transaction and entry is not None and entry[0] is conn:
-        entry[1].append(_Last(fn))
-    else:
-        on_commit(conn, fn)
-
-
-class _Last(NamedTuple):
-    fn: Callable[[], object]
-
-
-def _run_last(conn) -> None:
-    actions = _POST_COMMIT[id(conn)][1]
-    last = [a.fn for a in actions if isinstance(a, _Last)]
-    actions[:] = [a for a in actions if not isinstance(a, _Last)]
-    for fn in last:
-        fn()
-
-
 def _post_commit_open(conn) -> None:
-    _POST_COMMIT[id(conn)] = (conn, [], [])
+    _POST_COMMIT[id(conn)] = (conn, [], [], _kb._krec.newest_event(conn))
 
 
 def _post_commit_mark(conn) -> int:
@@ -2332,7 +2308,6 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False, journals:
             raise
         else:
             try:
-                _run_last(conn)
                 commit(conn, clock)
             except BaseException:
                 # COMMIT exhausted retries or a Ctrl-C came first, with the txn still open; roll back so the next

@@ -31,6 +31,8 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_linear_holds as klh
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli import kanban_started_by as _ksb
+from hermes_cli.kanban_live_comments import poster_receipt
+from hermes_cli.kanban_records_pr_state import land_held_note
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
@@ -43,6 +45,7 @@ from hermes_cli.kanban_output import (
 from hermes_cli.kanban_actors import chat_comment_note
 from hermes_cli.kanban_admit import cmd_admit as _cmd_admit
 from hermes_cli.kanban_create_warnings import create_warnings
+from hermes_cli.kanban_db_schedule import park_reminder, parse_at
 from hermes_cli.kanban_studio_allowlist import cmd_studio_override as _cmd_studio_override
 from hermes_cli.kanban_boards import _dispatch_boards
 for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd_repair",
@@ -51,10 +54,12 @@ for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd
 from hermes_cli import kanban_verb_input as kvi
 from hermes_cli.kanban_close_on_guard import check_comment as check_close_on_comment
 from hermes_cli.kanban_close_on_guard import HoldAuthorRefused, ReleaseSuperseded
+from hermes_cli.kanban_host_forms import host_form, host_form_refusal
 from hermes_cli.kanban_parser import build_parser
 from hermes_cli.kanban_parser import (
     HUMAN_CREATED_BY, _LIVE_BAND_OPERATORS, create_default_priority, live_band_default,
 )
+from hermes_cli.kanban_slash_surface import WRITER_NAMES_FILES, WorkerStopRefused
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
 from hermes_cli import kanban_close_dry_run as _dry, kanban_close_receipts
@@ -329,6 +334,16 @@ def _boards_sub(args: argparse.Namespace) -> str:
     return getattr(args, "boards_action", None) or "list"
 
 
+_BACKFILL_HOMES = "`python -m hermes_cli.kanban_db_notify backfill-homes --board <slug>` (open cards only; --apply to write)"
+# Verbs of which one flag is left: verb -> (that flag's dest, what replaced the rest).
+_REMOVED_WITHOUT = {
+    "notify-repair": ("dedupe", "a subscription records its conversation when it is written; for a board from before "
+                                f"that: {_BACKFILL_HOMES}. Still here: `notify-repair --dedupe`"),
+    "home-lint": ("open_prs", "a card records its home when it is created; for a board from before that: "
+                              f"{_BACKFILL_HOMES}. Still here: `home-lint --open-prs`"),
+}
+
+
 def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     """Entry point from ``hermes kanban …``; returns a shell-style exit code. ``stage_reader`` (in-process
     callers only, never a flag/env/config) serves ``show`` from a Linear stage: ``kanban_linear_show``."""
@@ -341,6 +356,10 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             print("usage: hermes kanban <action> [options]\n"
                   "Run 'hermes kanban --help' for the full list of actions.", file=sys.stderr)
         return 0
+
+    flag, replaced_by = _REMOVED_WITHOUT.get(action, (None, ""))
+    if flag and not getattr(args, flag, False):   # before the board is resolved: no board makes it work
+        return _err(f"kanban: `{action}` without --{flag.replace('_', '-')} was removed: {replaced_by}", 2)
 
     # `--board` may come before or after the verb; both positions must agree (never let one lose).
     verb_board = getattr(args, "verb_board", None)
@@ -1102,9 +1121,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
         problems = [] if (args.title or "").strip() else ["title: missing or empty"]
         if not getattr(args, "assignee", None):
             problems.append("assignee: none (the card sits in ready until assigned)")
-        from hermes_cli import kanban_operator_read as _kor
-        if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
-            problems.append(f"body: {operator_read}")
         # The body the write checks: create_task may first mint a worktree as scratch with a `Repo:` line.
         _scratch = kb.mint_scratch_rewrite(ws_kind, ws_path, branch_name, args.body,
                                            project_id=getattr(args, "project", None),
@@ -1144,7 +1160,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if unknown and not unknown_ok:
         return _err(f"kanban create: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
-    studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
+    studio_pin_ok = _ksbp.accepted_override(getattr(args, "studio_pin_ok", None), args)
     studio_pin = _ksbp.refusal(args.body)
     if studio_pin and not studio_pin_ok:
         return _err(f"kanban create: {studio_pin}", 2)
@@ -1153,9 +1169,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
     retired = _krr.refusal(args.body)
     if retired and not retired_ok:
         return _err(f"kanban create: {retired}", 2)
-    from hermes_cli import kanban_operator_read as _kor
-    if (operator_read := _kor.refusal(args.body, getattr(args, "assignee", None), args.created_by)):
-        return _err(f"kanban create: {operator_read}", 2)
     max_retries = getattr(args, "max_retries", None)
     if max_retries is not None and max_retries < 1:
         print(
@@ -1206,7 +1219,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 _default_priority = live_band_default(conn, _priority_author)
                 if _default_priority is None:
                     _default_priority = create_default_priority(args.created_by)
-            overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+            overrides: dict[str, Any] = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
             _event_mark = kb.SqliteRecordStore(conn).max_event_id()
             task_id = kb.SqliteRecordStore(conn).create_task(
                 title=args.title,
@@ -1644,43 +1657,22 @@ def _home_cards_on_other_boards(
 
 
 def _cmd_home_lint(args: argparse.Namespace) -> int:
-    """Silent + exit 0 when every open card has a home; else list ids, exit 1.
+    """``home-lint --open-prs``: done cards that still name an open PR; exit 1 when there is one.
 
-    Designed for a no_agent cron (empty stdout = nothing delivered). With
-    ``--backfill`` stamps the stragglers ``unhomed`` and exits 0.
+    An operator runs it by hand; no scheduled job does.
     """
-    if getattr(args, "open_prs", False):
-        from hermes_cli import kanban_open_pr
-        with kb.connect_closing() as conn:
-            hits = kanban_open_pr.find_done_with_open_pr(conn)
-        if args.json:
-            print(json.dumps({"done_with_open_pr": hits}))
-        else:
-            for hit in hits:
-                print(
-                    f"kanban home-lint: {hit['id']} is DONE but names OPEN PR(s) "
-                    f"{', '.join(hit['open_prs'])} -- {hit['title']}"
-                )
-        return 1 if hits else 0
+    from hermes_cli import kanban_open_pr
     with kb.connect_closing() as conn:
-        if getattr(args, "backfill", False):
-            ids = kb.backfill_unhomed(conn, dry_run=bool(args.dry_run))
-            verb = "would stamp" if args.dry_run else "stamped"
-            if args.json:
-                print(json.dumps({"action": verb, "ids": ids}))
-            elif ids:
-                print(f"home-lint: {verb} {len(ids)} card(s) unhomed: {', '.join(ids)}")
-            return 0
-        ids = kb.find_homeless_open_tasks(conn)
+        hits = kanban_open_pr.find_done_with_open_pr(conn)
     if args.json:
-        print(json.dumps({"homeless_open": ids}))
-    elif ids:
-        print(
-            f"kanban home-lint: {len(ids)} open card(s) have NO home session "
-            f"(a create path is not stamping): {', '.join(ids)} -- "
-            "fix the path; `hermes kanban home-lint --backfill` stamps them unhomed"
-        )
-    return 1 if ids else 0
+        print(json.dumps({"done_with_open_pr": hits}))
+    else:
+        for hit in hits:
+            print(
+                f"kanban home-lint: {hit['id']} is DONE but names OPEN PR(s) "
+                f"{', '.join(hit['open_prs'])} -- {hit['title']}"
+            )
+    return 1 if hits else 0
 
 
 def _format_session_grouped(tasks, own: frozenset[str], homes, refusals=None, held=None) -> str:
@@ -3558,16 +3550,16 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     run_id, session_ref = safe_comment_provenance(args.task_id)
+    notes: list[str] = []
     with kb.connect_closing() as conn:
         if run_id is None:
             # Human review lane: the session holding ``claim --review`` on this
             # card attests to that review run (the claim is the provenance).
             run_id = _operator_review_run_id(conn, args.task_id)
         try:
-            kb.SqliteRecordStore(conn).add_comment(
-                args.task_id, author, body,
-                run_id=run_id, session_ref=session_ref, claimed_author=claimed,
-                if_latest_release=getattr(args, "if_latest_release", None),
+            cid = kb.SqliteRecordStore(conn).add_comment(
+                args.task_id, author, body, run_id=run_id, session_ref=session_ref, claimed_author=claimed,
+                if_latest_release=getattr(args, "if_latest_release", None), hold_notes=notes,
             )
         except ReleaseSuperseded as exc:
             return _err(f"kanban: comment not posted (--if-latest-release): {exc}", 3)
@@ -3578,10 +3570,9 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             # A `flagship override:` body is the authorization record itself;
             # only flagship authority writes one (Prism 7a9e431141ad).
             return _err(f"kanban: comment not posted: {exc}", 2)
-        from hermes_cli.kanban_live_comments import poster_receipt
-
         receipt = poster_receipt(conn, args.task_id, author)
-    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "") + chat_comment_note())
+    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "")
+          + "".join(f"\n{note}" for note in notes) + land_held_note(args.task_id, cid, author, body) + chat_comment_note())
     return 0
 
 
@@ -3596,13 +3587,13 @@ def _granted_comment(args: argparse.Namespace, body: str, grant_id: str) -> int:
     _run_id, session_ref = safe_comment_provenance(args.task_id)
     with kb.connect_closing() as conn:
         try:
-            kb.SqliteRecordStore(conn).add_comment(args.task_id, author, body, session_ref=session_ref, grant_id=grant_id,
-                                                   if_latest_release=getattr(args, "if_latest_release", None))
+            cid = kb.SqliteRecordStore(conn).add_comment(args.task_id, author, body, session_ref=session_ref, grant_id=grant_id,
+                                                         if_latest_release=getattr(args, "if_latest_release", None))
         except GrantRefused as exc:
             return _err(f"kanban: granted comment refused, nothing posted: {exc}", 3)
         except ReleaseSuperseded as exc:
             return _err(f"kanban: comment not posted (--if-latest-release): {exc}", 3)
-    print(f"Comment added to {args.task_id} (as {author} via grant {grant_id})")
+    print(f"Comment added to {args.task_id} (as {author} via grant {grant_id})" + land_held_note(args.task_id, cid, author, body))
     return 0
 
 
@@ -4013,7 +4004,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     continue
                 print(
                     f"cannot complete {tid}: "
-                    f"{outcome or kb.SqliteRecordStore(conn).explain_complete_refusal(tid, expected_run_id=_worker_run_id_for(tid))}",
+                    f"{outcome or kb.SqliteRecordStore(conn).explain_complete_refusal(tid, expected_run_id=_worker_run_id_for(tid), expect_status=getattr(args, 'expect_status', None))}",
                     file=sys.stderr,
                 )
             else:
@@ -4134,7 +4125,6 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     unknown = _krw.refusal(body)
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
-    studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
     from hermes_cli.kanban_records import placement_edit_view
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
@@ -4153,8 +4143,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
     rc = 0
     with kbc.connect_closing() as conn:
+        card = kb.SqliteRecordStore(conn).get_task(args.task_id)
+        studio_pin_ok = _ksbp.accepted_override(getattr(args, "studio_pin_ok", None), card)
         refusal, studio_pin = _ksbp.edit_preflight(
-            body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
+            body, studio_pin_ok, lambda: card,
             lambda: placement_edit_view(conn, args.task_id),
         )
         why, unknown = _krw.edit_preflight(conn, args.task_id, body, unknown, unknown_ok)
@@ -4162,13 +4154,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             return _err(f"kanban edit: {refusal or why}", 2)
         if retired:
             # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
-            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
-            old_slugs = {s for s, _ in _krr.hits(old.body)} if old is not None else set()
-            if old is None or all(s in old_slugs for s, _ in _krr.hits(body)):
+            old_slugs = {s for s, _ in _krr.hits(card.body)} if card is not None else set()
+            if card is None or all(s in old_slugs for s, _ in _krr.hits(body)):
                 retired = None
             elif not retired_ok:
                 return _err(f"kanban edit: {retired}", 2)
-        overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+        overrides: dict[str, Any] = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
         def edit_fields():
             return kb.SqliteRecordStore(conn).edit_task(
                 args.task_id, title=title, body=body, typed_attrs=typed_attrs,
@@ -4364,18 +4355,9 @@ def _cmd_block(args: argparse.Namespace) -> int:
                     print(f"{tid} → triage (unblock loop detected — {verdict}){suffix}")
                 else:
                     print(f"Blocked {tid}{suffix}")
+    if len(failed) < len(ids) and (reminder := park_reminder(until)):
+        print(reminder)
     return 0 if not failed else 1
-
-
-def _parse_wake_at(value: str) -> int:
-    """``--at`` value -> epoch seconds. Accepts epoch digits or ISO-8601
-    (a naive timestamp is local time, like every other human-typed time)."""
-    value = (value or "").strip()
-    if value.isdigit():
-        return kb.validate_wake_at(int(value))
-    from datetime import datetime
-
-    return kb.validate_wake_at(int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()))
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -4392,7 +4374,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         wake_at = int(time.time())
     elif getattr(args, "at", None):
         try:
-            wake_at = _parse_wake_at(args.at)
+            wake_at = parse_at(args.at)
         except ValueError:
             print(f"invalid --at {args.at!r} (epoch seconds or ISO-8601)", file=sys.stderr)
             return 1
@@ -4462,6 +4444,8 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             else:
                 when = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(wake_at))
                 print(f"Wake set {tid} at {when} (dispatcher promotes on its next tick at/after)")
+    if len(failed) < len(ids) and (reminder := park_reminder(wake_at)):
+        print(reminder)
     return 0 if not failed else 1
 
 
@@ -4803,7 +4787,7 @@ def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[s
             with kbc.connect_closing() as conn:
                 built, build_error = kvi.build_coverage(
                     conn, tid, findings=findings, lens_specs=lens_specs,
-                    overrides=json_cov if json_cov is not None else legacy)
+                    overrides=json_cov if json_cov is not None else legacy, reason=reason)
             if build_error:
                 problems.append(build_error)
     candidate = built if built is not None else args.coverage
@@ -4965,9 +4949,9 @@ def _cmd_archive(args: argparse.Namespace) -> int:
                 failed = True
                 print(f"cannot archive {tid}: {held}", file=sys.stderr)
                 continue
-            except ClosedUnmergedPrError as closed_err:
+            except (ClosedUnmergedPrError, WorkerStopRefused) as refusal:
                 failed = True
-                print(f"cannot archive {tid}: {closed_err}", file=sys.stderr)
+                print(f"cannot archive {tid}: {refusal}", file=sys.stderr)
                 continue
             if not archived:
                 failed = True
@@ -5443,291 +5427,6 @@ def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
     return _ok_or_err(ok, "(no such subscription)", f"Unsubscribed from {args.task_id}")
 
 
-_RoutingIdentity = tuple[str, str, str]
-"""``(user_id, user_id_alt, scope_id)`` from one durable routing entry."""
-_RoutingEvidence = tuple[str, str, str, str, str]
-"""Complete identity plus the creator's session key AND session id.
-
-``tasks.session_id`` holds the creating turn's session KEY for
-gateway-created tasks but a raw session ID for worker/CLI-created ones, so
-evidence must carry both representations to bind either kind of creator
-(the 2026-08-12 phantom regression: key-only equality returned empty
-evidence for every worker card)."""
-_RoutingLane = tuple[str, str, str, str]
-"""``(platform, chat_id, chat_type, thread_id)`` evidence boundary."""
-
-
-def _routing_participant_index(
-) -> dict[_RoutingLane, set[_RoutingEvidence]] | None:
-    """Map one exact routing lane to complete identities seen in that lane.
-
-    Built from the gateway routing index (``state.db``'s ``gateway_routing``
-    table), which is the durable record of every session key the gateway has
-    resolved. Each entry carries its ``origin`` — including the three fields a
-    notify-sub row needs to reproduce its creator's key. The participant
-    segment is ``user_id_alt or user_id``; retaining both raw fields lets the
-    repair write the row faithfully rather than putting an alt id into the
-    lower-priority ``user_id`` slot. ``scope_id`` carries Slack's workspace key.
-
-    Chat type and thread id are part of the evidence boundary. A per-user thread
-    entry cannot identify an adjacent group subscription merely because both
-    share the same platform/chat id.
-
-    Returns a SET per lane, deliberately: the caller repairs only after existing
-    row fields narrow that set to exactly one identity. ``None`` means the
-    durable index could not be read completely; acting on partial evidence could
-    hide a second candidate, so callers must fail closed.
-    """
-    index: dict[_RoutingLane, set[_RoutingEvidence]] = {}
-    try:
-        # The storage interface: ``hermes_state.SessionDB`` no longer reads the routing index.
-        from persistence_assembly import open_persistence, profile_scope
-        from gateway.routing_identity import (
-            effective_routing_lane,
-            routing_key_carries_identity,
-        )
-    except Exception:
-        return None
-    try:
-        store = open_persistence(profile_scope())
-    except Exception:
-        return None
-    try:
-        scopes = {""}
-        try:
-            from hermes_constants import get_hermes_home
-
-            scopes.add(str((get_hermes_home() / "sessions").resolve()))
-        except Exception:
-            pass
-        seen: dict[str, str] = {}
-        for scope in scopes:
-            try:
-                entries = store.routing.load_routing_entries(routing_scope=scope)
-            except Exception:
-                return None
-            if isinstance(entries, dict):
-                seen.update({str(k): str(v) for k, v in entries.items()})
-        for session_key, entry_json in seen.items():
-            try:
-                entry = json.loads(entry_json)
-            except Exception:
-                return None
-            if not isinstance(entry, dict):
-                return None
-            origin = entry.get("origin")
-            if not isinstance(origin, dict):
-                return None
-            platform = str(origin.get("platform") or "").strip().lower()
-            chat_id = str(origin.get("chat_id") or "").strip()
-            chat_type = str(origin.get("chat_type") or "").strip().lower()
-            thread_id = str(origin.get("thread_id") or "").strip()
-            prospective_thread_id = str(
-                origin.get("prospective_thread_id") or ""
-            ).strip()
-            user_id = str(origin.get("user_id") or "").strip()
-            user_id_alt = str(origin.get("user_id_alt") or "").strip()
-            scope_id = str(
-                origin.get("scope_id") or origin.get("guild_id") or ""
-            ).strip()
-            if not platform or not chat_id or not (user_id_alt or user_id):
-                continue
-            if not routing_key_carries_identity(
-                session_key,
-                platform=platform,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                thread_id=thread_id,
-                prospective_thread_id=prospective_thread_id,
-                user_id=user_id,
-                user_id_alt=user_id_alt,
-                scope_id=scope_id,
-            ):
-                continue
-            lane = effective_routing_lane(
-                platform=platform,
-                chat_id=chat_id,
-                chat_type=chat_type,
-                thread_id=thread_id,
-                prospective_thread_id=prospective_thread_id,
-            )
-            index.setdefault(lane, set()).add((
-                user_id, user_id_alt, scope_id, session_key,
-                str(entry.get("session_id") or "").strip(),
-            ))
-    finally:
-        try:
-            store.close()
-        except Exception:
-            pass
-    return index
-
-
-def _cmd_notify_repair(args: argparse.Namespace) -> int:
-    """Backfill missing key identity on legacy notify subscriptions.
-
-    See the subparser description for why a partial identity splits a chat into
-    two sessions. Evidence comes from the gateway routing index; a chat with no
-    unambiguous identity is reported and left untouched.
-    """
-    if getattr(args, "dedupe", False):
-        return _cmd_notify_repair_dedupe(args)
-    index = _routing_participant_index()
-    evidence_unavailable = index is None
-    try:
-        from gateway.routing_identity import (
-            creator_stamp_is_session_key as _stamp_is_key,
-            effective_routing_lane as _effective_lane,
-        )
-    except Exception:  # pragma: no cover - same guard as the index import
-        def _stamp_is_key(stamp):
-            return ":" in str(stamp or "")
-
-        def _effective_lane(**_kwargs):
-            # Fail CLOSED, never fall back to a raw tuple. A hand-built lane
-            # is the 2026-09-12 bug itself: it cannot match the canonicalized
-            # index and would silently report "no evidence" for every row.
-            # ``_routing_participant_index`` shares this import, so if it is
-            # unavailable the index is already ``None`` and the caller treats
-            # evidence as unavailable rather than as absent.
-            return None
-
-    def _resolve(row: dict) -> dict[str, str | None] | None:
-        platform = str(row.get("platform") or "").strip().lower()
-        chat_id = str(row.get("chat_id") or "").strip()
-        chat_type = str(row.get("chat_type") or "").strip().lower()
-        thread_id = str(row.get("thread_id") or "").strip()
-        creator_session_id = str(row.get("creator_session_id") or "").strip()
-        if not creator_session_id:
-            # No creator provenance at all: repair is a PERMANENT write, so
-            # never adopt on lane evidence alone (negative-control contract —
-            # cron/CLI/home-channel origins are legitimately user-less).
-            return None
-        lane = _effective_lane(
-            platform=platform,
-            chat_id=chat_id,
-            chat_type=chat_type,
-            thread_id=thread_id,
-        )
-        if lane is None:
-            # Canonicalizer unavailable => no trustworthy lane => no repair.
-            return None
-        evidence = set((index or {}).get(lane, set()))
-        # ``tasks.session_id`` holds the creating turn's session KEY for
-        # gateway-created tasks (always contains ':') but a RAW session id
-        # for worker/CLI-created ones (never does). #568 compared it against
-        # index keys unconditionally, so worker cards always yielded empty
-        # evidence (the 2026-08-12 phantom regression). Discriminate:
-        # key-shaped -> strict creator binding (the #568 intent); raw-id or
-        # unstamped -> bind when the index knows the creator, else fall back
-        # to the lane-wide evidence; the exactly-one rule below still
-        # refuses on 0 or >1 candidates either way.
-        if _stamp_is_key(creator_session_id):
-            bound = {
-                item for item in evidence if item[3] == creator_session_id
-            }
-        else:
-            creator_bound = {
-                item for item in evidence
-                if creator_session_id and item[4] == creator_session_id
-            }
-            bound = creator_bound or evidence
-        candidates = {item[:3] for item in bound}
-        for position, field in enumerate(("user_id", "user_id_alt", "scope_id")):
-            existing = str(row.get(field) or "").strip()
-            if existing:
-                candidates = {
-                    identity for identity in candidates
-                    if identity[position] == existing
-                }
-        if len(candidates) != 1:
-            # 0 => a genuinely user-less origin (cron / CLI / home channel).
-            # >1 => a shared chat; picking one would hijack another user's lane.
-            return None
-        user_id, user_id_alt, scope_id = next(iter(candidates))
-        return {
-            "user_id": user_id or None,
-            "user_id_alt": user_id_alt or None,
-            "scope_id": scope_id or None,
-        }
-
-    if getattr(args, "all_boards", False):
-        results = []
-        # --all-boards sweeps every board on disk: enumeration, not addressing.
-        # The extent spans the body so the `connect_closing(board=slug)` below
-        # is covered too.
-        for meta in kb.enumerating_each(kb.list_boards(include_archived=False)):
-            slug = str(meta.get("slug") or "").strip()
-            if not slug:
-                continue
-            try:
-                with kb.connect_closing(board=slug) as conn:
-                    board_rows = kb.backfill_notify_sub_user_ids(
-                        conn, _resolve,
-                        dry_run=bool(getattr(args, "dry_run", False)),
-                        evidence_unavailable=evidence_unavailable,
-                    )
-            except Exception as exc:
-                print(f"  (board {slug!r}: skipped — {exc})", file=sys.stderr)
-                continue
-            for r in board_rows:
-                r["board"] = slug
-            results.extend(board_rows)
-    else:
-        with kb.connect_closing() as conn:
-            results = kb.backfill_notify_sub_user_ids(
-                conn, _resolve, dry_run=bool(getattr(args, "dry_run", False)),
-                evidence_unavailable=evidence_unavailable,
-            )
-
-    repaired = [r for r in results if r["action"] == "backfilled"]
-    skipped = [r for r in results if r["action"] != "backfilled"]
-
-    if getattr(args, "json", False):
-        action_counts = {
-            action: sum(r["action"] == action for r in results)
-            for action in (
-                "skipped_no_evidence", "skipped_evidence_unavailable",
-                "skipped_raced",
-            )
-        }
-        print(json.dumps({
-            "dry_run": bool(getattr(args, "dry_run", False)),
-            "considered": len(results),
-            "backfilled": len(repaired),
-            **action_counts,
-            "rows": results,
-        }, indent=2, ensure_ascii=False))
-        return 0
-
-    if not results:
-        print("No incomplete notify-subscription identities — nothing to repair.")
-        return 0
-
-    verb = "Would backfill" if getattr(args, "dry_run", False) else "Backfilled"
-    print(f"{verb} {len(repaired)} of {len(results)} incomplete subscription(s).")
-    for row in repaired:
-        thr = f":{row['thread_id']}" if row.get("thread_id") else ""
-        print(f"  {row['task_id']:12s} {row['platform']}:{row['chat_id']}{thr}"
-              f"  -> user_id={row['user_id']}"
-              f" user_id_alt={row['user_id_alt']} scope_id={row['scope_id']}"
-              f" ({', '.join(row['backfilled_fields'])})")
-    if skipped:
-        print(f"\nLeft untouched ({len(skipped)}).")
-        if any(r["action"] == "skipped_evidence_unavailable" for r in skipped):
-            print("  Routing evidence was unavailable; repair failed closed.")
-        if any(r["action"] == "skipped_raced" for r in skipped):
-            print("  A row changed during repair; no partial identity was written.")
-        if any(r["action"] == "skipped_no_evidence" for r in skipped):
-            print("  No unambiguous creator identity. User-less origins and shared")
-            print("  chats remain on their legitimate shared per-chat session.")
-        for row in skipped:
-            thr = f":{row['thread_id']}" if row.get("thread_id") else ""
-            print(f"  {row['task_id']:12s} {row['platform']}:{row['chat_id']}{thr}"
-                  f"  [{row['action']}]")
-    return 0
-
-
 def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     """``notify-repair --dedupe [--apply] [--all-boards] [--json]`` (t_484a3c72).
 
@@ -5737,11 +5436,9 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     """
     apply = bool(getattr(args, "apply", False))
     if getattr(args, "all_boards", False):
-        slugs = [
-            str(m.get("slug") or "").strip()
-            for m in kb.enumerating_each(kb.list_boards(include_archived=False))
-        ]
-        slugs = [s for s in slugs if s]
+        # By plain name, not by handle: under a pin the other boards must fail here, not report the pinned board's
+        # cards (and drop its rows) under their names.
+        slugs = [str(m["slug"]) for m in kb.list_boards(include_archived=False)]
     else:
         slugs = [None]
     rows: list[dict] = []
@@ -5787,7 +5484,7 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
         gone = ", ".join(f"{d['platform']}:{d['chat_id']}" for d in r["dropped"])
         print(f"  {board}{r['task_id']}  keep {r['kept']['platform']}:{r['kept']['chat_id']}"
               f" ({r['reason']})  {verb} {gone}")
-        return rc
+    return rc
 
 
 def _cmd_log(args: argparse.Namespace) -> int:
@@ -6397,7 +6094,7 @@ _HANDLERS = {
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-status": _cmd_notify_status,
     "notify-unsubscribe": _cmd_notify_unsubscribe,
-    "notify-repair": _cmd_notify_repair,
+    "notify-repair": _cmd_notify_repair_dedupe,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
@@ -6460,12 +6157,9 @@ WEB_CHAT_SURFACE: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_
 
 
 def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
-              chat_admin_key: Optional[str] = "allow_admin_from") -> str:
-    """Execute a ``/kanban …`` string and return captured stdout/stderr.
-
-    ``rest`` is everything after ``/kanban`` (may be empty).  Used from
-    both the interactive CLI (``self._handle_kanban_command``) and the
-    gateway (``_handle_kanban_command``) so formatting is identical.
+              chat_admin_key: Optional[str] = "allow_admin_from", host_paths: bool = True) -> str:
+    """Execute a ``/kanban …`` string (``rest``: everything after ``/kanban``) and return captured
+    stdout/stderr. Used from the interactive CLI and the gateway so formatting is identical.
 
     ``session_id`` is the invoking chat session. The gateway passes it
     explicitly so ``create`` stamps it and the home-session guard sees it;
@@ -6477,6 +6171,8 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     ``_CHAT_ADMIN_ONLY_ACTIONS``. ``None`` (the interactive CLI) is a shell.
     ``chat_admin_key`` is the admin-list key for the sender's scope, named in
     the refusal (``group_allow_admin_from`` for a group chat).
+    ``host_paths=False`` (a non-admin in a chat that has an admin list) refuses the forms that act on
+    this computer (``kanban_host_forms``) and marks a handoff so that no file it names is attached.
     """
     if chat_admin is None and WEB_CHAT_SURFACE.get():
         chat_admin, chat_admin_key = False, None
@@ -6484,10 +6180,11 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.
     hand = kb.HAND_TYPED_SLASH.set(True)
-    in_slash = kvi.IN_SLASH.set(True)
+    in_slash, files = kvi.IN_SLASH.set(True), WRITER_NAMES_FILES.set(host_paths)
     try:
         return _run_slash(rest, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
     finally:
+        WRITER_NAMES_FILES.reset(files)
         kvi.IN_SLASH.reset(in_slash)
         kb.HAND_TYPED_SLASH.reset(hand)
         _SLASH_SESSION_ID.reset(token)
@@ -6538,14 +6235,10 @@ def slash_action(rest: str) -> Optional[str]:
 
 def _run_slash(rest: str, *, chat_admin: Optional[bool] = None,
                chat_admin_key: Optional[str] = "allow_admin_from") -> str:
-    import io
-
     tokens = _slash_tokens(rest)
 
-    # Bare ``/kanban`` or ``/kanban help`` / ``--help`` / ``-h`` / ``?``:
-    # show the curated short-help block instead of dumping argparse's full
-    # usage tree (which is enormous and reads as garbage in a chat
-    # bubble).  Per-subcommand help still works via ``/kanban foo -h``.
+    # Bare ``/kanban`` or ``/kanban help`` / ``--help`` / ``-h`` / ``?``: show the curated short-help block instead of
+    # argparse's full usage tree (garbage in a chat bubble). Per-subcommand help still works via ``/kanban foo -h``.
     if not tokens or tokens[0] in {"help", "--help", "-h", "?"}:
         return _SLASH_KANBAN_HELP
     kanban_parser, subparsers = _slash_parser()
@@ -6582,6 +6275,8 @@ def _run_slash(rest: str, *, chat_admin: Optional[bool] = None,
     action = getattr(args, "kanban_action", None)
     if chat_admin is False and action in _CHAT_ADMIN_ONLY_ACTIONS:
         return chat_admin_refusal(action, chat_admin_key)
+    if not WRITER_NAMES_FILES.get() and (form := host_form(args)):
+        return host_form_refusal(form)
     # t_043d310e (Prism 34dced7ff3b4): a non-admin chat may set/clear only its OWN
     # session's setting; the shell CLI keeps --session for any session.
     if (chat_admin is False and action == "session-orchestrator"

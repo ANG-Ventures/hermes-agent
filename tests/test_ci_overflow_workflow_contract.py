@@ -659,14 +659,6 @@ def test_full_matrix_fits_githubs_job_output_cap():
                            if not rtp._is_dedicated_lane_file(f)}
 
 
-def test_only_the_slice_running_the_frozen_differential_fetches_its_history():
-    matrix = _generate("full")
-    flagged = [row for row in matrix["slice"] if row.get("kanban_history")]
-    assert [rtp._KANBAN_HISTORY_TEST in rtp._split_pathspec(row["files"]) for row in flagged] == [True]
-    step = next(s for s in _tests_yml()["jobs"]["test"]["steps"] if "frozen differential" in s.get("name", ""))
-    assert step["if"] == "matrix.slice.kanban_history"
-
-
 def _file_set(matrix):
     return sorted((row["index"], row["name"], row["files"]) for row in matrix["slice"])
 
