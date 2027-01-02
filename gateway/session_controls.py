@@ -174,8 +174,8 @@ def retry_target(history):
     if not found:
         return {'retry_target': None}
     row = live[found[-1]]
-    asked = turns.user_originated_turn_view(row, requests=True)
-    return {'retry_target': {'row_id': row['row_id'], 'content': turns.typed_prompt_content(asked.get('content'), row)}}
+    asked = turns.history_before_user_originated_turn([row], 0, requests=True)[1]
+    return {'retry_target': {'row_id': row['row_id'], 'content': asked.get('content')}}
 
 
 def model_only(row):

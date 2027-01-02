@@ -2428,11 +2428,8 @@ def _insert_real_user_anchor(messages: list, anchor: dict, after: int = 0) -> Co
     # end with a user turn. Never merge into a summary either: its prefix must stay at message start for summary
     # detection; repair_message_sequence merges adjacent user turns summary-first.
     # Nor into an older request (*after* ends on it), which would then read as the newer one.
-    if (
-        len(messages) == after
-        or _role(messages[-1]) != "user"
-        or ContextCompressor._is_context_summary_content(_message_text(messages[-1]))
-    ):
+    if len(messages) == after or _role(messages[-1]) != "user" or (
+            ContextCompressor._is_context_summary_content(_message_text(messages[-1]))):
         return _place(len(messages))
     # Trailing user-role scaffolding (e.g. the todo snapshot): merge instead
     # of inserting a consecutive same-role message (#55677 strict templates).
@@ -2443,9 +2440,8 @@ def _insert_real_user_anchor(messages: list, anchor: dict, after: int = 0) -> Co
 
 def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) -> CompressedUserTurnOutcome:
     """Preserve human intent, not merely a synthetic user-role placeholder."""
-    from agent.conversation_compression_reply_anchor import (
-        _continuation_marker_outcome, _ended_on_a_finished_reply, _outdated_requests_end)
-    after = _outdated_requests_end(original_messages, compressed)
+    from agent import conversation_compression_reply_anchor as reply_anchor
+    after = reply_anchor._outdated_requests_end(original_messages, compressed)
     if (not after and any(_is_turn_request(m) for m in compressed)) or _compressed_has_busy_steer(compressed):
         return "already_present"
     # Post-commit contract (#98450, mirrors _sync_micro_compact_to_db): archive_and_compact just durably
@@ -2462,7 +2458,7 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
     # result: scanning steer then user would let an older consumed steer outrank a newer real request and replay it.
     for message in reversed(original_messages):
         if _is_turn_request(message):
-            if is_compaction_summary_message(message) and _ended_on_a_finished_reply(original_messages):
+            if is_compaction_summary_message(message) and reply_anchor._ended_on_a_finished_reply(original_messages):
                 break  # a summary restated this request and it was answered since: not put back
             return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message), after)
         if not isinstance(message, dict) or message.get("role") != "tool":
@@ -2470,7 +2466,7 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
         steer_text = _extract_steer_text_from_message(message)
         if steer_text:
             return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text, "origin": "steer"}, after)
-    outcome = _continuation_marker_outcome(original_messages, compressed)
+    outcome = reply_anchor._continuation_marker_outcome(original_messages, compressed)
     if outcome == "placeholder_appended":
         stamp_origin(compressed[-1], "continuation")
     return outcome
