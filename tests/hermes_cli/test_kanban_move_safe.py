@@ -120,7 +120,7 @@ def test_a_row_whose_file_the_move_would_not_bring_refuses_it_with_the_number(ho
         with monkeypatch.context() as elsewhere:
             elsewhere.setattr(kb, "attachments_root", lambda board=None, place=place: place)
             last = _card_with_file()
-    with pytest.raises(kco.MoveRefused, match=rf"2 attachment row\(s\) .*nothing was changed.*{last}"):
+    with pytest.raises(kco.MoveRefused, match=rf"2 attachment row\(s\) .*nothing was changed.*{last} attachment \d+: "):
         kco.move(PLAN)
     assert kco.read_pointer(a).state == kco.HERE
 

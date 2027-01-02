@@ -207,6 +207,6 @@ def refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     if left.get("rows"):
         raise MoveRefused(f"{left['rows']} attachment row(s) on {old['host']} name a file that is not among the boards' own "
                           f"files, so the move would not bring it; nothing was changed. Such as {'; '.join(left['such_as'])}. "
-                          "Attach the file again or remove the row (`hermes kanban attach-rm`)")
+                          "Attach the file again or remove the row (`hermes kanban attach-rm <number>`)")
     if problems:
         raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))

@@ -25,13 +25,14 @@ The move, run on a computer that is one of its two ends (the other is reached by
    every named board's), then rsync of those copies, the attachment trees and the boards' own files. The first copy
    reserves the old home for this move (``coordinator-move/reserved``), so a second move is refused;
 2. stop: with every board's dispatch lock held, so no tick under way claims a card after the copy, the old home's
-   pointer goes to ``moving``, running cards are refused (or reclaimed with ``--release-running``), the databases are backed up again and rsync sends what changed since step 1. An archive
-   nobody wrote since step 1 is neither backed up nor sent again (:func:`_stamp`);
+   pointer goes to ``moving``, running cards are refused (or reclaimed with ``--release-running``), the databases are
+   backed up again and rsync sends what changed since step 1. An archive nobody wrote since step 1 is neither backed up
+   nor sent again (:func:`_stamp`);
 3. the new home rewrites each attachment row from the old root to its own, opens a sample of them, and only then puts
    the databases in place, pauses its dispatcher and writes ``state: here``. What it held before goes to
-   ``coordinator-move/replaced``. A
-   sample that does not open ends the move and the old home goes back to ``here``. When the answer is lost, the new
-   home is asked again (``settle``); if it cannot be reached the old home stays ``moving``, never a second writer;
+   ``coordinator-move/replaced``. A sample that does not open ends the move and the old home goes back to ``here``.
+   When the answer is lost, the new home is asked again (``settle``); if it cannot be reached the old home stays
+   ``moving``, never a second writer;
 4. the old home's pointer goes to ``away``; ``--start-cmd`` runs on the new home.
 
 A move that stops (its process is killed, an end does not answer) leaves the old home closed, never two homes:

@@ -192,7 +192,8 @@ def not_carried(root: Path, dbs: Sequence[Path]) -> dict:
     for db in dbs:
         with contextlib.closing(connect_tracked(db)) as conn:
             conn.execute("PRAGMA query_only = ON")
-            found += [f"{task}: {path}" for task, path in conn.execute("SELECT task_id, stored_path FROM task_attachments")
+            found += [f"{task} attachment {row}: {path}"
+                      for row, task, path in conn.execute("SELECT id, task_id, stored_path FROM task_attachments")
                       if not (below(path or "", known) or "").startswith(CARRIED)]
     return {"rows": len(found), "such_as": found[:3]}
 
