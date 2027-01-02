@@ -86,6 +86,42 @@ def test_a_moved_home_places_nothing_until_the_first_home_sent_its_files_and_aga
     assert again["content"] == {} and khf.take(moved, again)["want"] == {} and khf.fault(moved) == ""
 
 
+def _mirror_off(root: Path, word: str) -> None:
+    """The drain state as hermes-home writes it with the mirror off: in the state file only."""
+    (root / "fleet" / kwp.ROLES_FILE).write_text(json.dumps(
+        {"schema": 1, "hosts": {"ace-ai": {"roles": {"kanban-worker": {}}}}}), encoding="utf-8")
+    (root / "state" / "fleet-roles-runtime.json").write_text(json.dumps(
+        {"schema": 1, "mirror": False, "hosts": {"ace-ai": {"state": word}}}), encoding="utf-8")
+
+
+def test_a_drain_on_the_first_home_reaches_the_moved_one(homes):
+    first, moved, use = homes
+    _mirror_off(first, "draining")
+    khf.take(moved, khf.bundle(use(first)))
+    use(moved)
+    assert [(h.name, h.state) for h in _pool(moved).pool_hosts] == [("ace-ai", "draining")]
+    _mirror_off(first, "active")        # a resume changes the state file alone
+    again = khf.bundle(use(first), khf.read_stamp(moved)["units"])
+    assert list(again["content"]) == ["state/fleet-roles-runtime.json"]
+    khf.take(moved, again)
+    use(moved)
+    assert [(h.name, h.state) for h in _pool(moved).pool_hosts] == [("ace-ai", "active")]
+    (moved / "state" / "fleet-roles-runtime.json").unlink()     # the roles came and the state did not
+    lost = _pool(moved)
+    assert not lost.pool_hosts and "ace-ai" in lost.warnings[0]
+
+
+def test_a_move_judges_the_new_home_by_the_state_it_was_sent(homes):
+    first, moved, use = homes
+    _mirror_off(first, "draining")
+    khf.stage(moved, "tok", khf.bundle(use(first)))
+    (moved / "state").mkdir()
+    (moved / "state" / "fleet-roles-runtime.json").write_text("{its own, damaged", encoding="utf-8")
+    use(moved)
+    with fitness._fleet_as_sent(moved, "tok") as fleet:
+        assert [(h.name, h.state) for h in kwp.read_pool(fleet).pool_hosts] == [("ace-ai", "draining")]
+
+
 def test_the_first_home_and_a_computer_without_the_board_are_never_held(homes):
     first, moved, use = homes
     use(first)

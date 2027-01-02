@@ -2528,6 +2528,7 @@ def _turn_runtime_footer(agent, session: dict | None, turn_seconds: float | None
     """
     try:
         from agent.duet_receipt import is_duet_provider
+        from agent.fallback_notice import lane_name
         from gateway.runtime_footer import build_footer_line
 
         comp = getattr(agent, "context_compressor", None)
@@ -2541,7 +2542,7 @@ def _turn_runtime_footer(agent, session: dict | None, turn_seconds: float | None
             user_config=_load_cfg(),
             platform_key="desktop",
             model=getattr(agent, "model", None),
-            provider=getattr(agent, "provider", None),
+            provider=lane_name(agent),
             context_tokens=context_tokens,
             context_length=context_length,
             cwd=_display_session_cwd(session) if session else "",

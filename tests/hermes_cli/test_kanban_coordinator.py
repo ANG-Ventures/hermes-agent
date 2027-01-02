@@ -443,7 +443,7 @@ def test_a_first_home_that_dies_while_it_takes_the_board_back_follows_and_feeds_
 @needs_rsync
 def test_a_move_typed_on_a_computer_that_only_follows_the_board_changes_nothing(hosts, monkeypatch):
     """Reader H1: after a -> b, ``move --to a`` typed on a third computer sent its own (absent) files to a before
-    any check, and a's three files were deleted under "nothing was changed"."""
+    any check, and a's files were deleted under "nothing was changed"."""
     from hermes_cli import kanban_home_files as khf
     a = hosts("a")
     _card_with_file()
@@ -457,7 +457,7 @@ def test_a_move_typed_on_a_computer_that_only_follows_the_board_changes_nothing(
     monkeypatch.setattr(kco, "same_host", lambda one, other, root=None: False)     # c is another computer than a
     with pytest.raises(kco.MoveRefused, match="has no card to give"):
         kco.move(kco.MovePlan(to="a", remote_cmd=REMOTE_CMD))
-    assert [(a / rel).read_text() for rel in khf.FILES] == ["a's own\n"] * 3
+    assert [(a / rel).read_text() for rel in khf.FILES] == ["a's own\n"] * len(khf.FILES)
     assert not (a / "kanban" / kco.STAGING / kco.MOVER).exists() and not list((a / "kanban" / kco.STAGING).glob("in-*"))
 
 

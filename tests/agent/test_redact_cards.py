@@ -1524,3 +1524,11 @@ def test_native_vision_meta_image_url_is_masked_before_the_clip():
         env = _build_native_vision_tool_result(url, "q", "data:image/png;base64,AA", 2)
     meta_url = env["meta"]["image_url"]
     assert len(meta_url) == 200 and not re.search(r"\d{5,}", meta_url)
+
+
+def test_native_vision_image_name_is_masked_before_the_clip():
+    """The text part names the image: a card cut by the 200-character clip must not show clear digits."""
+    from tools.vision_tools import _build_native_vision_tool_result
+    with _cfg():
+        env = _build_native_vision_tool_result(f"/tmp/{'a' * 190} {DISC}.png", "", "data:image/png;base64,AA", 2)
+    assert env["content"][0]["text"].endswith('aaa XXXXXXXXX"')
