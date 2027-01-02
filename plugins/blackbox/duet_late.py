@@ -9,6 +9,10 @@ Exactly once: the shim gives an amount either in a response or here; asked again
 message the row already counts is skipped. So no state is kept here: every sweep reads the ledger's unsettled rows and those
 that ended in the last WATCH_S, and a turn whose process went away is settled by the next Duet turn's sweep.
 
+A kanban worker's process ends with its turn, so nobody sweeps its profile's ledger, where its turn is (one from a pool
+host comes home with its transcript, ``move.take``). The watcher of the root home sweeps the ledgers of all its profiles
+too (:func:`sweep_profiles`, t_738fa86f).
+
 One shim runs on each relay host and each holds only its own amounts, while the door this process dials answers with one of
 them. ``blackbox.duet_late_urls`` lists the others (loopback links), and every sweep asks those too (t_a2386618).
 
@@ -24,18 +28,22 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from agent import duet_receipt
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
 EVERY_S = 60.0
+PROFILES_EVERY_S = 600.0   # the profiles' ledgers: every Duet turn of LOOKBACK_S in them is asked about each time
 WATCH_S = 1200.0           # a call is open 240 s, its last step may take minutes: keep asking this long after a turn
 LOOKBACK_S = 2 * 86400.0   # the shim keeps an amount 7 days
 IN_LATER_TURN = "in_later_turn"   # the Duet turn went on into a later turn of ours, whose amount has this step's cost too
@@ -136,15 +144,15 @@ def _booked(conn: Any, turn_id: str, late: list[dict[str, Any]], close: bool) ->
     return (turn, receipts, added) if receipts != before else None
 
 
-def book(turn_id: str, rows: list[dict[str, Any]], close: bool = False) -> float:
-    """Put the shim's late amounts on the turn's row; close: nothing more will come, so settle the rest from the ledger.
-    -> the USD added (0.0 when all of it was there already)."""
+def book(turn_id: str, rows: list[dict[str, Any]], close: bool = False, ledger: Path | None = None) -> float:
+    """Put the shim's late amounts on the turn's row; close: nothing more will come, so settle the rest from the ledger
+    (this profile's, or the one given). -> the USD added (0.0 when all of it was there already)."""
     from plugins.blackbox import store
 
     late = [r for r in map(_receipt, rows) if r["ok"]]
     if not (late or close):
         return 0.0
-    with store._connect() as conn:
+    with store._connect(ledger) as conn:
         if _booked(conn, turn_id, late, close) is None:   # most sweeps: no write lock for nothing new
             return 0.0
         conn.execute("BEGIN IMMEDIATE")   # two processes may sweep one ledger
@@ -168,17 +176,18 @@ def book(turn_id: str, rows: list[dict[str, Any]], close: bool = False) -> float
     return added
 
 
-def sweep(url: str) -> None:
-    """Ask for every Duet turn of the ledger that is unsettled or ended just now (a settled one can have left a later call
-    open). Raises OSError when the shim is away or has no such verb."""
+def sweep(url: str, ledger: Path | None = None) -> None:
+    """Ask for every Duet turn of this profile's ledger that is unsettled or ended just now (a settled one can have left a
+    later call open). In another ``ledger``, every one: a worker's turn can come home long after it ended. Raises OSError
+    when the shim is away or has no such verb."""
     from plugins.blackbox import store
 
     now, others, all_asked = time.time(), _other_urls(), True
-    with store._connect() as conn:
+    with store._connect(ledger) as conn:
         turns = conn.execute(
             "SELECT turn_id, ts_end, cost_status FROM turns WHERE ts_start >= ? "
             "AND (provider = ? OR cost_receipts_json IS NOT NULL) AND (cost_status IN (?, ?, ?) OR ts_end >= ?)",
-            (now - LOOKBACK_S, duet_receipt.PROVIDER, *_UNSETTLED, now - WATCH_S)).fetchall()
+            (now - LOOKBACK_S, duet_receipt.PROVIDER, *_UNSETTLED, 0 if ledger else now - WATCH_S)).fetchall()
     for t in turns:
         try:
             pending, rows = _ask(url, t["turn_id"])
@@ -194,7 +203,7 @@ def sweep(url: str) -> None:
             if pending:   # book all of it at once: a row that looks settled is not asked about for long
                 continue
             over = all_asked and t["cost_status"] in _UNSETTLED and (t["ts_end"] or now) < now - WATCH_S
-            added = book(t["turn_id"], rows, close=over)
+            added = book(t["turn_id"], rows, over, ledger)
         except Exception as exc:   # this turn's own fault: the others are still asked about
             if isinstance(exc, OSError) and (not isinstance(exc, urllib.error.HTTPError) or exc.code == 404):
                 raise   # no shim, or one without the verb
@@ -202,6 +211,15 @@ def sweep(url: str) -> None:
             continue
         if added:
             logger.info("blackbox: turn %s cost %.4f USD more after it ended (Duet, estimated)", t["turn_id"], added)
+
+
+def sweep_profiles(url: str) -> None:
+    """:func:`sweep` the ledger of every profile under this home; a named profile's home has none."""
+    for ledger in sorted(get_hermes_home().glob("profiles/*/blackbox/turns.db")):
+        try:
+            sweep(url, ledger)
+        except sqlite3.Error as exc:   # this ledger's own fault; a shim that is away (OSError) ends it for all
+            _log_failure("ledger %s" % ledger, exc)
 
 
 def _log_failure(what: str, exc: Exception) -> None:
@@ -212,6 +230,7 @@ def _log_failure(what: str, exc: Exception) -> None:
 
 
 def _watch(url: str, key: str) -> None:
+    profiles_due = 0.0
     while True:
         with _lock:   # with watch(): a turn that ends now either moves the end on or starts the next watcher
             if time.monotonic() >= _watching[key]:
@@ -220,6 +239,9 @@ def _watch(url: str, key: str) -> None:
         time.sleep(EVERY_S)
         try:
             sweep(url)
+            if time.monotonic() >= profiles_due:
+                sweep_profiles(url)
+                profiles_due = time.monotonic() + PROFILES_EVERY_S
         except Exception as exc:
             _log_failure("sweep", exc)
 
