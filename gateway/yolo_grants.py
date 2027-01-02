@@ -79,15 +79,13 @@ class YoloGrants:
         """Take back every ON of *session_key* but *keep*, with *held*, the one its row names, and *others*. True when
         that alone switches the chat off: *held* was there, and none is left."""
         chat, records = f"{_chat(session_key)}-", {_record(name) for name in (held, *others)} - {None}
-        removed, left = set(), False
+        removed, left, found = set(), False, []
         try:
             found = [name for name in self._names()
                      if name != keep and (_record(name) in records or (name.startswith(chat) and _record(name)))]
-            if keep is None and not self.settled_mark.exists():
-                self._touch(chat + _OFF)
         except OSError as exc:
+            left = True
             logger.warning("gateway.session: could not take back the /yolo of %s: %s", session_key, exc)
-            return False
         for name in found:
             try:
                 (self.folder / name).unlink()
@@ -97,6 +95,11 @@ class YoloGrants:
             except OSError as exc:
                 left = True
                 logger.warning("gateway.session: could not take back the /yolo of %s: %s", session_key, exc)
+        if keep is None and not self.settled_mark.exists():
+            try:
+                self._touch(chat + _OFF)
+            except OSError as exc:
+                logger.warning("gateway.session: could not note the /yolo off of %s: %s", session_key, exc)
         if removed:
             fsync_directory(self.folder)  # it may be all that is left of this OFF
         return _record(held) in removed and not left
