@@ -894,9 +894,10 @@ class HindsightClient(_DirectRestMem0Client):
     # ---- a correction and the fact it replaces ------------------------------
     def _is_one_fact(self, fact: dict) -> bool:
         """The memory of this live fact is that one fact, and nobody told its claims apart. Not so when another fact of it was
-        hidden since the memory was last stored: the two were live together. One hidden before that is a copy, in whatever
-        words: storing a memory again makes all its facts anew and leaves the archive as it is. A fact that is the whole
-        saved text makes every claim of the memory, whatever was hidden beside it. In doubt: one fact, so nothing is hidden at once."""
+        hidden since the memory was last stored: the two were live together. One hidden before that may be a copy from an
+        earlier store, in whatever words (v1.3.2 drops those when the text changed, and makes no fact when it did not). A fact
+        that is the whole saved text makes every claim of the memory, whatever was hidden beside it. In doubt: one fact, so
+        nothing is hidden at once."""
         doc, text = fact["document_id"], " ".join(fact["text"].split())
         if len(self._facts(document_id=doc)[0]) > 1:
             return False
