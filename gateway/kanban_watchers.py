@@ -2693,6 +2693,7 @@ class GatewayKanbanWatchersMixin:
                                 lifecycle_channel[0], _hr.tag_line(msg, f"suppressed:{_why_suppressed}"),
                             )
                         elif ev.id in _alerts_ids:
+                            lane_dedupe.pass_on(d, ev.id)
                             continue  # t_5763e008: the wake into the #alerts home is the delivery
                         if ev.id in plan.get("replay", ()) or ev.id in _sent_event_ids:
                             continue  # posted by an earlier try that was put back
@@ -2760,11 +2761,10 @@ class GatewayKanbanWatchersMixin:
                             # the self-post outcome, not by skipping the send.
                             continue
                         if not send_passive:
-                            # Wake-only subscriptions intentionally skip the
-                            # visible platform message. The retained wake path
-                            # below is the sole delivery — the failure counter
-                            # is resolved (reset or bumped) by the wake
-                            # outcome there, not by skipping the send here.
+                            # Wake-only: no visible message. The wake below is the sole
+                            # delivery, and its outcome there, not this skip, resolves the
+                            # failure counter (reset or bumped).
+                            lane_dedupe.pass_on(d, ev.id)
                             continue
                         # t_16b4b185: a notice for a card whose home session is ANOTHER
                         # chat is the card's agent-inbox item, not a post here. Counted

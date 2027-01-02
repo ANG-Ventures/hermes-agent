@@ -66,6 +66,10 @@ _FIXES = (
     ("requires:",
      "the capability the card requires is on no pool host it may use. Fix: correct the "
      "`requires:` line, or pin the host that serves it."),
+    ("not_on_host",
+     "the one host this card may start on (a `host:` pin, or the host that holds its files) is left out by its own "
+     "`not-on:` line, or that line names no host the pool knows. Fix: correct the `not-on:` line, drop the pin, or push "
+     "the work off that host."),
     ("studio_default_deny:",
      "the card needs a capability only the Mac Studio has, and it is not on the Studio allowlist "
      "(kanban.placement.studio_default_deny.allow), so it waits instead of starting there (t_062a5948). Fix: the "

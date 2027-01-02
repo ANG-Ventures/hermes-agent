@@ -1882,6 +1882,16 @@ rejection), or `off` (no entry warning, notice, or derivation). Legacy booleans
 remain supported: `true` means `refuse`, `false` means `off`. Refusal is not armed
 by default. An absent or invalid capability map retains the existing safe-local behavior.
 
+To keep a card off a host, write a line `not-on: <host>[, <host>]` in its body (a pool host,
+one of its registered aliases, or `studio`), for example `not-on: mbp-2026` for work that must
+not go to a laptop. It holds for every start, retry and review run, and for
+`hermes kanban admit`. The line is about where the card is placed, that is its workspace and its
+commands. A card that no other host can take waits with the reason `not_on_left_out`. One that
+could start on that host only (a `host:` pin, files kept there) waits with `not_on_host`; a
+worktree card whose clone there is clean and pushed moves to another host instead. A word that
+names no host holds the card too, so a typo never places it. `hermes kanban allocation <id>`
+shows the line.
+
 Card prose alone never pins a card to the Studio
 (`kanban.placement.prose_pins_advisory`, root config, read per tick, default
 `true`). A `CARD_NEEDS` match, a body-sniffed capability or a skill named in the

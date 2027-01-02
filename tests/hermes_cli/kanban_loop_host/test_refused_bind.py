@@ -27,6 +27,7 @@ from tests.hermes_cli.test_kanban_survivor_residue import git, make_repo
 pytestmark = pytest.mark.platforms("linux", "macos")
 
 SLUG = "ANG-Ventures/hermes-home"
+heads: list = []     # the ``head`` each clone of the running test was asked to contain
 
 
 @pytest.fixture
@@ -34,6 +35,7 @@ def ported(root, load1, monkeypatch, tmp_path):
     """A worktree card ported to ace-ai, which then refused its loop for the commit a stub would run there now. The
     start line holds, ci-box and ace-ai are both ready for loops and both hold the repo's mirror."""
     load1[0] = 90.0
+    heads.clear()
     _switch(root, monkeypatch, "ci-box", "ace-ai")
     repo = tmp_path / "anchor"
     repo.mkdir()
@@ -45,7 +47,7 @@ def ported(root, load1, monkeypatch, tmp_path):
     (root / "fleet" / kwt.MIRRORS_FILE).write_text(json.dumps({"schema": 1, "repos": {
         SLUG: {"mirror": "/srv/ci/git-mirrors/hermes-home-mirror.git", "hosts": ["ci-box", "ace-ai"]}}}))
     cloned = []
-    monkeypatch.setattr(kwt, "clone_on_host", lambda host, *a, **k: cloned.append(host.name))
+    monkeypatch.setattr(kwt, "clone_on_host", lambda host, *a, **k: cloned.append(host.name) or heads.append(k.get("head")))
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="wt", assignee="alpha", body="do it", workspace_kind="worktree",
                              workspace_path=str(repo))
@@ -67,10 +69,12 @@ def _row(conn, tid):
 def test_a_clean_clone_on_the_host_that_refused_lets_the_card_go_to_another_host(ported, monkeypatch):
     conn, tid, pool, repo, cloned = ported
     asked = []
-    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None: asked.append((host.name, path, within)) or (True, "abc123"))
+    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None, publish=None: asked.append(
+        (host.name, path, within, publish)) or (True, "abc123"))
     res, spawned = _held_dispatch(conn, _plan(), spawn_limit=0)
-    assert asked == [("ace-ai", pool, f"wt/{tid}")]
+    assert asked == [("ace-ai", pool, f"wt/{tid}", f"https://github.com/{SLUG}.git")]
     assert res.placement_waits.get(tid) is None and spawned == [(tid, True)] and res.placed == [(tid, "ci-box")]
+    assert heads == ["abc123"]          # Prism f1fe84ee8680: the next clone must contain what the last run left
     assert cloned == ["ci-box"] and kwt.ported_host(conn, tid, _row(conn, tid)[1]) == "ci-box"
     handed = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind=?",
                                      (tid, kwt.HANDOVER_EVENT)).fetchone()[0])
@@ -80,7 +84,7 @@ def test_a_clean_clone_on_the_host_that_refused_lets_the_card_go_to_another_host
 
 def test_a_clone_with_work_on_it_keeps_the_card_on_the_host_that_refused(ported, monkeypatch):
     conn, tid, pool, _repo, cloned = ported
-    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None: (False, "local commits not on any remote"))
+    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None, publish=None: (False, "local commits not on any remote"))
     res, spawned = _held_dispatch(conn, _plan(), spawn_limit=0)
     wait = res.placement_waits[tid]
     assert wait.startswith(f"port_stranded:ace-ai ({pool}: local commits not on any remote; ace-ai refused the "
@@ -93,7 +97,7 @@ def test_a_refusal_for_an_older_commit_or_by_another_host_keeps_the_bind(ported,
     """Only a refusal that still stands, by the host the clone is on, ends the bind."""
     conn, tid, pool, _repo, _cloned = ported
     asked = []
-    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None: asked.append(host.name) or (True, "abc123"))
+    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None, publish=None: asked.append(host.name) or (True, "abc123"))
     with kb.write_txn(conn):
         conn.execute("UPDATE task_events SET payload=? WHERE task_id=? AND kind=?",
                      (json.dumps({"host": "ci-box", "commit": COMMIT, "rc": 96}), tid, stub_mod.REFUSED))
@@ -106,12 +110,67 @@ def test_a_card_no_other_host_can_run_the_loop_of_keeps_its_bind(ported, monkeyp
     """Prism 1f64b92b5ae9: handed over with no other loop host, the card was ported back to the host that refused it."""
     conn, tid, pool, _repo, cloned = ported
     asked = []
-    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None: asked.append(host.name) or (True, "abc123"))
+    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None, publish=None: asked.append(host.name) or (True, "abc123"))
     with kb.write_txn(conn):
         kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ci-box", "commit": COMMIT, "rc": 96})
     _held_dispatch(conn, _plan(), spawn_limit=0)
     assert asked == [] and cloned == [] and _row(conn, tid) == ("scratch", pool)
     assert kwt.ported_host(conn, tid, pool) == "ace-ai"
+
+
+def test_a_not_on_line_ends_the_bind_of_a_card_ported_to_that_host(ported, monkeypatch):
+    """The line was added after the port: the next run starts on another host, also with no refusal on record."""
+    conn, tid, _pool, _repo, cloned = ported
+    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None, within=None, publish=None: (True, "abc123"))
+    with kb.write_txn(conn):
+        conn.execute("DELETE FROM task_events WHERE task_id=? AND kind=?", (tid, stub_mod.REFUSED))
+        conn.execute("UPDATE tasks SET body='do it\nnot-on: ace-ai' WHERE id=?", (tid,))
+    res, _spawned = _held_dispatch(conn, _plan(), spawn_limit=0)
+    assert res.placed == [(tid, "ci-box")] and cloned == ["ci-box"]
+
+
+@pytest.fixture
+def clone(tmp_path, monkeypatch):
+    """The card's clone on its port host, on a branch of the worker's own that is on origin: ``(ws, origin, probe)``."""
+    _granted(monkeypatch)
+    g = "G=('https://github.com/',"
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", ks._REMOTE_PROOF.replace(g, g + repr(str(tmp_path) + "/") + ","))
+    ws, origin = tmp_path / "ws", tmp_path / "origin.git"
+    make_repo(ws, origin)
+    git(ws, "remote", "set-head", "origin", "main")
+    git(ws, "checkout", "-q", "-b", "topic")
+    (ws / "code.py").write_text("value = 2\n")
+    git(ws, "commit", "-qam", "work")
+    git(ws, "push", "-q", "origin", "HEAD:topic")
+
+    def here(argv, **kw):
+        kw.pop("env")
+        return subprocess.run(["sh", "-c", argv[-1]], **kw)
+
+    host = SimpleNamespace(name="ace-ai", target="unused", ssh_port=22)
+    return ws, origin, lambda: kwt.probe_clone(host, str(ws), here, within="wt/t_1", publish=str(origin))
+
+
+def test_a_head_on_the_workers_own_branch_is_put_on_the_card_branch(clone):
+    """Held with no way out but a person's push. Everything is on GitHub already; only the card branch lacked it."""
+    ws, origin, probe = clone
+    head = git(ws, "rev-parse", "HEAD")
+    assert probe() == (True, head)
+    assert git(origin, "rev-parse", "wt/t_1") == head
+    assert probe() == (True, head), "asked again, for one after a push whose answer was lost"
+
+
+def test_a_card_branch_with_other_commits_is_not_overwritten(clone):
+    ws, origin, probe = clone
+    git(ws, "checkout", "-q", "-b", "other", "origin/main")
+    (ws / "code.py").write_text("value = 3\n")
+    git(ws, "commit", "-qam", "other work")
+    git(ws, "push", "-q", "origin", "HEAD:wt/t_1")
+    git(ws, "checkout", "-q", "topic")
+    other = git(origin, "rev-parse", "wt/t_1")
+    ok, why = probe()
+    assert not ok and why.startswith(kwt.NOT_ON_BRANCH) and "could not be pushed" in why
+    assert git(origin, "rev-parse", "wt/t_1") == other
 
 
 @pytest.mark.parametrize("pushed_to, proven", [(None, True), ("wt/t_1", True), ("topic", False)])

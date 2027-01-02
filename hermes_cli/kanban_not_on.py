@@ -1,0 +1,113 @@
+"""``not-on: <host>[, <host>]`` in a card's body: the hosts the card is never placed on (t_669cf653).
+
+2026-12-30: the retry of a private card went to a laptop that leaves the house, and nothing in the card could say no.
+The line is hard, on every start and every retry. The allocator is asked only for the other pool hosts (:func:`limit`).
+A route that leaves no choice (a pin, the host that holds the card's files, a local start) and ``kanban admit`` are
+refused by name (:func:`refuses`). The placement decides, not the agent loop: ``not-on: studio`` keeps the card's
+workspace and commands off the Studio.
+
+A word that names no host holds the card, as an unknown ``host:`` pin does: read past, a typo would place the card on the
+host its author meant to leave out.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Sequence
+from typing import Any, NamedTuple, Optional
+
+from hermes_cli.kanban_db_attrs import own_body
+from hermes_cli.kanban_host_limits import Limit
+
+_LINE = re.compile(r"^[ \t]*not-on:[ \t]*(.*?)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
+REFUSED = "not_on_host"        # the one host the card could start on is left out, or the line names no host
+LEFT_OUT = "not_on_left_out"   # no other host takes the card now
+
+
+class NotOn(NamedTuple):
+    hosts: tuple[str, ...]      # pool host ids and ``studio``, lower-case
+    unknown: tuple[str, ...]    # words that name no host
+
+
+def read(body: Optional[str]) -> Optional[NotOn]:
+    """What the card's ``not-on:`` lines say, or None without one."""
+    lines = _LINE.findall(body or "")
+    if not lines:
+        return None
+    from hermes_cli import kanban_db as kb, kanban_worker_pool as kwp
+    fleet = kb.kanban_home() / "fleet"
+    known, aliases = kwp.known_host_ids(fleet), kwp.pin_aliases(fleet)
+    hosts: dict[str, None] = {}
+    unknown: dict[str, None] = {}
+    for line in lines:
+        for word in re.split(r"[,\s]+", kwp._REACH_NOTE_RE.split(line, maxsplit=1)[0]):
+            word = word.strip("`'\".;").lower()
+            if not word:
+                continue
+            host = kwp._resolve_pin_words((word,), known, aliases)[0]
+            if host is None and not known:
+                host = word     # no pool files to ask: the name as it is written
+            if host in (None, kwp.PIN_ANY):
+                unknown[word] = None
+            else:
+                hosts[host.lower()] = None
+    return NotOn(tuple(hosts), tuple(unknown))
+
+
+def leaves_out(body: Optional[str], host: str) -> bool:
+    """Whether the card's line names ``host``."""
+    said = read(body)
+    return said is not None and host.lower() in said.hosts
+
+
+def refuses(body: Optional[str], host: Optional[str]) -> Optional[str]:
+    """Why the card may not start on ``host`` (None: the dispatcher's own), as its wait reason; None when it may."""
+    said = read(body)
+    if said is None:
+        return None
+    if said.unknown or not said.hosts:
+        what = f"names {', '.join(said.unknown)}, which is no host the pool knows" if said.unknown else "names no host"
+        return f"{REFUSED} (the card's `not-on:` line {what}: correct the line)"
+    name = (host or "studio").lower()
+    return f"{REFUSED} ({name}: left out by the card's `not-on:` line)" if name in said.hosts else None
+
+
+def start_wait(row: Any, host: str, cache: dict) -> Optional[str]:
+    """The last look before a start on pool host ``host``: the card's line, then the host's own hold."""
+    from hermes_cli import kanban_pause_hold
+    return refuses(own_body(row), host) or kanban_pause_hold.destination_wait(host, cache)
+
+
+def hold(row: Any, route: tuple[str, Optional[str]]) -> tuple[str, Optional[str]]:
+    """``route``, or the wait that replaces it when it leads to a host the card's line leaves out."""
+    kind, arg = route
+    if kind == "wait":
+        return route
+    body = own_body(row)
+    if kind == "portable":      # :func:`limit` narrows it; here only a line that cannot be read holds it
+        said = read(body)
+        why = refuses(body, None) if said is not None and (said.unknown or not said.hosts) else None
+    else:
+        why = refuses(body, arg if kind in ("pin", "origin") else None)
+    return ("wait", why) if why else route
+
+
+def limit(row: Any, pool_hosts: Iterable[str]) -> Optional[Limit]:
+    """The pool hosts the line leaves; None when it leaves out none of them."""
+    said, pool = read(own_body(row)), tuple(pool_hosts)
+    left = pool if said is None else tuple(h for h in pool if h.lower() not in said.hosts)
+    return None if len(left) == len(pool) else Limit(left, lambda _host: "the card's `not-on:` line")
+
+
+def named(row: Any, route: str, plan: Any, only: Optional[Sequence[str]], refusal: str) -> str:
+    """The pool's ``refusal`` of a card, with the hosts its line left out when the pool could choose (``portable``)."""
+    left = limit(row, plan.hosts) if route == "portable" else None
+    if left is None:
+        return refusal
+    out = ", ".join(h for h in plan.hosts if left.drops(h))
+    return f"{LEFT_OUT} ({out}: the card's `not-on:` line; other hosts: {refusal if only else 'none the card can use'})"
+
+
+def text(said: NotOn) -> str:
+    """The line as ``kanban allocation <id>`` shows it."""
+    unknown = f" (no host the pool knows: {', '.join(said.unknown)}; the card waits)" if said.unknown else ""
+    return f"not-on: {', '.join(said.hosts) or '-'}{unknown}"

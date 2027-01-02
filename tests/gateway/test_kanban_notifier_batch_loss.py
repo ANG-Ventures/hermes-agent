@@ -398,6 +398,17 @@ def test_a_crash_whose_line_was_given_up_does_not_silence_a_new_cards(one_board,
     assert a in notice and b in notice and chat.count("later") == 1
 
 
+def test_a_wake_only_cards_crash_does_not_silence_a_notify_cards(one_board, monkeypatch):
+    """Both crash for one cause in one tick and the wake-only card, which posts no line, is collected first. The
+    lane's one line was its to carry, so nobody posted it."""
+    crash = ("crashed", {"error": "worker unavailable"})
+    a, b = _card(crash, mode="wake"), _card(crash)
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 1)
+    [notice] = [line for line in chat.lines if "worker unavailable" in line]
+    assert a in notice and b in notice
+
+
 def test_a_crash_a_notice_covered_posts_no_line_of_its_own(one_board, monkeypatch):
     """One notice names A, which crashed twice, and B. A later line of each batch fails, and both come again when the
     lane's quiet window has ended."""

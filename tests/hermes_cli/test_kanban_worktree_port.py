@@ -1155,6 +1155,30 @@ def test_clone_script_pins_a_reused_workspace_to_the_tip(tmp_path):
     assert subprocess.run(["sh", "-c", sc], capture_output=True).returncode == 5
 
 
+def test_a_reused_clone_gets_the_handed_over_head_or_is_refused(tmp_path):
+    """Prism f1fe84ee8680: a checkout left at A was taken as it was, though the run before had stopped at B."""
+    origin, mirror = _origin_with_feature(tmp_path)
+    plain = lambda ws, **kw: subprocess.run(  # noqa: E731
+        ["sh", "-c", kwt.clone_script(str(ws), SLUG, str(mirror), "feature", url=str(origin), **kw)],
+        capture_output=True, text=True)
+    ws, diverged = tmp_path / "ws", tmp_path / "diverged"
+    assert plain(ws).returncode == plain(diverged).returncode == 0
+    _git("checkout", "-q", "feature", cwd=origin)
+    _commit(origin, "b")
+    _git("checkout", "-q", "main", cwd=origin)
+    sha_b = _ref(origin, "feature")
+    sha_a = _ref(ws, "HEAD")
+    assert plain(ws).returncode == 0 and _ref(ws, "HEAD") == sha_a != sha_b, "not told the head, it starts on old files"
+    assert plain(ws, head=sha_b).returncode == 0 and _ref(ws, "HEAD") == sha_b
+    _commit(ws, "c")                                        # ahead of the head: it contains it, and stays
+    ahead = _ref(ws, "HEAD")
+    assert plain(ws, head=sha_b).returncode == 0 and _ref(ws, "HEAD") == ahead
+    _commit(diverged, "own work")                           # local work in the way: refused, not reset
+    own = _ref(diverged, "HEAD")
+    got = plain(diverged, head=sha_b)
+    assert got.returncode == 5 and sha_b in got.stderr and _ref(diverged, "HEAD") == own
+
+
 # ---- dirty own tree carried into the pool clone, never pushed (t_894be273) ----
 
 def _local_ssh(calls):

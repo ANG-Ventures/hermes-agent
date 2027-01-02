@@ -378,6 +378,9 @@ def page_dropped_result(directory: Path, delegation_id: str) -> None:
 
 def unit_stores(home: Path) -> dict[str, str]:
     """Every attempt whose store is still under ``delegation-units/`` and where it stands."""
+    waits = "its unit runs, or its import has not begun" if imports_on() else (
+        "its unit runs, or it has ended and nothing imports it: delegation.unit_store is home, so the gateway leaves it "
+        "alone; `hermes sessions import-unit <name>` imports it")
     root, out = Path(home) / "delegation-units", {}
     for path in sorted(root.iterdir()) if root.is_dir() else ():
         name = path.name.partition(".")[0]
@@ -388,7 +391,7 @@ def unit_stores(home: Path) -> dict[str, str]:
         elif path.suffix == ".done":
             out.setdefault(name, "imported, but its files are not deleted yet")
         else:
-            out[name] = "being imported" if path.suffix == ".closing" else "its unit runs, or its import has not begun"
+            out[name] = "being imported" if path.suffix == ".closing" else waits
     return out
 
 

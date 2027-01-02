@@ -1133,6 +1133,8 @@ def _notifier_deliveries(monkeypatch, claimed: dict) -> list:
              {key: d[key] for key in ("home", "self_event_ids", *_BOARD_FACTS)}) for d in got]
 
 
+@pytest.mark.slow_test(180, reason="a board move and each claim answered by the other home in a child process; "
+                                   "77 s measured on gpu-box at load 360")
 def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
     from gateway import kanban_watchers_notifier as kwn
     from hermes_cli import kanban_db_notify as kbn
@@ -1877,6 +1879,8 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
     fitness.refuse_unfit(old, {**old, "problems": []})
 
 
+@pytest.mark.slow_test(180, reason="two whole moves between homes, each several child processes; "
+                                   "62 s measured on gpu-box at load 360")
 @needs_rsync
 def test_the_board_comes_back_only_with_a_route_for_the_home_it_leaves(hosts):
     a = hosts("a")

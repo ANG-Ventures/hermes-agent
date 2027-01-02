@@ -149,9 +149,10 @@ def _get_storage_retry() -> bool:
     return is_truthy_value(_load_config().get("storage_retry"), default=False)
 
 def _get_background_runtime() -> str:
-    """delegation.background_runtime: ``"kanban"`` runs an eligible restart-durable background unit as a
-    card on the internal ``delegations`` board (docs/dev/delegate-background-on-kanban-runtime.md);
-    anything else (default ``"in_process"``) keeps it a gateway thread."""
+    """delegation.background_runtime: ``"kanban"`` (the default, ``config_defaults.py``) runs an eligible
+    restart-durable background unit as a card on the internal ``delegations`` board
+    (docs/dev/delegate-background-on-kanban-runtime.md); any other value, and a config that cannot be
+    read, keeps it a gateway thread."""
     value = str(_load_config().get("background_runtime") or "in_process").strip().lower()
     return "kanban" if value == "kanban" else "in_process"
 

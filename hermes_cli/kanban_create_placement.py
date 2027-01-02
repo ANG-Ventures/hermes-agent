@@ -18,6 +18,8 @@ import re
 from types import SimpleNamespace
 from typing import Optional
 
+from hermes_cli import kanban_not_on
+
 _log = logging.getLogger(__name__)
 
 _ROW_SQL = ("SELECT id, assignee, body, skills, workspace_kind, workspace_path, no_worker, priority, "
@@ -111,6 +113,9 @@ def _unplanned_route(conn, row, cfg, held: dict, pause_cache: dict) -> "tuple[st
         pinned = kbd._pinned_route(row, route, pins, None, {}, planned=False)
         if pinned != route:
             route, rule = pinned, "worktree operator pin"
+    left = kanban_not_on.hold(row, route)
+    if left != route:
+        route, rule = left, "not-on line"
     return route[0], route[1], rule
 
 
@@ -161,7 +166,8 @@ def preview_line(conn, task_id: str) -> Optional[str]:
         if record_switch.mode("placement") == "on":
             row = kbd._PlacementRow(row, attrs.requirements(conn, task_id))
         body = row["body"] or ""
-        door = _door_note(conn, task_id)
+        said = kanban_not_on.read(body)
+        door = (f" ({kanban_not_on.text(said)})" if said else "") + _door_note(conn, task_id)
         # Fleet pause hold first, as the dispatcher does (t_133d6efd), plan or no plan: a held card is never handed
         # to a route entry, and the line says it is held instead of naming a host it will not run on.
         pause_cache: dict = {}
