@@ -307,12 +307,64 @@ def give_back(root: Path) -> list[str]:
     return [str(home / ".env") for home in homes if (home / ".env").is_file()]
 
 
+def _pool_rows(root: Path, sent: dict) -> dict:
+    """``{host: row}`` as this home's pool would read them once ``sent`` is written: the state file over the tracked
+    roles, without the rows it drops. ValueError when it would refuse the files."""
+    from hermes_cli import kanban_worker_pool as kwp
+    texts = {unit: base64.b64decode(sent["content"][unit]["b64"])
+             for unit in (FILES[0], ROLES_STATE) if unit in sent["content"]}
+    if FILES[0] not in texts and (root / FILES[0]).is_file():
+        here = (root / FILES[0]).read_bytes()
+        if _sha(here) == sent["digests"].get(FILES[0]):     # changed on this home, it says nothing of the first one
+            texts[FILES[0]] = here
+    with tempfile.TemporaryDirectory(prefix="kanban-home-files-") as tmp:
+        for unit, data in texts.items():
+            _write(Path(tmp) / unit, data)
+        try:
+            tracked = json.loads(texts.get(FILES[0], b'{"schema": 1, "hosts": {}}').decode("utf-8-sig"))
+            doc = roles_runtime.overlay(Path(tmp) / FILES[0], tracked)
+            kwp.parse_roles({**doc, "hosts": {}})
+        except ValueError as exc:
+            raise ValueError(f"the first home's file is damaged: {str(exc).replace(tmp + os.sep, '')}") from None
+    rows = {}           # a host in the state file alone has no tracked row to judge its record by: it proves nothing
+    for host, row in doc["hosts"].items():
+        try:
+            kwp.parse_roles({**doc, "hosts": {host: row}})
+        except kwp.PoolError:
+            continue
+        rows[host] = row
+    return rows
+
+
+def _drops_a_drain(root: Path, sent: dict) -> str:
+    """Why this home's drain state (``ROLES_STATE``) is neither replaced nor removed, or "": it holds a drain that no
+    send wrote and that the pool would not read from the first home's files. With the mirror off it is the only copy of that record."""
+    path, digest, content = root / ROLES_STATE, sent["digests"].get(ROLES_STATE), sent["content"].get(ROLES_STATE)
+    if ROLES_STATE not in sent["digests"] or (digest is not None and content is None):
+        return ""                       # nothing would be written
+    try:
+        if _sha(path.read_bytes()) in (digest, (read_stamp(root).get("units") or {}).get(ROLES_STATE)):
+            return ""                   # still what the first home sent
+        own = (roles_runtime.read_state(root / FILES[0]) or {"hosts": {}})["hosts"]
+        drained = {h: r for h, r in own.items() if (r.get("state") or "active") != "active"}
+        theirs = _pool_rows(root, sent) if drained else {}
+        lost = sorted(h for h, r in drained.items() for t in [theirs.get(h) or {}]
+                      if (t.get("state") or "active") == "active" and roles_runtime._pick(r, t, False) == r)
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return f"{path} cannot be compared with what was sent, so it is not written over: {type(exc).__name__}: {exc}"
+    return (f"{path} has a drain of {', '.join(lost)} that the first home does not know; it is not written over. Drain "
+            "the host on the first home as well, or move this file away") if lost else ""
+
+
 def check(root: Path, sent: dict) -> dict:
     """What :func:`take` would not write of ``sent`` on this home, with why; nothing is written."""
     files = {unit: f"{root / unit} is a directory where the first home has a file" for unit in sent["digests"]
              if unit in FILES and (root / unit).is_dir()}
-    return {**files, **{unit: why for unit, content in sent["content"].items() if unit.startswith(_PROFILE)
-                        for why in [_take_profile(root, unit[len(_PROFILE):], content, "", dry=True)] if why}}
+    profiles = {unit: _take_profile(root, unit[len(_PROFILE):], content, "", dry=True)
+                for unit, content in sent["content"].items() if unit.startswith(_PROFILE)}
+    return {unit: why for unit, why in {ROLES_STATE: _drops_a_drain(root, sent), **profiles, **files}.items() if why}
 
 
 def staged_path(root: Path, token: str) -> Path:
@@ -348,7 +400,10 @@ def take(root: Path, sent: dict, *, at: Optional[float] = None) -> dict:
     held, want = dict(stamp.get("units") or {}), {}
     for unit, digest in sent["digests"].items():
         content = sent["content"].get(unit)
-        if digest is None:
+        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else ""
+        if kept:
+            want[unit] = kept
+        elif digest is None:
             if unit in FILES:
                 (root / unit).unlink(missing_ok=True)       # the first home has none: an old copy is not its answer
         elif content is None:
