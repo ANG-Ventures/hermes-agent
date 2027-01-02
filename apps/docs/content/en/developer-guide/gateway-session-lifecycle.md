@@ -470,13 +470,6 @@ another one is closed.
    (`/host clear`), the model does not know of it. The third failed write of a session in a row
    moves the queue to disk, and from then on nothing is lost. A failed turn that runs in the gateway
    and leaves its rows to the gateway's writer has the same gap.
-- **3. A redelivery after a move runs the message twice.** The platform delivers the message again
-   after the restart, and the chat now runs on another computer or in the gateway. Only the old
-   computer knows that it ran the message.
-- **5. A redelivery that runs in the gateway writes the message twice.** The message was sent to a pool
-   computer and had not begun there when the gateway was killed. The chat now runs in the gateway, the
-   platform delivers the message again, and the turn does not look for the row it has. The message
-   runs once, but the model reads it twice.
 - **6. A refused text can stay in the record.** When the provider refuses a message, or the message or
    conversation is too long, its row is taken out again. If the row is not in the database yet, or
    cannot be looked up, it stays. It also stays when the gateway raises the refusal as an error after
@@ -487,6 +480,19 @@ A message that was sent to a computer the chat has left, and is not known to hav
 sent to the next one: only the old computer knows whether it ran. Its waiting line says where it was
 sent (`to`). Once the next turn is out, its row is written and the chat is told that it is not known
 whether the message ran and that it was not sent again (`_tell_dropped`).
+
+The same holds for a message the platform delivers again after a move, also when it waits no more.
+`fabric-where/` keeps, per session, the computer each of the newest 500 message parts was sent to. One
+that was sent to another computer than the chat is on now runs neither there nor in the gateway, also
+when it had not begun, and the reply says that it is not known whether it ran (`_not_again`). `/retry`
+and a message that is typed again are new messages, and run. What this does not cover:
+
+- The computer is noted just after the send. A gateway killed in between does not know of it.
+- Messages joined into one turn are looked at one by one for a pool computer, each with its own files
+  (`_files_apart`). When it cannot be told whose a piece of the text is (the words also stand in a
+  file's text, or `@file:` put text after them), the turn stays one delivery: the computer gets all of
+  it with a note of what was sent before, and the chat is not told. The gateway cannot cut a turn of
+  its own, so there one that also holds something new runs whole.
 
 The list comes from the two tables in `tests/fabric/test_accepted_input_rows.py`. Each case there
 that goes wrong is an expected failure with its number here, and the test fails when one is fixed, so
