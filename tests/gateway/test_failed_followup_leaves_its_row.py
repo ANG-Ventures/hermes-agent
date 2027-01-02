@@ -164,8 +164,8 @@ def test_a_turn_whose_provider_cannot_be_resolved_is_one_row(tmp_path, monkeypat
     assert FAILED_TURN_NOTICE in reply
     assert not [record for record in caplog.records if record.levelname == "ERROR"], "the turn ends as a failed result"
     warned = [record.getMessage() for record in caplog.records
-              if record.name == "gateway.run" and record.levelname == "WARNING" and "resolution failed" in record.getMessage()]
-    assert len(warned) == 1
+              if record.name.startswith("gateway") and record.levelname == "WARNING"]
+    assert len(warned) == 1 and warned[0].startswith("Model resolution failed for session")
 
 
 def test_an_answered_wake_is_not_written_again_for_the_follow_up_behind_it(tmp_path, monkeypatch):
