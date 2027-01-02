@@ -531,13 +531,11 @@ def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
     class Store:
         rows: list = []
 
-        def has_input_owner(self, _session_id, _owner, **_how):
-            return False
-
-        def append_to_transcript(self, _session_id, row):
+        def append_input(self, _session_id, row, *, unless):
             if row["content"] == "two":
                 raise RuntimeError("the store is gone")
             self.rows.append(row)
+            return True
     with pytest.raises(RuntimeError):
         let_go = fabric_turn._LetGo(tmp_path, "s1")
         let_go.began()
