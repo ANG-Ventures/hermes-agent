@@ -51,7 +51,8 @@ def _native_metadata(event):
     metadata = event.metadata
     if isinstance(metadata, dict):
         # Fork: the adapter's account of the sender (gateway/inbound_record.py) is on every Telegram message.
-        # It does not cross the queue; a reader takes a row without one as no proof of who sent it.
+        # It crosses the queue only for a relay delivery, as a note (``_native_notes``); a reader takes a row without
+        # one as no proof of who sent it.
         metadata = {key: value for key, value in metadata.items() if key != inbound_record.KEY}
     if not metadata:
         return {}
@@ -288,11 +289,14 @@ def _kept_media(event):
 
 
 def _native_notes(event):
-    """Whether the input is one message, what its adapter names the delivery by, and the messages it is made of
-    where its text does not say so, each with the places of its files among the input's."""
+    """Whether the input is one message, what its adapter names the delivery by, the messages it is made of
+    where its text does not say so, each with the places of its files among the input's, and the inbound record of a
+    relay delivery: unlike an adapter's own message, every one of those runs from its row."""
     places = {path: place for place, path in enumerate(event.media_urls)}
     notes = {'one_message': bool(inbound_record.one_message(event)), 'delivery_id': event.delivery_id,
              'sent': [[*one[:-1], [places[path] for path in one.files if path in places]] for one in (inbound_record.sent(event) if event._made_of else ())]}
+    if event.source.delivered_via_upstream_relay:
+        notes[inbound_record.KEY] = (event.metadata or {}).get(inbound_record.KEY)
     return {name: note for name, note in notes.items() if note}
 
 
@@ -398,6 +402,8 @@ def restore_native(payload, runner=None):
         event._written = written.from_spans(event.text, envelope['written'])
     event._one_message = envelope.get('one_message') is True
     event.delivery_id = envelope.get('delivery_id')
+    if record := envelope.get(inbound_record.KEY):
+        event.metadata = {**event.metadata, inbound_record.KEY: deepcopy(record)}
     event._made_of = tuple(inbound_record.Sent(*named, tuple(event.media_urls[place] for place in places))
                         for *named, places in envelope.get('sent', ())) or None
     from gateway.session_moa_turn import restore_moa_turn

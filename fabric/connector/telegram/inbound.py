@@ -34,6 +34,7 @@ from fabric.connector.telegram import offsets as offsets_module
 from fabric.connector.telegram.offsets import UpdateOffsets
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.config import GatewayConfig, Platform
+from gateway.inbound_record import ID_MARK
 from gateway.pairing import PairingStore
 from gateway.platforms.base import _thread_metadata_for_source, unauthorized_action_notice
 from gateway.platforms.event import MessageEvent, MessageType
@@ -43,8 +44,6 @@ from gateway.session import SessionSource
 
 logger = logging.getLogger(__name__)
 
-#: Between a Telegram message id and the mark that tells two events with that id apart.
-ID_MARK = "~"
 #: The waits before a message whose file could not be shared is tried again.
 SHARE_AGAIN_S = (0.5, 2.0)
 #: The longest flood wait an answer is held for. Its update is kept at Telegram meanwhile, and all after it.
