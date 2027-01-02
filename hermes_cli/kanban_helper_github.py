@@ -291,13 +291,23 @@ def answer(board: Optional[str], task_id: str, args: dict) -> str:
     return "\n\n".join(_sections(_GitHub(_login(task_id)), refs, **args))
 
 
+def _resolved(pull: dict) -> str:
+    """The repository that answered. GitHub follows an old name to where a repository moved, which may be out of the fleet."""
+    from hermes_cli.kanban_open_pr import FLEET_OWNERS
+    at = pull["base"]["repo"]["full_name"]
+    if at.split("/")[0].lower() not in FLEET_OWNERS:
+        raise NoRead("its repository is no longer one of the fleet's")
+    return at
+
+
 def _sections(hub: _GitHub, refs: list, read: str, **of_file: Any) -> Iterable[str]:
     shown, failed = refs[:PRS_MAX], []
     for ref in shown:
         title = f"## {ref}, {read}, read {time.strftime('%H:%M:%S UTC', time.gmtime())}"
         try:
             pull = hub.json(f"repos/{ref.repo}/pulls/{ref.number}")
-            text, notes = READS[read](hub, ref.repo, pull, ANSWER_MAX // len(shown), **of_file)
+            at = _resolved(pull)
+            text, notes = READS[read](hub, at, pull, ANSWER_MAX // len(shown), **of_file)
         except (KeyError, TypeError):
             failed.append("GitHub's answer could not be read")
         except NoRead as exc:

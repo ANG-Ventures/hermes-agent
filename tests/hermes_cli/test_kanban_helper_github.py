@@ -41,7 +41,7 @@ print(answers[key] if isinstance(answers[key], str) else json.dumps(answers[key]
 
 def _pull(number, **more):
     return {"number": number, "title": "a title", "state": "open", "user": {"login": "bob"}, "mergeable": True,
-            "mergeable_state": "clean", "head": {"sha": f"{number:040x}", "ref": "b"}, "base": {"ref": "main"}, "additions": 1,
+            "mergeable_state": "clean", "head": {"sha": f"{number:040x}", "ref": "b"}, "base": {"ref": "main", "repo": {"full_name": OURS}}, "additions": 1,
             "deletions": 2, "changed_files": 3, "comments": 1, "review_comments": 1, **more}
 
 
@@ -188,6 +188,25 @@ def test_a_pull_request_of_another_card_is_refused(gh):
         assert "refused: it takes `read` only" in gh.read(**names)
     assert gh.asked() == []
     assert "not yours" not in gh.read() and {one["args"][-1] for one in gh.asked()} == {gh.pull}
+
+
+@pytest.mark.parametrize("what", list(github.READS))
+def test_a_repository_that_left_the_fleet_is_not_read(gh, what):
+    """GitHub answers under the old name, for as long as this side's login may read the new one."""
+    _own(gh.req["task_id"], f"{OURS}#7")
+    gh.answers[gh.pull] = _pull(7, title="not ours", base={"ref": "main", "repo": {"full_name": "outside/box"}})
+    gh.put()
+    said = gh.read(what, **({"path": "a"} if what == "file" else {}))
+    assert json.loads(said)["error"] == f"{github.TOOL} refused: its repository is no longer one of the fleet's"
+    assert [one["args"][-1] for one in gh.asked()] == [gh.pull]
+
+
+def test_a_repository_renamed_inside_the_fleet_is_read_under_its_new_name(gh):
+    _own(gh.req["task_id"], f"{OURS}#7")
+    new = f"repos/{THEIRS}/issues/7/comments?per_page=100&page=1"
+    gh.answers |= {gh.pull: _pull(7, base={"ref": "main", "repo": {"full_name": THEIRS}}), new: []}
+    gh.put()
+    assert "no issue comments" in gh.read("issue_comments") and [one["args"][-1] for one in gh.asked()] == [gh.pull, new]
 
 
 @pytest.mark.parametrize("verb", ["merge", "comment", "POST", "approve", "user", f"repos/{OURS}/pulls/7/merge", "", None, ["state"]])
