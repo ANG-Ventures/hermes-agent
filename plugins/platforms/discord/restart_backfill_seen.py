@@ -17,6 +17,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from gateway.platforms.helpers import machine_boot
+
 logger = logging.getLogger(__name__)
 
 _DISCORD_EPOCH_MS = 1420070400000
@@ -28,12 +30,6 @@ def snowflake_at(epoch_s: float) -> int:
 
 def epoch_of(message_id: int) -> float:
     return ((message_id >> 22) + _DISCORD_EPOCH_MS) / 1000
-
-
-def machine_boot() -> str:
-    """Names this boot of the machine. Not a boot time: setting the clock moves that."""
-    from hermes_cli.kanban_db_connect import _boot_id
-    return _boot_id()
 
 
 def _as_id(raw: Any) -> int:
