@@ -382,8 +382,8 @@ class RoutingIndexState:
                 self.file_yolo_offs[key] = {}
                 continue
             choice = row.get("yolo_toggle", row.get("yolo"))
-            if key in legacy or choice is None:
-                if key in unsaid or note is None:
+            if key in legacy or key in unsaid or choice is None:
+                if key in unsaid or (note is None and choice is None):
                     self.file_yolo_unsaid[key] = str(unsaid.get(key) or row.get("updated_at"))
                 self.file_yolo_offs[key] = {name: value for name, value in row.items() if name != "yolo_toggle"}
             elif choice is False:
