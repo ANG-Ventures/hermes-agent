@@ -39,6 +39,9 @@ def shed_goal_prompt(event: Any) -> None:
     if prompt and event.text.startswith(prompt):
         event._written = written.without_first(event, prompt)
         event.text = event.text[len(prompt):].lstrip("\n")
+        if heard := getattr(event, "_gateway_pending_stt_text", None):  # its voice notes' transcripts, then the old text
+            notes, _, rest = heard.partition(prompt)
+            event._gateway_pending_stt_text = (notes + rest.lstrip("\n")).rstrip("\n")
         event._goal_prompt = event._goal_round = None
 
 

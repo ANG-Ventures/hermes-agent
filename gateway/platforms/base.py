@@ -5030,7 +5030,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         src = event.source
         self._canonicalize(src)  # identity FIRST (direct callers may skip handle_message)
         if hasattr(self.gateway_runner, "expand_busy_alias"):
-            self.gateway_runner.expand_busy_alias(event)
+            self.gateway_runner.expand_busy_alias(event, plugin=False)  # a plugin's: in the busy handler, in scope
         cmd = event.get_command()
         from hermes_cli.commands import (is_interrupt_then_dispatch, should_bypass_active_session)
         if should_bypass_active_session(cmd):

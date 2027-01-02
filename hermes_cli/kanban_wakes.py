@@ -502,23 +502,32 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
     # Per board, the marker and the last imported delegation commit together. A partially
     # completed multi-board import resumes at the first unmarked board, before dispatch.
     conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
-    if importing and not again and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
+    # "named": the files were written with the switch off, but perhaps anew after a loss. They take over the events and
+    # counters they name, also on a marked board. A home with older code reads it as True and keeps a marked board.
+    named = importing == "named"
+    if importing and not (again or named) and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?",
+                                                           (profile,)).fetchone():
         if budgets is not None:   # older code marked the board after its claims alone
             _checkpoint(conn, profile, "budgets", budgets, seed=True)
         return
     if budgets is not None:
+        if named:
+            held = _checkpoint(conn, profile, "budgets") or {}
+            budgets = {name: {**held.get(name, {}), **budgets.get(name, {})} for name in {*held, *budgets}}
         _checkpoint(conn, profile, "budgets", budgets)
     counts = dict(open=0, handbacks=0, dead_letters=0)
-    left = _boom_hot(conn, profile) if again else {}
+    left = _boom_hot(conn, profile) if again or named else {}
     # The files may still have the report of a deleted card as one to send: it stays retired.
     retired = {tuple(report["claim_key"].split("|")[1:]) for item in _retired(conn, profile)
                for part in ("handbacks", "dead_letters") for report in item[part].values()} if importing else ()
     for task, event, ref, detail in changes:
         if (task, str(event)) in retired:
             continue
-        ref = ref or left.pop((task, event), None)
         claim_data = detail.get('claim') or {}
         pending, dead = detail['handbacks'], detail['dead_letters']
+        if named and claim_data.get('redispatched_as') and not (pending or dead) and (task, event) in left:
+            continue   # the files have only the helper before a restart: the row is its successor's
+        ref = ref or left.pop((task, event), None)
         sample = claim_data or next(iter(pending.values() or dead.values()), {})
         phase = claim_data.get('state', 'terminal')
         status = ('deferred' if phase == 'deferred' else 'claimed' if phase != 'terminal' else
@@ -577,7 +586,7 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
                     (boot, status, attempt, 9223372036854775807 if status == 'claimed' else None,
                      due, sample.get('delegation_id'), sample.get('outcome'), _json(detail)), '1'):
             raise RuntimeError('stale boomerang generation')
-    for wid, gen in left.values():
+    for wid, gen in left.values() if again else ():
         # It ended while the files were the authority, and they have pruned it since.
         detail = json.loads(conn.execute("SELECT detail FROM owed_wakes WHERE id=?", (wid,)).fetchone()[0])
         detail.update(handbacks={}, dead_letters={})

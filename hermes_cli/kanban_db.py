@@ -10188,7 +10188,7 @@ def _append_event(
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, line_id, provisional[0]),
             )
             _kwaits.on_event(conn, task_id, kind, payload, event_id=provisional[0], run_id=run_id, landing=_status_after)
-            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999), line_id=line_id)
+            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(wall := time.time(), provisional[2] + 0.999), line_id=line_id, wall=wall)
             return
     now = time.time()
     event = conn.execute(

@@ -11,7 +11,7 @@ import os
 import re
 from typing import Any, Callable, Mapping
 
-from gateway.inbound_record import KEY, one_message
+from gateway.inbound_record import KEY, Sent, one_message, sent
 from gateway.platforms.event import MessageEvent, clean_attachment_filename
 from gateway.relay.link_seal import SEAL_BYTES
 from gateway.relay.media import file_sha256
@@ -54,6 +54,19 @@ def _media_entry(url: str, ref: str, mime: str, name: str) -> dict[str, Any]:
     return entry
 
 
+def _made_of(event: MessageEvent) -> list[dict[str, Any]]:
+    """The platform messages *event* is made of (``inbound_record.Sent``), each with the places of its files among the
+    event's; empty where the event's own fields say the same. A connector can give a joined event or an edit an id of
+    its own: the host names each message by this when it comes again, alone or in other company."""
+    messages, urls = sent(event), list(event.media_urls)
+    whole = Sent(str(event.message_id) if event.message_id else None, words=event.text or "", files=tuple(urls))
+    if messages == (whole,):
+        return []
+    return [{**{name: value for name, value in zip(Sent._fields, one[:-1]) if value},
+             **({"files": files} if (files := [urls.index(path) for path in one.files if path in urls]) else {})}
+            for one in messages]
+
+
 def event_to_wire(event: MessageEvent, share_file: Callable[[str], str]) -> dict[str, Any]:
     """*event* as an ``inbound`` frame's ``event`` (contract section 3).
 
@@ -70,6 +83,8 @@ def event_to_wire(event: MessageEvent, share_file: Callable[[str], str]) -> dict
     }
     if one_message(event):
         wire["one_message"] = True
+    if made_of := _made_of(event):
+        wire["made_of"] = made_of
     if record := event.metadata.get(KEY):
         wire[KEY] = record
     if event.reply_to_message_id:

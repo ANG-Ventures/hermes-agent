@@ -763,6 +763,14 @@ class SessionHosts:
             return self._on_loop(lambda: asyncio.ensure_future(self._held(process, message)))
         if op == "frame":
             return self._on_loop(lambda: self.offer(process.host, str(message.get("platform") or ""), message["action"]))
+        if op == "began":
+            turn = self._turns.get(message.get("turn") or "")
+            if turn is not None and turn["process"] is not process:
+                # Only the process a turn was sent to knows whether it began: on another's word its message is not let go.
+                logger.warning("fabric session %s: a session process on %s says that a turn of another one began; ignored",
+                               turn["session_id"], process.host)
+                return None
+            return turn["began"]() if turn is not None else None
         if op == "done":
             return self._on_loop(lambda: self._done(message))
         if op == "released":
@@ -1191,7 +1199,7 @@ class SessionHosts:
                   cancelled: Callable[[], bool] = lambda: False, wait_s: float = host_pin.PIN_WAIT_S,
                   pin: Optional[str] = None, grew: Callable[[], bool] = lambda: False,
                   show: Optional[Callable[[str], Awaitable[Any]]] = None,
-                  on_sent: Callable[[], Any] = lambda: None,
+                  on_sent: Callable[[], Any] = lambda: None, on_began: Callable[[], Any] = lambda: None,
                   deliveries: Collection[Mapping[str, Any]] = ()) -> Optional[dict[str, Any]]:
         """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
         pin is in force): the caller runs it here, as today. Raises ``host_pin.PinnedHostUnavailable`` or
@@ -1202,7 +1210,9 @@ class SessionHosts:
         ``owed``, and stays owed until a message that carried it was delivered (``said``). *show*: shows the chat
         a line while the turn waits (``_waits_for``). *on_sent*: called once the turn was sent, on the thread that
         sent it (it may block) and before its end is waited for: from then on the computer may hold the message,
-        whatever becomes of this gateway or of the wait for this turn.
+        whatever becomes of this gateway or of the wait for this turn. *on_began*: called on the connection's
+        reader thread once the computer wrote down that the turn's messages began there, which can be before
+        *on_sent* has returned. A turn that ends without it began nothing new.
         *deliveries*: the messages *message* is made of (``fabric.session.deliveries``), with ids the caller gives
         again after a restart. The computer runs an id once: a message it began before is left out of the turn, and a
         turn of nothing else answers ``already_ran`` (``fabric.session.host``)."""
@@ -1287,7 +1297,7 @@ class SessionHosts:
         # Before anything of this turn is remembered: a place that cannot be written leaves the chat where it was.
         await self._write_place(home, session_id, host, grew)
         turn = self._turns[turn_id] = {"done": done, "reply": "", "process": process, "host": host,
-                                       "session_id": session_id}
+                                       "session_id": session_id, "began": on_began}
         if before_it is not None:
             self._unheld[session_id] = (turn_id, process, home, before_it)
         self._where[session_id] = (str(home), host)
