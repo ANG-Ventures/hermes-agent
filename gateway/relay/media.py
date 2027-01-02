@@ -25,7 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from gateway.platforms.event import clean_attachment_filename
 from gateway.relay.auth import make_upgrade_token
@@ -86,9 +86,10 @@ class RelayMediaClient:
     """Authenticated client for the connector's ``/relay/media`` routes."""
 
     def __init__(self, base_url: str, gateway_id: Optional[str], secret: Optional[str],
-                 link_proven: Optional[Callable[[], bool]] = None) -> None:
-        #: Behind a Discord holder: whether its link is up. Without it, nothing says who listens at the address.
-        self._link_proven = link_proven
+                 takes_files: Optional[Callable[[], bool]] = None) -> None:
+        #: Behind a Discord holder: whether its link is up, and it checks files. Without the link, nothing says who
+        #: listens at the address.
+        self._takes_files = takes_files
         self._base_url = base_url.rstrip("/")
         self._gateway_id = gateway_id or ""
         self._secret = secret or ""
@@ -193,7 +194,7 @@ class RelayMediaClient:
 
         def _post() -> tuple[Optional[str], str, bool]:
             """One attempt: ``(reference, failure reason, worth retrying)``."""
-            if self._link_proven is not None and not self._link_proven():
+            if self._takes_files is not None and not self._takes_files():
                 return None, "the link to the Discord holder is down", True
             bearer = self._bearer()  # minted per attempt: never retry with a token that aged during backoff
             headers = {
@@ -316,6 +317,42 @@ class RelayMediaClient:
         return await asyncio.get_running_loop().run_in_executor(None, _get)
 
 
+def to_holder(transport: Any) -> bool:
+    """Whether *transport* is the link to a Discord holder (``link_seal``)."""
+    return getattr(transport, "to_holder", False) is True
+
+
+async def not_taken(transport: Any, wait_s: float) -> str:
+    """Why the holder of *transport* is given no file, once its link is up or *wait_s* is over; "" when it may be.
+    Beside a link that is down, whoever took the holder's port would be given it: the client asks that at each try."""
+    await transport.wait_platform_ready(transport._identities[0][0], wait_s)
+    if transport.link_proven() and not transport.takes_files():
+        return ("the Discord holder is of an older version than this gateway and does not check the files it is given: "
+                "update the two together")
+    return ""
+
+
+def client_of(transport: Any) -> Optional[RelayMediaClient]:
+    """The client for the connector of *transport*: the dial URL and the credentials of the link in use, not those of
+    the settings, which may name another address by now. None when unavailable (media lanes then degrade to their
+    pre-media fallbacks)."""
+    try:
+        from gateway.relay import relay_connection_auth, relay_url
+
+        link = getattr(transport, "endpoint", None)
+        # A link dialled with no credentials may have been given some since.
+        url, gateway_id, secret = link if isinstance(link, tuple) and all(link) else (
+            relay_url(), *relay_connection_auth())
+        if not url:
+            return None
+        client = RelayMediaClient(media_base_url(url), gateway_id, secret,
+                                  transport.takes_files if to_holder(transport) else None)
+        return client if client.enabled else None
+    except Exception:
+        logger.debug("relay media client init failed", exc_info=True)
+        return None
+
+
 def _filename_to_header(name: str) -> str:
     """*name* as an ``X-Media-Filename`` value ``http.client`` can send: it writes latin-1 only.
 
@@ -374,5 +411,5 @@ def _content_disposition_filename(header: str) -> str:
     return clean_attachment_filename(extended or plain)
 
 
-__all__ = ["MEDIA_MAX_BYTES", "RelayMediaClient", "document_name", "file_sha256", "filename_from_header",
-           "media_base_url"]
+__all__ = ["MEDIA_MAX_BYTES", "RelayMediaClient", "client_of", "document_name", "file_sha256",
+           "filename_from_header", "media_base_url", "not_taken", "to_holder"]

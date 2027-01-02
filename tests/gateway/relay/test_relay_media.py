@@ -126,6 +126,9 @@ async def test_local_path_lanes_upload_first(tmp_path: Path):
     # The wire carries the RE-HOST reference, never the local path.
     assert action["source_url"] == fake.upload_result
     assert str(f) not in str(action)
+    from fabric.connector.core.media import file_of
+    # Our connectors refuse an upload named without its hash, whatever kind of link it came on (Prism 756064773a99).
+    assert file_of(action, f) == f and "filename" not in action
 
 
 @pytest.mark.asyncio

@@ -108,6 +108,7 @@ def test_a_holder_that_cannot_be_used_leaves_the_bot_with_no_second_connection(
     assert _connections(config) == (False, False) and relay.relay_url() is None
     assert Platform.DISCORD not in config.get_connected_platforms()
     assert _said(caplog, "opens NO Discord connection") == ["ERROR"]
+    assert _said(caplog, "platforms.relay.enabled is false, and that wins") == ["ERROR"] * bool(others)
     assert asyncio.run(hold()) == 2                              # nor is it a holder: a bad config
     _runner(monkeypatch, config)
     holder_switch._answers.clear()
@@ -763,8 +764,10 @@ def test_a_read_that_fails_under_a_secret_scope_before_the_answer_is_kept_stays_
 
 
 @pytest.mark.parametrize("damage", ["", '{"url": "http://127.0.0.1:18840", "bot_', "not json", '{"holder": 1}', "[1, 2]",
-                                    '{"url": 1, "bot_id": 2, "gateway_id": 3}', b"\x80\x81\xfe garbage"],
-                         ids=["empty", "cut-short", "not-json", "other-keys", "a-list", "not-text", "not-utf-8"])
+                                    '{"url": 1, "bot_id": 2, "gateway_id": 3}', b"\x80\x81\xfe garbage",
+                                    '{"url": "http://localhost:bad", "bot_id": "2", "gateway_id": "a"}'],
+                         ids=["empty", "cut-short", "not-json", "other-keys", "a-list", "not-text", "not-utf-8",
+                              "bad-port"])
 def test_a_damaged_kept_answer_is_said_and_connects_nowhere_until_a_read_writes_it_anew(
         load, monkeypatch, tmp_path, caplog, damage):
     """The sixth reader's d: read as "no holder was ever named", with no log line; with config.yaml unreadable

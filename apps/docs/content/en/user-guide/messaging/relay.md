@@ -193,7 +193,7 @@ is up, and waits for the link up to 4 minutes, so a program that takes the port 
 `localhost` in `url` is dialled as `127.0.0.1`, where the holder listens.
 
 Update the gateway and the holder together. An older version on one side gets no link, or a link on which no attachment
-is taken; the gateway's log says which side is older.
+is taken or given, while text still passes; the gateway's log says which side is older.
 
 To switch over, start the holder, wait for `"discord_ready": true`, set `connection` and restart the gateway at once.
 No message is lost; one sent while both are connected is answered twice. To go back, first see
@@ -201,9 +201,10 @@ that `/fabric/holder` says `"held": 0`, then set `local`, restart the gateway an
 `connector/holder-<bot_id>.db` away, or what it holds is answered at the next switch-over. Delete the file only if
 `held` was still 0 just before the stop: otherwise it has messages the gateway never got.
 
-`connection: holder` that cannot work (a missing or bad value, no secret, a relay already in use, `platforms.relay`
-switched off) is logged as an error, and the gateway then opens no Discord connection at all: the holder may have it,
-and with two connections a message is answered twice. Mend the setting or write `connection: local`. Voice channels, new slash commands and reading a channel's history need
+`connection: holder` that cannot work (a missing or bad value, no secret, a relay already in use) is logged as an error, and the gateway then opens no Discord connection at all: the holder may have it,
+and with two connections a message is answered twice. Mend the setting or write `connection: local`.
+`platforms.relay.enabled: false` wins over `connection: holder` in the same way: no link to the holder and no connection
+of the gateway's own, with one line in the log at start. To use the holder, set it to `true` or leave it out. Voice channels, new slash commands and reading a channel's history need
 `local`. A message over 1 MiB with its context is not handed on, and its sender is told.
 
 A `config.yaml` that cannot be read for a moment does not switch the connection. The gateway keeps the holder its

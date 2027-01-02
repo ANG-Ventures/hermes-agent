@@ -1,8 +1,10 @@
 """The files that travel beside the link of a gateway and its Discord holder, with a program of no secret in the way or in
 the holder's place: the gateway's real relay adapter, the real connector and Discord adapter; only Discord is fake."""
 
+import asyncio
 import hashlib
 import json
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -16,7 +18,7 @@ from gateway.relay import adapter as relay_adapter, register_relay_adapter
 from gateway.relay.link_seal import LINK_VERSION
 from tests.fabric import test_connector_link_seal as links
 from tests.fabric import test_connector_outbound as outbound_tests
-from tests.fabric.test_connector_inbound import HOST, SECRET, Thread, message
+from tests.fabric.test_connector_inbound import HOST, SECRET, Buffer, DiscordHolder, HolderSettings, Thread, message
 from tests.waiting import async_wait_until
 
 adapter, discord_types = outbound_tests.adapter, outbound_tests.discord_types
@@ -135,6 +137,80 @@ async def test_a_file_is_not_given_to_a_program_that_took_the_port_of_a_holder_t
             await host._send_media(
                 CHAT, source=str(tmp_path / "secret.pdf"), media_kind="document", source_is_path=True)
             assert read == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_goes_to_the_holder_of_the_link_and_not_to_the_one_the_settings_name_by_now(
+        server, held, monkeypatch, tmp_path):
+    """Prism f752c2d47cf8: the address was read from the settings at the first file, and the proof from the link in use."""
+    (tmp_path / "a.pdf").write_bytes(b"what the agent made")
+    async with gateway(server.public_url, monkeypatch, forwarded=False) as host, program() as (url, read):
+        monkeypatch.setenv("GATEWAY_RELAY_URL", url)
+        monkeypatch.setenv("GATEWAY_RELAY_SECRET", "another")
+        result = await host.send_document(CHAT, str(tmp_path / "a.pdf"))
+    assert read == [] and result.success
+    assert [file for shown in held._client.shown() for file in shown["files"]] == [("a.pdf", b"what the agent made")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raised", [False, True], ids=["says-so", "a-program-says-it-is-new"])
+async def test_a_holder_that_does_not_check_files_is_given_none_and_still_posts_text(
+        server, held, monkeypatch, tmp_path, raised):
+    """Prism 87b2ebbc08ee: an older holder posts an upload as it came. What its challenge says has no seal."""
+    monkeypatch.setattr("fabric.connector.core.server.LINK_VERSION", None)
+    monkeypatch.setattr("fabric.connector.discord.outbound.file_of", lambda _action, path: path)
+    monkeypatch.setattr(relay_adapter, "SEND_AGAIN_S", 5)
+    server._forwarded = True
+    (tmp_path / "a.pdf").write_bytes(b"what the agent made")
+
+    def newer(line):
+        frame = json.loads(line)
+        return [json.dumps({**frame, "version": LINK_VERSION}) + "\n" if frame["type"] == "link_challenge" else line]
+    passes = links.Between(server.public_url, **({"down": newer} if raised else {}))
+    monkeypatch.setattr(links, "Between", lambda _url: passes)
+    async with program(between=server.public_url) as (url, read), gateway(url, monkeypatch) as host:
+        sent = await host._send_media(
+            CHAT, source=str(tmp_path / "a.pdf"), media_kind="document", source_is_path=True)
+        assert read == [] and "older version" in sent.reason
+        assert (await host.send(CHAT, "hello")).success
+    assert [(shown["text"], shown["files"]) for shown in held._client.shown()] == [("hello", [])]
+
+
+@pytest.mark.asyncio
+async def test_a_file_an_older_holder_kept_is_named_by_the_next_one(held, monkeypatch, tmp_path):
+    """Prism 99ee669e9318: the message waited in the holder's file from before the update, with no SHA-256 for its
+    attachment. The gateway dropped the attachment and acknowledged the message. One whose file is gone stays refused."""
+    from unittest.mock import AsyncMock
+
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        url = f"http://127.0.0.1:{free.getsockname()[1]}"
+    (tmp_path / "a.pdf").write_bytes(b"what somebody attached")
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    for media_id, path in {"aa": tmp_path / "a.pdf", "bb": tmp_path / "gone.pdf"}.items():
+        buffer.note_file(media_id, str(path))
+    files = [{"url": f"{url}/relay/media/{media_id}", "kind": "document", "mime": "application/pdf", "filename": name}
+             for media_id, name in {"aa": "a.pdf", "bb": "gone.pdf"}.items()]
+    buffer.add(("discord", "key", "12"), {
+        "text": "look", "message_type": "document", "message_id": "7", "media": files,
+        "media_urls": [file["url"] for file in files], "source": {
+            "platform": "discord", "chat_id": "12", "chat_type": "group", "user_id": "42", "scope_id": "1"}})
+    held.connect, held.disconnect = AsyncMock(return_value=True), AsyncMock()
+    buffer = Buffer(path=buffer.path)  # the next process
+    running = asyncio.ensure_future(DiscordHolder(held, HolderSettings(url, "999", HOST), SECRET, buffer).run())
+    try:
+        await async_wait_until(lambda: held.connect.await_count or running.done(), what="the holder")
+        [kept] = Buffer(path=buffer.path).unacked({("discord", "key", "12")})  # and for the one after it
+        assert [file.get("sha256") for file in kept.event["media"]] == [
+            hashlib.sha256(b"what somebody attached").hexdigest(), None]
+        async with gateway(url, monkeypatch, forwarded=False) as host:
+            await async_wait_until(lambda: host.turns, what="the turn")
+            [event] = host.turns
+            assert [(name, Path(path).read_bytes()) for path, name in zip(event.media_urls, event.media_filenames)] == [
+                ("a.pdf", b"what somebody attached")]
+            assert event.text.count("could not be retrieved") == 1
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
 
 
 @pytest.mark.asyncio

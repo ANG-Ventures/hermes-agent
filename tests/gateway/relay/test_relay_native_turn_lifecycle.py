@@ -1182,10 +1182,12 @@ async def test_a_waiting_command_runs_once_however_many_newer_ones_came_before_i
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('ends', ['runs', 'cancelled'])
-async def test_an_approved_new_does_not_stop_the_reader_and_keeps_its_place(tmp_path, monkeypatch, ends):
+@pytest.mark.parametrize('ends, text', [('runs', '/once'), ('cancelled', '/once'), ('runs', 'Approve'),
+                                        ('cancelled', 'Approve')])
+async def test_an_approved_new_does_not_stop_the_reader_and_keeps_its_place(tmp_path, monkeypatch, ends, text):
     """Prism 2646ab891755: the press on /new's card ran the reset on the socket reader. Every other chat waited for it,
-    and a send inside it waited for a result only that reader could read."""
+    and a send inside it waited for a result only that reader could read. dd4df62de2a4: a press whose text is no slash
+    command was acknowledged, and the same press given again too, while the reset still waited."""
     from approval import slash_confirm
     async with _gateway(tmp_path, 'relay-confirm') as (runner, _authority, send, outgoing, adapter):
         executed, gate, began, sent = _stub_model(runner, monkeypatch), asyncio.Event(), asyncio.Event(), []
@@ -1201,11 +1203,11 @@ async def test_an_approved_new_does_not_stop_the_reader_and_keeps_its_place(tmp_
 
         async def press():
             await send.links[-1].send(json.dumps({'type': 'inbound', 'bufferId': 'buf-press', 'event': {
-                'text': '/once', 'message_id': '1700000000.002010',
+                'text': text, 'message_id': '1700000000.002010',
                 'source': {'platform': 'slack', 'chat_type': 'dm', 'chat_id': 'D5', 'user_id': 'U-D5'},
                 'prompt_response': {'prompt_id': prompt_id, 'option_id': 'once'}}}) + '\n')
         if ends == 'cancelled':  # before its turn: it was not answered, and comes again
-            ahead = adapter._admission_lanes[('slack', 'D5')] = asyncio.create_task(asyncio.sleep(3600))
+            ahead = adapter._admission_lanes[('slack', 'D5')] = asyncio.create_task(asyncio.Event().wait())
             await press()
             await async_wait_until(lambda: adapter._admission_lanes.commands, timeout=10, what='the press')
             for task in adapter._admission_lanes.commands.values():
@@ -1215,13 +1217,14 @@ async def test_an_approved_new_does_not_stop_the_reader_and_keeps_its_place(tmp_
             assert prompt_id in adapter._pending_prompts and 'buf-press' not in _acked(outgoing)
         await press()
         await asyncio.wait_for(began.wait(), 10)
+        await press()  # the connector gives it again on its next link
         await send('1700000000.002020', 'D5', 'behind it')
         await send('1700000000.002030', 'D6', 'another chat')
         await async_wait_until(lambda: executed == ['another chat'], timeout=10, what='the other chat')
         assert 'buf-press' not in _acked(outgoing)
         gate.set()
         await async_wait_until(lambda: executed == ['another chat', 'behind it'], timeout=10, what='the one behind it')
-        await async_wait_until(lambda: 'buf-press' in _acked(outgoing), timeout=10, what='its ACK')
+        await async_wait_until(lambda: _acked(outgoing).count('buf-press') == 2, timeout=10, what='its ACKs')
         assert sent == [True]
 
 

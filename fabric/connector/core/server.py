@@ -276,7 +276,8 @@ class ConnectorServer:
             logger.warning("connector: %s asked for %s bot %r, which is not held here; check its "
                            "GATEWAY_RELAY_PLATFORMS and GATEWAY_RELAY_BOT_IDS", link.gateway_id, platform, bot_id)
             return
-        if not await link.send({"type": "descriptor", "descriptor": json.loads(descriptor.to_json())}):
+        if not await link.send({"type": "descriptor", "descriptor": json.loads(descriptor.to_json()),
+                                "link_version": LINK_VERSION}):  # again, and under the seal: the challenge has none
             return
         link.fronts[platform] = bot_id
         if self.on_link_ready is not None:

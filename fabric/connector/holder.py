@@ -53,6 +53,7 @@ from fabric.connector.discord.inbound import DiscordInbound, InboundEvent, disco
 from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
 from fabric.connector.ownership import MAX_OFFERS, ChatOwnership
 from gateway.relay.holder_switch import Holder
+from gateway.relay.media import file_sha256
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +165,7 @@ class DiscordHolder:
     async def run(self) -> None:
         """Until cancelled. Raises :class:`HolderFailed` when Discord is lost for good."""
         at = urlsplit(self._holder.url)
+        await self._name_kept_files()  # before a gateway can be given one of them
         await self.server.start("127.0.0.1", at.port or (443 if at.scheme == "https" else 80))
         pages = asyncio.ensure_future(self._page_set_down(self._dead)) if self._dead is not None else None
         lost = asyncio.ensure_future(_page_until_taken(
@@ -184,6 +186,20 @@ class DiscordHolder:
                 for task in paging:
                     task.cancel()
                 await asyncio.gather(*paging, return_exceptions=True)  # each ends the pager it runs
+
+    async def _name_kept_files(self) -> None:
+        """Give each file of a message kept by a holder of an older version the SHA-256 the gateway asks for: of the
+        file as this computer has it. One that is gone gets none, and the gateway refuses it."""
+        for entry in self._buffer.unacked(self._buffer.chats()):
+            files = []
+            for file in entry.event.get("media") or ():
+                path = None
+                if not file.get("sha256") and "/relay/media/" in file["url"]:
+                    path = self.server.media.get(file["url"].rpartition("/")[2])
+                sha256 = await asyncio.to_thread(file_sha256, path) if path is not None else None
+                files.append({**file, "sha256": sha256} if sha256 else file)
+            if files != list(entry.event.get("media") or ()):
+                self._buffer.rewrite(entry, {**entry.event, "media": files})
 
     def _on_link_replaced(self, older: Any, newer: Any) -> None:
         """Two gateways with one identity swap the link back and forth, and each gets some of the messages:

@@ -736,9 +736,12 @@ without a good seal, and logs each. The gateway retries after any of them: whoev
 code.
 
 Files do not pass the socket (`/relay/media`, §4), so the sealed line names each by its SHA-256 (hex): `sha256` in a
-`send_media` action whose `source_url` is an upload, and in each entry of an inbound event's `media` array. The side that
+`send_media` action whose `source_url` is an upload (sent on every relay link; a connector that does not know it can
+ignore it), and in each entry of an inbound event's `media` array. The side that
 takes the file refuses other bytes, and refuses a file named without it. The name and type it uses are the line's, not
-the HTTP answer's. The gateway uploads only while the link is proven.
+the HTTP answer's. The gateway uploads only while the link is proven, and only to a connector whose `descriptor` frame
+has `"link_version": 2` or higher: the challenge's `version` has no seal, and one that does not check files is sent text
+only. A connector names the files of messages it kept from before version 2 when it starts.
 
 Nothing is encrypted: on a `forwarded` link, a program that passes the whole socket on can read it and cut it.
 

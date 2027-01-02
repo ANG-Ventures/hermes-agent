@@ -122,10 +122,10 @@ class RelayDiscordInteractionMixin:
                     src = event.source
                     src.chat_name, src.chat_topic = await self._discord_chat_labels_for(
                         str(src.scope_id or ""), src.chat_id)
-                    from gateway.relay.inbound_admission import start_relay_command
+                    from gateway.relay.inbound_admission import has_session_authority, start_relay_command
                     from gateway.session_ingress_context import relay_passthrough_event
                     with relay_passthrough_event(self._transport, forward, event):
-                        if self._has_session_authority():
+                        if has_session_authority(self):
                             # Off this reader, in the chat's turn, as a relayed message's command is.
                             start_relay_command(self, event, None).add_done_callback(_log_failure)
                         else:

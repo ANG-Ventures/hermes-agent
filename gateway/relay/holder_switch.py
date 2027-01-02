@@ -297,6 +297,7 @@ def _read_last_answer(path: Path) -> Optional[Holder]:
         if not (all(isinstance(value, str) for value in (kept.url, kept.bot_id, kept.gateway_id))
                 and isinstance(kept.forwarded, bool)):
             raise TypeError("its values must be text, and forwarded true or false")
+        kept = replace(kept, url=_dialled(kept.url))
     except (ValueError, TypeError) as exc:
         # There, and not an answer (empty, cut short, other keys, not text): read as "none", a start that cannot read
         # config.yaml either connected from the token beside the holder, with no line. The next load that
@@ -304,7 +305,7 @@ def _read_last_answer(path: Path) -> Optional[Holder]:
         logger.error("the Discord holder answer kept in %s is damaged (%s): this gateway opens no Discord "
                      "connection until config.yaml is read", path, exc)
         return NOT_KNOWN
-    return NOT_KNOWN if kept == NOT_KNOWN else replace(kept, url=_dialled(kept.url))
+    return NOT_KNOWN if kept == NOT_KNOWN else kept
 
 
 def _not_read(path: Path, exc: OSError) -> Optional[Holder]:
@@ -385,7 +386,8 @@ def _decide(home: Any, cfg: Any, last: Callable[[], Optional[Holder]]) -> tuple[
         if os.environ.get("GATEWAY_RELAY_URL", "").strip() or gateway.get("relay_url") or relay.extra.get("relay_url"):
             raise ValueError("a relay URL is set, and a gateway has one relay link")
         if relay.extra.get("_enabled_explicit") and not relay.enabled:
-            raise ValueError("platforms.relay.enabled is false")
+            raise ValueError("platforms.relay.enabled is false, and that wins: no link to the holder either. Set it "
+                             "to true to use the holder")
         if not (os.environ.get("GATEWAY_RELAY_SECRET", "").strip() or str(gateway.get("relay_secret") or "").strip()):
             raise ValueError("GATEWAY_RELAY_SECRET is not set")
         from agent.secret_scope import override_names_routed_home

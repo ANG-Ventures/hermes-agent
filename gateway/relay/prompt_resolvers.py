@@ -1,13 +1,16 @@
 """Relay prompt-response resolvers: one per prompt kind (exec approval, slash confirm, clarify).
 
-Each runs on the transport read loop with the adapter, the popped prompt state, the chosen option,
-the chat id and the ack metadata; acks go through ``adapter._send_lifecycle_ack`` (fire-and-forget).
+Each runs on the transport read loop (slash confirm: off it, ``carry_out``) with the adapter, the popped prompt
+state, the chosen option, the chat id and the ack metadata; acks go through ``adapter._send_lifecycle_ack`` (fire-and-forget).
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Optional
+
+logger = logging.getLogger("gateway.relay.adapter")
 
 
 def prompt_actor(adapter, event) -> dict:
@@ -115,3 +118,36 @@ PROMPT_RESOLVERS = {
     "slash_confirm": resolve_slash_confirm,
     "clarify": resolve_clarify,
 }
+
+
+async def carry_out(adapter, event, prompt_id: str, state: dict, actor: Optional[dict],
+                    option_id: str, chat_id: str) -> bool | asyncio.Task:
+    """Resolve the prompt *prompt_id*, popped as *state*, with *actor*'s answer: True once that is done, or the
+    task that does it."""
+    from gateway.relay.inbound_admission import has_session_authority, start_relay_confirm
+
+    kind = state.get("kind")
+    resolver = PROMPT_RESOLVERS.get(kind)
+
+    async def resolve() -> None:
+        try:
+            if resolver is None:
+                logger.warning("relay prompt_response with unknown kind %r", kind)
+            else:
+                # Acks are fire-and-forget: this may be ON the read loop (see
+                # _send_lifecycle_ack) and awaiting a send would self-deadlock.
+                await resolver(adapter, {**state, "actor": actor}, option_id, chat_id,
+                               adapter._prompt_reply_metadata(event))
+        except Exception:
+            logger.warning("relay prompt_response resolution failed", exc_info=True)
+
+    def unanswered() -> None:
+        adapter._pending_prompts[prompt_id] = state
+        adapter._resolved_prompts.pop(prompt_id, None)
+
+    if kind == "slash_confirm" and has_session_authority(adapter):
+        # Its answer runs the command it was asked for (a /new resets the session, which takes as long as
+        # it takes): off the read loop, in the chat's turn. The other kinds only wake who waits.
+        return start_relay_confirm(adapter, event, adapter._inbound_dedupe_key(event), resolve, unanswered)
+    await resolve()
+    return True

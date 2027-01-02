@@ -76,6 +76,11 @@ async def admit_relay_delivery(adapter, runner, event):
     return task
 
 
+def has_session_authority(adapter):
+    """Whether *adapter*'s chats are admitted in lanes off the read loop."""
+    return getattr(getattr(adapter._message_handler, '__self__', None), 'session_authority', None) is not None
+
+
 def _numbered(event):
     if not hasattr(event, '_relay_arrival'):  # transports without the WS reader callback
         from gateway.session_authority import route_order
