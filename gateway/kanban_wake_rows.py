@@ -153,10 +153,11 @@ class RowState(ah.BoomerangWakeState):
             self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
             self.boards.update(board for board, snapshot in budgets.items() if snapshot)
             # The report of a deleted card has no claim and no counter in the files. Nor may an open row or a counter
-            # that a resumed import finds on a board: those are kept. ``again`` puts the files' in their place.
+            # that a resumed import finds on a board: those are kept. ``again`` puts the files' in their place, but with
+            # the mark of ``default`` lost ("named") only what the files name: the mirror may be lost too.
             for board in sorted(batches.keys() - {'default'} - self.boards):
                 found = self._op('boom_read', board)
-                if found and (found[3] or not again and (found[1] or any((found[2] or {}).values()))):
+                if found and (found[3] or again is not True and (found[1] or any((found[2] or {}).values()))):
                     self.boards.add(board)
         for board, snapshot in budgets.items():
             if snapshot != self.budgets.get(board):
@@ -252,7 +253,7 @@ class RowState(ah.BoomerangWakeState):
             process_ownership.reserve([self.home])
         first = self._op('boom_read', 'default')
         hot, self._disk_sha = wake_queue.read_state(self.path)
-        again = bool(hot) and not hot.get(ROWS_MARK)   # also with the import mark of ``default`` lost
+        again = bool(hot) and not hot.get(ROWS_MARK) and ('named' if first is None else True)
         self.budgets = {'default': {}}
         if first is None or again:
             data = super()._read()

@@ -507,8 +507,13 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
             _checkpoint(conn, profile, "budgets", budgets, seed=True)
         return
     if budgets is not None:
+        if again == "named":
+            held = _checkpoint(conn, profile, "budgets") or {}
+            budgets = {name: {**held.get(name, {}), **budgets.get(name, {})} for name in {*held, *budgets}}
         _checkpoint(conn, profile, "budgets", budgets)
     counts = dict(open=0, handbacks=0, dead_letters=0)
+    # ``again``: the files take over what the rows hold. "named": only the events and counters they name, for they may
+    # have been made anew after a loss. A gateway's home with older code reads it as True.
     left = _boom_hot(conn, profile) if again else {}
     # The files may still have the report of a deleted card as one to send: it stays retired.
     retired = {tuple(report["claim_key"].split("|")[1:]) for item in _retired(conn, profile)
@@ -577,7 +582,7 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
                     (boot, status, attempt, 9223372036854775807 if status == 'claimed' else None,
                      due, sample.get('delegation_id'), sample.get('outcome'), _json(detail)), '1'):
             raise RuntimeError('stale boomerang generation')
-    for wid, gen in left.values():
+    for wid, gen in left.values() if again != "named" else ():
         # It ended while the files were the authority, and they have pruned it since.
         detail = json.loads(conn.execute("SELECT detail FROM owed_wakes WHERE id=?", (wid,)).fetchone()[0])
         detail.update(handbacks={}, dead_letters={})

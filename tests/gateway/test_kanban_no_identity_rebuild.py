@@ -419,6 +419,34 @@ def test_a_report_settled_in_the_files_stays_settled_when_the_import_mark_is_los
         assert set(fresh.handbacks()) == {"default-owed", "ops-owed"} and set(fresh.dead_letters()) == {"kept"}
 
 
+def test_a_report_the_files_never_had_is_kept_when_the_import_mark_is_lost(request):
+    """The mirror was lost and a write with the switch off made a new one: a report or a running helper that it does
+    not name did not end, it is only in the rows. The archive names the board ``ops`` by a closed claim."""
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    running = []
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        claim, still = _claim_on(board, slug, tid, 1, row="crash_first_occurrence"), _claim_on(board, slug, tid, 2)
+        assert state.claim(claim["key"], claim) and state.claim(still["key"], still)
+        report = dict(claim_key=claim["key"], parts=["turn"], turn="undelivered")
+        state.update_claim(claim["key"], state="terminal", outcome="retry", handback=(slug, report))
+        running.append(still["key"])
+    closed = _claim_on(board, "ops", tid, 3)
+    assert state.claim(closed["key"], closed)
+    state.update_claim(closed["key"], state="terminal", outcome="retry")
+    state.path.unlink()
+    switch(board.home, owed_wakes="off")
+    assert bw.BoomerangWakeState().bump_retry("t_other") == 1
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert set(fresh.handbacks()) == {"default", "ops"} and set(running) <= set(fresh.claims())
+        assert (fresh.retries("t_other"), fresh.retries(board.tid), fresh.retries(tid)) == (1, 1, 1)
+
+
 def test_a_failed_claim_on_a_named_board_spends_no_retry(request):
     """An older counter of the card is on ``default``: what a claim spends is still written with the claim."""
     import pytest
