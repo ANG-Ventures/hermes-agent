@@ -142,6 +142,9 @@ It is called as `box.sh <kind> <command text> <argv...>`, where the kind is `log
 the text is at most 4,096 characters. It must end with `exec` of the remaining words, so the process id, environment and open
 files stay the command's. A wrapper that is missing or not executable is skipped with a warning in the log.
 
+A `${VAR}` in your own config reads the value of the profile that runs the command. In a managed config it reads the
+environment of the Hermes process, so a profile cannot change which program an administrator's reference names.
+
 ### Docker Backend
 
 ```yaml
