@@ -278,11 +278,10 @@ def _both_held(under: dict, over: dict) -> dict:
 
 
 def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
-    """The parts of *saved* that can be read, and the names of the others. ``pending`` can be in both: the cards that
-    can be read are kept, and it is named for the others."""
+    """The parts of *saved* that can be read, and the names of the others. ``pending`` and ``comment_floor`` can be in
+    both: the cards, or the boards' floors, that can be read are kept, and the part is named for the others."""
     # An empty list would read as "nothing held" and replace the held wakes without an error.
-    bad = {part for part in ("cursors", "reached", "owed", "pending", "comment_floor")
-           if not isinstance(saved.get(part, {}), dict)}
+    bad = {part for part in ("cursors", "reached", "owed", "pending") if not isinstance(saved.get(part, {}), dict)}
     for part in saved.keys() - bad:
         try:
             copy.copy(state)._restore({part: saved[part]})
@@ -296,16 +295,23 @@ def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
         if whole != good["pending"]:
             good["pending"] = whole
             bad.add("pending")
+    floors = saved.get("comment_floor", {})
+    # ``type``: ``int()`` would make event 42 of 42.5, and the scan would skip the comment that has that number.
+    whole_floors = {slug: v for slug, v in floors.items() if type(v) is int} if isinstance(floors, dict) else {}
+    if whole_floors != floors:
+        good["comment_floor"] = whole_floors
+        bad.add("comment_floor")
     if bad and (bad & {"owed", "pending"} or not {"owed", "pending"} <= good.keys()):
         good.pop("reached", None)   # it is past the rows in ``owed`` and ``pending``, which would be lost without them
     return good, bad
 
 
 def _floor_from_position(state: WakeState) -> None:
-    """For a ``comment_floor`` that cannot be read: no comment after the board's position, or after a row still owed,
-    is history. Without a floor the scan would take the newest event for it and skip the comments not read yet."""
+    """For each board whose ``comment_floor`` cannot be read: no comment after the board's position, or after a row
+    still owed, is history. Without a floor the scan would take the newest event for it and skip the comments not read
+    yet. A floor that can be read stays: it can be ahead of the position, and the comments up to it are history."""
     for slug, position in json.loads(state._serialize())["cursors"].items():
-        state.comment_floor[slug] = min(position, state.comment_floor.get(slug, position))
+        state.comment_floor.setdefault(slug, position)
 
 
 def restore_file(state: WakeState, saved: Any) -> None:
