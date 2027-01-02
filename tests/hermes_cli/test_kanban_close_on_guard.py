@@ -48,39 +48,6 @@ CLOSE_ON_LIB = textwrap.dedent(r'''
         return "\n".join(ln for ln in body.split("\n") if not any(
             re.fullmatch(re.escape(x) + r" (?:t_[0-9a-f]{8}|dropped -- .+)", ln.strip()) for x in items))
 
-    def _hold_verdict(rec):
-        v = re.sub(r"[-\s]+", "_", str(rec.get("verdict") or "").strip().upper())
-        return v in ("CHANGES_REQUESTED", "REQUEST_CHANGES", "BLOCK", "BLOCKED", "REJECT", "REJECTED")
-
-    def latest(con, tid, trusted=lambda a: True, is_machine=lambda b: False, prose_gate=None, include_block=False):
-        # The comment half of scripts/lib/close_on.latest(): close-on lines (order 1), review_coverage records
-        # carrying close_on or a HOLD verdict (order 2); newest (created_at, order) wins.
-        found = []
-        for cid, author, body, t in con.execute("SELECT id, author, body, created_at FROM task_comments "
-                                                "WHERE task_id=? ORDER BY created_at, id", (tid,)):
-            if is_machine(body) or not trusted(author):
-                continue
-            for m in LINE_RE.finditer(body or ""):
-                found.append((int(t or 0), 1, m.group("gate").strip(), None, f"comment {cid} ({author})"))
-            for line in str(body or "").splitlines():
-                s = line.strip()
-                if not s.startswith("review_coverage:"):
-                    continue
-                try:
-                    rec = json.loads(s.split(":", 1)[1].strip())
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                if rec.get("close_on"):
-                    found.append((int(t or 0), 2, str(rec["close_on"]), None, f"review_coverage comment {cid} ({author})"))
-                elif _hold_verdict(rec):
-                    found.append((int(t or 0), 2, "(review_coverage %s without close_on)" % rec.get("verdict"), None,
-                                  f"review_coverage comment {cid} ({author})"))
-        if not found:
-            return None
-        t, _, raw, p, src = max(found, key=lambda f: (f[0], f[1]))
-        return {"raw": raw, "parsed": p, "source": src, "at": t}
 ''')
 
 OUR_AUTHORS_LIB = textwrap.dedent('''
@@ -105,6 +72,7 @@ def fleet(tmp_path, monkeypatch):
     (home / "scripts" / "lib" / "close_on.py").write_text(CLOSE_ON_LIB, encoding="utf-8")
     (home / "scripts" / "lib" / "our_authors.py").write_text(OUR_AUTHORS_LIB, encoding="utf-8")
     (home / "scripts" / "lib" / "operator_identity.py").write_text(OPERATOR_IDENTITY_LIB, encoding="utf-8")
+    (home / "scripts" / "lib" / "sign_grant.py").write_text("def grant_view(conn, tid): return {}\n")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
@@ -407,9 +375,8 @@ def test_if_latest_release_refuses_when_an_operator_coverage_gate_arrived_after_
     insert anchored on c1 must refuse (rc 3) and write nothing."""
     home, tid = fleet
     c1 = _post(tid, "apollo", HOLD)
-    lib = guard._load("close_on")
-    with kb.connect_closing() as conn:   # the merge pass's statement check: the hold is the card's latest gate
-        assert lib.latest(conn, tid)["source"].startswith(f"comment {c1} (")
+    with kb.connect_closing() as conn:
+        assert guard.newer_release_comment(conn, tid, c1) is None
     gate = _coverage({"verdict": "APPROVE", "close_on": "pr-merged o/r#9"})
     c2 = _post(tid, "apollo", gate)
     rc, err = _cli_args(tid, "close-on: merged", capsys, "--if-latest-release", str(c1))
@@ -446,13 +413,12 @@ def test_if_latest_release_passes_when_the_coverage_gate_is_the_line_being_poste
     assert _comments(tid)[-1] == "close-on: merged"
 
 
-@pytest.mark.parametrize("gone", ["close_on.latest", "operator_identity.is_operator"])
+@pytest.mark.parametrize("gone", ["close_on.LINE_RE", "operator_identity.is_operator"])
 def test_if_latest_release_fails_closed_without_the_gate_reader(fleet, capsys, gone):
     home, tid = fleet
     c1 = _post(tid, "apollo", HOLD)
-    if gone == "close_on.latest":
-        (home / "scripts" / "lib" / "close_on.py").write_text(CLOSE_ON_LIB.replace("def latest(", "def _gone("),
-                                                              encoding="utf-8")
+    if gone == "close_on.LINE_RE":
+        (home / "scripts" / "lib" / "close_on.py").unlink()
     else:
         (home / "scripts" / "lib" / "operator_identity.py").unlink()
     guard._LIB_CACHE.clear()
