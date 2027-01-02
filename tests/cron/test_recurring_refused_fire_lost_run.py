@@ -1,11 +1,12 @@
 """A recurring job whose run dies in a hard kill after a fire was refused over it, replayed scan by scan on a fake clock
 (t_b3cc07b0): the boot leaves a queued run-now and a slot that came due during the lost run."""
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
-from cron import jobs
+from cron import executions, extra_fire, jobs
 from cron.scheduler_provider import _settle_script_outcomes
 from tests.cron.test_marker_fields_gone import pages  # noqa: F401
 from tests.cron.test_occurrence_shadow import _dispatch, _job, _switch, clock, home  # noqa: F401
@@ -114,3 +115,38 @@ def test_a_counted_script_gets_its_real_outcome_also_when_the_next_slot_is_due(h
     _settle_script_outcomes()
     assert jobs.get_job(jid)["last_status"] == "ok"
     assert _fires(clock, jid, 10) == [("09:00", None)]
+
+
+@MODES
+def test_a_script_that_ends_after_the_owed_fire_started_keeps_its_output(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+    at("08:50:00")
+    jid = _recurring(home, mode, "script")
+    at("08:53:00")
+    lost = _start(jid, manual=True)["execution_id"]
+    end_script = _orphan_script(jid, lost)
+    at("08:55:00")
+    _refused(monkeypatch, jid, manual=True)
+    at("09:00:30")
+    with monkeypatch.context() as live:
+        live.setattr(jobs, "_claim_owner_is_dead", lambda *_: False)
+        jobs.advance_next_runs(_dispatch())
+    at("09:02:00")
+    _reboot(monkeypatch)
+    assert _fires(clock, jid, 2) == [("09:02", None)]
+    before = jobs.get_job(jid)
+    (home / f"cron/script-runs/{lost}.out").write_text("only copy", encoding="utf-8")
+    end_script()
+    _settle_script_outcomes()
+    assert [doc for doc in (home / "cron/output" / jid).glob(f"*{lost}*") if "only copy" in doc.read_text(encoding="utf-8")]
+    assert executions.get_execution(lost)["exit_code"] == 0
+    assert jobs.get_job(jid) == before  # the newer run's outcome stands
+
+
+def test_an_overdue_slot_is_owed_in_the_fall_back_hour(home, clock, monkeypatch):  # health: allow F811 -- pytest fixtures
+    new_york = ZoneInfo("America/New_York")
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: datetime(2026, 11, 1, 1, 5, tzinfo=new_york, fold=1))
+    monkeypatch.setattr(executions, "list_executions", lambda **_: [{"id": "refused"}, {"id": "lost"}])
+    monkeypatch.setattr(executions, "is_refused", lambda row: row["id"] == "refused")
+    job = {"id": "j", "schedule": {"kind": "cron"}}
+    assert extra_fire.refused_fire_owed(job | {"next_run_at": "2026-11-01T01:45:00-04:00"}, "lost")  # 20 minutes ago
+    assert not extra_fire.refused_fire_owed(job | {"next_run_at": "2026-11-01T01:15:00-05:00"}, "lost")
