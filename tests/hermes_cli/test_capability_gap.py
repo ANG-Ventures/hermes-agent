@@ -425,9 +425,9 @@ def test_emitter_is_fast_and_does_no_io_beyond_db_and_ledger(fleet, monkeypatch)
         # SQLite traces a statement once more for each trigger it reaches, with the same text; a second INSERT of the
         # emitter's would carry another line id.
         sql = [s for i, s in enumerate(sql) if not (i and s == sql[i - 1] and s.startswith("INSERT"))]
-        # write_txn's own two reads, once each (t_4a82098b): the newest event at BEGIN, the events without a line at COMMIT
+        # write_txn's own two reads, once each (t_4a82098b): the newest event at BEGIN, this transaction's events at COMMIT
         reads = [s for s in sql if s.startswith("SELECT")]
-        assert len(reads) == 2 and "max(id)" in reads[0] and "line_id IS NULL" in reads[1], reads
+        assert len(reads) == 2 and "max(id)" in reads[0] and "FROM task_events WHERE id >" in reads[1], reads
         sql = [s for s in sql if s not in reads]
         verbs = [s.split()[0].upper() for s in sql]
         assert [v for v in verbs if v != "PRAGMA"] == ["BEGIN", "INSERT", "COMMIT"], sql

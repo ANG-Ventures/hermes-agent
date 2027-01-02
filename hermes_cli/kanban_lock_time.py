@@ -101,7 +101,7 @@ class _Last(NamedTuple):
 
 def run_last(conn: sqlite3.Connection) -> None:
     actions = kbc._POST_COMMIT[id(conn)][1]
-    last = [lambda: kbc._kb._krec.line_raw_events(conn), *(a.fn for a in actions if isinstance(a, _Last))]
+    last = [*(a.fn for a in actions if isinstance(a, _Last)), lambda: kbc._kb._krec.line_raw_events(conn)]
     actions[:] = [a for a in actions if not isinstance(a, _Last)]
     for fn in last:
         try:

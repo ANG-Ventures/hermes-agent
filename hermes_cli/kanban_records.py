@@ -369,30 +369,67 @@ def newest_event(conn: sqlite3.Connection) -> Optional[int]:
         return None
 
 
+def _raw_payload(text: Any) -> dict:
+    """A raw writer's payload for a journal line, which holds only an object: anything else goes in as its text, so that
+    the event keeps its line."""
+    if text is None:
+        return {}
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        payload = text
+    return payload if isinstance(payload, dict) else {"unreadable_payload": str(text)}
+
+
+def _lines_taken(conn: sqlite3.Connection) -> dict[str, dict]:
+    """The journal lines this transaction holds for its events, by ``line_id``."""
+    from hermes_cli import kanban_db_connect as kbc, kanban_journal
+
+    held = [a for a in kbc._POST_COMMIT[id(conn)][1] if isinstance(a, kanban_journal.OpenJournal)]
+    lines = [json.loads(line) for one in held for line in one._lines]
+    return {line["line_id"]: line for line in lines if "line_id" in line}
+
+
 def line_raw_events(conn: sqlite3.Connection) -> None:
     """Give each event of this transaction that ``_append_event`` did not write (a trigger, raw SQL) its journal line.
-    Without one the event is lost in a recovery, and as a snapshot's newest event it hides where the snapshot ends."""
-    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc
+    Without one the event is lost in a recovery, and as a snapshot's newest event it hides where the snapshot ends.
+
+    It runs once every other line is taken, since a handoff can take over a trigger's event until then. So an event that
+    was followed by one with a line gets its place just before that line: replay must not turn the two round."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_journal, kanban_lock_time as klt
 
     before = kbc._POST_COMMIT[id(conn)][3]
     if before is None:
         return
     try:
-        rows = conn.execute("SELECT id, task_id, run_id, kind, payload, created_at FROM task_events "
-                            "WHERE id > ? AND line_id IS NULL ORDER BY id", (before,)).fetchall()
+        rows = conn.execute("SELECT id, task_id, run_id, kind, payload, created_at, line_id FROM task_events "
+                            "WHERE id > ? ORDER BY id", (before,)).fetchall()
     except sqlite3.OperationalError:
         return      # a board from before the column
-    now = _AT_COMMIT.set(None)      # this is the end of the transaction: nothing takes a line that waits for it
-    try:
-        for event_id, task_id, run_id, kind, payload, second in rows:
-            line_id = "ln_" + secrets.token_hex(8)
-            conn.execute("UPDATE task_events SET line_id=? WHERE id=?", (line_id, event_id))
-            wall = time.time()
-            ts = max(second, min(wall, second + 0.999))      # replay takes the event's second from it
-            kb._journal_append(conn, task_id, kind, json.loads(payload or "{}"), run_id=run_id, line_id=line_id, ts=ts,
-                               wall=wall)
-    finally:
-        _AT_COMMIT.reset(now)
+    if all(row[6] for row in rows):
+        return
+    board = klt.journal_board(conn)
+    taken, following, places = _lines_taken(conn), None, {}
+    for row in reversed(rows):
+        line = taken.get(row[6])
+        if line and (following is None or (line.get("mono", [])[1:], line["seq"])
+                     < (following.get("mono", [])[1:], following["seq"])):
+            following = line
+        places[row[0]] = following
+    for event_id, task_id, run_id, kind, payload, second, line_id in rows:
+        if line_id:
+            continue
+        line_id = "ln_" + secrets.token_hex(8)
+        conn.execute("UPDATE task_events SET line_id=? WHERE id=?", (line_id, event_id))
+        if board is kb._NO_JOURNAL_BOARD:
+            continue
+        seq, mono, wall = time.time_ns(), kanban_journal.monotonic(), time.time()
+        if (after := places[event_id]) is not None:
+            seq, wall = after["seq"] - 1, after.get("wall", after["ts"])
+            mono = [after["mono"][0], after["mono"][1] - 1] if "mono" in after else []
+        ts = max(second, min(wall, second + 0.999))      # replay takes the event's second from it
+        klt.append_journal_line(conn, board, task_id, kind, _raw_payload(payload), run_id=run_id, line_id=line_id, ts=ts,
+                                wall=wall, seq=seq, mono=mono)
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)$")
