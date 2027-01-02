@@ -875,9 +875,10 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             await asyncio.to_thread(release, home, session_id, {own["owner"]})
 
     async def stopped_own() -> None:
-        """The user stopped this turn: what was sent was stopped there too, and its message waits no more."""
+        """The user stopped this turn: what was sent was stopped there too, and its message waits no more. The turn a
+        restart resumes has none of its own: what it was resumed for was stopped."""
         await asyncio.to_thread(let_go.began)
-        await refused_own()
+        await asyncio.to_thread(release, home, session_id, {entry["owner"] for entry in ([own] if own else held)})
     try:
         pinned = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
         media = await asyncio.to_thread(_take_media, runner, session_key) if pinned and still_current() else []
@@ -944,7 +945,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     except asyncio.CancelledError:
         # The user's /stop or /new ends the wait this way (the run is no longer current): the message they
         # stopped is not kept for a later turn. A gateway that stops keeps it: its restart sends it.
-        if own is not None and not still_current() and not getattr(runner, "_draining", False):
+        if (own or held) and not still_current() and not getattr(runner, "_draining", False):
             await asyncio.shield(stopped_own())     # a second stop does not end it
         raise
     reply = result["final_response"]

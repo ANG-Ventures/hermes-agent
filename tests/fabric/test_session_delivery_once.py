@@ -16,7 +16,7 @@ from gateway.inbound_record import Sent
 from run_agent import AIAgent
 from tests.fabric.handoff_rig import Computer, Stack
 from tests.fabric.test_placed_turn_record import answered, chat, killed_while_it_waits, sent_to, spoken_rows, users
-from tests.fabric.test_session_host import SID, grant
+from tests.fabric.test_session_host import SID, Runner, grant
 from tests.fabric.test_session_host import Computer as FencedComputer
 from tests.fabric.test_session_placement_paths import persisted
 from tests.run_agent._run_agent_helpers import _mock_response
@@ -112,6 +112,29 @@ def test_a_message_that_never_began_is_sent_again_though_its_row_is_written(tmp_
         rows = store.load_transcript(session_id, repair_alternation=False)
         assert users(rows) == ["buy one ticket", *new]
         assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("draining", [False, True], ids=["the user stops it", "the gateway stops"])
+def test_a_resumed_message_is_sent_again_only_when_it_was_not_the_user_who_stopped_it(tmp_path, monkeypatch, draining):
+    """Prism cae71f714cea: the turn a restart resumes has no message of its own, so a stop of it let nothing go, and
+    what the user had stopped went out with the next message."""
+    async def steps(rig, store, key, session_id, turn):
+        current = [True]
+        monkeypatch.setattr(Runner, "_run_still_current_fn", lambda *_a: lambda: current[0])
+        monkeypatch.setattr(Runner, "_draining", draining, raising=False)
+        await killed_before_it_began(rig, store, session_id, turn)
+        resumed = turn("", store.load_transcript(session_id), message_id=None)
+        assert [d["message"] for d in (await sent_to(rig, resumed))["deliveries"]] == ["buy one ticket"]
+        current[0] = False
+        resumed.cancel()
+        await asyncio.gather(resumed, return_exceptions=True)
+        rig.conns["host-b"].sent.clear()
+        current[0] = True
+        following = turn("and a coffee", store.load_transcript(session_id), message_id="m2")
+        sent = [d["message"] for d in (await sent_to(rig, following))["deliveries"]]
+        assert sent == (["buy one ticket"] if draining else []) + ["and a coffee"]
+        following.cancel()
     chat(tmp_path, monkeypatch, steps)
 
 
