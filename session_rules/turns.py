@@ -596,6 +596,22 @@ def _is_synthetic_compression_user_turn(message: Any) -> bool:
     ))
 
 
+# Openings of the two notes a turn gets behind an answer it was about to end with, and then goes on (``agent.turn_stop_gates``,
+# ``agent.turn_finite_completions``). They are stored without a flag.
+LATE_LSP_NOTE_OPENING = "[System note: the language server reported problems in files you edited this turn"
+ONE_SHOT_STILL_RUNNING_OPENING = "[IMPORTANT: this is a one-shot run"
+
+
+def is_mid_turn_nudge(message: dict[str, Any]) -> bool:
+    """Whether a ``continuation`` row was added to a running turn. The same stamp is on a row that opens one (a goal
+    loop, a resume), so the producer's flag or its wording tells them apart; a new nudge needs one of the two."""
+    return (
+        _is_ephemeral_scaffolding(message) or bool(message.get("_length_continuation_nudge"))
+        or _is_synthetic_compression_user_turn(message)
+        or _content_text_for_contains(message.get("content")).lstrip().startswith(
+            (LATE_LSP_NOTE_OPENING, ONE_SHOT_STILL_RUNNING_OPENING)))
+
+
 def _legacy_summary(message: Any) -> bool:
     """Return True for summary handoff messages by metadata or content."""
     if not isinstance(message, dict):
@@ -852,11 +868,20 @@ def _is_real_user_turn(message):
     return facts.choose(message, "real", old, _authored_turn(message, facts)) if facts else old
 
 
+def opened_turn(message: Any) -> bool:
+    """Whether *message*, which no person wrote, is the request a turn was opened with (``origin.as_request``). For the
+    readers that keep a turn's request; always False unless ``records.message_origin`` is on."""
+    from session_rules import origin
+    facts = origin.reader(message)
+    return facts is not None and facts.mode == "on" and not facts.human and origin.as_request(message, facts).human
+
+
 def _strip_context_summary_handoff_message(message):
     from session_rules import origin
     facts = origin.reader(message)
     if not facts or facts.mode != "on":
         return _legacy_strip(message)
+    facts = origin.as_request(message, facts)
     if facts.summary is None:
         return message.copy()
     if not facts.human:
@@ -867,11 +892,14 @@ def _strip_context_summary_handoff_message(message):
     return view
 
 
-def split_user_originated_turn(message):
+def split_user_originated_turn(message, requests: bool = False):
+    """``_split_turn`` by who wrote the row. *requests*: a row a wake or a continuation opened a turn with counts too."""
     from session_rules import origin
     facts = origin.reader(message)
     if not facts:
         return _split_turn(message)
+    if requests:
+        facts = origin.as_request(message, facts)
     new = _split_turn(message, facts)
     if facts.mode == "on":
         return new
@@ -884,18 +912,18 @@ def split_user_originated_turn(message):
     return old
 
 
-def user_originated_turn_view(message: Any) -> Optional[dict[str, Any]]:
-    """Return the live human-authored projection of a user row, if any."""
-    return split_user_originated_turn(message)[1]
+def user_originated_turn_view(message: Any, requests: bool = False) -> Optional[dict[str, Any]]:
+    """Return the live human-authored projection of a user row, if any (*requests*: ``split_user_originated_turn``)."""
+    return split_user_originated_turn(message, requests)[1]
 
 
 def history_before_user_originated_turn(
-    messages: list[dict[str, Any]], index: int,
+    messages: list[dict[str, Any]], index: int, requests: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Rewind prefix and canonical live view for ``index``; a composite carrier keeps its handoff scaffold at the head."""
     if index < 0 or index >= len(messages):
         raise IndexError("user turn index is outside the transcript")
-    handoff, live_view = split_user_originated_turn(messages[index])
+    handoff, live_view = split_user_originated_turn(messages[index], requests)
     if live_view is None:
         raise ValueError("selected row is not a user-originated turn")
     live_view["content"] = typed_prompt_content(live_view.get("content"), messages[index])  # never the placeholder
@@ -2060,6 +2088,16 @@ def comparison_content(message: dict[str, Any]) -> Any:
 # Public spellings of the durable-row projections above.
 durable_content = _durable_content
 is_ephemeral_scaffolding = _is_ephemeral_scaffolding
+
+
+# What ``agent/turn_stop_gates.py`` stamps on an answer the same turn continued past, and an unfinished response.
+_DRAFT_FINISH_REASONS = PROVISIONAL_FINISH_REASONS | {"background_completion_pending", "incomplete"}
+
+
+def is_interim_draft(row) -> bool:
+    """A reply the agent stored and then went on from (``agent/turn_stop_gates.py``): the person was not sent it as
+    the answer."""
+    return row.get("finish_reason") in _DRAFT_FINISH_REASONS
 
 
 def is_interrupted_fragment(row) -> bool:

@@ -50,7 +50,7 @@ class ActivityStamps:
         refused = None
         while self.claim():
             try:
-                holder._execute_write(self.write, patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
+                holder._execute_write(self.write, patience_s=holder._ACTIVITY_WRITE_PATIENCE_S, log_refusal=False)
                 self.settle()
                 refused = self._refused.get(session_id, refused)
             finally:

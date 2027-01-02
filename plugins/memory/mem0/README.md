@@ -422,9 +422,11 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   several: by its `fact:` ID or its text (with or without the ` | When: ...` details). **A memory that is one fact stays**
   when it is named so: a save that the store keeps word for word (`VERBATIM_KINDS`) is one fact, whatever it says, and its text
   or ID only points at it. The new fact is stored as `<fact> (Corrects: "<old text>")`, both are live, a search that
-  finds both shows the new one first, and the reply has `not_retired` and `old_save` (`id`, `whole:<document id>`, and
+  finds both shows the new one first (of a chain of corrections the newest), and the reply has `not_retired` and `old_save` (`id`, `whole:<document id>`, and
   `memory`). The same call with that id as `supersedes` says that nothing else in the old text is still true: it hides the
-  old one and stores nothing twice. **A statement or
+  old one and stores nothing twice, also when it is sent again. A fact that was hidden before the memory was last stored may be a copy and does not make it a
+  memory of several; a fact that is the whole saved text is always treated as one. Old text that looks like a secret is not copied:
+  the quote and the reply say `[withheld: secret-shaped]`. **A statement or
   captured turn of several facts is never hidden whole**, named by what was saved or by its facts joined as a search returns
   them: the correction may be about one of them only. That holds too when one fact is live and its others were hidden before.
   The new fact is stored without the quote, the old ones stay live, and the reply has `not_retired` (why) and `live_facts`
@@ -463,7 +465,7 @@ the message that proves it. The matcher, `ruling_citation.py`, is the text part 
 
 - **Save.** `memory_conclude` and `memory_remember` refuse an uncited claim before anything is searched, queued or sent. The
   source goes in the same sentence: a Discord message id, `Telegram msg <n>`, a message link, or an `sr_` id that
-  `<fleet home>/config/owner-rules.jsonl` holds. Another memory's id is not a source. It is also kept in the metadata (`owner_rule_source`), because the facts
+  `<fleet home>/state/config/owner-rules.jsonl` (new rules on this host) or `<fleet home>/config/owner-rules.jsonl` holds. Another memory's id is not a source. It is also kept in the metadata (`owner_rule_source`), because the facts
   Hindsight extracts from the text can lack the id. Writes held or queued before the check are not checked again.
   `RULING_CITATION_LINT=0` turns the refusal off, as it does for cards. Automatic capture is not refused: it cannot be
   asked for an id.

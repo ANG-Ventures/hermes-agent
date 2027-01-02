@@ -1611,8 +1611,10 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
             for page in range(1, _HANDBACK_PR_MAX_PAGES + 1):
                 pulls = open_page(page)
                 for pr in pulls:
-                    if not op.branch_names_card((pr.get("head") or {}).get("ref"), task_id):
+                    head_ref = (pr.get("head") or {}).get("ref")
+                    if not op.head_owner(head_ref).is_card(task_id):
                         continue
+                    prs.head_found(conn, op._prg.PrRef(repo, pr["number"]), head_ref, source="timeout", task_id=task_id)
                     if excluded is not None and (pr["number"] in excluded or any(
                         link.role == prs.IMPLEMENTS and link.task_id != task_id
                         for link in prs.cards_for_pr(repo, pr["number"], conn=conn)
@@ -1622,9 +1624,9 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
                         return answer
                 if len(pulls) < 100:
                     break
-        except _krec.RecordsUnreadable:
-            raise
         except Exception as exc:
+            if isinstance(exc, _krec.RecordsUnreadable) or _krec.is_refusal(exc):
+                raise
             _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
         return None
 
@@ -1880,15 +1882,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         handback = None
         if (handback_fn is not None and _kdb.work_policy(row).retry
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
-            try:
-                handback = handback_fn(conn, tid, int(row["active_started_at"]))
-            except _krec.RecordsUnreadable as exc:
-                # Finish accounting for all killed workers before surfacing the failed read.
-                read_error = exc
-                error = f"{error}; handback records unreadable: {exc}"
-            except Exception as exc:
-                _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
-                handback = None
+            handback, unread, refused = _kb._krp.look_for_pushed(conn, tid, handback_fn, int(row["active_started_at"]))
+            if refused:   # to end the run now would lose its PR
+                continue
+            if unread:   # finish accounting for all killed workers before surfacing the failed read
+                read_error, error = unread, f"{error}; handback records unreadable: {unread}"
         with _krec.one_card(conn, tid, "runtime limit") as step, _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
@@ -1922,6 +1920,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     error=error,
                     metadata=payload,
                 )
+                _kb._krp.record_timeout(conn, tid, handback, run_id)
                 _kb._append_event(
                     conn, tid, "timed_out", payload, run_id=run_id,
                 )
@@ -5371,7 +5370,7 @@ def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         if reach is not None:
             limits.append(_khl.Limit(tuple(reach), _khl._no_route(row["body"], _targets, plan.config)))
         if cap_only:
-            limits.append(_khl.Limit(tuple(cap_only), _khl._no_capability(row["body"], _skills, caps)))
+            limits.append(_khl.Limit(tuple(cap_only), _khl._no_capability(_attrs.own_body(row), _skills, caps, req)))
         if wt_port is not None:
             limits.append(_khl.Limit(tuple(wt_port[2]), lambda host: "no mirror of the card's worktree repo"))
         return limits, _skills, _targets

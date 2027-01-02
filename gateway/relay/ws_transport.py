@@ -235,6 +235,21 @@ def _media_filenames_from_wire(raw: dict[str, Any]) -> list[str]:
     return [clean_attachment_filename(n) for n in _per_url_from_wire(raw, "filename")]
 
 
+def _made_of_from_wire(raw: dict[str, Any]) -> Optional[tuple]:
+    """``made_of``: the platform messages the connector made the event of (``MessageEvent._made_of``), or None."""
+    urls, messages = raw.get("media_urls") or [], raw.get("made_of")
+    if not isinstance(messages, list) or not all(isinstance(one, dict) for one in messages):
+        return None
+
+    def message(one: dict[str, Any]) -> inbound_record.Sent:
+        named = (str(one[name]) if one.get(name) else None for name in ("message_id", "revision", "delivery_id"))
+        places = one.get("files")
+        return inbound_record.Sent(*named, words=str(one.get("words") or ""), files=tuple(
+            urls[place] for place in (places if isinstance(places, list) else ())
+            if type(place) is int and 0 <= place < len(urls)))
+    return tuple(message(one) for one in messages) or None
+
+
 def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
     """Rebuild a MessageEvent from the connector's normalized inbound payload (§3).
     Unknown platforms fall back to RELAY, unknown message types to TEXT."""
@@ -318,6 +333,7 @@ def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
         prompt_response=dict(prompt_response) if isinstance(prompt_response, dict) else None,
         # A connector joins split texts and albums under one message id; only its word says that this is one message.
         _one_message=raw.get("one_message") is True,
+        _made_of=_made_of_from_wire(raw),
         # The adapter's account of the sender, as it made it. No other metadata is read off the wire: the gateway
         # acts on some of its keys.
         metadata={inbound_record.KEY: record} if isinstance(record, dict) else {},

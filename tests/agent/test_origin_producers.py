@@ -18,12 +18,12 @@ import pytest
 from agent.context_compressor import _INFLIGHT_TASK_REPLAY_HEADER
 from agent.message_metadata import ABSORBED_MESSAGE_UIDS, MESSAGE_UID
 from session_rules.origin import ORIGIN, ORIGIN_SPANS, is_human, spans_of
-from session_rules.turns import _SUMMARY_END_MARKER, COMPRESSED_SUMMARY_METADATA_KEY
+from session_rules.turns import _SUMMARY_END_MARKER, COMPRESSED_SUMMARY_METADATA_KEY, is_mid_turn_nudge
 from plugins.context_engine.lcm.tokens import count_messages_tokens
 from tests.agent.test_compaction_announce_lcm import _bulk_messages, _lcm_engine
 from tests.agent.test_in_place_preflight_rewind import _aux_llm
 from tests.agent.test_split_turn_compaction import _ACTIVE_REQUEST, _make_compressor, _oversized_active_turn
-from tests.fixtures.storage_read import conversation, message_reactions
+from tests.fixtures.storage_read import conversation, message_reactions, transcript_rows
 from tests.fixtures.storage_seed import seed_messages
 from tools.todo_tool import TodoStore
 
@@ -56,6 +56,15 @@ def rig(tmp_path, monkeypatch):
     agent.client, agent.tool_delay, agent.save_trajectories = MagicMock(), 0, False
     yield db, agent, []
     db.close()
+
+
+@pytest.fixture(params=["off", "shadow", "on"])
+def origin_switch(request, monkeypatch):
+    """``records.message_origin``, for a test whose answer must hold in every mode."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: request.param)
+    return request.param
 
 
 def _run(rig, replies, text=ASK, during=None, **kwargs):
@@ -119,13 +128,15 @@ def _verify(rig, tmp_path, monkeypatch):
 
 
 def _late_lsp(rig, tmp_path, monkeypatch):
-    notes = iter(["a.py: 1 new error"])
-    monkeypatch.setattr("agent.turn_stop_gates._late_lsp_verdicts", lambda agent: next(notes, None))
+    notes = iter([[("a.py", "a.py: 1 new error")]])
+    monkeypatch.setattr("agent.lsp.deferred.settle_for_agent", lambda agent: next(notes, None))
     return _run(rig, [_reply("edited"), _reply("fixed")])
 
 
 def _finite_completion(rig, tmp_path, monkeypatch):
-    notes = iter(["background job finished"])
+    from agent.completion_notices.rendering import format_process_notification
+
+    notes = iter([format_process_notification({"session_id": "p1", "command": "make", "exit_code": 0, "output": "ok"})])
     monkeypatch.setattr("agent.turn_finite_completions.finite_completion_note", lambda agent, owner: next(notes, None))
     return _run(rig, [_reply("started"), _reply("finished")])
 
@@ -159,6 +170,9 @@ def test_every_row_the_turn_loop_writes_has_an_origin(rig, tmp_path, monkeypatch
     assert {row[ORIGIN] for row in rows} == {origin}
     for stored in _agent_rows(m for m in conversation(db, "sid") if m["role"] == "user"):
         assert stored[ORIGIN] == origin  # and what is durable of it reads back the same
+        rows.append(stored)
+    # A continuation can also open a turn. A nudge that does not read as one would be kept as the turn's request.
+    assert all(is_mid_turn_nudge(row) for row in rows if origin == "continuation")
 
 
 def test_a_typed_turn_is_not_claimed_by_the_agent(rig):
@@ -173,15 +187,17 @@ def _user_origins(rows):
     return [m.get(ORIGIN) for m in rows if m["role"] == "user"]
 
 
-def test_a_review_prompt_is_a_review(rig):
-    """Live and stored: the turn-start flush writes the row before the loop's first request."""
+def test_a_review_prompt_is_a_review(rig, origin_switch):
+    """Live and stored: the turn-start flush writes the row before the loop's first request. Read as stored: with the
+    switch on a loaded conversation leaves a review out."""
     db, agent, _seen = rig
     agent._memory_write_origin = "background_review"
     result = _run(rig, [_reply("nothing to save")])
-    assert _user_origins(result["messages"]) == _user_origins(conversation(db, "sid")) == ["review"]
+    assert _user_origins(result["messages"]) == _user_origins(transcript_rows(db, "sid")) == ["review"]
+    assert _user_origins(conversation(db, "sid")) == ([] if origin_switch == "on" else ["review"])
 
 
-def test_the_curators_prompt_is_a_review(rig, monkeypatch):
+def test_the_curators_prompt_is_a_review(rig, monkeypatch, origin_switch):
     """``agent.curator`` builds its own agent and marks it a review after the constructor."""
     from agent import curator
 
@@ -195,7 +211,7 @@ def test_the_curators_prompt_is_a_review(rig, monkeypatch):
 
     monkeypatch.setattr("run_agent.AIAgent", RigAgent)
     assert curator._run_llm_review("review the skills")["error"] in (None, "")
-    assert _user_origins(conversation(db, "sid")) == ["review"]
+    assert _user_origins(transcript_rows(db, "sid")) == ["review"]
 
 
 @pytest.mark.parametrize("origin", ["human", "wake", None])
@@ -264,7 +280,7 @@ def test_a_mid_turn_compaction_stamps_what_it_writes(rig, tmp_path):
 
 
 @pytest.mark.parametrize("asked_by", ["human", "wake"])
-def test_a_summary_and_the_request_restated_after_it_are_two_parts(monkeypatch, asked_by):
+def test_a_summary_and_the_request_restated_after_it_are_two_parts(monkeypatch, asked_by, origin_switch):
     monkeypatch.setattr("agent.context_compressor.call_llm", _aux_llm)
     original = [dict(m) for m in _oversized_active_turn()]
     for row in original:
@@ -483,8 +499,9 @@ def test_a_restated_request_drops_the_parts_ahead_of_an_older_frame():
     assert row[ORIGIN] == "human" and spans_of(row) is None
 
 
-def test_the_request_and_the_clients_view_do_not_change(rig):
-    """The layout is a stored value: no request carries it and no client shows another text for it."""
+def test_the_request_and_the_clients_view_do_not_change(rig, origin_switch):
+    """The layout is a stored value: no request carries it and no client shows another text for it. With the switch on a
+    client leaves out the row nobody typed, and only that one."""
     from tui_gateway import server
 
     db, agent, _seen = rig
@@ -499,4 +516,7 @@ def test_the_request_and_the_clients_view_do_not_change(rig):
     shown, expected = server._history_to_messages(history), server._history_to_messages(plain)
     for row in (*shown, *expected):
         row.pop("display_metadata", None)
+    assert any("job 7" in row["text"] for row in expected)
+    if origin_switch == "on":
+        expected = [row for row in expected if "job 7" not in row["text"]]
     assert shown == expected

@@ -86,7 +86,7 @@ def test_holder_that_released_before_the_deadline_is_named(db, monkeypatch, capl
                 db.set_meta("k", "v")  # gives up while the child still holds
             assert child.stdout.readline().strip() == "released"
             child.wait(timeout=10)
-            detail = lockowners.log_write_lock_holders(db.db_path, 30.0)  # deadline AFTER the release
+            detail = lockowners.log_write_lock_holders(db.db_path, 30.0, write="a:b")  # deadline AFTER the release
     finally:
         child.kill()
         child.wait()
@@ -189,7 +189,7 @@ def test_stop_message_names_only_the_failing_stores_holder(tmp_path, monkeypatch
     from run_agent import AIAgent
 
     monkeypatch.setattr(lockowners, "state_db_write_lock_holders", lambda _p: ["PID 2222 (holder-of-B)"])
-    lockowners.log_write_lock_holders(tmp_path / "b" / "state.db", 180.0)
+    lockowners.log_write_lock_holders(tmp_path / "b" / "state.db", 180.0, write="a:b")
     out = AIAgent._format_turn_completion_explanation(
         "session_persistence_failed", "locked", db_path=tmp_path / "a" / "state.db")
     assert "holder-of" not in out, out

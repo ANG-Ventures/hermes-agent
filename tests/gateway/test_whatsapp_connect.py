@@ -42,7 +42,7 @@ def _pm_node(monkeypatch, tmp_path):
     monkeypatch.setattr("pm.npm_command", lambda env=None, **kwargs: (str(npm), dict(env or {}, PATH=str(tmp_path))))
 
 
-def _make_adapter():
+def _make_adapter(tmp_path):
     """Create a WhatsAppAdapter with test attributes (bypass __init__)."""
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
 
@@ -50,8 +50,8 @@ def _make_adapter():
     adapter.platform = Platform.WHATSAPP
     adapter.config = MagicMock()
     adapter._bridge_port = 19876
-    adapter._bridge_script = "/tmp/test-bridge.js"
-    adapter._session_path = Path("/tmp/test-wa-session")
+    adapter._bridge_script = str(tmp_path / "test-bridge.js")
+    adapter._session_path = tmp_path / "test-wa-session"
     adapter._profile_home = adapter._session_path.parent  # mirror __init__
     adapter._bridge_log_fh = None
     adapter._bridge_log = None
@@ -100,14 +100,14 @@ class TestDataInitialized:
     """Verify an unparseable health response cannot leave polling state unbound."""
 
     @pytest.mark.asyncio
-    async def test_no_name_error_when_json_always_fails(self):
+    async def test_no_name_error_when_json_always_fails(self, tmp_path):
         """HTTP 200 sets http_ready but json() always raises.
 
         Without the fix, ``data`` was never assigned and the Phase 2 check
         ``data.get("status")`` raised NameError.  With ``data = {}``, the
         check evaluates to ``None != "connected"`` and Phase 2 runs normally.
         """
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
 
         mock_proc = MagicMock()
         mock_proc.poll.return_value = None  # bridge stays alive
@@ -140,9 +140,9 @@ class TestFileHandleClosedOnError:
     """Verify the bridge log file handle is closed on every failure path."""
 
     @pytest.mark.asyncio
-    async def test_closed_when_bridge_dies_phase1(self):
+    async def test_closed_when_bridge_dies_phase1(self, tmp_path):
         """Bridge process exits during Phase 1 health-check loop."""
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
 
         mock_proc = MagicMock()
         mock_proc.poll.return_value = 1  # dead immediately
@@ -162,10 +162,10 @@ class TestFileHandleClosedOnError:
 
 class TestBridgeTokenOffLoop:
     @pytest.mark.asyncio
-    async def test_token_minting_never_blocks_the_event_loop(self):
+    async def test_token_minting_never_blocks_the_event_loop(self, tmp_path):
         """Minting reads, writes and fsyncs the token file; on the loop thread that disk wait would stall
         every other platform on the gateway."""
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         mock_proc = MagicMock()
         mock_proc.poll.return_value = 1
         mock_proc.returncode = 1
@@ -189,11 +189,11 @@ class TestBridgeTokenOffLoop:
 
 
     @pytest.mark.asyncio
-    async def test_cancel_during_rotation_retains_session_lock_until_worker_finishes(self):
+    async def test_cancel_during_rotation_retains_session_lock_until_worker_finishes(self, tmp_path):
         """A cancelled rotation must not overwrite a successor bridge token after giving up ownership."""
         from threading import Event
 
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         mock_proc = MagicMock()
         mock_proc.poll.return_value = 1
         mock_proc.returncode = 1
@@ -244,7 +244,7 @@ class TestConnectCleanup:
 
     @pytest.mark.asyncio
     async def test_releases_lock_when_npm_install_fails(self, tmp_path):
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         adapter._bridge_script = str(tmp_path / "bridge.js")
 
         def _path_exists(path_obj):
@@ -270,7 +270,7 @@ class TestConnectCleanup:
         assert adapter._platform_lock_identity is None
 
     @pytest.mark.asyncio
-    async def test_npm_install_runs_off_the_event_loop_thread(self):
+    async def test_npm_install_runs_off_the_event_loop_thread(self, tmp_path):
         """`npm install` blocks for up to 300s; it must not run on the loop thread.
 
         Records the thread that actually executes subprocess.run while a loop is
@@ -279,7 +279,7 @@ class TestConnectCleanup:
         """
         import threading
 
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         loop_thread = threading.current_thread()
         seen = {}
 
@@ -317,8 +317,8 @@ class TestBridgeRuntimeFailure:
     """Verify runtime bridge death is surfaced as a fatal adapter error."""
 
     @pytest.mark.asyncio
-    async def test_send_marks_retryable_fatal_when_managed_bridge_exits(self):
-        adapter = _make_adapter()
+    async def test_send_marks_retryable_fatal_when_managed_bridge_exits(self, tmp_path):
+        adapter = _make_adapter(tmp_path)
         fatal_handler = AsyncMock()
         adapter.set_fatal_error_handler(fatal_handler)
         adapter._running = True
@@ -341,12 +341,12 @@ class TestBridgeRuntimeFailure:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("returncode", [-15, -2], ids=["sigterm", "sigint"])
-    async def test_signal_exit_during_gateway_signal_shutdown_is_not_fatal(self, returncode):
+    async def test_signal_exit_during_gateway_signal_shutdown_is_not_fatal(self, returncode, tmp_path):
         """A -15/-2 bridge exit races the stop flow: the signal handler flags the runner
         long before disconnect() flips ``_shutting_down`` (#127047)."""
         from types import SimpleNamespace
 
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         fatal_handler = AsyncMock()
         adapter.set_fatal_error_handler(fatal_handler)
         adapter._running = True
@@ -363,12 +363,12 @@ class TestBridgeRuntimeFailure:
         fatal_handler.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_sigterm_exit_without_gateway_shutdown_stays_fatal(self):
+    async def test_sigterm_exit_without_gateway_shutdown_stays_fatal(self, tmp_path):
         """The runner flag must not mask a genuine crash: a bridge SIGTERMed while the
         gateway keeps running still queues the retryable reconnect."""
         from types import SimpleNamespace
 
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         fatal_handler = AsyncMock()
         adapter.set_fatal_error_handler(fatal_handler)
         adapter._running = True
@@ -386,14 +386,14 @@ class TestBridgeRuntimeFailure:
         fatal_handler.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_send_normalizes_bare_phone_numbers_to_jid(self):
+    async def test_send_normalizes_bare_phone_numbers_to_jid(self, tmp_path):
         """A bare phone target (with or without +) becomes a full JID.
 
         Baileys' jidDecode crashes on a bare number (#8637); the adapter
         must rewrite it to ``<digits>@s.whatsapp.net`` before the bridge
         call. Regression guard for that crash.
         """
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         adapter._running = True
         adapter._bridge_process = None  # unmanaged bridge — skip exit check
 
@@ -416,9 +416,9 @@ class TestBridgeRuntimeFailure:
 
 
     @pytest.mark.asyncio
-    async def test_closed_when_bridge_dies_phase2(self):
+    async def test_closed_when_bridge_dies_phase2(self, tmp_path):
         """Bridge alive during Phase 1 but dies during Phase 2."""
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
 
         # Phase 1 (15 iterations): alive.  Phase 2 (iteration 16): dead.
         call_count = [0]
@@ -566,13 +566,13 @@ class TestHttpSessionLifecycle:
 
     @pytest.mark.asyncio
     @pytest.mark.platforms("windows")
-    async def test_disconnect_uses_taskkill_tree_on_windows(self):
+    async def test_disconnect_uses_taskkill_tree_on_windows(self, tmp_path):
         """Windows disconnect should target the bridge process tree, not just the parent PID.
 
         ``platforms("windows")``: ``taskkill /T`` is the Windows tree-kill primitive;
         on Linux the branch was reachable only by faking ``_IS_WINDOWS``.
         """
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         mock_proc = MagicMock()
         mock_proc.pid = 12345
         mock_proc.poll.side_effect = [0]
@@ -592,9 +592,9 @@ class TestHttpSessionLifecycle:
         mock_proc.kill.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_session_closed_on_disconnect(self):
+    async def test_session_closed_on_disconnect(self, tmp_path):
         """disconnect() should close self._http_session."""
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         mock_session = AsyncMock()
         mock_session.closed = False
         adapter._http_session = mock_session
@@ -620,10 +620,10 @@ class TestNamedConnectFailures:
         (types.ModuleType("aiohttp"), True, "incomplete install", False),  # a shadowing aiohttp.py has no __path__
     ])
     async def test_missing_aiohttp_is_named_and_final_only_when_pm_cannot_install(
-            self, aiohttp_module, lazy_allowed, cause, retryable):
+            self, aiohttp_module, lazy_allowed, cause, retryable, tmp_path):
         from pm.package import InstallError
 
-        adapter = _make_adapter()
+        adapter = _make_adapter(tmp_path)
         adapter._acquire_platform_lock = MagicMock(return_value=False)
         ensure_import = MagicMock(side_effect=InstallError("venv", cause))
         with patch("plugins.platforms.whatsapp.adapter.check_whatsapp_requirements", return_value=True), \
@@ -640,8 +640,8 @@ class TestNamedConnectFailures:
         assert cause in adapter.fatal_error_message
 
     @pytest.mark.asyncio
-    async def test_bridge_http_timeout_is_a_named_retryable_failure(self):
-        adapter = _make_adapter()
+    async def test_bridge_http_timeout_is_a_named_retryable_failure(self, tmp_path):
+        adapter = _make_adapter(tmp_path)
         adapter._bridge_process = MagicMock(**{"poll.return_value": None})
         with patch.object(adapter, "_probe_bridge_health", new_callable=AsyncMock, side_effect=OSError("refused")), \
              patch("plugins.platforms.whatsapp.adapter.asyncio.sleep", new_callable=AsyncMock):
@@ -654,13 +654,13 @@ class TestNamedConnectFailures:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("passkey", [True, False])
 @pytest.mark.parametrize("startup", [True, False])
-async def test_passkey_required_stops_retries_at_startup_and_during_polling(passkey, startup):
+async def test_passkey_required_stops_retries_at_startup_and_during_polling(passkey, startup, tmp_path):
     from plugins.platforms.whatsapp.adapter import PASSKEY_REQUIRED_EXIT
 
     # bridge.passkey.test.mjs asserts the bridge really exits 78 on a gateway-mode passkey challenge.
     assert PASSKEY_REQUIRED_EXIT == 78
     returncode, retryable = (PASSKEY_REQUIRED_EXIT, False) if passkey else (1, True)
-    adapter = _make_adapter()
+    adapter = _make_adapter(tmp_path)
     adapter._bridge_process = MagicMock(returncode=returncode, **{"poll.return_value": returncode})
     adapter._notify_fatal_error = AsyncMock()
     if startup:

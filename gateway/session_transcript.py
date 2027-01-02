@@ -98,6 +98,24 @@ def transcript_append_kwargs(session_id: str, message: dict[str, Any], *, fallba
     return kwargs
 
 
+def input_mark(message: dict[str, Any]) -> Optional[str]:
+    """The mark of the accepted input *message* is the row of (``gateway_input_owner``, by which ``has_input_owner``
+    finds it). None for any other row."""
+    meta = message.get("display_metadata")
+    if message.get("role") != "user" or message.get("observed") or not isinstance(meta, dict):
+        return None
+    return meta.get("gateway_input_owner") or None
+
+
+def write_transcript_row(persistence: Any, session_id: str, message: dict[str, Any], *, fallback_ts: Any = None) -> None:
+    """The one place where a message of the gateway's record becomes a row of the database: the append, its retry
+    queue, and the spool on disk (drained by the store, or replayed at the start) all end here."""
+    from persistence.conversation.messages import NewMessage
+    fields = transcript_append_kwargs(session_id, message, fallback_ts=fallback_ts)
+    del fields["session_id"]
+    persistence.messages.append(session_id, NewMessage(**fields))
+
+
 class SessionTranscriptMixin(SessionStoreHost):
     """SessionStore transcript I/O: SQLite append with a per-session retry queue,
     compression-reroute following, FTS corruption recovery, rewrite/rewind/load."""
@@ -179,8 +197,28 @@ class SessionTranscriptMixin(SessionStoreHost):
         if message.get("observed") and (home := self._placing_home(session_id)) is not None:
             self._append_observed(home, session_id, message)
             return
+        if input_mark(message):
+            self.append_input(session_id, message)
+            return
         with self._get_transcript_drain_lock():
             self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+
+    def append_input(self, session_id: str, message: dict[str, Any], *, unless: Optional[str] = None) -> bool:
+        """The one way an accepted input (a row with an ``input_mark``) gets into the gateway's record:
+        ``append_to_transcript`` comes here with each (``tests/fabric/test_accepted_input_rows.py`` holds it to that).
+
+        *unless*: not when the record has a row of this mark, also one that was taken out of the conversation since.
+        A look that fails counts as no row. The answer is whether this call gave the row to the store, which is not
+        whether it is in the database: a write that failed waits in the retry queue, in memory, and raises nothing.
+        What a user sees of both: "Known limits of placed-turn records" in
+        ``apps/docs/content/en/developer-guide/gateway-session-lifecycle.md``."""
+        if unless is not None:
+            with contextlib.suppress(TranscriptReadError):
+                if self.has_input_owner(session_id, unless, taken_back=True):
+                    return False
+        with self._get_transcript_drain_lock():
+            self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+        return True
 
     def _placing_home(self, session_id: str) -> Optional[Path]:
         """The home of the profile the session is of, when its chats can be placed (``placement.sessions:
@@ -506,10 +544,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             # into the ambient store.
             raise RuntimeError(
                 f"no owning session store for {session_id}; deferring transcript write")
-        from persistence.conversation.messages import NewMessage
-        fields = transcript_append_kwargs(session_id, message)
-        del fields["session_id"]
-        store.messages.append(session_id, NewMessage(**fields))
+        write_transcript_row(store, session_id, message)
 
     @staticmethod
     def _is_fts_corruption_error(exc: Exception) -> bool:

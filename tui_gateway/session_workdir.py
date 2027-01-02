@@ -1061,7 +1061,7 @@ def _rewind_active_session_history(
 
     _require_transcript_owner(session)  # another surface may own the chat now: its transcript is not ours to cut
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    user_indices = live_user_indices(history)
+    user_indices = live_user_indices(history, requests=require_retryable)
     if user_ordinal < 0 or user_ordinal >= len(user_indices):
         raise ValueError("target user message is no longer in session history")
     session_key = str(session.get("session_key") or "").strip()
@@ -1080,7 +1080,7 @@ def _rewind_active_session_history(
         installed, live_view, rewound_count = outcome.prefix, outcome.live_view, outcome.rewound_count
     else:
         target_index = user_indices[user_ordinal]
-        installed, live_view = history_before_user_originated_turn(history, target_index)
+        installed, live_view = history_before_user_originated_turn(history, target_index, requests=require_retryable)
         rewound_count = len(history) - target_index
         if require_retryable:
             retryable_user_text(live_view.get("content"))

@@ -286,6 +286,10 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
             routing_metadata=None if routing_metadata is None else json.dumps(_routing_snapshot(routing_metadata)))
 
 
+# Starts the id of a row that holds a notice of the gateway's own: sending it answers no turn.
+NOTICE_ID = "notice:"
+
+
 def record_boot_notice(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
                        thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
                        routing_metadata: Optional[dict] = None) -> None:
@@ -293,7 +297,7 @@ def record_boot_notice(*, obligation_id: str, session_key: str, platform: str, c
     boot's sweep sends it, or the next one's if this process dies first, without the recovered marker."""
     with _DB_LOCK, _store() as store:
         store.coordination.record_delivery_obligation(
-            obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
+            obligation_id=NOTICE_ID + obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
             thread_id=thread_id, content=content, adapter_profile=adapter_profile,
             owner=OwnerStamp(pid=0, started_at=None),
             routing_metadata=json.dumps(_routing_snapshot(routing_metadata)))

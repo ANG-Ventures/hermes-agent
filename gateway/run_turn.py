@@ -2155,11 +2155,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         inbox_note = ""
         if pending_event is not None:
             next_source = getattr(pending_event, "source", None) or source
-            if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(
-                session_id, getattr(pending_event, "_goal_round", None),
-            ):
+            if await self._goal_followup_dropped(pending_event, next_source, session_id):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 if droppable_goal_turn(self, pending_event):
-                    logger.info("Discarding stale goal continuation for session %s", session_key or "?")
+                    logger.info("Discarding stale or held goal continuation for session %s", session_key or "?")
                     queue_mgmt.claim_inflight(self, session_key or "", pending_event)
                     return result
                 shed_goal_prompt(pending_event)

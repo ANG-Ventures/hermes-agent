@@ -37,7 +37,7 @@ from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, loop_heartbeat_forever,
 )
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Tuple
 
 if TYPE_CHECKING:
     from gateway.config import GatewayConfig
@@ -565,10 +565,11 @@ class GatewayStartupMixin:
         turn to resume) and return rows safe to redeliver. Startup recovery is best-effort;
         runtime reconnect recovery (``require_success``) is stricter: if the session-store write
         fails the response must not be sent, or the turn could be resumed too."""
+        from gateway.delivery_ledger import NOTICE_ID
         sendable = []
         for row in claimed:
             session_key = row.get("session_key") or ""
-            if not session_key:
+            if not session_key or str(row.get("obligation_id")).startswith(NOTICE_ID):
                 sendable.append(row)
                 continue
             try:
@@ -699,6 +700,14 @@ class GatewayStartupMixin:
         """Claim + redeliver in one call. Stable shape for tests/external callers; the startup path
         calls the halves separately so the DB half runs inline before the abandonable send task."""
         return await self._redeliver_claimed_obligations(await self._claim_pending_obligations())
+
+    async def _send_what_boot_could_not(self) -> None:
+        """An adapter came up after boot's claim, which leaves the rows of an absent one alone: claim what earlier
+        processes owe (and this start's notices) again. Queues the sends, does not wait for them."""
+        bots = {owed.key[:2] for owed in self._queue_claimed_obligations(await self._claim_pending_obligations())}
+        await self._arm_flood_timers_quiet()  # a row still inside its platform's wait was adopted: the timer sends it
+        for bot in bots:
+            chat_resends(self).fill(bot)
 
     async def _redeliver_failed_obligations_for_platform(
         self, platform: Platform, *, profile: Optional[str] = None, relay_adapter=None,
@@ -1017,10 +1026,10 @@ class GatewayStartupMixin:
         from gateway.run_startup_liveness import stop_loop_liveness_guards
         stop_loop_liveness_guards(self)
 
-    async def _consume_clean_shutdown_marker(self, marker_path) -> int:
+    async def _consume_clean_shutdown_marker(self, marker_path, keep: Iterable[str] = ()) -> int:
         """Discard orphan turn markers before consuming a clean-exit receipt. Raises (fail closed):
         continuing with the old receipt would let a later unclean exit masquerade as clean."""
-        discarded = await self.async_session_store.discard_active_turn_markers()
+        discarded = await self.async_session_store.discard_active_turn_markers(keep)
         marker_path.unlink()
         return discarded
 
@@ -1045,12 +1054,13 @@ class GatewayStartupMixin:
             await credit_interrupted_progress(self)
         return resumed, ledgered
 
-    async def _ledger_crash_left_replies(self, max_age_seconds: int) -> int:
+    async def _ledger_crash_left_replies(self, max_age_seconds: int, failed: Optional[set[str]] = None) -> int:
         """Settle every marked turn whose final reply was persisted and clear its marker, so
         auto-resume does not regenerate it: a reply live delivery would have suppressed is owed
         nothing, any other goes to the delivery ledger for the boot sweep. Without the ledger a
-        presentable reply stays marked and resumes."""
-        from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_crash_left_reply
+        presentable reply stays marked and resumes. *failed* takes the token of each turn this raised on, and the
+        others go on; without it the first one ends it."""
+        from gateway.delivery_ledger import ledger_enabled
         ledger_on = await asyncio.to_thread(ledger_enabled)
         cutoff = time.time() - max_age_seconds  # older markers are cleared, never acted on
         store = self.session_store
@@ -1062,30 +1072,44 @@ class GatewayStartupMixin:
                 (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
                  e.transport_profile)
                 for e in store._entries.values()
-                if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
+                if e.active_turn_token and e.active_turn_started_at and e.origin
+                # The person's /stop owes nothing for the turn it ended; a turn begun after it is owed its reply, and
+                # a breaker's suspension drops no stored reply.
+                and not (e.user_stopped_at and e.user_stopped_at.timestamp() >= e.active_turn_started_at.timestamp())
             ]
         ledgered = 0
         for key, session_id, token, started_at, origin, profile in marked:
             started = started_at.timestamp()  # aware UTC marker; a pre-upgrade naive one reads as local
             if started < cutoff:
                 continue
-            decision = await self.async_session_store.get_session_metadata(key, "room_silence_decision", {})
-            # Raw rows, not the replay-repaired transcript: the repair prunes a tool call left
-            # unanswered by the kill, so narration written just before it would read as a final
-            # reply, get ledgered, and the boot claim would clear the resume the turn needs.
-            text = await asyncio.to_thread(self._crash_left_reply, await self.async_session_store.load_transcript_rows(session_id),
-                                           started, origin, silence_decision=decision, active_token=token)
-            if text is None or (text and not ledger_on):
-                continue  # no final reply to deliver: the turn resumes
-            if text:
-                await asyncio.to_thread(
-                    record_crash_left_reply, obligation_id=compute_obligation_id(key, f"crash:{token}", text),
-                    session_key=key, platform=str(getattr(origin.platform, "value", origin.platform)),
-                    chat_id=origin.chat_id, thread_id=origin.thread_id, content=text, since=started, adapter_profile=profile,
-                    routing_metadata={k: getattr(origin, k) for k in ("scope_id", "user_id", "profile")})  # a relay needs them
-            if await self.async_session_store.clear_turn_active(key, token) and text:
-                ledgered += 1
+            try:
+                ledgered += await self._ledger_crash_left_reply(
+                    key, session_id, token, started, origin, profile, ledger_on=ledger_on)
+            except Exception:
+                if failed is None:
+                    raise
+                failed.add(token)
+                logger.warning("Stored reply of %s is not owed yet; the next start tries again", key, exc_info=True)
         return ledgered
+
+    async def _ledger_crash_left_reply(self, key, session_id, token, started, origin, profile, *, ledger_on: bool) -> bool:
+        """One marked turn of ``_ledger_crash_left_replies``. True: its reply is owed now."""
+        from gateway.delivery_ledger import compute_obligation_id, record_crash_left_reply
+        decision = await self.async_session_store.get_session_metadata(key, "room_silence_decision", {})
+        # Raw rows, not the replay-repaired transcript: the repair prunes a tool call left
+        # unanswered by the kill, so narration written just before it would read as a final
+        # reply, get ledgered, and the boot claim would clear the resume the turn needs.
+        text = await asyncio.to_thread(self._crash_left_reply, await self.async_session_store.load_transcript_rows(session_id),
+                                       started, origin, silence_decision=decision, active_token=token)
+        if text is None or (text and not ledger_on):
+            return False  # no final reply to deliver: the turn resumes
+        if text:
+            await asyncio.to_thread(
+                record_crash_left_reply, obligation_id=compute_obligation_id(key, f"crash:{token}", text),
+                session_key=key, platform=str(getattr(origin.platform, "value", origin.platform)),
+                chat_id=origin.chat_id, thread_id=origin.thread_id, content=text, since=started, adapter_profile=profile,
+                routing_metadata={k: getattr(origin, k) for k in ("scope_id", "user_id", "profile")})  # a relay needs them
+        return bool(await self.async_session_store.clear_turn_active(key, token) and text)
 
     def _crash_left_reply(
         self, history: list, started: float, origin, *, silence_decision=None, active_token=None,
@@ -1104,12 +1128,12 @@ class GatewayStartupMixin:
         from gateway.run_turn import _unexpected_silence_reply
         from gateway.warning_notifications import diagnostic_turn_muted
         from hermes_cli.timefmt import coerce_epoch
-        from session_rules.turns import is_interrupted_fragment as _interrupted_fragment
+        from session_rules.turns import is_interim_draft, is_interrupted_fragment as _interrupted_fragment
         visible = [m for m in history if m.get("role") not in ("session_meta", "system")]
         last = visible[-1] if visible else {}
         if (last.get("role") != "assistant" or last.get("tool_calls") or not isinstance(last.get("content"), str)
-                or _interrupted_fragment(last) or (coerce_epoch(last.get("timestamp")) or 0) < started):
-            return None  # an interrupted fragment (handle_api_interrupt) is never delivered as the answer
+                or is_interim_draft(last) or _interrupted_fragment(last) or (coerce_epoch(last.get("timestamp")) or 0) < started):
+            return None  # an interrupted fragment (handle_api_interrupt) or a draft is never delivered as the answer
         # The interrupt-close row ("Operation interrupted.", or the partial text the kill caught) is
         # the placeholder the shutdown wrote to keep the transcript valid, not a reply the turn
         # produced: the live path discards it as noise (run_turn: "Operation interrupted." is noise).
@@ -1528,8 +1552,18 @@ class GatewayStartupMixin:
         _clean_marker = _hermes_home / ".clean_shutdown"
         if _clean_marker.exists():
             logger.info("Previous gateway exited cleanly — skipping session suspension")
+            # A turn the stop cancelled can have stored its reply after the last adapter closed (rig: m019, t_fc476a64).
+            failed: set[str] = set()
+            swept = False
+            with _log_suppressed(logging.WARNING, "Reply recovery after a clean stop failed: %s"):
+                from gateway.session_lifecycle import crash_turn_max_age
+                if owed := await self._ledger_crash_left_replies(crash_turn_max_age(), failed):
+                    logger.info("The last stop left %d stored reply(ies) unsent; they are owed delivery", owed)
+                swept = True
             try:
-                discarded = await self._consume_clean_shutdown_marker(_clean_marker)
+                if not swept:  # nobody looked: every marker stays for the next start
+                    failed = {e.active_turn_token for e in await self.async_session_store.snapshot_entries()} - {None}
+                discarded = await self._consume_clean_shutdown_marker(_clean_marker, failed)
             except Exception as exc:
                 logger.error(
                     "Clean-start marker cleanup failed; refusing startup so the "
@@ -1552,8 +1586,9 @@ class GatewayStartupMixin:
             if stuck:
                 logger.warning("Auto-suspended %d stuck-loop session(s)", stuck)
         with _log_suppressed(logging.WARNING, "Unanswered-message notices failed: %s"):
-            from gateway.stuck_loop_counts import tell_unanswered
-            await tell_unanswered(self)
+            from gateway.stuck_loop_counts import keep_telling_unanswered, tell_unanswered
+            if await tell_unanswered(self):
+                self._retain_background_task(asyncio.create_task(keep_telling_unanswered(self)))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         # Reap F2 restart-initiator breadcrumbs from a prior boot or past the TTL: a crumb whose boot_id
         # != current is from a restart that already happened, and a turn whose gate never ran would
         # otherwise leave its crumb on disk.

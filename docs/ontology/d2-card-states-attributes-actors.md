@@ -328,9 +328,9 @@ agrees (decision O2). The 16 lines go in slice K4.
 - 1,610 of the `requires:` values in 30 days are `none`. Words such as `the`, `and` and `is` were also read as capabilities.
 - The system rewrote a body to re-route a card 11 times in 7 days.
 - `footprint:` as a line: **0 cards, ever**. The parser is still called for each placement (`kanban_headroom.py:254`).
-- Prose: with the live settings the word lists only produce a comment. What still decides placement from prose is
-  `ssh <alias> ... sudo`, which counts as a hard requirement (`ssh_root_hits`, `access_bound_cap`), and ssh-shaped host names,
-  which narrow the choice of host.
+- Prose: with the live settings the word lists (the `sniff` terms of `host-capabilities.json`) and the skills a text names
+  narrow the choice of host (see "has no row" below). So do ssh-shaped host names. `ssh <alias> ... sudo` counts as a
+  hard requirement (`ssh_root_hits`, `access_bound_cap`).
 
 ### Record
 
@@ -338,14 +338,34 @@ agrees (decision O2). The 16 lines go in slice K4.
 
 | name | value | strength |
 |---|---|---|
-| `requires` | capability word from `host-capabilities.json`, or `none` | `hard` when declared or from an attached skill, `soft` when a skill is only named |
+| `requires` | capability word from `host-capabilities.json`, or `none` | `hard`; no writer stores `soft` |
 | `host` | host id (D6), or `any` | `hard` |
 | `reach` | host id | `hard` |
 
+**What a card's text or attached skills imply has no row.** `derive()` in `hermes_cli/kanban_host_capabilities.py`
+works it out at each dispatcher tick from that tick's capability map and skill index, with or without rows (hermes-agent
+3158):
+
+| Source | Strength |
+|---|---|
+| an attached skill | `hard` |
+| `ssh <alias> ... sudo`, for an alias the map lists under `ssh_root` | `hard` |
+| a skill the text names | `soft` |
+| a `sniff` term in the text | `soft` |
+
+`evaluate()` in the same file then limits the card to the pool hosts that have every enforced capability, soft ones
+included. Three things weaken a soft one:
+
+- `host: any` drops it. So does any `requires:` line, `none` included, except for a capability whose tool call ends the run
+  on a host without it (`act` in the map, such as `browser-public`).
+- If no pool host has the capability, it is normally dropped and recorded as `placement_body_ignored`. One the map marks
+  `soft: false`, such as `vps-ssh`, still holds the card.
+- A capability in `warn` mode (`mode_of`) only writes an event.
+
 A pin to the Studio with no served `requires` row is refused when it is written. Today it is accepted and dropped later.
 
-**Writers.** Create and edit (sources `flag`, `body`), parents (`inherited`), the skill index (`skill`), re-route (`reroute`), and
-`hermes kanban attr set` (`operator`).
+**Writers.** Create and edit (sources `flag`, `body`), parents (`inherited`), re-route (`reroute`), and `hermes kanban attr set`
+(`operator`). Nothing writes the source `skill`.
 
 **Readers.** The dispatcher passes a `Requirements` value built from rows instead of the body. 19 VA files call one of the parsers
 today: `kanban_worker_pool.py`, `kanban_host_capabilities.py`, `kanban_db_dispatch.py`, `kanban_db.py`,

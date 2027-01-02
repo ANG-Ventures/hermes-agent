@@ -551,7 +551,7 @@ def test_parent_line_of_a_card_with_several_prs(home, monkeypatch):
 
 @pytest.mark.parametrize('prs_mode', ['shadow', 'on'])
 @pytest.mark.parametrize('mode', ['shadow', 'on'])
-@pytest.mark.parametrize('how', ['opened', 'handback'])
+@pytest.mark.parametrize('how', ['opened', 'handback', 'timeout'])
 @pytest.mark.parametrize('board', ['default', 'other'])
 def test_parent_named_before_the_pr_exists(home, monkeypatch, prs_mode, mode, how, board):
     boards.switch(home, links=mode, prs=prs_mode)
@@ -567,6 +567,9 @@ def test_parent_named_before_the_pr_exists(home, monkeypatch, prs_mode, mode, ho
             if how == 'opened':
                 flag = () if board == 'default' else ('--board', board)
                 assert prs._cli(*flag, 'records', 'pr-opened', REPO, '11', '--head-ref', f'builder/{tid}-x') == 0
+            elif how == 'timeout':
+                with kb.write_txn(c):
+                    prs.krp.record_timeout(c, tid, {'pr': PR}, run)
             else:
                 with kb.write_txn(c):
                     prs.krp.record_handback(c, tid, {'own_prs': [PR]}, run_id=run)
@@ -1670,3 +1673,53 @@ def test_a_named_boards_worker_declares_and_ends_a_wait(home, monkeypatch):
             assert not _live(default) and not _links(c)
         assert prs._cli('--board', 'other', 'records', 'lands-after', PR, f'{REPO}#7') != 0
         assert not _live(default)
+
+
+READER = """import sqlite3, sys
+a = sys.argv
+body = sqlite3.connect(__file__.replace('scripts/lib/land_held.py', 'kanban.db')).execute('SELECT body FROM task_comments WHERE id=?', (a[5],)).fetchone()[0]
+if 'crash' in body:
+    raise SystemExit('no board')
+if 'free' not in body:
+    print('HELD STILL: x/y 7 by the merge-hold on ' + a[3] + '; release with: cmd')
+"""
+LAND = 'Note: y 7 at abcdef12: LAND on green CI'
+
+
+@pytest.fixture
+def land_reader(home):
+    """hermes-home's land_held.py, as the comment verb meets it: a program under the fleet root."""
+    from hermes_cli.kanban_close_on_guard import _fleet_root
+    path = _fleet_root() / 'scripts' / 'lib' / 'land_held.py'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(READER)
+
+
+def test_the_comment_command_says_when_a_landed_pr_is_still_held(home, land_reader, monkeypatch, capsys):
+    from hermes_cli.kanban_records_pr_state import land_held_note
+    monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+
+    def said(body, author='apollo'):
+        assert prs._cli('comment', tid, body, '--author', author) == 0
+        return capsys.readouterr().out.splitlines()
+    assert said(LAND)[1:] == [f'HELD STILL: x/y 7 by the merge-hold on {tid}; release with: cmd']
+    assert len(said(LAND + ' free')) == len(said('I will LAND it')) == 1
+    line, = said(LAND + ' crash')[1:]
+    assert line.startswith('HOLD NOT CHECKED (rc 1 no board)')
+    # a sandbox board below the fleet root: the reader there would answer from the fleet's board
+    monkeypatch.setattr(kb, 'kanban_home', lambda: home / 'scratch')
+    assert land_held_note(tid, 1, 'apollo', LAND) == ''
+
+
+def test_the_comment_tool_says_it_too_and_a_worker_is_told_nothing(home, land_reader, monkeypatch):
+    import json
+
+    from tools import kanban_tools as kt
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+    monkeypatch.setattr(kt, '_persisted_identity', lambda: 'default')
+    assert json.loads(kt._handle_comment({'task_id': tid, 'body': LAND}))['held_still'].startswith('HELD STILL: x/y 7')
+    monkeypatch.setattr(kt, '_persisted_identity', lambda: 'daedalus')
+    assert 'held_still' not in json.loads(kt._handle_comment({'task_id': tid, 'body': LAND}))

@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -31,6 +32,7 @@ from tools.context import is_interrupted
 from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
                register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
+from .capture_scrub import scan as secret_scan
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
 from .turn_search import TurnEnded
 
@@ -186,12 +188,23 @@ def _fact_rows(facts: Iterable[dict], limit: int = 0, per_row: int = 0, named: b
 
 
 def _newer_first(rows: List[dict]) -> List[dict]:
-    """A correction goes right before the memory it corrects, when that one is live too and was ranked higher."""
-    for new in [r for r in rows if r["metadata"].get("supersedes")]:
-        at = rows.index(new)
-        old = next((i for i, r in enumerate(rows[:at]) if r["memory"][:500] == new["metadata"]["supersedes"]), at)
-        rows.insert(old, rows.pop(at))
-    return rows
+    """A correction goes right before the memory it corrects, when that one is live too and was ranked higher; what corrects
+    the correction goes before both. The link is the old memory's id, or its text in a row saved without that id."""
+    out: List[dict] = []
+    placed = set()
+
+    def place(row: dict) -> None:
+        if row["id"] in placed:
+            return
+        placed.add(row["id"])
+        for new in rows:
+            meta = new["metadata"]
+            if meta.get("supersedes_id") == row["id"] or meta.get("supersedes") and meta["supersedes"] == row["memory"][:500]:
+                place(new)
+        out.append(row)
+    for row in rows:
+        place(row)
+    return out
 
 
 def _is_joined(text: str, facts: List[dict]) -> bool:
@@ -880,13 +893,23 @@ class HindsightClient(_DirectRestMem0Client):
 
     # ---- a correction and the fact it replaces ------------------------------
     def _is_one_fact(self, fact: dict) -> bool:
-        """The memory of this live fact is that one fact, and nobody told its claims apart: it never had another, or it is
-        the saved text word for word (a forgotten copy of a save stays in the archive when it is saved again)."""
-        doc = fact["document_id"]
+        """The memory of this live fact is that one fact, and nobody told its claims apart. Not so when another fact of it was
+        hidden since the memory was last stored: the two were live together. One hidden before that may be a copy from an
+        earlier store, in whatever words (v1.3.2 drops those when the text changed, and makes no fact when it did not). A fact
+        that is the whole saved text makes every claim of the memory, whatever was hidden beside it. In doubt: one fact, so
+        nothing is hidden at once."""
+        doc, text = fact["document_id"], " ".join(fact["text"].split())
         if len(self._facts(document_id=doc)[0]) > 1:
             return False
-        return (not self._facts(document_id=doc, state="invalidated", cap=1, page=1)[0]
-                or " ".join(self._saved_text(doc).split()) == " ".join(fact["text"].split()))
+        others = [f for f in self._facts(document_id=doc, state="invalidated")[0] if " ".join(f["text"].split()) != text]
+        stored = (self._request("GET", self._doc_path(doc), missing_ok=True) or {}) if others else {}
+        if not stored.get("updated_at") or " ".join(str(stored.get("original_text") or "").split()) == text:
+            return True
+        try:   # the two times come from two routes: one may lack its offset, or be no time at all
+            last = datetime.fromisoformat(stored["updated_at"])
+            return max(datetime.fromisoformat(f.get("invalidated_at") or "") for f in others) <= last
+        except (TypeError, ValueError):
+            return True
 
     def find_superseded(self, text: str) -> Tuple[List[dict], str]:
         """([the live fact to retire], "") when ``text`` names exactly one of this agent, else ([], why). It names one fact
@@ -987,6 +1010,18 @@ class HindsightClient(_DirectRestMem0Client):
                 except Exception as e:
                     logger.error("hindsight: a fact of %s is live again after a failed delete: %s", doc, e)
             raise
+
+
+def corrected(client: HindsightClient, named: str) -> Tuple[List[dict], str, str, str]:
+    """What a correction replaces: find_superseded's answer, the id of the memory when that is one fact (else ""), and the
+    words with which the saved row names it. The caller's own text was scanned for secrets, what the store holds was not: a
+    secret in it is neither quoted nor shown. The correction is not refused for it: a held one would stop the window's replay."""
+    old, why = client.find_superseded(named)
+    if not old:
+        return old, why, "", named
+    old = [{**f, "text": "[withheld: secret-shaped]"} if secret_scan(f["text"]) else f for f in old]
+    one = why == ONE_SAVE or named.startswith(_WHOLE) and not why
+    return old, why, old[0]["document_id"] if one else "", old[0]["text"] if one or named.startswith(_FACT) else named
 
 
 def retire_superseded(provider: Mem0MemoryProvider, client: HindsightClient, old: list, why: str, saved: list) -> Dict[str, Any]:

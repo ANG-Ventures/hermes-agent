@@ -41,7 +41,7 @@ class _Typed(backend._Hindsight):
         live = [i for i in body["fact_ids"] if mine[i]["state"] == "valid"]
         for i in live:
             self.facts[i].update(state="invalidated", kind=body["kind"], successor=body.get("successor"), note=body.get("note"),
-                                 retired_by=body.get("retired_by"))
+                                 retired_by=body.get("retired_by"), invalidated_at=next(self.clock))
         return 200, {"document_id": body["document_id"], "retired": live, "unchanged": [i for i in body["fact_ids"] if i not in live]}
 
     def handle(self, method, path, body, params):

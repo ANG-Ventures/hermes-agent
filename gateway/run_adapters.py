@@ -990,6 +990,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             logging.DEBUG, "failed-obligation redelivery after %s reconnect failed",
             platform.value, exc_info=True,
         ):
+            await self._send_what_boot_could_not()
             await self._redeliver_failed_obligations_for_platform(platform)
         if platform is Platform.RELAY:
             from gateway.relay.obligation_replay import replay_on_relay_replacement
