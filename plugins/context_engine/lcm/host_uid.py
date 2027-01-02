@@ -19,6 +19,7 @@ import re
 import sqlite3
 import threading
 import time
+from bisect import bisect
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -514,8 +515,9 @@ class HostUidMixin:
     ) -> tuple[dict[str, Known], List[int]]:
         """The stored ids, and the rows before ``start`` that are not stored although text counts them as such. Without
         ``found`` old rows without an id are stored, and an unknown id may be one of theirs: then a row is missed when
-        no such row with its text is left for it. A stored row with another id is another message. Live rows without an
-        id take theirs first. A row too many is stored a second time, never lost."""
+        no such row with its text is left for it between the same two stored rows known by id. A stored row with another
+        id is another message. Live rows without an id take theirs first. A row too many is stored a second time, never
+        lost."""
         if found is not None:
             return found, self._rows_missed_by_text(messages, range(start), found)
         found = known(self._store, self._session_id, [uid for msg in messages for uid in uids_of(msg)])
@@ -531,13 +533,21 @@ class HostUidMixin:
         stored = max(self._store.get_session_tail(self._session_id, limit=max(len(messages) * 4, 64)),
                      self._stored_rows_after_frontier(), key=len)
         owner = stored_ids(self._store, self._session_id, stored[0]["store_id"] - 1 if stored else 0)
+        places = _in_order({idx: hit.store_id for idx, msg in enumerate(messages)
+                            if (own := uids_of(msg)) and (hit := found.get(own[0])) and hit.via != "emitted"})
+        known_live, known_stored = [*places], [*places.values()]
+
+        def live_key(idx: int) -> tuple[int, tuple[Any, ...]]:
+            return bisect(known_live, idx), key(compared[idx])
+
         with self._replay_identity_memo_scope():
-            left = Counter(key(row, True) for row in stored if row["store_id"] not in owner)
-            left.subtract(key(compared[idx]) for idx in range(start) if not uids_of(messages[idx]))
+            left = Counter((bisect(known_stored, row["store_id"]), key(row, True))
+                           for row in stored if row["store_id"] not in owner)
+            left.subtract(live_key(idx) for idx in range(start) if not uids_of(messages[idx]))
             without = []
             for idx in missed:
-                left[text := key(compared[idx])] -= 1
-                if left[text] < 0:
+                left[place := live_key(idx)] -= 1
+                if left[place] < 0:
                     without.append(idx)
         return found, without
 

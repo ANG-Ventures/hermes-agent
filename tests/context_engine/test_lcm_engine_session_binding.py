@@ -250,6 +250,34 @@ def test_a_reply_with_another_id_than_the_stored_one_of_its_text_is_stored(build
         assert stored() == {A: ["ping", "pong", "pong"]}
 
 
+@pytest.mark.parametrize("copies", [["before"], ["before", "after"]])
+def test_an_old_row_from_another_place_does_not_pass_for_a_new_message(build, copies):
+    """t_3ea05679: the ids say that the new message lies between two stored ones, and the old row of its text does not."""
+    def said(text, uid=None):
+        return {"role": "assistant", "content": text, **({MESSAGE_UID: uid * 32} if uid else {})}
+
+    build(B)
+    first, last = ([said("pong")] if place in copies else [] for place in ("before", "after"))
+    old = [*first, said("anchor", "a"), said("pong", "o"), said("end", "e"), *last]
+    seed(old)
+    scaffold = {"role": "user", "content": "[Current user objective preserved from compacted history]\nping"}
+    for _ in range(2):
+        fire_turn_end(A, [scaffold, said("anchor", "a"), said("pong", "n"), said("end", "e"), *last])
+        assert stored() == {A: [*texts(old), "pong"]}
+    with sqlite3.connect(get_hermes_home() / "lcm.db") as conn:
+        assert conn.execute("SELECT host_uid FROM messages ORDER BY store_id DESC").fetchone() == ("n" * 32,)
+
+
+def test_an_old_row_between_the_same_two_messages_still_passes_for_the_one_it_is(build):
+    """The other side of it: what an earlier engine stored without an id is not stored again under its id."""
+    build(B)
+    first, pong, end = chat("a", 1), {"role": "assistant", "content": "pong"}, chat("e", 1)
+    seed([*first, pong, pong, *end])  # two of one text: neither is proven, so neither gets its id
+    for _ in range(2):
+        fire_turn_end(A, [*first, *({**pong, MESSAGE_UID: uid * 32} for uid in "xy"), *end])
+        assert len(stored()[A]) == 4
+
+
 def test_an_ignored_message_does_not_take_the_id_of_one_to_store(build, monkeypatch):
     # As the optional ``regex`` package compiles an ``ignore_message_patterns`` entry; it is not installed for tests.
     pattern = SimpleNamespace(pattern="^heartbeat$", search=lambda text, timeout=None: text == "heartbeat")
