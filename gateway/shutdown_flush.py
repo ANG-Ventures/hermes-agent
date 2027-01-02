@@ -942,7 +942,10 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
         try:
             fields = transcript_append_kwargs(spooled_sid, message, fallback_ts=payload.get("ts"))
             del fields["session_id"]
-            persistence.messages.append(spooled_sid, NewMessage(**fields))
+            # Its row can be there: written, and the process ended before the file was removed.
+            owner = (message.get("display_metadata") or {}).get("gateway_input_owner")
+            if not owner or not persistence.messages.has_gateway_input_owner(spooled_sid, owner):
+                persistence.messages.append(spooled_sid, NewMessage(**fields))
         except Exception as exc:
             if is_row_rejection(exc):  # no retry can write it, so it must not hold the session back
                 _quarantine_spool_file(path, spooled_sid, exc)

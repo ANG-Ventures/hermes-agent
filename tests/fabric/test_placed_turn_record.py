@@ -1044,3 +1044,162 @@ def test_a_message_noted_as_sent_by_a_gateway_that_died_is_sent_again(tmp_path, 
         assert stored(store, session_id) == [("user", "pay the invoice once"), ("user", "one more")]
         assert fabric_turn.waiting(tmp_path, session_id) == []
     chat(tmp_path, monkeypatch, steps)
+
+
+# ---- a look that fails is an answer of its own: nobody writes a row on it
+
+
+def looks_fail(monkeypatch, times):
+    """The next *times* looks for a message's mark in the database fail; the answer lets the rest of them work."""
+    from gateway.session_transcript import TranscriptReadError
+    look, left = SessionStore.has_input_owner, [None] * times
+
+    def fails(self, session_id, owner, **how):
+        if left:
+            left.pop()
+            raise TranscriptReadError(session_id)
+        return look(self, session_id, owner, **how)
+    monkeypatch.setattr(SessionStore, "has_input_owner", fails)
+    return left.clear
+
+
+def test_an_error_reply_that_cannot_look_adds_no_second_row(tmp_path, monkeypatch):
+    """The row was written at the send, and the error reply's one look failed: it was taken for "no row"."""
+    async def steps(rig, store, key, session_id, turn):
+        await error_after(rig, store, key, turn, before_the_error=lambda: looks_fail(monkeypatch, 1))
+        assert [text for role, text in stored(store, session_id) if role == "user"] == ["buy one ticket"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("times", [1, 99], ids=["one look", "every look of that turn"])
+def test_a_later_turn_that_cannot_look_adds_no_second_row(tmp_path, monkeypatch, times):
+    """The reply's write took the queued row with it, and the copy on disk still waits when the next turn looks."""
+    async def steps(rig, store, key, session_id, turn):
+        unlock, paid = locked(monkeypatch), [("user", "pay the invoice once"), ("assistant", "paid")]
+        waiting = turn("pay the invoice once", [])
+        await sent_to(rig, waiting)
+        await async_wait_until(lambda: queued(store), what="the row's failed write")
+        result = await answered(rig, waiting, reply="paid")
+        unlock()
+        await persisted(store, key, session_id, result)
+        assert stored(store, session_id) == paid and len(fabric_turn.waiting(tmp_path, session_id)) == 1
+        works = looks_fail(monkeypatch, times)
+        again = await answered(rig, turn("one more", store.load_transcript(session_id), message_id="m2"), count=2,
+                               result={"completed": True})
+        if times == 99:
+            assert stored(store, session_id) == paid and len(fabric_turn.waiting(tmp_path, session_id)) == 2
+        works()
+        fabric_turn._write_late(store, tmp_path, session_id)
+        assert again["final_response"] == "host-b answers"
+        assert stored(store, session_id) == [*paid, ("user", "one more")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("times", [1, 99], ids=["the next look works", "no look works"])
+def test_a_message_with_no_copy_on_disk_is_not_added_on_a_failed_look(tmp_path, monkeypatch, times, caplog):
+    """The disk took no copy and the database cannot be read: the turn is answered, and a later try of the same turn
+    writes the row. When none can look, the gateway's record is without the message, and the log says so."""
+    async def steps(rig, store, key, session_id, turn):
+        (tmp_path / fabric_turn.WAITING_DIR).write_text("no folder")
+        works = looks_fail(monkeypatch, times)
+        result = await answered(rig, turn("buy one ticket", []), reply="bought")
+        assert result["final_response"] == "bought"
+        await persisted(store, key, session_id, result)
+        works()
+        want = [("user", "buy one ticket")] if times == 1 else []
+        assert stored(store, session_id) == [*want, ("assistant", "bought")]
+        assert ("is not added to its record" in caplog.text) is (times == 99)
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("boot", [True, False], ids=["at the start", "before the next row"])
+def test_the_replay_of_the_spool_adds_no_second_row(tmp_path, monkeypatch, boot):
+    """The row was written and the process ended before it removed the spool's file."""
+    from types import SimpleNamespace
+
+    from gateway.shutdown_flush import recover_gateway_pending, spool_dropped_transcript_message
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    session_id = store.get_or_create_session(ALICE).session_id
+    row = fabric_turn._entry(session_id, "pay the invoice once", "m1", None)["row"]
+    assert store.append_to_transcript(session_id, row)
+    spool_dropped_transcript_message(session_id, row)
+    if boot:
+        recover_gateway_pending(SimpleNamespace(session_store=store, config=store.config))
+    else:
+        store.mark_spooled_drop_sessions([session_id])
+    store.append_to_transcript(session_id, {"role": "assistant", "content": "paid"})
+    assert stored(store, session_id) == [("user", "pay the invoice once"), ("assistant", "paid")]
+    assert not list((tmp_path / "pending_messages").glob("pending-*.json"))
+
+
+def test_new_after_a_kill_says_that_a_sent_message_may_not_have_been_answered(tmp_path, monkeypatch):
+    """A gateway killed between the note of the send and the row: nobody knows whether host-b began the turn. `/new`
+    said nothing, the next turn wrote the row, and the message was never sent again."""
+    async def steps(rig, store, key, session_id, _turn):
+        entry = fabric_turn._entry(session_id, "pay the invoice once", "m1", None)
+        fabric_turn.hold(tmp_path, session_id, entry)
+        fabric_turn._keep_sent(tmp_path, session_id, [entry], fabric_turn._PROCESS)
+        assert fabric_turn.unsent_on_leaving(tmp_path, session_id) == ""    # its own turn, which the user ends
+        store = restarted(rig, tmp_path)
+        unsent = fabric_turn._entry(session_id, "and call me", "m2", None)
+        fabric_turn.hold(tmp_path, session_id, unsent)
+        store.reset_session(key)
+        line = fabric_turn.with_owed_on_leaving("reset", session_id, tmp_path)
+        assert "One message" in line and "may not have been answered" in line and "was never answered" in line
+        # told once: the user sends it again, so a `/resume` of the conversation does not
+        assert fabric_turn.with_owed_on_leaving("reset", session_id, tmp_path) == "reset"
+        left = fabric_turn.waiting(tmp_path, session_id)
+        assert [held["message"] for held in left] == ["pay the invoice once"]
+        assert fabric_turn._not_sent_yet(store, tmp_path, session_id, left, None) == []
+        fabric_turn._write_ended(store, tmp_path)
+        assert stored(store, session_id) == [("user", "pay the invoice once")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_sent_message_of_a_deleted_conversation_waits_no_more(tmp_path, monkeypatch, caplog):
+    """No row of it can be written: it was tried again at the start of every turn of every chat of the profile."""
+    async def steps(rig, store, key, session_id, _turn):
+        store = sent_before(rig, tmp_path, session_id)
+        store.reset_session(key)
+        assert store.persistence.sessions.delete(session_id, media_root=str(tmp_path))
+        for _ in range(3):
+            fabric_turn._write_ended(store, tmp_path)
+        assert fabric_turn.waiting(tmp_path, session_id) == [] and queued(store) == []
+        assert not list(tmp_path.glob("pending_messages/pending-*.json"))
+        assert caplog.text.count("no longer exists") == 1
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_conversation_that_cannot_be_looked_up_is_not_taken_for_a_deleted_one(tmp_path, monkeypatch):
+    async def steps(rig, store, key, session_id, _turn):
+        store = sent_before(rig, tmp_path, session_id)
+        store.reset_session(key)
+        unlock = locked(monkeypatch)
+
+        def unreadable(_self, _session_id):
+            raise sqlite3.OperationalError("database is locked")
+        with monkeypatch.context() as broken:
+            broken.setattr(type(store.persistence.sessions), "get", unreadable)
+            fabric_turn._write_ended(store, tmp_path)
+        assert len(fabric_turn.waiting(tmp_path, session_id)) == 1
+        unlock()
+        fabric_turn._write_ended(store, tmp_path)
+        assert stored(store, session_id) == [("user", "pay the invoice once")]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_provider_block_raised_after_a_placed_turn_takes_its_one_row_back(tmp_path, monkeypatch):
+    """The writer of an escaped refusal looked for the mark of a turn that runs here only: a second row, and the
+    first one stayed in what the model is sent."""
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+
+    async def steps(rig, store, key, session_id, turn):
+        monkeypatch.setattr("gateway.run_turn_context_overflow.is_content_policy_exception", lambda *_a: True)
+        await error_after(rig, store, key, turn)
+        assert stored(store, session_id) == []
+        rows = store.persistence.messages.read_transcript(session_id, TranscriptRead(view=TranscriptView.ALL))
+        assert [str(row.role) for row in rows].count("user") == 1, rows
+    chat(tmp_path, monkeypatch, steps)

@@ -31,7 +31,7 @@ from gateway.session import (
     build_session_context,
 )
 from gateway.session_detached import detached_route_of
-from gateway.session_transcript import TranscriptReadError
+from gateway.session_transcript import UNREAD, TranscriptReadError
 from gateway.turn_context import TurnContext
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
@@ -734,8 +734,13 @@ class GatewayTurnPersistenceMixin:
             if row is _user_row and _row_written:
                 return  # a turn on a pool computer: its message was written when it was sent (fabric_turn)
             _mark = (row.get("display_metadata") or {}).get("gateway_input_owner")
-            if not agent_persisted and "user_row_written" in agent_result and _mark and await store.input_state(sid, _mark):
-                return  # whoever writes the row of a placed message looks for its mark first (fabric_turn.WAITING_DIR)
+            # Whoever writes the row of a placed message looks for its mark first (fabric_turn.WAITING_DIR).
+            _placed = not agent_persisted and "user_row_written" in agent_result and _mark
+            if _placed and (_state := await store.input_state(sid, _placed)):
+                if _state == UNREAD:
+                    logger.warning("session %s cannot be read: the message of this turn is not added to its record, "
+                                   "where it may be; a copy on disk, if there is one, waits for its row", sid)
+                return
             await store.append_to_transcript(sid, row, skip_db=agent_persisted)
             if row.get("role") == "user":
                 appended_user_rows.append(row)
@@ -1146,16 +1151,7 @@ class GatewayTurnPersistenceMixin:
         # Replay can coalesce inputs; only this input's durable marker establishes ownership.
         try:
             if prepared.message_text is not None and session_entry is not None:
-                # A turn on a pool computer wrote this input when it was sent, under the mark its event names.
-                # Its row can still be in the store's retry queue, which the next append writes.
-                _placed = getattr(event, "placed_input_owner", None)
-                _store = self.async_session_store  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                _owned = (await _store.input_state(session_entry.session_id, _placed) if _placed
-                          else await _store.has_input_owner(prepared.persistence_session_id, prepared.persistence_owner))
-                if not _owned:
-                    await self.async_session_store.append_to_transcript(
-                        session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()),
-                    )
+                await self._hmwa_record_input_once(event, session_entry, prepared)
                 # Tool effects are unknown after an exception.
                 await self._hmwa_close_failed_turn(session_entry.session_id, PARTIAL_FAILED_TURN_NOTICE)
         except Exception:
@@ -1201,6 +1197,19 @@ class GatewayTurnPersistenceMixin:
             t("gateway.errors.generic_failed_with_hint", hint=status_hint), PARTIAL_FAILED_TURN_NOTICE,
         ), error=local_error)
 
+    async def _hmwa_record_input_once(self, event, session_entry, prepared) -> tuple[str, Optional[str]]:
+        """The row of a turn that ended in an error, unless the record has it. The session and the mark it is under:
+        a turn on a pool computer wrote it when it was sent, under the mark its event names. That row can still be
+        in the store's retry queue, which the next append writes; where the store cannot be read, none is added."""
+        store = self.async_session_store  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        placed = getattr(event, "placed_input_owner", None)
+        sid, owner = ((session_entry.session_id, placed) if placed
+                      else (prepared.persistence_session_id, prepared.persistence_owner))
+        if not (await store.input_state(sid, owner) if placed else await store.has_input_owner(sid, owner)):
+            await store.append_to_transcript(
+                session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()))
+        return sid, owner
+
     async def _hmwa_content_policy_error_reply(self, e, event, source, session_entry, session_key, prepared):
         """An escaped safety-filter block: the same outcome as a refusal the agent stamps itself. The
         user's message stays in the chat as the greyed refused notice but leaves the model's replay
@@ -1209,12 +1218,10 @@ class GatewayTurnPersistenceMixin:
         store = self.async_session_store
         try:
             if prepared.message_text is not None and session_entry is not None:
-                if not await store.has_input_owner(prepared.persistence_session_id, prepared.persistence_owner):
-                    await store.append_to_transcript(
-                        session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()))
+                recorded = await self._hmwa_record_input_once(event, session_entry, prepared)
                 # This input's own row on the live continuation, never the newest user turn: that can
                 # be an earlier exchange, a mid-turn correction, or sit on a parent compression closed.
-                located = await store.live_input_row(prepared.persistence_session_id, prepared.persistence_owner)
+                located = await store.live_input_row(*recorded)
                 if located is None:
                     logger.warning("content-policy refusal: no active row for the refused input in %s; "
                                    "the chat may stay locked until the user runs /undo", session_entry.session_id)

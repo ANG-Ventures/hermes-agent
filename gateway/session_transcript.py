@@ -31,6 +31,10 @@ class TranscriptReadError(RuntimeError):
         super().__init__(f"transcript read failed for session {session_id}")
 
 
+#: ``input_state`` could not look.
+UNREAD = "unread"
+
+
 def _spool_dropped(session_id: str, message: dict[str, Any]):
     """Spool one evicted/undeliverable message to disk (same machinery as the shutdown flush, so it
     is replayed after DB recovery); path or None."""
@@ -187,19 +191,26 @@ class SessionTranscriptMixin(SessionStoreHost):
     def append_input_once(self, session_id: str, message: dict[str, Any]) -> tuple[bool, bool]:
         """``append_to_transcript`` for a row that names its accepted input (``gateway_input_owner``) and may have
         been given to this store before: one that is a row, or waits to become one, is not added again. Whether
-        the row is in the store now, and whether this call added it."""
+        the row is in the store now, and whether this call added it. TranscriptReadError, and nothing added, when
+        it cannot be told whether it is a row."""
         owner = message["display_metadata"]["gateway_input_owner"]
         with self._get_transcript_drain_lock():
-            if state := self.input_state(session_id, owner):
+            state = self.input_state(session_id, owner)
+            if state == UNREAD:
+                raise TranscriptReadError(session_id)
+            if state:
                 return state == "written", False
             return self.append_to_transcript(session_id, message), True
 
     def input_state(self, session_id: str, owner: str) -> str:
         """Where this store has the accepted input *owner*: ``"written"`` (a row, also one taken out of the
         conversation since), ``"queued"`` (in the retry queue or its spool, after one more try to write
-        those), or "" (nowhere, or its rows cannot be read)."""
+        those), ``UNREAD`` (its rows cannot be read), or "" (nowhere). Only on "" may a caller add the row."""
         with self._get_transcript_drain_lock():
-            if self._input_written(session_id, owner):
+            written = self._input_written(session_id, owner)
+            if written is None:
+                return UNREAD
+            if written:
                 return "written"
             current = self._follow_reroutes(session_id)
             if not self._input_waits(current, owner):
@@ -210,10 +221,23 @@ class SessionTranscriptMixin(SessionStoreHost):
                 self._drain_spooled_drops(current)
             return "written" if self._input_written(session_id, owner) else "queued"
 
-    def _input_written(self, session_id: str, owner: str) -> bool:
+    def _input_written(self, session_id: str, owner: str) -> Optional[bool]:
+        """None: it could not be looked at."""
         try:
             return self.has_input_owner(session_id, owner, taken_back=True)
         except TranscriptReadError:
+            logger.warning("Session %s cannot be read for an input's row", session_id, exc_info=True)
+            return None
+
+    def session_deleted(self, session_id: str) -> bool:
+        """Whether the store that the session's rows go to has no such session, so that no row of it can be written.
+        False when that cannot be read."""
+        try:
+            current = self._follow_reroutes(session_id)
+            store = self._persistence_for_session_id(current)
+            return store is not None and store.sessions.get(current) is None
+        except Exception:   # health: allow BLE001 -- whatever the read raised: not known to be deleted
+            logger.debug("Session %s could not be looked up", session_id, exc_info=True)
             return False
 
     def _input_waits(self, session_id: str, owner: str) -> bool:
@@ -518,7 +542,10 @@ class SessionTranscriptMixin(SessionStoreHost):
 
         def replay(message: dict[str, Any]) -> None:
             try:
-                self._append_transcript_message(session_id, message)
+                # Its row can be there: written, and the process ended before the file was removed.
+                owner = (message.get("display_metadata") or {}).get("gateway_input_owner")
+                if not owner or not self.has_input_owner(session_id, owner):
+                    self._append_transcript_message(session_id, message)
             except Exception as exc:
                 failures.append(exc)
                 raise
