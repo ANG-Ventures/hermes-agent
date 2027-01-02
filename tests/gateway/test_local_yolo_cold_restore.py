@@ -46,8 +46,9 @@ async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_pat
         runner = SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
         return store, await initialize_session_authority(runner, profile_id='fixture', instance_id=instance)
 
-    def enabled(authority, sid, route):
-        clear_session(route)  # what a new process starts with
+    def enabled(authority, sid, route, *, started=True):
+        if started:
+            clear_session(route)  # what a new process starts with
         policy = local_adapter(authority).policies[authority.sessions[sid].source.chat_id]
         assert policy.yolo is True
         return _session_yolo(authority, route, policy)
@@ -74,6 +75,9 @@ async def test_an_outage_start_saves_no_off_over_the_choice_state_db_has(tmp_pat
             new_route = authority.sessions[new].route
             assert enabled(authority, new, new_route) is True
         assert broken.lookup_by_session_key(route).yolo is chosen
+        if chosen is False:  # the older file and the receipt have no choice, and the launch said --yolo
+            assert enabled(authority, sid, route, started=False) is False
+            assert enabled(authority, sid, route) is False
         broken.close_all_db_handles()
 
         again, authority = await start('again')
