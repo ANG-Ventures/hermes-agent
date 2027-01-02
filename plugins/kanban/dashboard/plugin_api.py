@@ -1204,7 +1204,7 @@ def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[
         # says "still running" of a worker already dead. The receipt makes the real outcome visible.
         receipt: dict = {}
         with _map_errors(409, kanban_db.NoWorkerFlagSet, kanban_db.FlagshipAssigneeRefused,
-                         kanban_db.UnknownAssigneeRefused):
+                         kanban_db.UnknownAssigneeRefused, kanban_db.StudioPinRefused):
             ok = kanban_db.reassign_task(
                 conn, task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first),
                 reason=payload.reason, receipt=receipt)

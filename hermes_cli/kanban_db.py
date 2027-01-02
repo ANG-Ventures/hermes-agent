@@ -8045,6 +8045,7 @@ def _no_worker_refusal(
 
 
 from hermes_cli.model_policy import FlagshipAssigneeRefused
+from hermes_cli.kanban_studio_browser_pin import StudioPinRefused, check_assign as _check_studio_pin
 
 
 def authorize_flagship(
@@ -8380,6 +8381,8 @@ def assign_task(
     refusal = _no_worker_refusal(conn, task_id, profile)
     if refusal and not worker_ok:
         raise NoWorkerFlagSet(refusal)
+    if not str(request_changes_reason or "").strip():    # a send-back returns the card to the worker that had it
+        _check_studio_pin(conn, task_id, profile)
     clear_no_worker = bool(refusal)
     # ``operator`` (the CLI's verified author) is the actor; authority is
     # judged in here before any write or reclaim (fast refusal; the
@@ -12254,6 +12257,8 @@ def reassign_task(
     refusal = _no_worker_refusal(conn, task_id, dispatchable_assignee(profile))
     if refusal and not worker_ok:
         raise NoWorkerFlagSet(refusal)
+    if not str(request_changes_reason or "").strip():
+        _check_studio_pin(conn, task_id, dispatchable_assignee(profile))
     # Flagship assignee gate BEFORE the reclaim, for the same reason: a refused
     # reassign must never signal a live worker (t_9e7ba884). ``--worker-ok``
     # clearing no_worker is judged here exactly as assign_task judges it
