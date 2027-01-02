@@ -64,7 +64,7 @@ from agent.subagents.registry import (
     child_interrupt_message, get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents,
     set_spawn_paused, steer_subagent,
 )
-from tools.delegate_tool_routing import keep_refusals, persist_task_route, record_refusals
+from tools.delegate_tool_routing import keep_refusals, persist_task_route, record_refusals, recovered_task_parent
 from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
@@ -5009,7 +5009,6 @@ def _delegate_task_impl(
                 _task_inherits_route = False
             _route_parent = parent_agent
             if _recovery_spec:
-                from tools.delegate_tool_routing import recovered_task_parent
                 _route_parent, _task_inherits_route = recovered_task_parent(
                     parent_agent, t, _recovery_spec, inherits=_task_inherits_route, delegation_cfg=current_delegation_cfg,
                     transcript=_task_transcripts.get(str(i)) if _show_paths else None)
