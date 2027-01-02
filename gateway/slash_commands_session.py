@@ -649,10 +649,10 @@ class GatewaySessionCommandsMixin:
         # Resolve text + scaffold-preserving prefix BEFORE any write; messaging retries cannot
         # reconstruct attachments, so media/unknown content is rejected with the session untouched.
         try:
-            truncated, live_view = history_before_user_originated_turn(history, last_user_idx)
+            truncated, live_view = history_before_user_originated_turn(history, last_user_idx, requests=True)
             last_user_msg = retryable_user_text(live_view.get("content"))
             truncated += kept
-            handoff, _ = split_user_originated_turn(history[last_user_idx])
+            handoff, _ = split_user_originated_turn(history[last_user_idx], requests=True)
             # The rewind takes every row after the carrier; with rows to keep, the rewrite stores the scaffold
             # and archives the old exchange as the rewind does.
             rewind, archive = handoff is not None and not kept, handoff is not None

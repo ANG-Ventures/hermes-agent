@@ -104,6 +104,7 @@ def _with_verb(env, body):
     """Run ``body(send)`` beside the real loop; ``send(**params)`` is one request on a socket executor's thread."""
     async def go():
         handler = sn.verb(env.runner, asyncio.get_running_loop())
+        await asyncio.sleep(0)   # the writing loop starts: an answer that is already there does not yield to it
         try:
             return await body(lambda **kw: asyncio.to_thread(handler, _params(**kw)))
         finally:

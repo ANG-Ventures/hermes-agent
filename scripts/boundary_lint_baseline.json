@@ -867,7 +867,7 @@
     "agent/turn_facade_lease.py getattr": 17,
     "agent/turn_failure_copy.py getattr": 11,
     "agent/turn_final_response.py getattr": 18,
-    "agent/turn_finalizer.py getattr": 99,
+    "agent/turn_finalizer.py getattr": 100,
     "agent/turn_finite_completions.py getattr": 7,
     "agent/turn_handoff.py getattr": 9,
     "agent/turn_interrupt_exit.py getattr": 4,

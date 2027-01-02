@@ -28,16 +28,15 @@ from .codex_routing import (
     _codex_oauth_context_cap,
     _is_codex_gpt55_route,
 )
-from . import host_uid
+from . import aux_session, host_uid
 from .config import LCMConfig
 from .dag import SummaryDAG, SummaryNode
 from .diagnostics import _enforce_state_db_containment
 from .engine_registry import (
-    _ACTIVE_ENGINE_REGISTRY_LOCK,
-    _ACTIVE_ENGINES_BY_CONVERSATION_ID,
-    _ACTIVE_ENGINES_BY_SESSION_ID,
-    _remove_registry_entries_for_engine,
-    resolve_active_lcm_engine,  # noqa: F401  (re-exported: hosts import it from .engine)
+    register_active_engine,
+    resolve_active_lcm_engine as _registered_engine,
+    serves_home,
+    unregister_active_engine,
 )
 from .escalation import (
     SummaryCircuitBreaker,
@@ -530,6 +529,20 @@ def _lifecycle_gc_due(db_path: str, interval_hours: float) -> bool:
 _STORAGE_HELPER_ATTRS = ("_adaptive_retrieval", "_store", "_dag", "_lifecycle", "_assertions", "_query_views")
 
 
+def resolve_active_lcm_engine(session_id: str = "", conversation_id: str = "", hermes_home: str = "") -> Any:
+    """The engine that serves a session of this home: the registered one, else the one whose own agent runs that session
+    now. That one can be missing from the registry, because its bind was declined or failed (t_5bf22b96).
+    """
+    if (engine := _registered_engine(session_id, conversation_id, hermes_home)) is not None or not session_id:
+        return engine
+    with aux_session._HOSTED_ENGINES_LOCK:
+        hosted = list(aux_session._HOSTED_ENGINES)
+    own = [e for e in hosted if isinstance(e, LCMEngine) and not getattr(e, "_closed", False)
+           and serves_home(e, hermes_home) and e._owner_session_id() == session_id]
+    # A review fork runs under its parent's session id with an engine bound to nothing: the bound one goes first.
+    return max(own, key=lambda e: (e._session_id == session_id, e._bound_at), default=None)
+
+
 class _StorageGuard:
     """GC backstop that closes one ``_bind_storage`` generation of SQLite helpers (t_0d987578).
 
@@ -685,9 +698,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     """
 
     def __init__(self, config: LCMConfig | None = None,
-                 hermes_home: str = "", stores_messages: bool = True):
+                 hermes_home: str = "", stores_messages: bool = True, registers: bool = True):
         self._config = config or LCMConfig.from_env()
-        self._hermes_home, self._stores_messages = hermes_home, stores_messages
+        self._hermes_home, self._stores_messages, self._registers = hermes_home, stores_messages, registers
         self._assertion_extraction_metrics_lock = threading.RLock()
         self._assertion_extraction_idle = threading.Event()
         self._assertion_extraction_idle.set()
@@ -727,6 +740,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._foreground_rebind_previous_conversation_id: str = ""
         self._foreground_rebind_parent_session_id: str = ""
         self._conversation_id: str = ""
+        self._bound_at = 0.0
         self._session_match_keys: list[str] = []
         self._session_ignored = False
         self._session_stateless = False
@@ -3196,23 +3210,32 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
     def _register_active_engine_binding(self) -> None:
-        session_id = str(self._session_id or "")
-        conversation_id = str(self._conversation_id or "")
-        if not session_id:
+        if not self._session_id or not self._registers:
             return
-        with _ACTIVE_ENGINE_REGISTRY_LOCK:
-            _remove_registry_entries_for_engine(
-                self,
-                keep_session_id=session_id,
-                keep_conversation_id=conversation_id,
-            )
-            _ACTIVE_ENGINES_BY_SESSION_ID[session_id] = self
-            if conversation_id:
-                _ACTIVE_ENGINES_BY_CONVERSATION_ID[conversation_id] = self
+        self._bound_at = time.monotonic()
+        register_active_engine(self)
+
+    def _owner_session_id(self) -> str:
+        """The session the agent this engine serves runs now, "" without a live agent."""
+        try:
+            return self._engine_host.owner().session_id if self._engine_host is not None else ""
+        except ReferenceError:  # its agent is gone
+            return ""
+
+    def _refuse_another_agents_session(self, session_id: str, kwargs: Dict[str, Any]) -> None:
+        """Raise when a caller other than this engine's agent would move it to ``session_id``: the agent's next turn
+        would be compared with, and in mode ``uid`` stored under, that session. The agent changes its own id first, or
+        names the session it leaves."""
+        owner = self._owner_session_id()
+        if not owner or owner == session_id or kwargs.get("old_session_id") or kwargs.get("boundary_reason"):
+            return
+        if host_uid.first_time(self._store, "engine in use", owner, session_id):
+            logger.warning("LCM engine of session=%s was not moved to session=%s, which has no engine of its own: "
+                           "the rows of that turn are not stored", owner, session_id)
+        raise RuntimeError(f"this LCM engine serves session {owner}, not {session_id}")
 
     def _unregister_active_engine_binding(self) -> None:
-        with _ACTIVE_ENGINE_REGISTRY_LOCK:
-            _remove_registry_entries_for_engine(self)
+        unregister_active_engine(self)
 
     def _persist_frontier_marker(self) -> None:
         if not self._session_id or not self._conversation_id:
@@ -3948,6 +3971,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._log_session_filter_diagnostics()
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
+        self._refuse_another_agents_session(session_id, kwargs)
         if "hermes_home" in kwargs:
             self._rebind_storage_for_home(str(kwargs.get("hermes_home") or ""))
 
@@ -5080,7 +5104,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 bound_session_id,
             )
 
-        self.on_session_start(new_session_id, conversation_id=conversation_id, **kwargs)
+        # Naming the session it leaves is what lets a hosted engine move while its agent still has the old id.
+        self.on_session_start(new_session_id, old_session_id=old_session_id if can_carry_over else "",
+                              conversation_id=conversation_id, **kwargs)
 
         if not carry_over_context:
             return 0
@@ -6184,6 +6210,12 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         The reconcile flag is consumed inside ``_ingest_messages_unlogged``; the
         INFO line fires exactly when this call consumed it (t_f4a72542).
         """
+        owner = self._owner_session_id()
+        if owner and self._session_id and owner != self._session_id and host_uid.first_time(
+            self._store, "wrong session", owner, self._session_id
+        ):
+            logger.warning("LCM engine is bound to session=%s while its agent runs session=%s",
+                           self._session_id, owner)
         if not self._ingest_cursor_needs_reconcile:
             return self._ingest_messages_unlogged(messages)
         rows_before = self._store.get_session_count(self._session_id)

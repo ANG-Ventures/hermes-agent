@@ -28,6 +28,10 @@ window in which the message still waits on disk and the restart sends it again w
 ``--slow-begin-ms N`` holds the session process for N ms between the arrival of a turn and its begin, as a pull of a long
 conversation does: the kill then lands after the row and before the begin, and only the restart can have A run.
 
+``--refuse-record`` has the first gateway's database refuse every row, as a locked one does in the end: the row of A is
+in the store's retry queue, in memory, when the kill lands. Known limit 1 of ``test_accepted_input_rows.py``: where A
+had begun, its waiting line is gone too, and the gateway's record never has it. The last number counts those runs.
+
 Real: ``fabric_turn.run_off_host``, ``SessionHosts`` and its connection (a pipe to a child process in place of
 ssh), ``SessionHost`` with its link, lease client, holder link and ``arrive``, the gateway's session store.
 Faked: the coordinator (``coordinator_fake``'s grant rule, its row in a file), the central copy (it holds
@@ -49,6 +53,7 @@ import json
 import os
 import random
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -66,6 +71,7 @@ C = "message C: and the last one is DAMSON"
 VOICE = "voice note: the code word is ELDER"
 TOOL = "KILL_RIG_TOOL_CALL"   # set by ``--tool`` for the processes of a run
 SLOW_BEGIN = "KILL_RIG_SLOW_BEGIN_MS"   # by ``--slow-begin-ms``
+REFUSE = "KILL_RIG_REFUSE_RECORD"   # by ``--refuse-record``
 
 
 def _grant(session_id):
@@ -149,6 +155,11 @@ def gateway(root: Path, text: str, message_id: str, kill_after_ms: float, slow_r
             os.kill(os.getpid(), signal.SIGKILL)
         return release(*args)
     fabric_turn.release = killed_at_release
+
+    def refused(*_args):
+        raise sqlite3.OperationalError("database is locked")
+    if os.environ.get(REFUSE) and kill_after_ms >= 0:
+        SessionStore._append_transcript_message = refused
 
     async def run():
         turn = (await _voice_note(root, text) if message_id == "mV" else
@@ -327,18 +338,19 @@ def drive(root: Path, runs: int, then: str, max_delay_ms: float, workers: int, s
     with ThreadPoolExecutor(workers) as pool:
         results = list(pool.map(lambda index: one(root / f"{then}-{index:03d}", then, max_delay_ms, index,
                                                   slow_record_ms, kill), range(runs)))
-    name = {"batch": "B", "voice": "the note"}.get(then, "A")
+    name, counted = {"batch": ("B", B), "voice": ("the note", VOICE)}.get(then, ("A", A))
     for index, result in enumerate(results):
         print(f"run {index:03d} delay={result['delay_ms']:>6} ms  {name} ran {result['ran_before_restart']} -> "
               f"{result['ran']}  A asked in {result['asked']} turn(s)  reply={result['reply'][:70]!r}")
     valid = [result for result in results if result["valid"]]
+    lost = sum(result["ran"] > 0 and not any(counted in row for row in result["record"]) for result in valid)
     twice = sum(result["ran"] >= 2 for result in valid)
     never = sum(result["ran"] == 0 for result in valid)
     print(f"kill {kill}, then {then}: {runs} runs, {len(valid)} valid, pid {os.getpid()}: {name} ran twice in {twice}, "
           f"once in {len(valid) - twice - never}, never in {never}; {name} had run before the restart in "
           f"{sum(r['ran_before_restart'] > 0 for r in valid)}; the provider was asked A in two turns or more in "
           f"{sum(r['asked'] >= 2 for r in valid)}; A was joined to another message in a request in "
-          f"{sum(r['joined'] > 0 for r in valid)}")
+          f"{sum(r['joined'] > 0 for r in valid)}; {name} ran and is not in the gateway's record in {lost}")
 
 
 if __name__ == "__main__":
@@ -357,8 +369,11 @@ if __name__ == "__main__":
         parser.add_argument("--slow-begin-ms", type=float, default=0.0)
         parser.add_argument("--kill", choices=("gateway", "host"), default="gateway")
         parser.add_argument("--tool", action="store_true")
+        parser.add_argument("--refuse-record", action="store_true")
         args = parser.parse_args(sys.argv[2:])
         if args.tool:
             os.environ[TOOL] = "1"
+        if args.refuse_record:
+            os.environ[REFUSE] = "1"
         os.environ[SLOW_BEGIN] = str(args.slow_begin_ms)
         drive(args.root, args.runs, args.then, args.max_delay_ms, args.workers, args.slow_record_ms, args.kill)

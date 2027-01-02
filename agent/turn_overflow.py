@@ -309,7 +309,7 @@ def _reject_oversized_user_prompt(agent, messages, api_messages, current_turn_us
     from agent.turn_context import quarantine_oversized_user_prompt
 
     row = messages[-1]
-    handoff, user = split_user_originated_turn(row)
+    handoff, user = split_user_originated_turn(row, requests=True)
     if user is None or not isinstance(user.get("content"), str):
         return None
     content = user["content"]

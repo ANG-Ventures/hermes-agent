@@ -80,6 +80,7 @@ _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was s
 INBOX_READ_CAP_S = 2.0
 CHAT_LINK_CAP_S = 10.0
 WAKE_CAP_S = 120.0  # ``wake-agent`` only queues a job, which then retries for 20 minutes
+_EXPIRED = " The buttons have expired: type your answer in the chat."
 _HE_SAID = "HE SAID: "
 _ANSWERED = re.compile(r"RESULT: ANSWERED Echo call (\w+)")
 _NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
@@ -101,6 +102,7 @@ class _Question:
     session_key: str = ""
     texted: bool = False
     busy: bool = False
+    expired: bool = False  # its wait timed out, so its buttons do nothing any more
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
     ask: dict = field(default_factory=dict)  # that ask as ``approve.py show`` printed it
     called: bool = False  # a call that read out the open asks was placed before this one's text
@@ -116,6 +118,12 @@ class _Question:
 def _one_line(text: str, limit: int) -> str:
     text = " ".join(text.replace('"', "'").split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _worded(q: _Question, words: str, kind: str) -> str:
+    """What the door is given to say about ``q``. ``q.text`` stays as asked: ``_names`` compares it."""
+    note = _EXPIRED if q.expired else ""
+    return _one_line(words or q.text, MAX_CHARS[kind] - len(note)) + note
 
 
 def _other_link(platform: str, chat_id: str, message_id: Optional[str]) -> str:
@@ -563,14 +571,14 @@ class OwnerReach:
                 if not words:
                     return  # the next tick reads the ledger again and decides
             send = uuid.uuid4().hex
-            why = await asyncio.to_thread(self._reserve, kind, q, _one_line(words or q.text, MAX_CHARS[kind]), send, asks)
+            why = await asyncio.to_thread(self._reserve, kind, q, _worded(q, words, kind), send, asks)
             if why:
                 await self._drop(q, why)
                 return
             self._check_clock()
             why, heard_until = await asyncio.to_thread(self._survey, q)  # he may have written, or OFF appeared, meanwhile
             with self._close_lock:  # worded only now: some of its questions may have been closed meanwhile
-                is_open, text = self._open(q), _one_line(words or q.text, MAX_CHARS[kind])
+                is_open, text = self._open(q), _worded(q, words, kind)
             if why or not is_open:
                 await self._log(f"{kind}_refused", q.key, why="cancelled before the send")
                 await self._drop(q, why)
@@ -877,6 +885,7 @@ class Asked:
         self.questions: list[dict] = []
         self.session_key = session_key
         self.key, self.since = uuid.uuid4().hex, time.time()
+        self.timed_out = False
         self._read(questions)
 
     @_hook
@@ -900,6 +909,15 @@ class Asked:
         _active.close(self.session_key)  # what the agent closed while the message was being sent
         if not self.questions:  # closed meanwhile, on the agent thread
             self.closed()
+        elif self.timed_out:  # likewise
+            self.expired()
+
+    @_hook
+    def expired(self) -> None:
+        """The wait timed out: he is still reached about it, and told that its buttons are dead."""
+        self.timed_out = True
+        if _active is not None and (question := _active.questions.get(self.key)):
+            question.expired = True
 
     @_hook
     def closed(self) -> None:

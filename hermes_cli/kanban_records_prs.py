@@ -11,10 +11,11 @@ operator (taking a PR from another card, declaring its base) are checked when th
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from hermes_cli import kanban_records as rec
 
@@ -224,6 +225,63 @@ def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], m
         _link_declared(conn, card)
     record_handback(conn, task_id, metadata, run_id=run_id)
     record_authors(conn, run_id)
+
+
+def head_found(conn: sqlite3.Connection, ref, head_ref: Optional[str], *, source: str, task_id: str):
+    """Whose PR the branch that was just read says it is, recorded before any gate judges it. A branch nobody could read
+    leaves no row. The answer is that of this branch, never of an older row: a dry run or the break-glass leaves none."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_open_pr import HeadOwner, head_owner
+
+    if not head_ref:
+        return HeadOwner()
+    key, owner = _key(ref.repo, ref.number), head_owner(head_ref)
+    row = (head_ref, json.dumps(owner.cards), int(owner.operator))
+
+    def rows() -> None:
+        have = conn.execute("SELECT head_ref, cards, operator FROM pr_branches WHERE repo = ? AND number = ?", key).fetchone()
+        if have is None or tuple(have) != row:
+            conn.execute("INSERT OR REPLACE INTO pr_branches (repo, number, head_ref, cards, operator, source, found_for, "
+                         "seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*key, *row, source, task_id, int(time.time())))
+    # Not the card's own write: the check of its home session waits for that one, which can be many seconds away.
+    check = kb._PENDING_HOME_CHECK.set(None)
+    try:
+        rec.write(conn, "prs", rows)
+    finally:
+        kb._PENDING_HOME_CHECK.reset(check)
+    return owner
+
+
+def look_for_pushed(conn: sqlite3.Connection, task_id: str, lookup: Callable[..., Optional[dict]],
+                    started_at: int) -> tuple[Optional[dict], Optional[rec.RecordsUnreadable], bool]:
+    """``(hand-back, failed read, refused)``: the PR a killed run had pushed. ``refused``: the row of its branch could not
+    be written. Any other failure is logged and means no hand-back."""
+    from hermes_cli import kanban_db as kb
+
+    found = None
+    try:
+        with rec.one_card(conn, task_id, "pushed hand-back") as step:
+            found = lookup(conn, task_id, started_at)
+        return found, None, step.refused
+    except rec.RecordsUnreadable as exc:
+        return None, exc, False
+    except Exception as exc:  # health: allow BLE001 -- the run ends all the same and is retried; it is logged
+        kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", task_id, exc)
+        return None, None, False
+
+
+def record_timeout(conn: sqlite3.Connection, task_id: str, handback: Optional[dict], run_id: Optional[int]) -> None:
+    """A run was killed after it had pushed its PR: the card has it, also when nobody hands it back."""
+    from hermes_cli.kanban_open_pr import extract_pr_refs
+
+    if not handback:
+        return
+
+    def rows() -> None:
+        for ref in extract_pr_refs(handback["pr"]):
+            _link(conn, task_id, ref, role=IMPLEMENTS, source="branch", run_id=run_id)
+    rec.write(conn, "prs", rows)
+    _link_declared(conn, task_id)
 
 
 def authors_of(metadata: Optional[dict]) -> dict[tuple[str, int], bool]:

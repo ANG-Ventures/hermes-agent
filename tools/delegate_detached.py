@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Optional
 
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.own_python import own_python
+from process_identity import name_delegation_unit
 from tools import macos_spawn
 
 logger = logging.getLogger(__name__)
@@ -826,6 +827,7 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
             "status": "error", "summary": None, "error": f"unknown detached spec version {spec.get('schema_version')!r}"})
         return 1
     record = spec.get("record") or {}
+    name_delegation_unit(spec.get("live_delegation_id") or "")
     result: Dict[str, Any]
     parent_box: Dict[str, Any] = {}
     cancelled = threading.Event()

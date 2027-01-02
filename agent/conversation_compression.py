@@ -75,6 +75,7 @@ from agent.stream_diag import note_model_call_started
 from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
 from session_rules.origin import reading, stamp as stamp_origin
+from session_rules.turns import is_compaction_summary_message, opened_turn
 from session_rules.session_ids import new_session_id as mint_session_id
 from session_rules.shared_turns import each_shared_row_marked, mark_rewritten, private_rows
 from agent.conversation_compression_watermark import held_archive_watermark, held_history_predates_commit
@@ -2294,6 +2295,12 @@ def _is_real_user_message(message: Any) -> bool:
     return not ContextCompressor._is_synthetic_compression_user_turn(message)
 
 
+def _is_turn_request(message: Any) -> bool:
+    """``_is_real_user_message``, or the row a wake or a continuation opened a turn with: what a compaction keeps for
+    the turn to work on, whoever wrote it. Never ask this to say that a person wrote something."""
+    return _is_real_user_message(message) or opened_turn(message)
+
+
 _STEER_FALLBACK_OPEN = "[OUT-OF-BAND USER MESSAGE"
 _STEER_FALLBACK_CLOSE = "[/OUT-OF-BAND USER MESSAGE]"
 
@@ -2435,7 +2442,7 @@ def _insert_real_user_anchor(messages: list, anchor: dict) -> CompressedUserTurn
 
 def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) -> CompressedUserTurnOutcome:
     """Preserve human intent, not merely a synthetic user-role placeholder."""
-    if any(_is_real_user_message(message) for message in compressed) or _compressed_has_busy_steer(compressed):
+    if any(_is_turn_request(message) for message in compressed) or _compressed_has_busy_steer(compressed):
         return "already_present"
     # Post-commit contract (#98450, mirrors _sync_micro_compact_to_db): archive_and_compact just durably
     # wrote every dict in `compressed` as the new active set, but compress() returned marker-swept COPIES
@@ -2449,15 +2456,17 @@ def _ensure_compressed_has_user_turn(original_messages: list, compressed: list) 
         return "already_present"
     # One reversed scan over BOTH kinds (#100053), a real ``role=user`` turn or a steer marker inside a ``role=tool``
     # result: scanning steer then user would let an older consumed steer outrank a newer real request and replay it.
+    from agent.conversation_compression_reply_anchor import _continuation_marker_outcome, _ended_on_a_finished_reply
     for message in reversed(original_messages):
-        if _is_real_user_message(message):
+        if _is_turn_request(message):
+            if is_compaction_summary_message(message) and _ended_on_a_finished_reply(original_messages):
+                break  # a summary restated this request and it was answered since: not put back
             return _insert_real_user_anchor(compressed, _fresh_compaction_message_copy(message))
         if not isinstance(message, dict) or message.get("role") != "tool":
             continue
         steer_text = _extract_steer_text_from_message(message)
         if steer_text:
             return _insert_real_user_anchor(compressed, {"role": "user", "content": steer_text, "origin": "steer"})
-    from agent.conversation_compression_reply_anchor import _continuation_marker_outcome
     outcome = _continuation_marker_outcome(original_messages, compressed)
     if outcome == "placeholder_appended":
         stamp_origin(compressed[-1], "continuation")
@@ -3281,7 +3290,7 @@ def _fold_todo_snapshot(agent: Any, compressed: list) -> None:
             _stripped = _strip_stale_todo_snapshot(_tail.get("content"))
             _probe = {key: value for key, value in _tail.items() if key != "content"}
             _probe["content"] = _stripped
-            if _is_real_user_message(_probe):
+            if _is_turn_request(_probe):
                 _snapshot_text = f"\n\n{todo_snapshot}" if isinstance(_stripped, str) and _stripped else todo_snapshot
                 replace_context_note(_tail, _stripped, _append_text_to_content(_stripped, _snapshot_text), todo_snapshot)
                 merged = True
@@ -3551,7 +3560,7 @@ def _publish_rotated_compaction(
     if compressed_user_turn_outcome in {"inserted", "merged"}:
         # Stamp the anchor source row itself, not the (drifted, possibly out-of-range)
         # persist index; don't match the HANDOFF row — for `merged` it is a superset.
-        _compressed_anchor_source = next((m for m in reversed(messages) if _is_real_user_message(m)), None)
+        _compressed_anchor_source = next((m for m in reversed(messages) if _is_turn_request(m)), None)
         if isinstance(_compressed_anchor_source, dict):
             _compressed_anchor_source[_DB_PERSISTED_MARKER] = True
             _session_messages = getattr(agent, "_session_messages", None)

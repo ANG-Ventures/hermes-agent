@@ -15,6 +15,8 @@ never probed. Unstamped (pre-upgrade) records differ by policy:
 Platforms without PID namespaces (macOS, Windows) keep the plain pid probe; a
 failed Linux lookup is not cached and makes every holder unverifiable.
 
+:func:`describe_this_process` names this process in a shared log.
+
 :func:`holder_process_is_dead` is the reclaim probe a lease holder's row is
 judged by; the Python option tables say which interpreter options take a
 separate operand when an argv is read for the program it runs.
@@ -55,6 +57,20 @@ class LocalPidNamespace(NamedTuple):
 
 
 _UNSUPPORTED = LocalPidNamespace(None, False)
+
+_DELEGATION_ID = ""
+
+
+def name_delegation_unit(delegation_id: str) -> None:
+    """This process runs the delegation unit *delegation_id*, for its whole life; its entry point says so once."""
+    global _DELEGATION_ID
+    _DELEGATION_ID = delegation_id
+
+
+def describe_this_process() -> str:
+    """``pid 123``, or ``pid 123, deleg_0a1b2c3d`` in a delegation unit: processes share one log file."""
+    return f"pid {os.getpid()}, {_DELEGATION_ID}" if _DELEGATION_ID else f"pid {os.getpid()}"
+
 
 # Cached once there is a definite answer: a process cannot move itself into
 # another PID namespace (``setns`` applies to its future children), so a

@@ -258,8 +258,7 @@ class CronScheduler(ABC):
         """
         from cron.executions import recover_interrupted_executions
 
-        if replay_pass:
-            _shutdown_replay_pass("pre")
+        _shutdown_replay_pass("pre" if replay_pass else "pre-scripts")
         recovered = recover_interrupted_executions()
         if recovered:
             try:
@@ -284,16 +283,16 @@ class CronScheduler(ABC):
         job that already recorded its own outcome (the normal path) is never
         clobbered, and neither is a job that has since run again.
         """
-        from cron.executions import is_hand_run, is_refused, list_executions
+        from cron.executions import list_executions
         from cron.extra_fire import refused_fire_owed, slot_used_or_release
         from cron.jobs import deciding_rows, load_jobs, mark_job_run
 
         seen: set = set()
         reconciled = 0
-        for row in list_executions(limit=200):
+        # Without hand runs and refused fires: neither may hide a run lost before it, however many there are.
+        for row in list_executions(limit=200, attempts_only=True):
             job_id = row.get("job_id")
-            # Skipped before ``seen``: a hand run or a refused fire must not hide a run lost before it either.
-            if not job_id or job_id in seen or is_hand_run(row) or is_refused(row):
+            if not job_id or job_id in seen:
                 continue
             seen.add(job_id)  # newest-first, so the first row IS the newest attempt
             if row.get("status") != "unknown":
@@ -1054,13 +1053,13 @@ class InProcessCronScheduler(CronScheduler):
 
 def _shutdown_replay_pass(phase: str) -> None:
     """Boot pass of cron/shutdown_replay.py for the current store: ``"pre"`` (before execution
-    recovery) releases hard-kill claims, ``"post"`` consumes stop-drain replay markers. Never
-    lets that bookkeeping break scheduler startup."""
+    recovery) releases hard-kill claims, ``"pre-scripts"`` only those of script jobs, ``"post"``
+    consumes stop-drain replay markers. Never lets that bookkeeping break scheduler startup."""
     try:
         from cron import shutdown_replay
 
-        if phase == "pre":
-            shutdown_replay.release_orphaned_claims()
+        if phase != "post":
+            shutdown_replay.release_orphaned_claims(scripts_only=phase == "pre-scripts")
         else:
             shutdown_replay.consume_replay_markers()
     except Exception:

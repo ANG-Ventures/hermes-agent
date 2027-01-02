@@ -180,6 +180,7 @@ SessionStore(sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=
 | `lookup_by_session_id(session_id)` | Find the active `SessionEntry` for a persisted session ID. |
 | `has_any_sessions()` | Check if any sessions have ever been created (uses SQLite for history, not just in-memory dict). |
 | `append_to_transcript(session_id, message, skip_db=False)` | Append a message to SQLite transcript. `skip_db=True` prevents duplicate writes when the agent already persisted. |
+| `append_input(session_id, message, unless=None)` | The one way the row of an accepted input (`display_metadata.gateway_input_owner`) gets in; `append_to_transcript` hands such rows to it. `unless` names a mark: nothing is written when the record has a row of it. Returns whether the row was given to the store, which can still be its retry queue. |
 | `rewrite_transcript(session_id, messages)` | Full replacement of session transcript (used by `/retry`, `/undo`, `/compress`). |
 | `load_transcript(session_id)` | Load all messages from a session's SQLite transcript. |
 | `rewind_session(session_id, n=1)` | Back up `n` user turns via soft-delete (keeps audit trail); thin wrapper over the store's `messages.rewind_user_turn` (`persistence/sqlite/conversation/_store/rewind.py`), the one rewind shared with CLI `/undo`/`/retry` and the TUI. Returns `{rewound_count, turns_undone, target_text}`. |
@@ -450,6 +451,52 @@ Written at the end of a graceful shutdown. On next startup:
 
 This prevents unwanted auto-resets after `hermes update`, `hermes gateway restart`,
 or `/restart`.
+
+### Known limits of placed-turn records
+
+A placed turn runs on a pool computer (`placement.sessions: fabric`). The gateway keeps its
+message in two places: a line in `fabric-waiting/` until the message has begun on the computer and
+its row was given to the transcript store, and that row. Every row of an accepted input goes in
+through `SessionStore.append_input`, and becomes a database row in `write_transcript_row`. In most
+failures the message still runs once and is one row. These are the cases in which it is not so.
+They are kept on purpose: the fix that was tried (hermes-agent#3094) held back the turns of every
+chat while the database was locked, which is worse than the faults.
+
+1. **A failed write and then a kill lose the row.** The database takes no row, so the row waits in
+   the store's retry queue, in memory, and the waiting line goes as if it were written (Prism
+   792a7ae3d92c). If the gateway process ends before the retry, its record never has the message.
+   The computer has it and may have answered it. Once the chat runs in the gateway again
+   (`/host clear`), the model does not know of it. The third failed write of a session in a row
+   moves the queue to disk, and from then on nothing is lost. A failed turn that runs in the gateway
+   and leaves its rows to the gateway's writer has the same gap.
+2. **After a move, a message that never began is dropped silently.** It was sent to the old
+   computer, its row was written, and the gateway was killed before it began. If the chat is then
+   moved to another computer, the new one is not sent it, as the old one may have run it. The user
+   gets no answer and is not told.
+3. **A redelivery after a move runs the message twice.** The platform delivers the message again
+   after the restart, and the chat now runs on another computer or in the gateway. Only the old
+   computer knows that it ran the message.
+4. **After a move, one failed look runs a message twice.** The message began on the old computer and
+   the gateway was killed before it heard so. Whether it was sent there is read from its row. If that
+   one look fails, or the row was lost as in 1, the new computer is sent the message too.
+5. **One failed look writes the message twice.** A look for the row that fails counts as "no row". The
+   error reply of a turn likewise does not see a row that still waits in the retry queue, and a
+   redelivery that runs in the gateway does not look for the placed row. The message runs once, but
+   the model reads it twice once the chat runs in the gateway. A queued follow-up that ends in an
+   error after its row was written is written twice as well when the look for it fails.
+6. **A refused text can stay in the record.** When the provider refuses a message, or the message or
+   conversation is too long, its row is taken out again. If the row is not in the database yet, or
+   cannot be looked up, it stays. It also stays when the gateway raises the refusal as an error after
+   the turn was sent. The text is then sent to the model again once the chat runs in the gateway, and
+   can be refused again; `/undo` takes it out.
+7. **An error reply that cannot look writes nothing.** A turn that runs in the gateway ends in an
+   error before its row is written, and the look for the row fails: the message is not in the record.
+   A queued follow-up that ends so is recorded: for it, a look that fails counts as "no row".
+
+The list comes from the two tables in `tests/fabric/test_accepted_input_rows.py`. Each case there
+that goes wrong is an expected failure with its number here, and the test fails when one is fixed, so
+the number can be removed from both. `tests/fabric/kill_rig.py --then next --refuse-record` shows
+limit 1 with a real `kill -9`.
 
 ---
 

@@ -58,7 +58,7 @@ def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> in
         # content is unchanged; not eligible for the human-only fallback below.
         if msg.get("content") == user_message:
             return i
-        live_view = user_originated_turn_view(msg)
+        live_view = user_originated_turn_view(msg, requests=True)
         if live_view is None:
             continue
         if live_view.get("content") == user_message:

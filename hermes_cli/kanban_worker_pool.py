@@ -442,7 +442,7 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
     except (OSError, ValueError) as exc:
         return PoolConfig(warnings=(f"kanban pool: unreadable pool file: {exc}",),
                           refused="unreadable")
-    warnings: List[str] = []
+    warnings = [f"kanban pool: {h}: state {v!r} reads as draining" for h, v in getattr(roles_doc, "unknown", {}).items()]
     try:
         roles = {}
         if roles_doc is not None:

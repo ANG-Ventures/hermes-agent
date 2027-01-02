@@ -54,7 +54,8 @@ UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 TELEGRAM_MSG_RE = re.compile(r"\btelegram\b[^\n]{0,24}?\b(?:msg|message)[ \t]*#?[ \t]*\d{1,12}\b", re.IGNORECASE)
 COMMENT_REF_RE = re.compile(r"\bcomment\s*#?\s*(\d{1,12})\b", re.IGNORECASE)
 REGISTER_ID_RE = re.compile(r"\bsr_[a-z0-9_]{3,60}\b")
-REGISTER = os.path.join("config", "owner-rules.jsonl")  # written by scripts/settled.py record, which checks the quote
+# scripts/settled.py record, which checks the quote, appends to the first; a release brings the second.
+REGISTERS = (os.path.join("state", "config", "owner-rules.jsonl"), os.path.join("config", "owner-rules.jsonl"))
 _FENCE_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}|~{3,})")  # a fence may open on a list item's own line
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")  # it closes on a run as long as its opener
 _QUOTES = "\"'“”‘’"
@@ -81,19 +82,20 @@ def _strip_code(text: str, inline: bool = True) -> list:
 
 
 def registered(rule_id: str, root: str) -> bool:
-    """The owner-rule register under ``root`` holds this id. No register there, or an unreadable one: False."""
-    try:
-        with open(os.path.join(root, REGISTER), encoding="utf-8-sig", errors="replace") as fh:
-            for line in fh:
-                if rule_id in line:
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(row, dict) and row.get("op") == "record" and row.get("id") == rule_id:
-                        return True
-    except OSError:
-        pass
+    """An owner-rule register under ``root`` holds this id. No register there, or an unreadable one: False."""
+    for register in REGISTERS:
+        try:
+            with open(os.path.join(root, register), encoding="utf-8-sig", errors="replace") as fh:
+                for line in fh:
+                    if rule_id in line:
+                        try:
+                            row = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(row, dict) and row.get("op") == "record" and row.get("id") == rule_id:
+                            return True
+        except OSError:
+            pass
     return False
 
 

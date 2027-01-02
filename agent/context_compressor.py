@@ -4584,6 +4584,11 @@ Write only the summary body. Do not include any preamble or prefix."""
         return _turns._is_real_user_turn(message)
 
     @classmethod
+    def _is_request_turn(cls, message: dict[str, Any]) -> bool:
+        """``_is_real_user_turn``, or the row a wake or a continuation opened a turn with: the request the tail keeps."""
+        return cls._is_real_user_turn(message) or _turns.opened_turn(message)
+
+    @classmethod
     def _real_user_indices_desc(cls, messages: list[dict[str, Any]], head_end: int) -> list[int]:
         """Newest-first indices of actionable, non-synthetic user turns at or after *head_end* (no handoffs/blank echoes)."""
         return [
@@ -4596,7 +4601,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # Early-exit generator: callers want the newest hit only, and collecting every index
         # (``_real_user_indices_desc``) costs a full backward scan per call.
         return next(
-            (i for i in range(len(messages) - 1, head_end - 1, -1) if self._is_real_user_turn(messages[i])),
+            (i for i in range(len(messages) - 1, head_end - 1, -1) if self._is_request_turn(messages[i])),
             -1,
         )
 
@@ -4633,7 +4638,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         if last_asst_idx < 0:
             return cut_idx
         for anchor_idx in _reply_turn_start_candidates(
-            messages, last_asst_idx, self._is_context_summary_message, lower_bound=head_end, is_real_user=self._is_real_user_turn,
+            messages, last_asst_idx, self._is_context_summary_message, lower_bound=head_end, is_real_user=self._is_request_turn,
         ):
             if anchor_idx >= cut_idx:
                 return cut_idx
@@ -4723,7 +4728,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             # _is_real_user_message also rejects metadata-flagged scaffolding
             # (_todo_snapshot_synthetic, recovery nudges, ...) that
             # _is_actionable_user_turn cannot see.
-            if cls._is_actionable_user_turn(msg) and _is_real_user_message(msg):
+            if (cls._is_actionable_user_turn(msg) and _is_real_user_message(msg)) or _turns.opened_turn(msg):
                 last_user_idx = i
                 break
             if cls._has_merged_inflight_replay(msg):
@@ -4777,7 +4782,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             return compressed
 
         for msg in compressed[carrier_idx + 1:]:
-            if self._is_real_user_turn(msg):
+            if self._is_request_turn(msg):
                 # A real request already follows the summary.
                 return compressed
 

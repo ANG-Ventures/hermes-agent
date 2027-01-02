@@ -9,13 +9,13 @@ from typing import Any, Dict, List, NoReturn, Optional, Set
 from speech.transcription.settings import BUILTIN_STT_LABELS as _STT_LABELS
 from hermes_cli.cli_output import print_info as _print_info
 from hermes_cli.colors import Colors, color
-from hermes_cli.config import cfg_get, load_config, save_config, get_env_value
+from hermes_cli.config import load_config, save_config, get_env_value
 from hermes_cli.nous_subscription import (
     NousSubscriptionFeatures, apply_nous_managed_defaults, get_nous_subscription_features)
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS_REGISTRY
 from hermes_cli.toolset_scope import (
     _TOOLSET_PLATFORM_RESTRICTIONS, toolset_allowed_for_platform as _toolset_allowed_for_platform)
-from hermes_cli.toolset_validation import parse_platform_toolsets_value
+from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value, row_shuts_off_mcp
 # Re-exports: keep ``hermes_cli.tools_config.X`` callers and test patch targets resolving.
 from hermes_cli.tools_config_cua import (
     _post_setup_no_window_flags, _cua_driver_cmd, _cua_version_summary, _resolved_cua_driver_cmd, _cua_driver_env,
@@ -35,8 +35,9 @@ from hermes_cli.tools_config_providers import (
 from hermes_cli.tools_config_mcp import (
     _configure_mcp_tools_interactive, _apply_toolset_change, _apply_mcp_change, tools_disable_enable_command)
 from tools.toolsets import (
-    CONFIGURABLE_TOOLSETS, PLATFORMS, UNLISTED_TOOLSETS, _DEFAULT_OFF_TOOLSETS, _coerce_platform_toolsets_value,
-    _configurable_keys, _get_platform_tools, _get_plugin_toolset_keys, _platform_default_keys, _projected_plugin_toolsets)
+    CONFIGURABLE_TOOLSETS, PLATFORMS, TOOLSETS, UNLISTED_TOOLSETS, _DEFAULT_OFF_TOOLSETS, _configurable_keys,
+    _configurable_subset_of, _get_platform_tools, _get_plugin_toolset_keys, _platform_default_keys,
+    _projected_plugin_toolsets, _resolve_preset, _saved_platform_row)
 # A pinned catalog plugin imports the first name from this file; processes that started on a release up to
 # v0.23.5 import the other two inside functions. Remove at v1.3.0.
 from tools.toolsets import _platform_default_toolset, _xai_credentials_present, enabled_mcp_server_names
@@ -341,16 +342,15 @@ def _parse_enabled_flag(value, default: bool = True) -> bool:
 
 
 def _platform_toolsets_explicitly_saved(config: dict, platform: str) -> bool:
-    """True when ``platform_toolsets.<platform>`` holds an explicitly saved LIST (even ``[]``).
+    """True when ``platform_toolsets`` holds an explicitly saved LIST (even ``[]``) for ``platform``:
+    its own row, or the ``"*"`` row that serves platforms without one.
 
     ``_get_platform_tools``'s ``explicitly_configured`` flag without re-running the resolver
     (post-coercion, so a list-literal string counts too): an unset key or a non-list value
     falls back to the platform default. Callers use this to tell an explicit zero-tool
     selection (fail closed, #82010) from an absent one ("no restriction").
     """
-    platform_toolsets = config.get("platform_toolsets") or {}
-    raw = platform_toolsets.get(platform)
-    return isinstance(_coerce_platform_toolsets_value(raw, platform), list)
+    return _saved_platform_row(config, platform)[1] is not None
 
 
 def _disabled_entry_tools(name: str) -> set[str]:
@@ -394,6 +394,13 @@ def toolsets_partially_stripped(config: dict, enabled_toolsets: set[str]) -> dic
     return report
 
 
+def _inherited_presets(row: list, platform: str) -> set[str]:
+    """Names in a ``"*"`` row that stand for several checklist toolsets (``debugging``, legacy ``hermes``). Copied
+    into a platform's own row, one would turn a toolset the user just unchecked back on."""
+    return {name for name in map(str, row) if name == "hermes" or (
+        name in TOOLSETS and _configurable_subset_of(set(_resolve_preset(name)), platform))} - _configurable_keys()
+
+
 def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[str]):
     """Save the selected toolset keys for a platform to config."""
     config.setdefault("platform_toolsets", {})
@@ -406,12 +413,21 @@ def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[
     # unchecked selections on the next read. Saving from the picker is consent to clear the "no_mcp" sentinel
     # (no checkbox for it; users who once set it by hand could otherwise never re-enable MCP via the UI).
     drop = _configurable_keys() | plugin_keys | _platform_default_keys() | {"no_mcp"}
-    existing_toolsets = _coerce_platform_toolsets_value(
-        cfg_get(config, "platform_toolsets", platform, default=[]), platform
-    )
-    preserved_entries = {str(e) for e in (existing_toolsets if isinstance(existing_toolsets, list) else [])
-                         if str(e) not in drop}
-    config["platform_toolsets"][platform] = sorted(enabled_toolset_keys | preserved_entries)
+    # A platform's first save under a "*" row starts from that row: without its MCP server names the new list
+    # would name no server, which means every enabled one.
+    row_key, existing_toolsets = _saved_platform_row(config, platform)
+    if row_key != platform:
+        presets = _inherited_presets(existing_toolsets or [], platform)
+        enabled_toolset_keys -= presets  # the resolver passes their names through next to what they expand to
+        drop |= presets
+    preserved_entries = {str(e) for e in existing_toolsets or [] if str(e) not in drop}
+    new_row = enabled_toolset_keys | preserved_entries
+    # A "*" row that shuts MCP off is a lock, so ticking a toolset must not lift it: a non-empty list needs the
+    # sentinel for that. Only while this platform is shut off too; a row that already has servers keeps them.
+    _star_key, default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)
+    if new_row and row_shuts_off_mcp(default_row) and row_shuts_off_mcp(existing_toolsets):
+        new_row.add("no_mcp")
+    config["platform_toolsets"][platform] = sorted(new_row)
     # Record which plugin toolsets this platform "knows" (distinguishes "new plugin, default enabled" from
     # "user disabled it"). _cfg_section normalizes a present-but-null key that setdefault alone would not replace.
     if plugin_keys:

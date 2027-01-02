@@ -9471,7 +9471,7 @@ def _validate_comment_args(
         check_comment_hold(task_id, author, body)
 
 
-def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False) -> None:
+def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False, notes: Optional[list] = None) -> None:
     """Refuse a ``deadman: hold`` line the deadman would not honour, an operator's ``merge-hold: release`` line with
     more text on it and a ``merge-hold:`` line that names no checkable end
     (:func:`kanban_records_pr_state.check_release`, ``check_merge_hold``), judged on the author as
@@ -9483,7 +9483,7 @@ def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool =
         author = author.strip() + SUBAGENT_AUTHOR_MARKER
     check_hold_author(task_id, author, body)
     _krstate.check_release(author, body, unproven=unproven)
-    _krstate.check_merge_hold(task_id, author, body)
+    _krstate.check_merge_hold(task_id, author, body, notes)
 
 
 # Bound on an unhonoured ``--author`` label kept for forensics (see add_comment).
@@ -9503,6 +9503,7 @@ def add_comment(
     _kernel_approve: bool = False,
     grant_id: Optional[str] = None,
     unproven_author: bool = False,
+    hold_notes: Optional[list] = None,
     _proven: Optional[dict] = None,
 ) -> int:
     """Append a comment, recording who wrote it and from which run/session.
@@ -9535,6 +9536,8 @@ def add_comment(
     card, author, verb and session inside the insert's transaction; else
     :class:`~hermes_cli.kanban_sign_grants.GrantRefused` and nothing is written.
 
+    ``hold_notes``: a list that gets what the writer of an accepted ``merge-hold:`` line must be told.
+
     ``_proven``: what a caller that already holds the write lock knows about the author's proof, as keywords of
     ``kanban_actors.stamp_comment`` (``ahead``; a send-back's ``send_back``, ``held_run`` and ``session_ref``).
     """
@@ -9548,7 +9551,7 @@ def add_comment(
     run_id, session_ref = _validate_comment_provenance(run_id, session_ref)
     # A granted write is judged in _add_comment_txn after the grant validated, so the grant's own refusal wins.
     if grant_id is None:
-        check_comment_hold(task_id, author, body, unproven=unproven_author)
+        check_comment_hold(task_id, author, body, unproven=unproven_author, notes=hold_notes)
     now = int(time.time())
     if grant_id is not None:
         return _add_granted_comment(
@@ -13302,11 +13305,10 @@ def complete_task(
         unowned_prs: list = []
         branch_owned_prs: list = []
         pending_prs: list = []
+        _head_of = functools.partial(_krp.head_found, conn, source="completion", task_id=task_id)
         still_open = _open_pr.open_pr_refs(
-            result, summary, metadata=metadata, survivor_pr=survivor_pr,
-            query_fn=_pr_query, task_id=task_id, unowned=unowned_prs,
-            owned=branch_owned_prs, pending=pending_prs,
-        )
+            result, summary, metadata=metadata, survivor_pr=survivor_pr, query_fn=_pr_query, task_id=task_id,
+            unowned=unowned_prs, owned=branch_owned_prs, pending=pending_prs, owner_of=_head_of)
         if pending_prs and task_id:
             # Prism 3fe1617ce03d: a declared PR drops an undeclared prose ref whose lookup failed. One head-branch
             # read decides: it routes (and is OWN) only when still open on a branch naming this card.
@@ -13315,7 +13317,7 @@ def complete_task(
             for ref in pending_prs if _gh is not None else ():
                 pr = _fresh_probe._lookup_pr(_gh, ref)
                 if (isinstance(pr, dict) and str(pr.get("state") or "open").lower() == "open"
-                        and _open_pr.branch_names_card(str((pr.get("head") or {}).get("ref") or ""), task_id)):
+                        and _head_of(ref, str((pr.get("head") or {}).get("ref") or "")).is_card(task_id)):
                     still_open.append(ref)
                     branch_owned_prs.append(ref)
         if unowned_prs:
@@ -13618,7 +13620,8 @@ def complete_task(
             other = get_task(conn, sup_card)
             return _open_pr.card_supersession(
                 uncovered, card=sup_card, card_status=other.status if other else None,
-                card_prs=_open_pr.own_work(conn, sup_card), query_fn=_closed_query)
+                card_prs=_open_pr.own_work(conn, sup_card), query_fn=_closed_query,
+                owner_of=functools.partial(_krp.head_found, conn, source="supersession", task_id=task_id))
     try:
         _open_pr.enforce_not_closed_unmerged(
             task_id, result, summary, metadata=metadata,
