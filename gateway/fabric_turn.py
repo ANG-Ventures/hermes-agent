@@ -774,8 +774,9 @@ def _end_writes_row(home: Path, session_id: str, own: Optional[dict], recorded: 
 
 def _not_sent_elsewhere(store: Any, home: Any, session_id: str, held: list, own: Optional[str], host: str) -> list:
     """*held* without the messages that were sent (the gateway's record holds their mark) to another computer than
-    *host* (``to``, by ``_note_sent``; an entry without it is of older code, and not known to be *host*'s); those wait no more. Whether one ran is known on the computer it was sent to (``began``) and nowhere else,
-    so *host* could run it a second time. One that was sent to *host* stays: it may not have begun there, and is left
+    *host* (``to``, by ``_note_sent``; an entry without it is of older code, and not known to be *host*'s); those wait
+    no more. Whether one ran is known on the computer it was sent to (``began``) and nowhere else, so *host* could run
+    it a second time. One that was sent to *host* stays: it may not have begun there, and is left
     out if it did. So does the turn's own message (mark *own*): it is delivered now. Blocking."""
     from gateway.session_transcript import TranscriptReadError
     try:
