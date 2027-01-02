@@ -4,6 +4,7 @@ One gateway stops a chat with five queued messages and is killed. The next answe
 turn as completed and is killed as its send begins, so the ledger owes the reply. Both are real processes. The third
 gateway runs here with the real boot and reconnect steps; its chat adapters connect before or after boot.
 """
+import asyncio
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -170,6 +171,87 @@ async def test_a_refused_owed_reply_still_goes_before_the_held_messages(monkeypa
         await third.chat.say('later', chat='42')
     before = await _before_held(third.seen[TELEGRAM])
     assert refused and _owed_reply_is_out(before), third.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+@pytest.mark.parametrize('spent, out', [(0, 'sent'), (1, 'named')], ids=['a-timer-sends-it', 'last-attempt-left-to-boot'])
+async def test_a_connection_lost_under_a_connected_adapter_does_not_strand_the_held_messages(
+        monkeypatch, durable_chat_queue, spent, out):
+    """Discord's client reconnects by itself: no adapter is replaced, so no reconnect pass sends the reply again."""
+    monkeypatch.setattr('gateway.delivery_ledger._RETRY_BACKOFF_SECONDS', (0.5, 0.5))
+    _owe_a_reply(DISCORD)
+    _ledger('update delivery_obligations set attempts = ?', spent)
+    third = await _boot(monkeypatch, DISCORD)
+    adapter, send, lost = third.adapters[DISCORD], third.adapters[DISCORD].send, []
+
+    async def lost_once(chat_id, content, *args, **kwargs):
+        if not lost:
+            lost.append(content)
+            return SendResult(success=False, error='send_path_degraded', retryable=True)
+        return await send(chat_id, content, *args, **kwargs)
+    monkeypatch.setattr(adapter, 'send', lost_once)
+    await third.connect(DISCORD)
+    before = await _before_held(third.seen[DISCORD])
+    assert _owed_reply_is_out(before) if out == 'sent' else before == [f'⚠️ {LOST_REPLY_NOTICE}'], third.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+@pytest.mark.parametrize('stopped', [False, True], ids=['released', 'a-new-stop-keeps-them'])
+async def test_a_later_turn_that_fails_does_not_undo_the_release(monkeypatch, durable_chat_queue, stopped):
+    monkeypatch.setattr('gateway.delivery_ledger._RETRY_BACKOFF_SECONDS', (0.5, 0.5))
+    _owe_a_reply()
+    third = await _boot(monkeypatch, TELEGRAM)
+    adapter, send, seen = third.adapters[TELEGRAM], third.adapters[TELEGRAM].send, third.seen[TELEGRAM]
+    may_send, turn = asyncio.Event(), third.chat.runner._handle_message_with_agent
+
+    async def refuse_the_owed_reply(chat_id, content, *args, **kwargs):
+        if content.endswith('reply to hello') and not may_send.is_set():
+            return SendResult(success=False, error='flood_control:0.5')
+        return await send(chat_id, content, *args, **kwargs)
+
+    async def later_fails(event, source, *args):
+        reply = await turn(event, source, *args)
+        if event.text == 'later':
+            execution_result.get()['result'].update(completed=False, failed=True)
+        return reply
+    monkeypatch.setattr(adapter, 'send', refuse_the_owed_reply)
+    monkeypatch.setattr(third.chat.runner, '_handle_message_with_agent', later_fails)
+    await third.connect(TELEGRAM)
+    await async_wait_until(lambda: _ledger_states() == ['failed'], timeout=15, what='the refused resend')
+    await third.chat.say('later', chat='42')
+    await async_wait_until(lambda: 'reply to later' in seen, timeout=15, what='the failed turn')
+    if stopped:
+        await third.chat.say('/stop', chat='42')
+    may_send.set()
+    if not stopped:
+        assert _owed_reply_is_out(await _before_held(seen)), seen
+        return
+    await async_wait_until(lambda: _owed_reply_is_out(seen), timeout=15, what='the owed reply')
+    await third.chat.say('elsewhere', chat='43')
+    await async_wait_until(lambda: 'reply to elsewhere' in seen, timeout=15, what='another chat')
+    assert not set(HELD) & set(seen), seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+async def test_a_platform_started_after_its_dependency_install_sends_the_owed_reply_first(monkeypatch, durable_chat_queue):
+    _owe_a_reply(DISCORD)
+    third = await _boot(monkeypatch, DISCORD)
+    runner, slot = third.chat.runner, {'config': None, 'deferred_install': True}
+    runner._failed_platforms[DISCORD] = slot
+
+    async def connected(items, **_kwargs):
+        for platform, *_rest in items:
+            runner._publish_primary_adapter(platform, third.adapters[platform])
+    monkeypatch.setattr('gateway.platform_registry.platform_registry.ensure_deps', lambda _name: True)
+    monkeypatch.setattr(runner, '_hot_start_primary_platforms', connected)
+    await runner._start_after_deferred_install(DISCORD, slot, None, False)
+    assert _owed_reply_is_out(await _before_held(third.seen[DISCORD])), third.seen
 
 
 @pytest.mark.asyncio

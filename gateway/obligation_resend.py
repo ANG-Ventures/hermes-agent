@@ -37,6 +37,7 @@ MAX_CONCURRENT_RESENDS = 2
 LINE_DEADLINE_SECONDS = 120.0
 _UNWIND_SECONDS = 5.0  # how long a cancelled send may take to end
 _HELD = "resend held back"  # an ordinary error to the ledger, so the retry timer owns the row
+_CUT_OFF = "connection lost during the resend"  # the same, for a request that an adapter still in use lost
 
 TEARDOWN = "adapter teardown"  # the cancel message of ``BasePlatformAdapter.cancel_background_tasks``
 
@@ -114,6 +115,8 @@ class ChatResends:
         self._moved = asyncio.Event()
         # By session key: the wait for what a stopped chat was owed at boot (``session_settlement_recovery``).
         self.stopped_chats: dict[str, asyncio.Task] = {}
+        # Failed rows that only a reconnect or the next boot sends, while their adapter is up: neither may ever come.
+        self.left_over: set[str] = set()
 
     def moved(self) -> asyncio.Event:
         """Set when a pass ends, rows are queued or a row settles. Take it before reading the ledger."""
@@ -142,6 +145,7 @@ class ChatResends:
     def add(self, rows: list[dict]) -> list[Owed]:
         """Own these claimed rows from here on. ``fill`` starts them; so does a new reply in their chat."""
         for row in rows:
+            self.left_over.discard(row["obligation_id"])
             if _OWED not in row:
                 row[_OWED] = owed = Owed(row)
                 self.owed.setdefault(owed.key, []).append(owed)
@@ -324,6 +328,8 @@ class ChatResends:
                 self._refunded.add(oid)
                 await runner._release_runtime_claim_quiet(
                     oid, "failed to refund resend %s", error=error if is_flood_error(error) else "send_path_degraded")
+                if not is_flood_error(error) and not adapter.send_path_degraded:
+                    self.left_over.add(oid)
                 return False
         if send.cancelled():
             row["needs_marker"] = True  # the platform may have accepted the cut one
@@ -334,6 +340,7 @@ class ChatResends:
             logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], failure)
         result = None if failure else send.result()
         if relay and result is None and not failure:
+            self.left_over.add(row["obligation_id"])
             return False  # deferred before sending; the claim's attempt was refunded
         if getattr(result, "success", False):
             await record_delivered(row["obligation_id"])
@@ -347,6 +354,13 @@ class ChatResends:
             await runner._release_runtime_claim_quiet(
                 row["obligation_id"], "failed to refund unsent obligation %s", error=error)
         else:
+            if is_reconnect_only(error) and not adapter.send_path_degraded:
+                # One lost request on an adapter that stays in use (Discord's client reconnects by itself): no
+                # reconnect pass follows, so a timer retries. The last attempt is left to a reconnect or a boot.
+                if row["attempts"] < MAX_ATTEMPTS - 1:
+                    error = _CUT_OFF
+                else:
+                    self.left_over.add(row["obligation_id"])
             await self._refused(row, error, error_kind=getattr(result, "error_kind", None),
                                 retry_after=getattr(result, "retry_after", None))
         return False

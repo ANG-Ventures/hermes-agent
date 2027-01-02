@@ -43,6 +43,7 @@ from typing import Any, Collection, Optional
 
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
 from gateway.run_shutdown import _log_suppressed
+from gateway.session_native_recovery_routes import recover_after_late_connection
 from hermes_cli.profile_env import invalidate_env_file_cache, load_env_file
 
 logger = logging.getLogger(__name__)
@@ -985,6 +986,20 @@ class GatewayPlatformReconcileMixin:
             with _log_suppressed(logging.WARNING, "handover to the new %s adapter failed", platform.value,
                                  exc_info=True):
                 await self._hand_over_to_replacement(platform, old)
+        await self._serve_late_connections([p for p, *_ in items], redelivered=retired)
+
+    async def _serve_late_connections(self, platforms, redelivered: Collection = ()) -> None:
+        """What a reconnect does for chats whose adapter was down at boot, for *platforms* started mid-run: claim the
+        replies a dead gateway owes (*redelivered* had that), then retry the saved queues. One that did not connect
+        is queued: its reconnect does this."""
+        connected = [p for p in platforms if p in self.adapters]  # ty: ignore[missing-attribute]
+        for platform in connected:
+            if platform not in redelivered:
+                with _log_suppressed(logging.WARNING, "redelivery through the new %s adapter failed", platform.value,
+                                     exc_info=True):
+                    await self._redeliver_failed_obligations_for_platform(platform)  # ty: ignore[missing-attribute]
+        if connected:
+            await recover_after_late_connection(self)
 
     async def _hand_over_to_replacement(self, platform, old) -> None:
         """What a replaced primary adapter still owes goes to the one now published for ``platform``."""
@@ -1100,6 +1115,7 @@ class GatewayPlatformReconcileMixin:
                                                             deps_verdicts={platform: deps_ok})
                 finally:
                     takeovers.discard(platform)
+            await self._serve_late_connections([platform])
         except Exception:
             logger.error("Platform '%s': start after its dependency install failed", platform.value, exc_info=True)
         finally:
@@ -1122,6 +1138,7 @@ class GatewayPlatformReconcileMixin:
                     return
                 del self._failed_platforms[platform]  # ty: ignore[missing-attribute]
                 await self._hot_start_primary_platforms([(platform, slot["config"], slot["hot_start"])])
+            await self._serve_late_connections([platform])
         except Exception:
             logger.error("Platform '%s': start after its dependency install failed", platform.value, exc_info=True)
 
@@ -1262,14 +1279,19 @@ class GatewayPlatformReconcileMixin:
                     platform.value)
 
     async def _redeliver_after_profile_restart(self, profile_name: str) -> None:
-        """Send again the replies that failed while this apply replaced one of the profile's adapters."""
+        """Send again the replies that failed while this apply replaced one of the profile's adapters, and what a dead
+        gateway owes through one it started; then retry the saved queues (``_serve_late_connections``)."""
         plan = (getattr(self, "_profile_platform_plans", None) or {}).get(profile_name)
-        for platform in plan.restart if plan is not None else ():
+        connected = False
+        for platform in (*plan.restart, *plan.start) if plan is not None else ():
             if platform in (self._profile_adapters.get(profile_name) or {}):  # ty: ignore[missing-attribute]
+                connected = True
                 with _log_suppressed(logging.WARNING, "redelivery through the new %s adapter failed (profile: %s)",
                                      platform.value, profile_name, exc_info=True):
                     await self._redeliver_failed_obligations_for_platform(  # ty: ignore[missing-attribute]
                         platform, profile=profile_name)
+        if connected:
+            await recover_after_late_connection(self)
 
     async def _await_adapter_turns(self, platform, adapter) -> None:
         """Wait until no in-flight turn is answered by ``adapter`` (the bot that received it, whatever

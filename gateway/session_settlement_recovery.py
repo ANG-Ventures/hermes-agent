@@ -418,7 +418,8 @@ async def release_once_sent(authority, live, ref, turn):
         try:
             replies = await asyncio.to_thread(_replies, live.route)
             before = list(replies) if before is None else before
-            known = [replies[reply] for reply in before if reply in replies]
+            known = [('lost', replies[reply][1]) if reply in resends.left_over and replies[reply][0] == 'owed'
+                     else replies[reply] for reply in before if reply in replies]
             if any(fate == 'owed' for fate, _saved in known):
                 return moved
             if not any(fate == 'lost' for fate, _saved in known):
@@ -463,19 +464,27 @@ async def release_when_sent(authority, live, ref, turn, stops):
         await asyncio.wait({owed})
         if runner._draining or owed.cancelled():
             return  # a stop ends the sends too: the next owner sends the reply and then releases
-        await release_hold_of(authority, live, ref, turn, stops)
+        # A later message may have taken the release over during the wait and failed. *turn* earned it all the same.
+        earned = authority.sessions.get(ref.session_id) is live
+        await release_hold_of(authority, live, ref, None if earned else turn, stops)
     runner._track_task_in(runner._background_tasks, asyncio.create_task(once_sent(), name='release-stopped-chat'))
 
 
 async def release_hold_of(authority, live, ref, turn, stops):
-    """Release the hold that *turn* was to release, unless a later Stop (*stops*, or the store's word) kept it."""
+    """Release the hold that *turn* was to release, unless a later Stop (*stops*, or the store's word) kept it.
+    *turn* None: whichever turn is to release it now. A Stop leaves none."""
     from gateway import session_queue_hold
     from gateway.session_runtime_workers import tracked_write
     if live.hold_stops != stops:
         return
+    admissions = authority_persistence(authority).admissions
+
+    def write():
+        releaser = turn or admissions.hold_releaser(session_id=ref.session_id)
+        return releaser is not None and admissions.release_queue_hold(
+            epoch=authority.epoch, session_id=ref.session_id, turn=releaser)
     try:
-        await tracked_write(authority, lambda: authority_persistence(authority).admissions.release_queue_hold(
-            epoch=authority.epoch, session_id=ref.session_id, turn=turn),
+        await tracked_write(authority, write,
             lambda released: released and session_queue_hold.release(authority, ref, stops=stops, stored=True), ordered=True)
     except (AuthorityRefusal, *STORE_FAILURES):
         # The answer already committed. Do not strand its sender on a failed release.
