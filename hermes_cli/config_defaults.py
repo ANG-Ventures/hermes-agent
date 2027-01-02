@@ -6,7 +6,7 @@ docs of config.yaml.
 
 from typing import Any
 from hermes_cli.config_defaults_auxiliary import _aux
-from hermes_cli.config_defaults_operator import BOOMERANG_DEFAULTS, OPERATOR_DEFAULTS
+from hermes_cli.config_defaults_operator import BOOMERANG_DEFAULTS, GOALS_DEFAULTS, OPERATOR_DEFAULTS
 from hermes_cli.config_defaults_voice import VOICE_DEFAULTS
 from hermes_cli.config_schema import (
     AttachmentsSection,
@@ -1662,24 +1662,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Goals — persistent cross-turn /goal loop: after each turn an aux-model judge checks if the
     # goal is satisfied, else a continuation prompt re-enters the session until done, budget
     # exhausted, or paused. Judge failures fail OPEN; the budget is the backstop.
-    "goals": {
-        # Max continuation turns before auto-pause (/goal resume) — guards against judge false
-        # negatives and unbounded spend.
-        "max_turns": 20,
-        # Gateway: a turn whose tool calls were all reads (or none: a NO_REPLY, a page answered in
-        # chat) and that the user did not author queues no continuation; the idle check-in is the
-        # next nudge. True restores a continuation after every judged-continue turn.
-        "nudge_on_read_only_turns": False,
-        # Gateway: true lets a continuation the goal queued itself queue the next one (old behaviour).
-        # False: the next goal turn is a message, a completion event or the idle check-in.
-        "self_chain": False,
-        # Gateway: true posts the routine "↻ Continuing toward goal (n/m)" line in chat after every
-        # judged-continue turn. False (default) keeps it in the log; pauses, parks and completions post.
-        "announce_continuations": False,
-        # Gateway: once an hour, an ACTIVE goal/loop whose session no routed key holds and that
-        # was idle this many days is retired as ``orphaned`` (/goal resume restores). 0 = off.
-        "orphan_gc_days": 7,
-    },
+    "goals": GOALS_DEFAULTS,
     # Loops — /loop re-runs a prompt or slash command on a cadence in-session. Fixed interval fires
     # on the user's clock; self-paced (no interval) starts at the floor and backs off exponentially
     # while replies stop changing.
@@ -2505,7 +2488,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # spawn, so a flip and its rollback are one edit. Q8 (a), t_405acdf0.
         "local_worker_uid": None,
         # Browser Sandboxes s7 join (P1-4b, t_2828292d): true = a ready card whose browser gate verdict is a
-        # ``browser:ephemeral`` lease on another host (ci-box for an ace-ai worker) gets that lease from
+        # ``browser:ephemeral`` lease on another host (the T3 host for a pool worker) gets that lease from
         # hermes-home scripts/browsers/dispatch_relay.py at spawn, into the worker's BROWSER_LEASE_* env only.
         # false = every lease plan waits ``browser_join_off``. Read per tick from the ROOT config.
         "browser_join": False,

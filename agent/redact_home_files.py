@@ -26,7 +26,7 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -89,6 +89,38 @@ def home_file_values(home: str) -> HomeValues:
     return _VIEWS.get(home, _NONE)
 
 
+def whole_tokens(weak: Iterable[str]) -> re.Pattern[str] | None:
+    """Finds the weak values, each as a whole token; None when there are none."""
+    either = "|".join(map(re.escape, sorted(weak, key=len, reverse=True)))
+    return re.compile(f"{_BEFORE}(?:{either}){_AFTER}") if either else None
+
+
+def read_credentials(home: str) -> tuple[set[str], set[str], list[str]]:
+    """``(strong, weak, not read)``: the values the files of *home* and of its fleet root hold now, and each file that is
+    there and was not read whole, a trap among them and a ``.env`` with a line that gave no value. For a check that must know when it is blind, where the mask keeps what it
+    holds: read afresh, and whatever the mask's switch says."""
+    root, held, unread = str(_fleet_root(home)), _Held(), []
+    _note_names()
+    traps = _trap_paths(Path(root))
+    for directory in dict.fromkeys((home, root)):
+        for name in FILES:
+            path = os.path.join(directory, name)
+            try:
+                if _is_trap(path, traps) or not stat.S_ISREG(os.stat(path).st_mode):
+                    unread.append(path)
+                else:
+                    _hold(held, _credentials(name, Path(path)))
+                    if name == ".env" and _skipped_a_line(Path(path)):
+                        unread.append(path)
+            except FileNotFoundError:
+                continue
+            except ImportError:
+                raise
+            except Exception:  # health: allow BLE001 -- unreadable, half-written or malformed: the caller is told
+                unread.append(path)
+    return held.strong, held.weak, unread
+
+
 def masks_for_loop(home: str) -> dict | None:
     """What a loop on another host needs to mask the values of *home*: their digests, also of a value the loop gets as a
     variable, whose name there need not say it is a credential. None when the mask is off here (the switch file), and
@@ -141,9 +173,8 @@ def _refresh(home: str, root: str) -> None:
             del _GIVEN[home]
         sizes = (len(own.strong), len(own.weak), len(shared.strong))
         if _VIEWS.get(home, _NONE).sizes != sizes:
-            weak = "|".join(map(re.escape, sorted(own.weak, key=len, reverse=True)))
             _VIEWS[home] = HomeValues(tuple(sorted(own.strong | shared.strong, key=len, reverse=True)),
-                                      re.compile(f"{_BEFORE}(?:{weak}){_AFTER}") if weak else None, sizes)
+                                      whole_tokens(own.weak), sizes)
     except ImportError:  # a line logged while hermes_cli is still being imported: ask again soon
         wait = _RECHECK_S / 20
     except Exception as exc:  # health: allow BLE001 -- a masking call must not fail; what is held stays masked
@@ -206,6 +237,15 @@ def _credentials(name: str, path: Path) -> list[tuple[str, str]]:
         document = FileBackend.read_path(path) if name == "config.yaml" else json.loads(path.read_text(encoding="utf-8-sig"))
         items = [("API_TOKEN", value) for key, value in _leaves(document) if _is_secret_config_key(key)]
     return [(key, value) for key, value in items if value and not _REFERENCE_RE.match(value)]
+
+
+def _skipped_a_line(path: Path) -> bool:
+    """Whether the parser passed over a line of this ``.env``: one it could not read (an unclosed quote), which it only
+    logs, or one without ``=``, the rest of a value that was cut in two."""
+    from hermes_cli.dotenv_parser import decode_dotenv_bytes, parse_dotenv_bindings_text
+
+    return any(b.error or b.key is not None and b.value is None
+               for b in parse_dotenv_bindings_text(decode_dotenv_bytes(path.read_bytes())))
 
 
 def _leaves(node: Any, key: str = "") -> Iterator[tuple[str, str]]:

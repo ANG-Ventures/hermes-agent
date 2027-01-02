@@ -1,6 +1,6 @@
 """Every subprocess call in tests/hermes_cli/ that runs `docker` carries a timeout.
 
-On ci-box 2026-11-03 an untimed `docker rm -f` cleanup in test_kanban_resources.py outlived its
+On a CI host 2026-11-03 an untimed `docker rm -f` cleanup in test_kanban_resources.py outlived its
 pytest under a stalled daemon (load 300-400, 240 containers) and spun at ~8 cores for 7h03m,
 orphaned to PID 1 (t_b37774b1). A docker client call without `timeout=` can hang forever.
 """

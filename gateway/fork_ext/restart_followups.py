@@ -13,7 +13,9 @@ silent until he re-sent by hand.
 This module is the durable carrier: one JSON file per follow-up under
 ``<home>/gateway/restart_followups/``, written by the draining process, loaded
 by the next boot into the existing startup-restore inbound queue and deleted
-only when the follow-up is answered (``gateway.drain_notice``). While a process
+only when the follow-up is answered (``gateway.drain_notice``). A prompt that
+/stop holds or /queue edit changed is here as well, from then on
+(``gateway.queue_mgmt.save_queue``): a hard kill would lose both. While a process
 works on one, its name says so (``mark_in_work``): a process that dies leaves it
 to the next one, which offers it again. Best-effort: a spool failure is logged
 LOUDLY by the caller, never raised into the turn.
@@ -275,20 +277,26 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         except (TypeError, ValueError):
             return None, f.name
         out[f.name] = value
+    if joined := getattr(event, JOINED_IDS, ()):  # not a dataclass field
+        out[JOINED_IDS] = list(joined)
     return out, None
 
 
 # init=False MessageEvent flags that ARE carried: set on the rebuilt event by ``restore_carried_flags``.
 CARRIED_FLAGS = ("_leftover_steer", "_absorbed_person_input", "_maybe_answered")
+JOINED_IDS = "merged_message_ids"  # the platform ids of all the messages it was joined from (``mark_merged``)
 
 
 def restore_carried_flags(event: Any, fields: Any) -> None:
-    """Set each ``CARRIED_FLAGS`` flag the spooled ``fields`` hold as True on the rebuilt ``event``."""
+    """Set each ``CARRIED_FLAGS`` flag the spooled ``fields`` hold as True on the rebuilt ``event``, and its
+    ``JOINED_IDS``."""
     if not isinstance(fields, dict):
         return
     for name in CARRIED_FLAGS:
         if fields.get(name) is True:
             setattr(event, name, True)
+    if fields.get(JOINED_IDS):
+        setattr(event, JOINED_IDS, tuple(fields[JOINED_IDS]))
 
 
 def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -304,7 +312,7 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
     known = {f.name for f in dataclasses.fields(MessageEvent) if f.init} - set(NOT_CARRIED_FIELDS)
     kwargs: Dict[str, Any] = {}
     for name, value in fields.items():
-        if name in CARRIED_FLAGS:
+        if name in CARRIED_FLAGS or name == JOINED_IDS:
             continue   # restored by restore_carried_flags after construction
         if name not in known:
             logger.warning("restart follow-up field %r is unknown to this build; dropped", name)
@@ -560,7 +568,9 @@ def take_followups(
                 continue
             if only is not None and not only(record):
                 continue
-            age = current - float(record.get("ts", 0.0))
+            # ``ts`` is its place in the queue. One that /queue stored is as old as its file: a prompt that waited
+            # for hours behind a /stop or a long turn is not stale the moment it is released.
+            age = current - (path.stat().st_mtime if record.get("reason") == "queue_edited" else float(record.get("ts", 0.0)))
             # A /queue item held by /stop never auto-runs (it is restored to the held store), so
             # downtime cannot make it stale (spec 2026-10-12 D22).
             taken = _IN_WORK.search(path.name)

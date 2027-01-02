@@ -1,9 +1,10 @@
 """``gateway_restart``: an agent asks for a restart of the gateway it runs in.
 
 The terminal guard refuses a restart command typed inside the gateway (it would kill its own turn). This is the
-call that refusal names. Where the host's restart gate (``fleet/restart-approval.py``) holds an unspent record of the
-owner's own message for this gateway, that is the yes: the call spends the record and asks nobody. Otherwise it asks
-through the ordinary approval prompt, every time and whatever ``approvals.mode`` says, and files a deferred request
+call that refusal names. On a host with a restart gate (``fleet/restart-approval.py``) the owner's own message is the
+only yes: the call spends the gate's unspent record of it, or has the gate record the message ``owner_message`` names
+and spends that. It never prompts there. On a host without one it asks through the ordinary approval prompt, every time
+and whatever ``approvals.mode`` says, and files a deferred request
 (``gateway/deferred_restart.py``) only on a yes from an admin listed for the chat (or the gateway's one owner, in
 their direct chat), whatever ``approvals.approvers`` says: a restart cuts every chat on the gateway. The gateway
 restarts once the calling turn has ended and its reply is delivered; the session then resumes.
@@ -42,12 +43,17 @@ _GATE_CALLER = "gateway_restart"  # the name the gate writes on a record this to
 _GATE_OVERRIDES = ("RESTART_APPROVAL", "WINDOW_CALLER_", "HERMES_PROFILE")
 _GATE_TIMEOUT_S = 90  # the gate reads his message back from the chat, for some chats over ssh (45 s there)
 
+_NEEDS_HIS_MESSAGE = (
+    "Nothing was filed, and nobody was asked: this restart needs a message in which the owner says to restart. If he has "
+    "said so, call this again with owner_message set to the ref of that message. If he has not, say in an ordinary chat "
+    "message that a restart is needed and why, and use the ref of his answer.")
+
 
 class _Word(NamedTuple):
     """The owner's recorded message, as the gate read it back from the chat."""
 
     file: str  # the record's name; another record can take its place under the same name
-    key: str  # the message itself: what the gate marks as used when it is spent
+    key: str  # the message itself: what the gate marks as used when it is spent. "" where the gate did not read it back
 
 
 def _runner():
@@ -132,27 +138,34 @@ def _gate_scope() -> str:
     return profile_layout_name(get_process_hermes_home()) or "default"
 
 
-def _gate_check(*args: str, caller: str = _GATE_CALLER, timeout: float = _GATE_TIMEOUT_S) -> tuple[bool, dict[str, Any], str]:
-    """One ``check`` of the host's restart gate for this gateway: ``(approved, its JSON answer, why not)``.
-
-    The gate alone judges a record (whose message it is, scope, expiry, spent, whose session recorded it). It runs with
-    this turn's session identity, the one the agent's own shell recorded the message under, on the records of the
-    installation this gateway belongs to."""
+def _gate_script() -> Path | None:
+    """The restart gate of the installation this gateway belongs to, or None on a host that has none."""
     # Not get_default_hermes_root: it gives an installation nested below ~/.hermes the outer one's records.
-    root = fleet_home_for(get_process_hermes_home())
-    script = root / "fleet" / "restart-approval.py"
-    if not script.is_file():
-        return False, {}, "this host has no restart gate"
+    script = fleet_home_for(get_process_hermes_home()) / "fleet" / "restart-approval.py"
+    return script if script.is_file() else None
+
+
+def _run_gate(script: Path, *args: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    """One call of the gate with this turn's session identity, the one the agent's own shell records a message under,
+    on the records of the installation *script* belongs to."""
     env = bridge_session_env({name: value for name, value in
                               served_profile_child_env(target_home=get_hermes_home()).items()
                               if not name.startswith(_GATE_OVERRIDES)})
-    env["HERMES_HOME_ROOT"] = str(root)  # the gate falls back to ~/.hermes, which can be another installation
+    # The gate falls back to ~/.hermes, which can be another installation.
+    env["HERMES_HOME_ROOT"] = str(script.parents[1])
+    return subprocess.run([sys.executable, str(script), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                          encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def _gate_check(*args: str, caller: str = _GATE_CALLER, timeout: float = _GATE_TIMEOUT_S) -> tuple[bool, dict[str, Any], str]:
+    """One ``check`` of the host's restart gate for this gateway: ``(approved, its JSON answer, why not)``.
+
+    The gate alone judges a record (whose message it is, scope, expiry, spent, whose session recorded it)."""
+    if (script := _gate_script()) is None:
+        return False, {}, "this host has no restart gate"
     try:
-        done = subprocess.run(
-            [sys.executable, str(script), "check", "--json", "--scope", _gate_scope(), "--caller", caller,
-             "--holder-pid", str(os.getpid()), "--require-interrupt", *args],
-            env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
-            timeout=timeout)
+        done = _run_gate(script, "check", "--json", "--scope", _gate_scope(), "--caller", caller,
+                         "--holder-pid", str(os.getpid()), "--require-interrupt", *args, timeout=timeout)
         answer = json.loads(done.stdout)
         if not isinstance(answer, dict):
             raise ValueError("not a JSON object")
@@ -162,16 +175,37 @@ def _gate_check(*args: str, caller: str = _GATE_CALLER, timeout: float = _GATE_T
     return done.returncode == 0 and answer.get("approved") is True, answer, done.stderr.strip()
 
 
-def _recorded_word() -> _Word | None:
-    """The unspent record of the owner's own message that covers this gateway, or None.
+def _recorded_word() -> tuple[_Word | None, str]:
+    """The unspent record of the owner's own message that covers this gateway, or None and what the gate said.
 
-    ``verified`` is on a record only when the gate has read the message back from the chat in this very check. It asks
-    that for the gateway that needs his word; a bare quote or a standing-policy record never has it."""
-    approved, answer, _why = _gate_check("--peek")
+    Where the gateway needs his word, the gate reads the message back from the chat in this very check and says so in
+    ``verified``. For any other gateway it does not, and the message it read when the record was made has to do. A bare
+    quote or a standing-policy record is no message of his."""
+    approved, answer, why = _gate_check("--peek")
     records = answer.get("records") or []
-    if not approved or len(records) != 1 or not (key := (records[0].get("verified") or {}).get("key")):
+    if not approved or len(records) != 1:
+        return None, why
+    record = records[0]
+    key = (record.get("verified") or {}).get("key") or ""
+    if not key and (not record.get("message") or str(record.get("source") or "").startswith("policy:")):
+        return None, why
+    return _Word(Path(record["file"]).name, key), ""
+
+
+def _record_word(script: Path, owner_message: str, reason: str) -> str | None:
+    """Have the gate record the message *owner_message* names as his word for this gateway: None, or why it did not."""
+    try:  # "=": a value of the model's that starts with a dash is a value, not another flag
+        done = _run_gate(script, "record", f"--message={owner_message}", "--scope", _gate_scope(), f"--reason={reason}",
+                         f"--recorded-by={_requester()}", timeout=_GATE_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("The restart gate did not finish recording: %s", type(exc).__name__)
+        return (f"The restart gate gave no answer ({type(exc).__name__}) about {owner_message}. Nothing was filed. "
+                "Call this again with the same owner_message.")
+    if done.returncode == 0:
         return None
-    return _Word(Path(records[0]["file"]).name, key)
+    venue = owner_message.partition(":")[0] if ":" in owner_message else "unknown"
+    return (f"The restart gate did not take {owner_message} (venue: {'discord' if venue == 'https' else venue}): "
+            f"{done.stderr.strip() or f'it gave no reason (exit {done.returncode})'}\nNothing was filed.")
 
 
 def _spent_for(answer: dict[str, Any], request_id: str) -> bool:
@@ -196,7 +230,7 @@ def _spend(word: _Word, request_id: str) -> str | None:
     The gate spends it only while the record still holds that very message. A gate that dies or times out may have spent
     it first. The gate's own record then says so: a spend names its scope and its caller, here this one request."""
     record, caller = word.file, f"{_GATE_CALLER}:{request_id}"
-    this_word = ("--expect-id", record, "--expect-message", word.key)
+    this_word = ("--expect-id", record, *(("--expect-message", word.key) if word.key else ()))
     spent, answer, why = _gate_check(*this_word, caller=caller)
     if spent:
         return None
@@ -219,7 +253,41 @@ def _filed(request, note: str) -> str:
                       ensure_ascii=False)
 
 
-def gateway_restart_tool(reason: str) -> str:
+def _newly_filed(request, approval: str) -> str:
+    logger.warning("PHASE=gateway_restart_filed request=%s session=%s requester=%s approval=%s reason=%s",
+                   request.request_id, request.session_key, request.requester, approval, request.reason)
+    return _filed(request, "filed")
+
+
+def _file_on_his_word(script: Path, coordinator, session_key: str, reason: str, owner_message: str) -> str:
+    """The call on a host with a restart gate: his recorded word, or the message *owner_message* names, files the
+    request. Nobody is prompted, whatever comes of it. Runs under ``_FILE_LOCK``."""
+    word, why = _recorded_word()
+    if word is None and not owner_message:
+        if why.startswith("the restart gate gave no answer"):
+            return tool_error(f"Nothing was filed: {why}. Call this again; if that repeats, tell the owner so.")
+        return tool_error(_NEEDS_HIS_MESSAGE)
+    if word is None:
+        if refusal := _record_word(script, owner_message, reason):
+            return tool_error(refusal)
+        word, why = _recorded_word()
+        if word is None:
+            return tool_error(f"The restart gate recorded {owner_message} but does not release it: {why} Nothing was filed.")
+    # Stored first, spent second: his word is used once, so no write that can fail may follow the spend.
+    try:
+        request = coordinator.submit_held(session_key=session_key, reason=reason, requester=_requester(),
+                                          approval_record=word.file)
+    except OSError as exc:
+        return tool_error(f"The restart request could not be stored ({type(exc).__name__}). Nothing was filed, "
+                          f"and the owner's word ({word.file}) is still unspent.")
+    if refusal := _spend(word, request.request_id):
+        coordinator.withdraw_held(request)
+        return tool_error(refusal)
+    coordinator.approve_held(request)
+    return _newly_filed(request, word.file)
+
+
+def gateway_restart_tool(reason: str, owner_message: str = "") -> str:
     reason = " ".join(str(reason or "").split())[:_MAX_REASON_CHARS]
     if not reason:
         return tool_error("gateway_restart needs a reason. Nothing was filed.")
@@ -227,28 +295,11 @@ def gateway_restart_tool(reason: str) -> str:
     if refusal := _not_a_chat_turn(runner, session_key):
         return tool_error(f"gateway_restart needs an admin's yes, and {refusal}. Nothing was filed.")
     coordinator = runner._get_deferred_restart_coordinator()
-
-    def filed(request, approval: str) -> str:
-        logger.warning("PHASE=gateway_restart_filed request=%s session=%s requester=%s approval=%s reason=%s",
-                       request.request_id, session_key, request.requester, approval, reason)
-        return _filed(request, "filed")
-
     with _FILE_LOCK:
         if pending := coordinator.pending_for_session(session_key):
             return _filed(pending, "already filed")
-        if word := _recorded_word():
-            # Stored first, spent second: his word is used once, so no write that can fail may follow the spend.
-            try:
-                request = coordinator.submit_held(session_key=session_key, reason=reason, requester=_requester(),
-                                                  approval_record=word.file)
-            except OSError as exc:
-                return tool_error(f"The restart request could not be stored ({type(exc).__name__}). Nothing was filed, "
-                                  f"and the owner's word ({word.file}) is still unspent.")
-            if refusal := _spend(word, request.request_id):
-                coordinator.withdraw_held(request)
-                return tool_error(refusal)
-            coordinator.approve_held(request)
-            return filed(request, word.file)
+        if script := _gate_script():
+            return _file_on_his_word(script, coordinator, session_key, reason, str(owner_message or "").strip())
     if refusal := _nobody_to_ask(session_key):
         return tool_error(f"gateway_restart needs an admin's yes, and {refusal}. Nothing was filed.")
     who, approvers, refusal = _approvers(runner, session_key)
@@ -267,7 +318,8 @@ def gateway_restart_tool(reason: str) -> str:
     with _FILE_LOCK:
         if pending := coordinator.pending_for_session(session_key):
             return _filed(pending, "already filed")
-        return filed(coordinator.submit_approved(session_key=session_key, reason=reason, requester=_requester()), "prompt")
+        return _newly_filed(
+            coordinator.submit_approved(session_key=session_key, reason=reason, requester=_requester()), "prompt")
 
 
 def check_gateway_restart_requirements() -> bool:
@@ -277,15 +329,21 @@ def check_gateway_restart_requirements() -> bool:
 GATEWAY_RESTART_SCHEMA = {
     "name": "gateway_restart",
     "description": (
-        "Request a restart of the gateway process this chat runs in. Asks an admin to approve, then restarts after "
-        "your current turn ends; this session resumes afterwards. The only way to restart it from here: shell "
-        "restart commands are refused."
+        "Request a restart of the gateway process this chat runs in. It restarts after your current turn ends, then "
+        "this session resumes. When the owner has said to restart, pass owner_message, the ref of that message, on the "
+        "first call: nobody is asked again. If he has not, say in an ordinary chat message that a restart is needed "
+        "and why, and pass the ref of his answer. (A host with no restart gate asks an admin to approve instead.) The "
+        "only way to restart it from here: shell restart commands are refused."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "reason": {"type": "string",
                        "description": "Why the restart is needed. Shown to the user and to you after the restart."},
+            "owner_message": {"type": "string",
+                              "description": "Ref of the message in which the owner said to restart: a Discord message "
+                                             "link, telegram:<message id>, matrix:<event id>, imessage:<guid>, "
+                                             "answer:<question id> (his tap on your question) or ask:<id>."},
         },
         "required": ["reason"],
     },
@@ -294,6 +352,7 @@ GATEWAY_RESTART_SCHEMA = {
 
 registry.register(
     name="gateway_restart", toolset="terminal", schema=GATEWAY_RESTART_SCHEMA,
-    handler=lambda args, **kw: gateway_restart_tool(reason=args.get("reason", "")),
+    handler=lambda args, **kw: gateway_restart_tool(
+        reason=args.get("reason", ""), owner_message=args.get("owner_message", "")),
     check_fn=check_gateway_restart_requirements, emoji="🔄",
 )

@@ -30,10 +30,10 @@ import secrets
 import sqlite3
 import stat
 import time
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, ContextManager, Iterable, Optional, TypeVar
+from typing import Any, Callable, ContextManager, Iterable, Iterator, Optional, TypeVar
 
 from persistence.core.admin import (
     SESSION_ID_BLOCK, SessionFileMove, SessionFileRecord, SessionFileRelease, require_session_files_lab)
@@ -825,6 +825,18 @@ def _adopt(conn: sqlite3.Connection, session_id: str, path: Path, found: os.stat
     return len(ids)
 
 
+@contextmanager
+def _in_its_shard(made: Path) -> Iterator[None]:
+    """Refuse a heat whose shard folder, or the file it makes there (``made``), is moved away while it runs: each of its
+    steps opens one of the two by name. What it raised has rolled its home transaction back."""
+    try:
+        yield
+    except FileNotFoundError as exc:
+        session_file.refuse_link_at(made)
+        raise SessionFileRefused("changed", (f"{made.parent} or the file this heat made in it was moved away meanwhile "
+                                             f"({exc}); the session stays in state.db: heat it again")) from exc
+
+
 def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
          on_step: Step = lambda step: None) -> SessionFileMove:
     """Make the file of a session the home file holds. With ``source`` a session the home file does not hold yet is
@@ -909,7 +921,7 @@ def heat(admin: AdminFile, session_id: str, *, source: Optional[str] = None,
         session_file.publish(made, path, position[:2])
         conn.execute(_PUT_POSITION, (session_id, *position))
 
-    with admin._writer("heat_session") as holder:
+    with admin._writer("heat_session") as holder, _in_its_shard(made):
         # Before a session row is made for it; with the guards, or the home file would take the session's rows.
         holder._read_retrying_ioerr(lambda conn: session_blocks.require_home(conn, guards=True))
         if source is not None:

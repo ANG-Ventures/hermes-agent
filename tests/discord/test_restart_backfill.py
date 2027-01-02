@@ -857,7 +857,7 @@ async def test_refused_restart_followup_releases_hold_so_backfill_recovers_it(_t
         chat_id=str(channel.id),
         user_id=str(author.id),
         _restart_followup_session="agent:main:discord:group:987011",
-        _restart_followup_message_id="70010",
+        _restart_followup_message_ids=("70010",),
     )
     GatewayRunner._note_held_platform_message(runner, source, "70010")
     assert adapter.platform_message_is_held("70010")
@@ -891,7 +891,7 @@ async def test_adapter_drop_of_restart_followup_releases_adapter_hold():
         profile_route_rejected=True,
         chat_id="987011",
         _restart_followup_session="agent:main:discord:group:987011",
-        _restart_followup_message_id="70010",
+        _restart_followup_message_ids=("70010",),
     )
     adapter._canonicalize = lambda _src: None
     assert adapter._drop_unresolved(SimpleNamespace(source=source)) is True
@@ -915,7 +915,7 @@ def test_adapter_drop_of_restart_followup_releases_runner_hold_before_rewire():
         profile_route_rejected=True,
         chat_id="987011",
         _restart_followup_session="agent:main:discord:group:987011",
-        _restart_followup_message_id="70010",
+        _restart_followup_message_ids=("70010",),
     )
     GatewayRunner._note_held_platform_message(runner, source, "70010")
     assert adapter.platform_message_is_held("70010")

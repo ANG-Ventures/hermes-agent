@@ -67,7 +67,7 @@ def test_a_card_held_30_minutes_wakes_once_then_every_2_hours_through_dispatch(l
 
 @pytest.mark.usefixtures("home")
 def test_admit_is_named_only_for_a_card_whose_loop_runs_on_a_pool_host(monkeypatch):
-    """t_46ec20a5: t_22df2f70 was admitted to gpu-box as the wake said, and its loop ran on the Studio."""
+    """t_46ec20a5: t_22df2f70 was admitted to a pool host as the wake said, and its loop ran on the Studio."""
     from hermes_cli import kanban_loop_host
     asked = []
     monkeypatch.setattr(kanban_loop_host, "loops_on_host", lambda conn, task, host: asked.append(host) or len(asked) == 1)

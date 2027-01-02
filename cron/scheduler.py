@@ -983,7 +983,7 @@ from cron import job_args as _job_args, run_outcome, store_health
 from cron.runs_on import rows_for_this_host
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
-    FIRER_FINISHED_STATES, _TERMINAL_STATES, HAND_RUN_SOURCE, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
+    CLAIM_LOST, FIRER_FINISHED_STATES, _TERMINAL_STATES, HAND_RUN_SOURCE, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
     get_execution, mark_execution_handoff_pending, mark_execution_running,
     recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import (
@@ -5803,8 +5803,7 @@ def _process_due_job(job: dict, adapters, loop, verbose: bool) -> bool:
             job["execution_id"], job["id"], f"Fire claim failed: {type(exc).__name__}: {exc}")
         raise
     if not claimed:
-        finish_execution(
-            job["execution_id"], success=False, error="Fire claim lost; execution was not started.")
+        finish_execution(job["execution_id"], success=False, error=CLAIM_LOST)
         return True
     # CAS returns the persisted record; bool fallback only for older test doubles.
     claimed_job = dict(claimed) if isinstance(claimed, dict) else dict(job)

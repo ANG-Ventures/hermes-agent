@@ -85,7 +85,7 @@ def studio_pins(body: Optional[str], *, requirements=None) -> list:
     host = requirements.host if requirements is not None else kwp.card_pin(body)
     if host is not None:
         from hermes_cli import kanban_db as kb
-        fleet = kb.kanban_home() / "fleet"     # the dispatcher's registry: `host: mac-studio-m3u` is the Studio
+        fleet = kb.kanban_home() / "fleet"     # the dispatcher's registry: the Studio's hostname is the Studio
         if kwp.effective_pin(body, kwp.known_host_ids(fleet), kwp.pin_aliases(fleet),
                              requirements=requirements)[0] == kwp.PIN_STUDIO:
             pins.append("host: studio")

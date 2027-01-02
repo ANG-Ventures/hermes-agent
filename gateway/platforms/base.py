@@ -1921,9 +1921,10 @@ _PLAINTEXT_GATEWAY_RESTART_PATTERNS: tuple[re.Pattern[str], ...] = (
 def coerce_plaintext_gateway_command(event: MessageEvent) -> None:
     """Rewrite a tiny set of DM plaintext admin phrases (exact matches only) into slash commands so
     ``restart gateway`` never reaches the LLM/tool path (a self-restart from inside the running
-    agent leaves the gateway stuck in ``draining`` waiting on that agent)."""
+    agent leaves the gateway stuck in ``draining`` waiting on that agent). Not one that /queue stored: it was
+    taken as a prompt."""
     with contextlib.suppress(Exception):
-        if event is None or event.message_type != MessageType.TEXT:
+        if event is None or event.message_type != MessageType.TEXT or getattr(event, "_queue_saved", None) is not None:
             return
         text = (event.text or "").strip()
         if not text or text.startswith("/"):
@@ -3063,8 +3064,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             from gateway.fork_ext.restart_followups import report_refused_followup
             report_refused_followup(source, "profile_route_rejected")
             # Dropped, not held: let a later backfill recover it (runner path: _report_refused_restart_followup).
-            if getattr(source, "_restart_followup_session", None):
-                mid = getattr(source, "_restart_followup_message_id", None)
+            for mid in getattr(source, "_restart_followup_message_ids", ()):
                 # The runner's registry too: _wire_adapter_handlers hands its held ids to a
                 # replacement adapter (reconnect), which would reinstate this stale hold.
                 release = getattr(getattr(self, "gateway_runner", None), "_release_held_platform_message", None)
@@ -5029,6 +5029,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         # Event.wait); never via _process_message_background, whose cleanup races the running task (#4926).
         src = event.source
         self._canonicalize(src)  # identity FIRST (direct callers may skip handle_message)
+        if hasattr(self.gateway_runner, "expand_busy_alias"):
+            self.gateway_runner.expand_busy_alias(event)
         cmd = event.get_command()
         from hermes_cli.commands import (is_interrupt_then_dispatch, should_bypass_active_session)
         if should_bypass_active_session(cmd):

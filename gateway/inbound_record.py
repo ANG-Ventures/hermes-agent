@@ -19,7 +19,9 @@ command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) ma
 message as sent, command included (t_a93e8c07). With ``security.mask_card_numbers_user_messages`` on, a stored
 record that held a card number is masked, ``redacted`` and ``edited`` (``_stored``, t_aeb0267c).
 A Discord message that opens a turn carries one too (``event_record``, t_dd6ceb09); its ``text`` is without the bot's
-mention. One steered into a running turn does not (``steer_record``).
+mention, and its ``transcript`` is of every clip of his own, never of one on the message he replied to. One steered into a
+running turn does not (``steer_record``).
+A message that comes through a connector carries the record its adapter made there (``fabric.connector.core.contract``).
 """
 
 from __future__ import annotations
@@ -58,6 +60,8 @@ _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
 
 KEY = "inbound_record"
+#: Between a message id and the mark a connector puts behind it to tell two events with that id apart (an edit, a batch).
+ID_MARK = "~"
 # result key: the ``steer_display_metadata`` of the turn's leftover steer (t_b8fbfc54).
 LEFTOVER_STEER_META = "_pending_steer_display_metadata"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
@@ -679,6 +683,12 @@ def mark_merged(target: Any, *others: Any) -> None:
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if isinstance(rec, dict):
         target.metadata = {**meta, KEY: {**rec, "merged": True}}
+    if (getattr(target, "internal", False) is True and getattr(target, "message_id", None) is None
+            and getattr(target, "merged_message_ids", ())):
+        # A head of the gateway's own (the resume after a restart) has no id: its row then named no message at all,
+        # and the next start gave the person's again. A person's joined prompt without one keeps none: its held ids
+        # name all of its messages.
+        target.message_id = target.merged_message_ids[0]
 
 
 def words_mixed(event: Any) -> bool:
@@ -988,15 +998,23 @@ def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:
     ``{"path", "transcript", "provider"}`` per clip the STT step finished. Only a message with exactly one clip and
     one non-empty transcript of it gets ``transcript``; anything else (several clips, a failed or empty STT, a
     record that is not voice/audio) writes ``transcript: None``, so a re-run cannot leave a stale one behind.
-    Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does."""
+    Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does.
+    On Discord a turn also gets the clips of the message its sender replied to, and a message can hold several files:
+    ``transcript`` is there what was heard in all clips of his own (``_said``), whatever its first file is."""
     meta = getattr(event, "metadata", None)
     rec = meta.get(KEY) if isinstance(meta, dict) else None
-    if not isinstance(rec, dict) or rec.get("kind") not in TRANSCRIBED_KINDS:
+    by_clip = isinstance(rec, dict) and rec.get("platform") == Platform.DISCORD.value and not rec.get("merged")
+    if not isinstance(rec, dict) or not (by_clip or rec.get("kind") in TRANSCRIBED_KINDS):
         return
     paths = list(dict.fromkeys(audio_paths or []))
     done = [c for c in clips or [] if isinstance(c, dict) and c.get("path") in paths]
     text, source = None, None
-    if len(paths) == 1 and len(done) == 1:
+    if by_clip:
+        own = {name for one in getattr(event, "_said", None) or () for name in one[1]}
+        his = [c for c in done if c.get("transcript") and os.path.basename(c["path"]) in own]
+        if his:
+            text, source = "\n".join(c["transcript"] for c in his), his[0].get("provider")
+    elif len(paths) == 1 and len(done) == 1:
         tx = done[0].get("transcript")
         if isinstance(tx, str) and tx.strip():
             text, source = tx, (str(done[0].get("provider")) if done[0].get("provider") else None)
@@ -1186,6 +1204,7 @@ def _record_metadata(event: Any, runner: Any, turn: Any) -> dict:
     rec = _stored(rec, text, runner, getattr(event, "source", None), around,
                   masked_before=holds_masked_card(said_words(*around, text)))
     event_id = getattr(event, "message_id", None)
-    if rec.get("message_id") is not None and event_id is not None and str(event_id) != rec["message_id"]:
+    if rec.get("message_id") is not None and event_id is not None and rec["message_id"] not in (
+            str(event_id), str(event_id).partition(ID_MARK)[0]):   # an edit behind a connector is still one message
         rec["merged"] = True
     return {KEY: rec}

@@ -22,7 +22,7 @@ def _min_cpu_time(fn, *, repeat: int = 5) -> float:
     ON a CPU, so a cgroup-quota-throttled CI runner descheduling it mid-sample
     does not inflate the reading.  Wall clock does inflate, which is precisely
     how the 4x/1x ratio guard below became a coin flip on the self-hosted 2-3
-    CPU runners (observed on ace-media-*-8 and ace-ai-*-6, runs 35435109445 /
+    CPU runners (observed on two pool hosts, runs 35435109445 /
     35436550177).
 
     Thread-scoped rather than ``time.process_time`` (process-wide, all

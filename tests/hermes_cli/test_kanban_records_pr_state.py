@@ -1035,6 +1035,55 @@ def test_the_comment_command_refuses_a_release_with_a_reason(home, monkeypatch, 
         assert not kb.list_comments(c, tid)
 
 
+CHECKER = """import sys
+body = sys.stdin.read()
+open(__file__ + '.calls', 'a').write(' '.join(sys.argv[1:]) + chr(10))
+if 'crash' in body:
+    raise SystemExit('no board')
+if 'until:' not in body:
+    print('refused: names no end')
+    raise SystemExit(4)
+"""
+
+
+@pytest.fixture
+def checker(home):
+    """hermes-home's land_hold_comment.py, as the kernel meets it: a program under the fleet root."""
+    from hermes_cli.kanban_close_on_guard import _fleet_root
+    path = _fleet_root() / 'scripts' / 'lib' / 'land_hold_comment.py'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(CHECKER)
+    return lambda: (path.with_name(path.name + '.calls').read_text().splitlines()
+                    if path.with_name(path.name + '.calls').exists() else [])
+
+
+def test_a_hold_the_fleet_rule_refuses_is_not_posted(home, checker):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        before = list(c.iterdump())
+        with pytest.raises(ValueError, match='^refused: names no end$'):
+            kb.add_comment(c, tid, 'apollo', 'Mine.\nmerge-hold: I read it first')
+        assert list(c.iterdump()) == before and checker() == [f'check --card {tid}']
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: second. until: x/y#7 is merged')
+        assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == [
+            'second. until: x/y#7 is merged']
+
+
+def test_the_fleet_rule_is_asked_only_about_a_comment_that_can_hold(home, checker):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        for author, body in [('worker', 'merge-hold: mine'), ('apollo', 'I would post merge-hold: x'), ('apollo', 'hi')]:
+            kb.add_comment(c, tid, author, body)
+        assert checker() == []
+
+
+def test_a_checker_that_fails_refuses_nothing(home, checker):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: crash')
+        assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == ['crash']
+
+
 @pytest.mark.parametrize('body', ['merge-hold: release', 'merge-hold: release\nRead by the operator at c69e5cdc.',
                                   'Read whole.\r\nmerge-hold: RELEASE  \r\nIt lands now.'])
 def test_a_bare_release_lifts_with_its_reason_on_the_next_line(home, body):
@@ -1290,6 +1339,38 @@ def test_a_successor_keeps_the_wait_when_the_closed_pr_has_no_row(home, monkeypa
         if links == 'off':
             assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
             assert waiting() == [12]
+
+
+@pytest.mark.parametrize('line', [f'stacked-on: #7@{"a" * 40}', 'lands-after: #7'])
+@pytest.mark.parametrize('links', ['shadow', 'off'])
+def test_a_park_of_a_pr_the_card_only_works_on_leaves_the_wait_of_its_own(home, monkeypatch, line, links):
+    """d860446be36e: #11 has a row, of another role, so its delivery was not missed: the line is about #13."""
+    clock = [1000]
+    monkeypatch.setattr(time, 'time', lambda: float(clock[0]))
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, n, **_: {'state': 'CLOSED' if n == 11 else 'OPEN'})
+    monkeypatch.setattr(kanban_open_pr, '_default_query', lambda: kanban_open_pr.query_pr_state)   # None under pytest
+    monkeypatch.setattr(kanban_superseded_open, '_default_thread', lambda: lambda repo, n: {
+        'body': f'for {tid}', 'comments': [{'body': f'CLOSED: SUPERSEDED-BY #12 [card {tid}]',
+                                           'login': 'ang-fleet-interactive[bot]', 'assoc': 'NONE'}] if n == 11 else []})
+    boards.switch(home, links=links, prs='on')
+    with kb.connect_closing() as c:
+        other, tid = (kb.create_task(c, title='x', assignee='builder') for _ in range(2))
+        assert kb.claim_task(c, tid)
+        run = _run_here(c, tid)
+        clock[0] = 1005
+        for card, repo, number in ((other, REPO, 11), (tid, REPO, 11), (tid, HOME, 13)):
+            assert cli('pr-opened', repo, str(number), '--head-ref', f'builder/{card}-x') == 0
+        clock[0] = 1010
+        kb.add_comment(c, tid, 'builder', line, run_id=run)
+        clock[0] = 1020
+        kb.complete_task(c, tid, summary='done', superseded_by=f'{REPO}#12', expected_run_id=run,
+                         metadata={'pr_urls': [f'https://github.com/{REPO}/pull/11']})
+        assert c.execute("SELECT count(*) FROM task_events WHERE kind='routed_pr_superseded'").fetchone()[0] == 1
+        assert c.execute("SELECT role FROM card_prs WHERE task_id=? AND number=11", (tid,)).fetchone()[0] == 'works_on'
+        if links == 'off':
+            assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply', '--rate', '60000') == 0
+        assert [tuple(r) for r in c.execute('SELECT repo,number,to_repo,to_number FROM pr_links WHERE ended_at IS NULL')] == [
+            (HOME, 13, HOME, 7)]
 
 
 @pytest.mark.parametrize('first, successor, parked, line, waits', [

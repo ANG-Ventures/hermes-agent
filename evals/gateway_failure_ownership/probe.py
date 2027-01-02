@@ -17,7 +17,7 @@ def _remove_home():
 
 def _expire():
     # A wedged turn leaves non-daemon gateway threads, so a normal exit would block in
-    # threading._shutdown forever (orphaned probes lived for days on ci-box). Leave hard.
+    # threading._shutdown forever (orphaned probes lived for days on a CI host). Leave hard.
     print(f"probe exceeded {DEADLINE_S}s deadline; exiting", file=sys.stderr, flush=True)
     # Other threads may still be writing into HOME; remove until it stays gone.
     for _ in range(40):

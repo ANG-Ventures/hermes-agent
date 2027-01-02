@@ -2,7 +2,7 @@
 
 Pool-host workers export HERMES_HOME=<account home>/.hermes-worker, or a per-run
 home inside it (runs/<run>/profiles/<name>, t_ecd3c822). The session conftest
-honored it as a deliberate custom home, so a pytest run on ci-box wrote the
+honored it as a deliberate custom home, so a pytest run on a CI host wrote the
 worker's real gateway_state.json (12-10 21:32 PT, run 108106).
 """
 

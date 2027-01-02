@@ -1059,6 +1059,8 @@ class GatewayInboundMixin(
             _handled, _result = await self._busy_skill_turn(event, source, _quick_key)
         if _handled:
             return _result
+        if not self._draining and self._waits_for_idle(event):
+            return self._defer_quick_command(_quick_key, event)
 
         effective_busy_input_mode = ("interrupt" if self._clarify_takeover(event, _quick_key)
                                      else replay_busy_mode(event, self._effective_busy_input_mode(source)))
@@ -1292,7 +1294,7 @@ class GatewayInboundMixin(
         if op.kind == "run":
             return True, await queue_mgmt.release(self, _quick_key, source, adapter, busy=False)
         if op.is_management:
-            return True, queue_mgmt.apply_management(self, op, _quick_key, adapter, by=event)
+            return True, await queue_mgmt.manage(self, op, _quick_key, adapter, by=event)
         has_media = bool(getattr(event, "media_urls", None))
         if not op.text and not has_media:
             return True, t("gateway.queue.usage")
@@ -1714,6 +1716,7 @@ class GatewayInboundMixin(
         if self._is_session_running(_quick_key):
             await evict_reaped_agent_off_loop(self, _quick_key)
         if self._is_session_running(_quick_key) and not is_internal:
+            self.expand_busy_alias(event)
             await self._hm_wait_for_stop_to_settle(event, _quick_key)
         if self._is_session_running(_quick_key):
             return await self._hm_handle_running_session_message(event, source, _quick_key)

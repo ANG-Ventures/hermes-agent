@@ -1,6 +1,6 @@
 """An fwa hold freezes only cards PINNED to the held host (t_72362742).
 
-56 placement_wait ``pause_hold (nas-fleet:fwa:pause:...)`` in 2 h on 2026-11-09: the hold was keyed on
+56 placement_wait ``pause_hold (<host>:fwa:pause:...)`` in 2 h on 2026-11-09: the hold was keyed on
 ``origin_host`` (the host the LAST run used), so a ``host: any`` card that last ran on the paused host sat for the
 whole pause. Pinned cards remain held; an empty origin can be re-placed after a positive
 state-loss probe. Populated remote origins retain a continuity hold until source-aware

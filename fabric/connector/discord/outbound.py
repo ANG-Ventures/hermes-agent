@@ -123,6 +123,10 @@ def _uncertain(result: SendResult) -> bool:
     return not result.success and isinstance(raw, dict) and bool(raw.get("delivery_uncertain"))
 
 
+def _post_unconfirmed(result: SendResult) -> bool:
+    return isinstance(result.raw_response, dict) and bool(result.raw_response.get("post_unconfirmed"))
+
+
 @dataclass
 class _Edits:
     """The edits of one message: one at a time, and none older than the newest that came."""
@@ -276,7 +280,8 @@ class DiscordOutbound:
         return result
 
     async def _once(self, key: str, post: Callable[[], Awaitable[SendResult]]) -> dict[str, Any]:
-        """The answer to *post*, made once for *key*: a later try of the same key gets the first one's answer."""
+        """The answer to *post*, made once for *key*: a later try of the same key gets the first one's answer, also
+        when that says that the file or the forum post may be there: made again, it would be there twice."""
         posting = self._sent.get(key)
         if posting is None:
             posting = self._sent[key] = asyncio.ensure_future(post())
@@ -286,7 +291,8 @@ class DiscordOutbound:
             result = await asyncio.shield(posting)
         finally:
             done = posting.done() and not posting.cancelled() and posting.exception() is None
-            settled = done and (posting.result().success or _uncertain(posting.result()))
+            settled = done and (posting.result().success or _uncertain(posting.result())
+                                or _post_unconfirmed(posting.result()))
             if not settled and posting.done() and self._sent.get(key) is posting:
                 del self._sent[key]  # not posted: the next try posts
         return _answer(result)
