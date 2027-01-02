@@ -94,7 +94,6 @@ _DISCORD_COMMAND_SYNC_STATE_SUBDIR = "gateway"
 _DISCORD_COMMAND_SYNC_STATE_FILENAME = "discord_command_sync_state.json"
 _DISCORD_NONCONVERSATIONAL_STATE_FILENAME = "discord_nonconversational_messages.json"
 _DISCORD_RESTART_RECOVERY_STATE_FILENAME = "discord_restart_recovery.json"
-_DISCORD_DEAD_CHANNELS_STATE_FILENAME = "discord_dead_channels.json"
 # Discord JSON error code for a deleted (or never-existing) channel/thread.
 # Snowflakes are never reused, so a 10003 target is permanently dead.
 _DISCORD_UNKNOWN_CHANNEL_CODE = 10003
@@ -419,6 +418,7 @@ except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
 
 from plugins.platforms.discord import restart_backfill_sweep
+from plugins.platforms.discord.channel_state import ChatTypes, DeadChannels
 from plugins.platforms.discord.restart_backfill_seen import SeenChatsState
 from plugins.platforms.discord.restart_backfill_window import (
     ConnectionOutageState, DiscordOutageMixin, anchor_epoch, warn_uncovered_span)
@@ -790,87 +790,6 @@ def _is_unknown_channel_error(exc: BaseException) -> bool:
     if getattr(exc, "code", None) == _DISCORD_UNKNOWN_CHANNEL_CODE:
         return True
     return f"error code: {_DISCORD_UNKNOWN_CHANNEL_CODE})" in str(exc)
-
-
-class _DiscordDeadChannelTracker:
-    """Persistent bounded negative cache of channel/thread ids that 404'd 10003.
-
-    A deleted thread stays referenced by session origins, kanban notify
-    subscriptions and cron deliver targets.  Without this cache every boot's
-    session-key migration re-fetched it (``get_chat_info``) and every notifier
-    retry re-fetched it (``send``), each logging an ERROR + traceback
-    (t_ff4197d3: 448 hits in a day for one deleted thread).  Snowflakes are
-    never reused, so a 10003 id is dead for good; the file survives restarts.
-    """
-
-    _MAX_TRACKED = 2000
-    _PERSIST_INTERVAL_S = 2.0
-
-    def __init__(
-        self,
-        max_tracked: int = _MAX_TRACKED,
-        persist_interval_s: float = _PERSIST_INTERVAL_S,
-    ):
-        self._max_tracked = max_tracked
-        self._lock = threading.Lock()
-        self._ids: dict[str, None] = dict.fromkeys(self._load())
-        self._writer = CoalescingJsonWriter(
-            self._state_path,
-            self._snapshot,
-            min_interval_s=persist_interval_s,
-            name="discord-dead-channels-writer",
-            indent=None,
-        )
-
-    def _state_path(self) -> _Path:
-        from hermes_constants import get_hermes_home
-
-        return (
-            get_hermes_home()
-            / _DISCORD_COMMAND_SYNC_STATE_SUBDIR
-            / _DISCORD_DEAD_CHANNELS_STATE_FILENAME
-        )
-
-    def _load(self) -> list[str]:
-        path = self._state_path()
-        if not path.exists():
-            return []
-        try:
-            data = json.loads(path.read_text(encoding="utf-8-sig"))
-            if isinstance(data, list):
-                return [str(cid) for cid in data if str(cid).strip()]
-        except Exception:
-            logger.debug("[Discord] Failed to load dead-channel ids", exc_info=True)
-        return []
-
-    def _snapshot(self) -> list[str]:
-        with self._lock:
-            return list(self._ids)
-
-    def flush(self) -> None:
-        """Synchronous durable write. Blocking: coroutines use ``asyncio.to_thread``."""
-        try:
-            self._writer.flush()
-        except Exception:
-            logger.debug("[Discord] Failed to save dead-channel ids", exc_info=True)
-
-    def mark(self, channel_id: Any) -> bool:
-        """Record *channel_id* as dead. Loop-safe; ``True`` if newly added."""
-        key = str(channel_id or "").strip()
-        if not key:
-            return False
-        with self._lock:
-            if key in self._ids:
-                return False
-            self._ids[key] = None
-            if len(self._ids) > self._max_tracked:
-                self._ids = dict.fromkeys(list(self._ids)[-self._max_tracked:])
-        self._writer.schedule()
-        return True
-
-    def __contains__(self, channel_id: Any) -> bool:
-        with self._lock:
-            return str(channel_id or "").strip() in self._ids
 
 
 class _DiscordRestartRecoveryState(ConnectionOutageState, SeenChatsState):
@@ -1424,7 +1343,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._restart_recovery = _DiscordRestartRecoveryState()
         # Negative cache of deleted channels/threads (404 code 10003), so dead
         # targets are not re-fetched on every send / boot migration lookup.
-        self._dead_channels = _DiscordDeadChannelTracker()
+        self._dead_channels = DeadChannels()
+        self._chat_types = ChatTypes()
         # Single-flight guard so overlapping reconnect flaps can't run the
         # backfill sweep concurrently (INV-6).
         self._restart_backfill_lock = asyncio.Lock()
@@ -2397,6 +2317,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         await _flush("restart-recovery", "_restart_recovery", shutdown_ts=stopped_at)
         await _flush("non-conversational ids", "_nonconversational_messages")
         await _flush("dead-channel ids", "_dead_channels")
+        await _flush("chat types", "_chat_types")
         # Cancel the liveness probe first so it can't fire a spurious fatal
         # error / reconnect while we're intentionally tearing the adapter down.
         # Cancel the liveness probe first so it can't fire a spurious fatal/reconnect mid-teardown.
@@ -4911,6 +4832,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         dead = getattr(self, "_dead_channels", None)
         return dead is not None and channel_id in dead
 
+    def stored_chat_type(self, chat_id: Any) -> Optional[str]:
+        """The type an earlier ``get_chat_info`` read from Discord; None for a new or a deleted chat."""
+        kind = None if self._is_dead_channel(chat_id) else self._chat_types.get(chat_id)
+        if kind:  # key inference reads it there, as after a lookup
+            self.__dict__.setdefault("_session_chat_types", {})[str(chat_id)] = kind
+        return kind
+
     async def _mark_channel_dead(self, channel_id: Any, exc: BaseException) -> None:
         """Negative-cache a 10003 target and drop it from thread participation."""
         key = str(channel_id or "").strip()
@@ -4943,6 +4871,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return {"name": str(chat_id), "error": "Discord channel unavailable"}
 
             chat_type = self._session_chat_type(channel)
+            self._chat_types.record(channel.id, chat_type)
             if isinstance(channel, discord.DMChannel):
                 name = channel.recipient.name if channel.recipient else str(chat_id)
             elif isinstance(channel, discord.Thread):

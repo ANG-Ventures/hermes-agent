@@ -121,6 +121,19 @@ def test_human_arrives_before_synthetic_dispatch(tmp_path, monkeypatch, mode, bl
     db.close()
 
 
+def test_a_marked_chat_whose_turn_already_runs_is_logged_when_it_is_not_scheduled(tmp_path, monkeypatch, caplog):
+    runner, _, db = _runner(tmp_path, monkeypatch)
+    entry = _entry(runner)
+    _mark_pending(runner, entry, "restart_timeout")
+    runner._session_state(entry.session_key).turn.agent = object()
+    with caplog.at_level("INFO", logger="gateway.run"):
+        assert runner._schedule_resume_pending_sessions() == 0
+    assert [r.getMessage() for r in caplog.records if "Auto-resume not scheduled" in r.getMessage()] == [
+        f"Auto-resume not scheduled for {entry.session_key}: a turn is already running, started by a replayed or "
+        "new message"]
+    db.close()
+
+
 @pytest.mark.asyncio
 async def test_restart_dispatches_once_and_names_only_unfinished_action(tmp_path, monkeypatch):
     """Two disk reloads through actual startup dispatch, with transport captured at handle_message."""

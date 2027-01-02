@@ -116,8 +116,8 @@ class TelegramWire:
     """The real instrumented getUpdates request."""
 
     def __init__(self, monkeypatch, clock, how):
-        from plugins.platforms.telegram import adapter as module, telegram_intake
-        for m in (module, telegram_intake):
+        from plugins.platforms.telegram import adapter as module, telegram_intake, telegram_polling_request
+        for m in (module, telegram_intake, telegram_polling_request):
             _fake_time(monkeypatch, m, clock)
         self.platform, self.stalled, self.waiting = Platform.TELEGRAM, False, []
         self.adapter = module.TelegramAdapter(PlatformConfig(enabled=True, token="t"))

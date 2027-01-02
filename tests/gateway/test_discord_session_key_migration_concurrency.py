@@ -18,8 +18,9 @@ from gateway.run import GatewayRunner
 
 
 class FakeDiscordAdapter:
-    def __init__(self, *, fail_ids=(), error_ids=(), delay=0.05):
+    def __init__(self, *, fail_ids=(), error_ids=(), delay=0.05, stored=None):
         self.calls = []
+        self.stored_chat_type = (stored or {}).get
         self.in_flight = 0
         self.max_in_flight = 0
         self._fail_ids = set(fail_ids)
@@ -120,3 +121,16 @@ def test_error_payload_is_not_recorded():
 
     assert "3" not in recorded["chat_types"]
     assert len(recorded["chat_types"]) == 39
+
+
+def test_only_chats_without_a_stored_type_are_looked_up(caplog):
+    adapter = FakeDiscordAdapter(stored={str(i): "group" for i in range(38)})
+    runner, recorded = _make_runner(adapter)
+
+    with caplog.at_level(logging.INFO, logger="gateway.run"):
+        asyncio.run(runner._migrate_discord_session_keys())
+
+    assert sorted(adapter.calls) == ["38", "39"]
+    assert recorded["chat_types"] == {str(i): "group" if i < 38 else "thread" for i in range(40)}
+    assert any("PHASE=discord_session_types chats=40 unstored=2 typed=40 lookup=" in r.getMessage()
+               for r in caplog.records)

@@ -384,3 +384,43 @@ async def test_network_recovery_stop_skips_read_receipt_without_refetch_warning(
             await app.updater.stop()
         await _cancel_task(adapter._polling_progress_verifier_task)
         await app.shutdown()
+
+
+class _LongPollRequest(_EnvelopeRequest):
+    """Records the long-poll time each getUpdates asked for; only a short poll is answered at once."""
+
+    def __init__(self):
+        super().__init__(b'{"ok":true,"result":[]}')
+        self.asked, self.second_poll = [], asyncio.Event()
+
+    async def do_request(self, url, method, request_data=None, **_kwargs):
+        self.asked.append(request_data.json_parameters["timeout"])
+        if len(self.asked) > 1:
+            self.second_poll.set()
+            await asyncio.Event().wait()  # an idle bot's long poll
+        if self.asked[-1] != "0":
+            await asyncio.Event().wait()
+        return 200, self.payload
+
+
+@pytest.mark.asyncio
+async def test_cold_start_is_ready_without_waiting_out_a_long_poll():
+    """An idle bot answers the library's 10 s long poll after 10 s, and every gateway start waited for it."""
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="123456:test-token"))
+    polling_request = _LongPollRequest()
+    app = adapter._app = (
+        tg_adapter.Application.builder()
+        .token("123456:test-token")
+        .request(_GeneralRequest())
+        .get_updates_request(adapter._instrument_polling_request(polling_request))
+        .build()
+    )
+    await app.initialize()
+    try:
+        assert await asyncio.wait_for(adapter._start_polling_resilient(
+            drop_pending_updates=False, error_callback=None, require_progress=True), timeout=5)
+        await asyncio.wait_for(polling_request.second_poll.wait(), timeout=5)
+        assert polling_request.asked == ["0", "10"]
+    finally:
+        await adapter._stop_updater_or_go_fatal(app, "test", skip_read_receipt_cleanup=True)
+        await app.shutdown()
