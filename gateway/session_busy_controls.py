@@ -175,9 +175,11 @@ async def yolo_config(connection, ref, params, write):
     if write and value is not None and str(value).strip().lower() not in _YOLO_WORDS:
         raise AuthorityRefusal('invalid_params')
     authorize(connection, ref, params, 'session:control' if write else 'session:read')
+    from gateway.platforms.event import next_arrival
+    arrival = next_arrival()
     from gateway.session_policy import policy_for_source
     from approval.gate import is_session_yolo_enabled
-    from approval.yolo import restore_gateway_yolo, switch_gateway_yolo
+    from approval.yolo import off_status, plain_yolo, restore_gateway_yolo, switch_gateway_yolo
     live = connection.authority.sessions[ref.session_id]
     runner = connection.authority.runner
     policy = policy_for_source(runner, live.source)
@@ -190,12 +192,16 @@ async def yolo_config(connection, ref, params, write):
     if write:
         enabled = not enabled if value is None else _YOLO_WORDS[str(value).strip().lower()]
         # Off the loop: the persist is a routing-store write (thread-safe), as in the messaging /yolo.
-        outcome = await asyncio.to_thread(switch_gateway_yolo, live.route, enabled, store, stored_only=True)
-        if outcome == 'enable_refused':
+        outcome = await asyncio.to_thread(switch_gateway_yolo, live.route, enabled, store, stored_only=True,
+                                          arrival=arrival)
+        if outcome in ('enable_refused', 'status_unread'):
             raise AuthorityRefusal('storage_unavailable', field='yolo', detail='/yolo is still off: an ON could not be stored')
+        enabled = outcome.startswith('enabled')  # an OFF that came after this ON may have been done first
         if outcome == 'disabled_unsaved':
             raise AuthorityRefusal('storage_unavailable', field='yolo',
                                    detail='/yolo is off, but only until the next gateway restart: this could not be stored')
+    elif not enabled and (status := await asyncio.to_thread(off_status, live.route, store)) != 'status_off':
+        return {'key': 'yolo', 'value': '0', 'scope': 'session', 'warning': plain_yolo(status)}
     return {'key': 'yolo', 'value': '1' if enabled else '0', 'scope': 'session'}
 
 

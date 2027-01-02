@@ -383,6 +383,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ スキルの再読み込みに失敗しました: {error}"
   reset:
+    failed: "⚠️ `/new` は完了しませんでした。保存できませんでした。"
     header_default: "✨ セッションをリセットしました。新たに開始します。"
     header_new: "✨ 新しいセッションを開始しました。"
     header_titled: "✨ 新しいセッションを開始しました: {title}"
@@ -716,6 +717,7 @@ gateway:
     shared_refused: "共有チャットやスレッドでは YOLO モードを有効にできません — 他のメンバーにも適用されてしまいます。DM を使ってください。"
     status_on: "⚡ このセッションの YOLO モードは **ON** です。"
     status_off: "⚠️ このセッションの YOLO モードは **OFF** です。"
+    status_unread: "⚠️ このセッションの YOLO モードは現在 **OFF** ですが、保存された設定を読み取れませんでした。読み取れるようになると再び ON になる可能性があります。OFF のままにするには `/yolo off` を送信してください。"
     usage: "使い方: `/yolo [on|off|status]`。何も変更していません。"
   shared:
     fallback_model_suffix: " — 代替モデル、本来は `{primary}`"

@@ -383,6 +383,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ 技能重新加载失败：{error}"
   reset:
+    failed: "⚠️ `/new` 未完成：无法保存。"
     header_default: "✨ 会话已重置！重新开始。"
     header_new: "✨ 新会话已启动！"
     header_titled: "✨ 新会话已启动：{title}"
@@ -716,6 +717,7 @@ gateway:
     shared_refused: "不能在共享聊天或话题中开启 YOLO 模式——其他成员也会继承它。请使用私信。"
     status_on: "⚡ 本会话的 YOLO 模式当前为 **开启**。"
     status_off: "⚠️ 本会话的 YOLO 模式当前为 **关闭**。"
+    status_unread: "⚠️ 本会话的 YOLO 模式当前为 **关闭**，但无法读取已保存的选择：恢复读取后可能再次开启。发送 `/yolo off` 可保持关闭。"
     usage: "用法：`/yolo [on|off|status]`。未做任何更改。"
   shared:
     fallback_model_suffix: " — 备用，原为 `{primary}`"

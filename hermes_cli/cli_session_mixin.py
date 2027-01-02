@@ -56,11 +56,6 @@ def _squash(text: str, limit: int = 120) -> str:
     return text[: limit - 1] + "…" if len(text) > limit else text
 
 
-def _plain_yolo(name: str) -> str:
-    """The gateway's ``/yolo`` message *name* without its chat markup."""
-    return t(f"gateway.yolo.{name}").replace("**", "").replace("`", "")
-
-
 def _dim_notice(cli, msg: str, quiet: bool) -> None:
     """Print a dim notice — raw to stderr on quiet (pre-TUI) paths. Module-level so tests can
     call the resume helpers unbound against a minimal stand-in."""
@@ -1140,22 +1135,26 @@ class CLISessionMixin:
             _cprint(f"  {t('cli.session.yolo_locked', state=state)}")
             return
 
-        from approval.yolo import toggle_session_yolo, yolo_request
+        from approval.yolo import plain_yolo, toggle_session_yolo, yolo_request
         session_key = self.session_id or "default"
         request = yolo_request(command.strip().partition(" ")[2])
         connection = connection_for(self)  # approvals run on the gateway then, and its answer is the session's
         if request is None:
-            _cprint("  " + _plain_yolo("usage"))
+            _cprint("  " + plain_yolo("usage"))
             return
         if request == "status":
             on = is_session_yolo_enabled(session_key)
             if connection is not None:
                 try:
-                    on = connection.call("config.get", session_id=session_key, key="yolo").get("value") == "1"
+                    answer = connection.call("config.get", session_id=session_key, key="yolo")
                 except Exception as exc:  # health: allow BLE001 -- the reply shows what the gateway said
                     _cprint(f"  /yolo status: {exc}")
                     return
-            _cprint("  " + _plain_yolo("status_on" if on else "status_off"))
+                if answer.get("warning"):  # off, but an ON may be stored
+                    _cprint(f"  {answer['warning']}")
+                    return
+                on = answer.get("value") == "1"
+            _cprint("  " + plain_yolo("status_on" if on else "status_off"))
             return
         db = getattr(self, "_session_db", None)  # getattr: tests call this unbound against a stand-in
         # The row is created lazily on the first turn; until then with_session_yolo records the toggle.
@@ -1175,7 +1174,7 @@ class CLISessionMixin:
             if enabled and connection is not None:
                 disable_session_yolo(session_key)
                 outcome = "enable_refused"
-            _cprint("  " + _plain_yolo(outcome))
+            _cprint("  " + plain_yolo(outcome))
         elif enabled:
             state = f"{_Colors.BOLD}{_Colors.GREEN}{t('cli.shared.label_on_upper')}{_Colors.RESET}"
             _cprint(f"  {t('cli.session.yolo_on', state=state)}")

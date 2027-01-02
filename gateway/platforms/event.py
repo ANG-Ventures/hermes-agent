@@ -12,12 +12,15 @@ import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from itertools import count
 from typing import Any, Dict, List, Optional, cast
 
 from gateway import inbound_record, written
 from gateway.session import SessionSource
 
 logger = logging.getLogger(__name__)
+
+next_arrival = count(1).__next__  # the order in which this process got what people said
 
 _UNSET_SOURCE: SessionSource = cast(SessionSource, None)
 
@@ -215,6 +218,9 @@ class MessageEvent:
     # The voice model spoke the reply (its own summary): adapters neither read it aloud again
     # (classic auto-TTS would talk over that summary) nor post it unless mirrored.
     voice_reply_consumed: bool = False
+    # Its place in the order this process got its messages. Commands of one chat can run side by side, each in its own
+    # task; a copy keeps it.
+    arrival: int = field(default_factory=next_arrival, kw_only=True, repr=False, compare=False)
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)

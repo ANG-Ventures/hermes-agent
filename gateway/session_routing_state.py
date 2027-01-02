@@ -213,6 +213,7 @@ class RoutingIndexState:
     receipt_entries: list[SessionEntry] = field(default_factory=list)  # ``assume_yolo_off_locked``'s, until reconciled
     broken_rows: set[str] = field(default_factory=set)  # keys whose row was there and could not be parsed
     grants: Optional[YoloGrants] = None  # the store's ``_yolo_grants``
+    said_off: dict[str, bool] = field(default_factory=dict)  # chat -> whether its last /yolo off or /new was stored
     lost_routes_unread: bool = False  # the record of the lost routes (``_note_file_only_routes``) could not be read
     routing_generation: int = 0  # one counter for fast AND full saves: they are totally ordered
     last_full_snapshot_generation: int = 0
@@ -767,9 +768,9 @@ class SessionStoreHost:
     def _doubts_yolo_locked(self, session_key: str) -> bool:
         """Whether state.db may have an ON of this chat that the index does not show: it is unread, or lacks a save, or the
         chat has no route yet while some route is ON (a rename or a workspace's claim may make that one its own), or the route's
-        own ON has no record. An OFF is noted then. Lock held."""
+        own ON has no record, or some record could not be looked up. An OFF is noted then. Lock held."""
         state = self._state
-        if state.awaits_db_reconcile and not self._routing_file_is_only_copy:
+        if (state.awaits_db_reconcile and not self._routing_file_is_only_copy) or self._yolo_grants.doubted():
             return True
         if (entry := state.entries.get(session_key)) is not None:
             return state.routing_db_sync_pending or bool(entry.yolo and not entry.yolo_grant)
@@ -779,7 +780,8 @@ class SessionStoreHost:
         """A reset of the chat's route *entry* takes its /yolo back, before the save, which can fail."""
         with self._lock:
             note = self._doubts_yolo_locked(session_key)
-        self._yolo_grants.revoke(session_key, entry.yolo_grant, note=note)
+        revoked = self._yolo_grants.revoke(session_key, entry.yolo_grant, note=note)
+        self._state.said_off[session_key] = revoked or not (note or entry.yolo)
 
     def _yield_to_stored_offs(self, store: Any, data: dict[str, dict[str, Any]]) -> dict[str, Optional[str]]:
         """Switch off in *data*, routes about to be saved, each /yolo ON whose record is gone or that state.db has as off

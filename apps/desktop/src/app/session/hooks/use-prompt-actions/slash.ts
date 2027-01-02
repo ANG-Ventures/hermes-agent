@@ -27,7 +27,7 @@ import {
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { type GuardedModelSwitchResult, surfaceModelSwitchConfirm } from '@/lib/guarded-model-switch'
 import { applyReasoningSlashResult, reasoningSlashParams } from '@/lib/reasoning-slash'
-import { setSessionYolo } from '@/lib/yolo-session'
+import { readSessionYolo, setSessionYolo } from '@/lib/yolo-session'
 import { openCommandPalettePage } from '@/store/command-palette'
 import { markCompressDeferred } from '@/store/compaction'
 import { type ComposerAttachment, setComposerDraft } from '@/store/composer'
@@ -1307,10 +1307,16 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           }
 
           if (word === 'status') {
-            if (sid) {
-              appendSessionTextMessage(sid, 'system', copy.yoloSystem(active))
-            } else {
+            if (!sid) {
               notify({ kind: 'info', message: active ? copy.yoloArmed : copy.yoloOff })
+
+              return
+            }
+
+            try {
+              appendSessionTextMessage(sid, 'system', await readSessionYolo(requestGateway, sid, copy.yoloSystem))
+            } catch (error) {
+              notifyError(error, copy.yoloTitle)
             }
 
             return

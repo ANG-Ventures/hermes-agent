@@ -1,8 +1,11 @@
 """A stored /yolo ON counts only with a readable, agreeing record of the owner's own ON; anything else is OFF."""
+import asyncio
 import json
 import logging
+import os
 from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +15,7 @@ import gateway.session_persistence as session_persistence
 from agent.i18n import t
 from approval import gate as approval_gate
 from approval.gate import clear_session, is_session_yolo_enabled
+from approval.yolo import clear_gateway_yolo, restore_gateway_yolo, switch_gateway_yolo
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionStore
 from gateway.session_busy_controls import busy_config
@@ -372,6 +376,14 @@ async def test_an_off_is_done_also_when_no_save_of_the_chat_works(chat, monkeypa
     assert is_session_yolo_enabled(KEY) is False
 
 
+def _client(runner, event):
+    """A terminal or desktop client of the chat: ``(connection, ref, params)``."""
+    authority = SimpleNamespace(authorize=lambda *_a: None, profile_id="p", runner=runner,
+                                sessions={"sid": SimpleNamespace(route=KEY, source=event.source)})
+    return (SimpleNamespace(actor="a", authority=authority), SimpleNamespace(session_id="sid"),
+            {"session_id": "sid", "key": "yolo"})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("value", ["1", None])
 async def test_a_client_is_refused_an_on_that_was_not_stored(chat, monkeypatch, value):
@@ -380,10 +392,8 @@ async def test_a_client_is_refused_an_on_that_was_not_stored(chat, monkeypatch, 
     _refuse_state_db(runner.session_store, monkeypatch)
     armed = []
     monkeypatch.setattr(approval_gate, "enable_session_yolo", armed.append)
-    authority = SimpleNamespace(authorize=lambda *_a: None, profile_id="p", runner=runner,
-                                sessions={"sid": SimpleNamespace(route=KEY, source=event.source)})
-    connection, ref = SimpleNamespace(actor="a", authority=authority), SimpleNamespace(session_id="sid")
-    params = {"session_id": "sid", "key": "yolo", **({"value": value} if value else {})}
+    connection, ref, params = _client(runner, event)
+    params.update({"value": value} if value else {})
     with pytest.raises(AuthorityRefusal, match="storage_unavailable"):
         await busy_config(connection, ref, params, write=True)
     assert is_session_yolo_enabled(KEY) is False and runner.session_store._entries[KEY].yolo is False
@@ -529,3 +539,201 @@ def test_notes_go_once_no_on_is_left_that_one_could_be_for(open_store, monkeypat
     assert [path.name.partition("-")[2] for path in store._yolo_grants.folder.iterdir()] == ["off"]
     store = _reopen(open_store, store)
     assert not any(store._yolo_grants.folder.iterdir()) and store._entries[KEY].yolo is False
+
+
+def _unlistable(store, patch):
+    listdir = os.listdir
+
+    def refuse(path="."):
+        if Path(path) == store._yolo_grants.folder:
+            raise OSError("too many open files")
+        return listdir(path)
+    patch.setattr(os, "listdir", refuse)
+
+
+def _started_again(chat, open_store):
+    """The owner said ON, and the gateway starts again: its index is not read yet."""
+    runner, event = chat
+    runner.session_store.set_session_yolo(KEY, True)
+    runner.session_store.close_all_db_handles()
+    runner.session_store = open_store()
+    runner.__dict__.pop("_async_session_store", None)
+    clear_session(KEY)
+    return runner, event, runner.session_store
+
+
+async def _say(runner, words):
+    return await runner._handle_yolo_command(MessageEvent(text=f"/yolo {words}", source=_source("1")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["state.db", "records"])
+async def test_the_status_says_when_the_stored_choice_could_not_be_read(chat, open_store, monkeypatch, fault):
+    runner, event, store = _started_again(chat, open_store)
+    connection, ref, params = _client(runner, event)
+    with monkeypatch.context() as down:
+        _unreadable(store, down) if fault == "state.db" else _unlistable(store, down)
+        assert await _say(runner, "status") == t("gateway.yolo.status_unread")
+        answer = await busy_config(connection, ref, params)
+        assert answer["value"] == "0" and answer["warning"] == t("gateway.yolo.status_unread").replace("**", "").replace("`", "")
+        assert await _say(runner, "off") == t("gateway.yolo.disabled")
+        assert await _say(runner, "status") == t("gateway.yolo.status_off")  # noted: it stays off
+        assert "warning" not in await busy_config(connection, ref, params)
+    for _ in range(2):
+        store = _reopen(open_store, store)
+        assert store._entries[KEY].yolo is False
+
+
+@pytest.mark.asyncio
+async def test_the_status_after_an_off_that_was_not_stored_says_so(chat, monkeypatch):
+    runner, _event = chat
+    await _say(runner, "on")
+    with monkeypatch.context() as full_disk:
+        _refuse_state_db(runner.session_store, full_disk)
+        full_disk.setattr(session_persistence, "write_routing_file", _refuse)
+        full_disk.setattr(runner.session_store._yolo_grants, "_touch", _refuse)
+        full_disk.setattr(runner.session_store._yolo_grants, "drop", lambda _name: False)
+        assert await _say(runner, "off") == await _say(runner, "status") == t("gateway.yolo.disabled_unsaved")
+    runner.session_store._save_index()
+    assert await _say(runner, "status") == t("gateway.yolo.status_off")
+
+
+@pytest.mark.asyncio
+async def test_the_status_of_a_chat_that_is_just_off_is_plain(chat):
+    runner, _event = chat
+    runner.session_store.get_or_create_session(_source("2"))
+    runner.session_store.set_session_yolo(KEY[:-1] + "2", True)
+    assert await _say(runner, "status") == t("gateway.yolo.status_off")
+    with runner.session_store._lock:
+        del runner.session_store._entries[KEY]  # no route yet, while another chat is ON
+    assert await _say(runner, "status") == t("gateway.yolo.status_off")
+
+
+def test_an_off_with_no_record_to_look_up_and_no_note_goes_into_the_route(open_store, monkeypatch):
+    store = _switched_on(open_store)
+    store.close_all_db_handles()
+    store = open_store()
+    with monkeypatch.context() as down:
+        _unlistable(store, down)
+        down.setattr(store._yolo_grants, "_touch", _refuse)
+        _routes(store)
+        assert store.set_session_yolo(KEY, False)
+    assert _state_db_row(store)["yolo_toggle"] is False
+    assert _reopen(open_store, store)._entries[KEY].yolo is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", ["off", "new"])
+async def test_an_on_that_is_overtaken_by_what_came_after_it_does_nothing(chat, monkeypatch, later):
+    """Messages of one chat are handled side by side: here the ON still waits for its route."""
+    runner, event = chat
+    store, waits, goes_on = runner.session_store, asyncio.Event(), asyncio.Event()
+    found = store.get_or_create_session(event.source)
+
+    async def slow(_source):
+        waits.set()
+        await goes_on.wait()
+        return found
+    monkeypatch.setattr(runner.async_session_store, "get_or_create_session", slow, raising=False)
+    on = asyncio.create_task(_say(runner, "on"))
+    await waits.wait()
+    if later == "off":
+        assert await _say(runner, "off") == t("gateway.yolo.disabled")
+    else:
+        runner._clear_session_boundary_security_state(KEY)
+    goes_on.set()
+    assert await on == t("gateway.yolo.status_off")
+    assert not is_session_yolo_enabled(KEY) and not store._entries[KEY].yolo
+    assert await _say(runner, "on") == t("gateway.yolo.enabled")  # one that comes later is done
+
+
+@pytest.mark.asyncio
+async def test_two_toggles_in_one_burst_end_where_they_began(chat):
+    runner, _event = chat
+    replies = await asyncio.gather(_say(runner, ""), _say(runner, ""))
+    assert replies == [t("gateway.yolo.enabled"), t("gateway.yolo.disabled")]
+    assert not is_session_yolo_enabled(KEY) and not runner.session_store._entries[KEY].yolo
+
+
+@pytest.mark.parametrize("later", ["off", "new"])
+def test_an_off_while_an_on_is_being_stored_waits_for_it(open_store, monkeypatch, later):
+    """The store write and the live flip are two steps."""
+    import threading
+    store = open_store()
+    store.get_or_create_session(_source("1"))
+    stored, goes_on, real = threading.Event(), threading.Event(), store.yolo_on_is_stored
+
+    def pause():
+        stored.set()
+        goes_on.wait(10)
+        return real()
+    monkeypatch.setattr(store, "yolo_on_is_stored", pause)
+    on = threading.Thread(target=switch_gateway_yolo, args=(KEY, True, store))
+    off = threading.Thread(target=switch_gateway_yolo, args=(KEY, False, store)) if later == "off" else threading.Thread(
+        target=clear_gateway_yolo, args=(KEY, store, 1))
+    on.start()
+    stored.wait(10)
+    off.start()
+    off.join(0.2)
+    monkeypatch.undo()
+    goes_on.set()
+    on.join(10)
+    off.join(10)
+    assert not is_session_yolo_enabled(KEY) and not store._entries[KEY].yolo
+
+
+def test_a_turn_that_read_the_stored_on_before_the_off_does_not_arm_it(open_store):
+    store = _switched_on(open_store)
+    clear_session(KEY)
+    read = store._entries[KEY].yolo
+    switch_gateway_yolo(KEY, False, store)
+    restore_gateway_yolo(KEY, read)
+    assert is_session_yolo_enabled(KEY) is False
+    clear_session(KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("stored", [False, True])
+async def test_new_tells_the_chat_when_its_clear_was_not_stored(chat, monkeypatch, fails, stored):
+    runner, event = chat
+    await _say(runner, "on")
+    store = runner.session_store
+    if not stored:
+        _refuse_state_db(store, monkeypatch)
+        monkeypatch.setattr(session_persistence, "write_routing_file", _refuse)
+        monkeypatch.setattr(store._yolo_grants, "_touch", _refuse)
+        monkeypatch.setattr(store._yolo_grants, "drop", lambda _name: False)
+
+    async def body(_event):
+        runner._clear_session_boundary_security_state(KEY)
+        if fails:
+            raise OSError("no space left on device")
+        return "fresh"
+    monkeypatch.setattr(runner, "_reset_session_command", body, raising=False)
+    if fails and stored:
+        with pytest.raises(OSError):
+            await runner._handle_reset_command(event)
+        return
+    told = "" if stored else "\n\n" + t("gateway.yolo.disabled_unsaved")
+    assert await runner._handle_reset_command(event) == (t("gateway.reset.failed") if fails else "fresh") + told
+
+
+def test_every_load_names_the_chats_that_are_on(open_store, caplog):
+    store = _switched_on(open_store)
+    for _ in range(2):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, "gateway.session"):
+            store = _reopen(open_store, store)
+        assert caplog.text.count("1 chat(s) have /yolo ON as stored: telegram 1") == 1
+
+
+def test_a_backup_leaves_the_records_out_so_a_restored_home_is_off(open_store, tmp_path):
+    from hermes_cli.backup import _should_exclude
+    assert _should_exclude(Path("sessions/.yolo/0123456789abcdef-0123456789abcdef"))
+    assert not _should_exclude(Path("sessions/.yolo_settled"))
+    store = _switched_on(open_store)
+    store.close_all_db_handles()
+    for record in store._yolo_grants.folder.iterdir():
+        record.unlink()
+    assert _reopen(open_store, store)._entries[KEY].yolo is False

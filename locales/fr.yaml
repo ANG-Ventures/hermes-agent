@@ -419,6 +419,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Échec du rechargement des skills : {error}"
   reset:
+    failed: "⚠️ `/new` n'a pas abouti : l'enregistrement a échoué."
     header_default: "✨ Session réinitialisée ! Nouveau départ."
     header_new: "✨ Nouvelle session démarrée !"
     header_titled: "✨ Nouvelle session démarrée : {title}"
@@ -805,6 +806,7 @@ gateway:
     shared_refused: "Le mode YOLO ne peut pas être activé dans une discussion ou un fil partagé — les autres membres en hériteraient. Utilisez un message privé."
     status_on: "⚡ Le mode YOLO est **ACTIVÉ** pour cette session."
     status_off: "⚠️ Le mode YOLO est **DÉSACTIVÉ** pour cette session."
+    status_unread: "⚠️ Le mode YOLO est **DÉSACTIVÉ** pour cette session en ce moment, mais le choix enregistré n'a pas pu être lu : il peut être de nouveau ACTIVÉ dès qu'il sera lisible. Envoyez `/yolo off` pour qu'il reste désactivé."
     usage: "Utilisation : `/yolo [on|off|status]`. Rien n'a été modifié."
   shared:
     fallback_model_suffix: " — secours pour `{primary}`"

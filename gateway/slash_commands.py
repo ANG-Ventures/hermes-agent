@@ -33,6 +33,7 @@ from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
+from gateway.slash_yolo import run_yolo_command, unsaved_off_note
 from gateway import fabric_turn, host_pin, model_cmd_timing as _mct, slash_host, typed_restart_approval
 from gateway.slash_commands_model import GatewayModelCommandsMixin, _model_switch_skew_guard
 from gateway.slash_commands_branch_thread import merge_delta_rows
@@ -1493,7 +1494,6 @@ class GatewaySlashCommandsMixin(
 
     async def _handle_yolo_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /yolo [on|off|status]: the dangerous command approval bypass of this session only."""
-        from gateway.slash_yolo import run_yolo_command
         return EphemeralReply(t(f"gateway.yolo.{await run_yolo_command(self, event)}"))
 
     async def _handle_verbose_command(self, event: MessageEvent) -> str:
@@ -2064,7 +2064,16 @@ class GatewaySlashCommandsMixin(
     async def _handle_reset_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /new or /reset command. However it ends, its drop note ends with it (PR-B F4)."""
         try:
-            return await self._reset_session_command(event)
+            reply = await self._reset_session_command(event)
+            if note := await unsaved_off_note(self, self._session_key_for_source(event.source)):
+                return EphemeralReply(f"{reply}{note}")
+            return reply
+        except Exception:
+            # The old conversation goes on, but its /yolo was cleared first.
+            if not (note := await unsaved_off_note(self, self._session_key_for_source(event.source))):
+                raise
+            logger.exception("/new failed, and its /yolo clear was not stored")
+            return EphemeralReply(t("gateway.reset.failed") + note)
         finally:
             from gateway import queue_mgmt
             queue_mgmt.end_reset_note(self, self._session_key_for_source(event.source))

@@ -31,6 +31,26 @@ export async function setSessionYolo(
   return active
 }
 
+/** What the session's owner says of its YOLO: the gateway's own words when "off" alone would not be the whole truth. */
+export async function readSessionYolo(
+  requestGateway: GatewayRequester,
+  sessionId: string,
+  say: (active: boolean) => string
+): Promise<string> {
+  const result = await requestForOwnedSession<{ value?: string; warning?: null | string }>(
+    sessionId,
+    requestGateway,
+    'config.get',
+    { key: 'yolo', session_id: sessionId }
+  )
+
+  const active = result?.value === '1'
+
+  setYoloActive(active)
+
+  return result?.warning || say(active)
+}
+
 /**
  * Toggle GLOBAL YOLO (approval bypass) via gateway `config.set` with
  * `scope: 'global'`. This flips the persistent `approvals.mode` in config.yaml

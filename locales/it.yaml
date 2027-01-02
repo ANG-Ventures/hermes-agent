@@ -383,6 +383,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Ricaricamento delle skill non riuscito: {error}"
   reset:
+    failed: "⚠️ `/new` non è stato completato: non è stato possibile salvarlo."
     header_default: "✨ Sessione reimpostata! Si ricomincia da zero."
     header_new: "✨ Nuova sessione avviata!"
     header_titled: "✨ Nuova sessione avviata: {title}"
@@ -716,6 +717,7 @@ gateway:
     shared_refused: "La modalità YOLO non può essere attivata in una chat o in un thread condiviso: gli altri membri la erediterebbero. Usa un messaggio diretto."
     status_on: "⚡ La modalità YOLO è **ON** per questa sessione."
     status_off: "⚠️ La modalità YOLO è **OFF** per questa sessione."
+    status_unread: "⚠️ La modalità YOLO è **OFF** per questa sessione in questo momento, ma non è stato possibile leggere la scelta salvata: potrebbe essere di nuovo ON quando sarà leggibile. Invia `/yolo off` per tenerla disattivata."
     usage: "Uso: `/yolo [on|off|status]`. Non è stato modificato nulla."
   shared:
     fallback_model_suffix: " — fallback per `{primary}`"

@@ -53,12 +53,34 @@ class YoloGrants:
         self.settled_mark = Path(sessions_dir) / ".yolo_settled"  # not in the folder: a lost folder is no first start
         # The records given here that state.db has not taken -> when that was given up, inf while the command still runs
         self._unsaved: dict[Optional[str], float] = {}
+        self._doubted = False
+        self._said_on: list[str] = []
 
     def _names(self) -> list[str]:
         try:
             return os.listdir(self.folder)
         except FileNotFoundError:
             return []
+        except OSError:
+            self._doubted = True
+            raise
+
+    def doubted(self) -> bool:
+        """Whether an ON may read as off here only because its record could not be looked up or written, now or at any
+        time since the start: state.db still has it."""
+        if not self._doubted:
+            try:
+                self._names()
+            except OSError:
+                pass
+        return self._doubted
+
+    def noted(self, session_key: str) -> bool:
+        """Whether an OFF of the chat is noted that no later ON goes over: nothing stored can bring it back."""
+        try:
+            return None in self._notes(session_key).values()
+        except OSError:
+            return False
 
     def _notes(self, session_key: str) -> dict[str, Optional[str]]:
         """The notes of an OFF in *session_key*'s chat: file -> the one record given after it, if any."""
@@ -169,9 +191,11 @@ class YoloGrants:
     def settle(self, entries: dict[str, SessionEntry], held: dict[str, dict[str, Any]]) -> None:
         """Let each ON of state.db's routes, just read (*held*: rows of a platform not registered yet), stand only with
         its record, filed under the key the route has now, and against no noted OFF. The first time, those of an older
-        release get one. A chat whose row is off keeps no record: an older gateway beside this one may have said it."""
+        release get one. A chat whose row is off keeps no record: an older gateway beside this one may have said it.
+        Names the chats that are ON in the log: a store put back from a copy may bring back an ON."""
         given: Optional[list[str]] = None if self.settled_mark.exists() else []
         standing, off = set(), set()
+        on: list[str] = []
         for key, entry in entries.items():
             if entry.yolo:
                 origin = entry.origin
@@ -183,6 +207,8 @@ class YoloGrants:
                 standing.add(name)
             if not entry.yolo:
                 off.add(key)
+            else:
+                on.append(f"{entry.origin.platform.value} {entry.origin.chat_id}" if entry.origin else key)
         for key, row in held.items():
             if row.get("yolo_toggle", row.get("yolo")):
                 origin = row.get("origin") or {}
@@ -191,6 +217,11 @@ class YoloGrants:
                 standing.add(name)
             if not row.get("yolo_toggle", row.get("yolo")):
                 off.add(key)
+            else:
+                on.append(key)
+        if on != self._said_on:  # a load may settle twice
+            self._said_on = on
+            logger.info("gateway.session: %d chat(s) have /yolo ON as stored: %s", len(on), ", ".join(on) or "none")
         if given:
             logger.info("gateway.session: %d /yolo ON from an older release got a record: %s", len(given), ", ".join(given))
         try:
@@ -235,5 +266,6 @@ class YoloGrants:
             given.append(" ".join(map(str, chat)) if chat else key)
             return name
         except OSError as exc:
+            self._doubted = True
             logger.warning("gateway.session: /yolo is off for %s, its record could not be written: %s", key, exc)
             return None

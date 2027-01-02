@@ -386,6 +386,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Készségek újratöltése sikertelen: {error}"
   reset:
+    failed: "⚠️ A `/new` nem fejeződött be: nem sikerült menteni."
     header_default: "✨ Munkamenet visszaállítva! Kezdjük tiszta lappal."
     header_new: "✨ Új munkamenet elindítva!"
     header_titled: "✨ Új munkamenet elindítva: {title}"
@@ -719,6 +720,7 @@ gateway:
     shared_refused: "A YOLO mód nem kapcsolható be megosztott csevegésben vagy szálban — a többi tag is örökölné. Használj közvetlen üzenetet."
     status_on: "⚡ A YOLO mód **BE** van kapcsolva ebben a munkamenetben."
     status_off: "⚠️ A YOLO mód **KI** van kapcsolva ebben a munkamenetben."
+    status_unread: "⚠️ A YOLO mód most **KI** van kapcsolva ebben a munkamenetben, de a mentett beállítást nem sikerült beolvasni: újra BE lehet, amint olvasható lesz. Küldd el: `/yolo off`, hogy kikapcsolva maradjon."
     usage: "Használat: `/yolo [on|off|status]`. Semmi sem változott."
   shared:
     fallback_model_suffix: " — tartalék ehhez: `{primary}`"

@@ -30,6 +30,7 @@ from gateway.session import (
     build_session_context,
 )
 from gateway.session_transcript import TranscriptReadError
+from gateway.slash_yolo import unsaved_off_note
 from gateway.turn_context import TurnContext
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
 from hermes_constants import get_hermes_home_override
@@ -984,6 +985,7 @@ class GatewayTurnPrepareMixin:
                     session_info = await asyncio.to_thread(self._reset_notice_session_info, source)
                     if session_info:
                         notice = f"{notice}\n\n{session_info}"
+                notice += await unsaved_off_note(self, session_entry.session_key)
                 await adapter.send(source.chat_id, notice, metadata=self._thread_metadata_for_source(source))
         except Exception as e:
             logger.debug("Auto-reset notification failed (non-fatal): %s", e)

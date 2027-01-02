@@ -387,6 +387,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Skills reload failed: {error}"
   reset:
+    failed: "⚠️ `/new` did not finish: it could not be saved."
     header_default: "✨ Session reset! Starting fresh."
     header_new: "✨ New session started!"
     header_titled: "✨ New session started: {title}"
@@ -720,6 +721,7 @@ gateway:
     shared_refused: "YOLO mode can't be turned on in a shared chat or thread — other members would inherit it. Use a DM."
     status_on: "⚡ YOLO mode is **ON** for this session."
     status_off: "⚠️ YOLO mode is **OFF** for this session."
+    status_unread: "⚠️ YOLO mode is **OFF** for this session right now, but the stored choice could not be read: it may be ON again once it can be. Send `/yolo off` to keep it off."
     usage: "Usage: `/yolo [on|off|status]`. Nothing was changed."
   shared:
     fallback_model_suffix: " — fallback for `{primary}`"

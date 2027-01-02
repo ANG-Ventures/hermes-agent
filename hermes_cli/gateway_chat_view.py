@@ -454,7 +454,7 @@ class GatewayChatView:
             value = {"on": {"value": "1"}, "off": {"value": "0"}}.get(request, {})
             result = await self.client.rpc("config.get" if request == "status" else "config.set",
                                            session_id=self.session_id, key="yolo", **value)
-            print(f"YOLO {'on' if result.get('value') == '1' else 'off'} for this session")
+            print(result.get("warning") or f"YOLO {'on' if result.get('value') == '1' else 'off'} for this session")
             return True
         from hermes_cli import gateway_chat_commands
         if command == "/help":

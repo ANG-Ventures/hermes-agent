@@ -9494,6 +9494,18 @@
             ],
             "default": null,
             "title": "Options"
+          },
+          "warning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Warning"
           }
         },
         "title": "CanonicalConfigGetResult",

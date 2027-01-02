@@ -654,7 +654,7 @@ export const sessionCommands: SlashCommand[] = [
       reply
         .then(
           ctx.guarded<ConfigSetResponse>(r =>
-            ctx.transcript.sys(r.value === '1' ? t('slashCmd.session.yolo.on') : t('slashCmd.session.yolo.off'))
+            ctx.transcript.sys(r.warning || (r.value === '1' ? t('slashCmd.session.yolo.on') : t('slashCmd.session.yolo.off')))
           )
         )
     }

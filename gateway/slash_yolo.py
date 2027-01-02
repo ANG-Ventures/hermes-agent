@@ -7,8 +7,10 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from approval.gate import is_session_yolo_enabled
-from approval.yolo import switch_gateway_yolo, yolo_request
+from agent.i18n import t
+from approval.yolo import off_status, switch_gateway_yolo, yolo_request
 from gateway.session import is_single_principal_session
+from gateway.session_authority import keyed_turn
 
 if TYPE_CHECKING:
     from gateway.platforms.event import MessageEvent
@@ -18,17 +20,38 @@ logger = logging.getLogger(__name__)
 
 async def run_yolo_command(runner: Any, event: MessageEvent) -> str:
     """Do what *event* asks and return the ``gateway.yolo`` message to answer with. The choice is kept on the routing
-    entry, so it survives a gateway restart."""
-    from gateway.slash_access import policy_for_runner_source
+    entry, so it survives a gateway restart. One chat's run in the order they came: but an OFF never waits, and
+    overtakes an ON that came before it (``switch_gateway_yolo``)."""
     if (request := yolo_request(event.get_command_args())) is None:
         return "usage"
     session_key = runner._session_key_for_source(event.source)
+    if request == "off":
+        return await _run(runner, event, request, session_key)
+    async with keyed_turn(runner.__dict__.setdefault("_yolo_turns", {}), session_key):
+        return await _run(runner, event, request, session_key)
+
+
+async def unsaved_off_note(runner: Any, session_key: str) -> str:
+    """What a reply to a /new must add: the chat's /yolo is off, but that could not be stored. Empty when it was."""
+    store = getattr(runner, "session_store", None)
+    if store is None or is_session_yolo_enabled(session_key):
+        return ""
+    try:
+        status = await asyncio.to_thread(off_status, session_key, store)
+    except Exception:
+        logger.warning("could not tell whether the /yolo of %s is stored as off", session_key, exc_info=True)
+        status = "disabled_unsaved"
+    return "" if status == "status_off" else "\n\n" + t("gateway.yolo.disabled_unsaved")
+
+
+async def _run(runner: Any, event: MessageEvent, request: str, session_key: str) -> str:
+    from gateway.slash_access import policy_for_runner_source
     store = runner.session_store
     # Only looked up: a save that fails here must not keep an OFF from being done.
     entry = await runner.async_session_store.lookup_by_session_key(session_key) if store is not None else None
     on = getattr(entry, "yolo", None) is True or is_session_yolo_enabled(session_key)
     if request == "status":
-        return "status_on" if on else "status_off"
+        return "status_on" if on else await _off_status(runner, event, session_key, entry)
     # The direction is decided once and handed to the switch, so the checks always guard the state actually
     # written: re-reading the flag after a concurrent turn-off would turn it on unchecked. Only switching ON is
     # gated: OFF is the safe direction, and refusing it would strand a bypass already on in a now-refused chat.
@@ -50,4 +73,18 @@ async def run_yolo_command(runner: Any, event: MessageEvent) -> str:
                 logger.warning("no route for the /yolo of %s", session_key, exc_info=True)
                 return "enable_refused"
     # Off the loop: the persist is a routing-store write (thread-safe, like AsyncSessionStore's calls).
-    return await asyncio.to_thread(switch_gateway_yolo, session_key, enable, store)
+    return await asyncio.to_thread(switch_gateway_yolo, session_key, enable, store, arrival=event.arrival)
+
+
+async def _off_status(runner: Any, event: MessageEvent, session_key: str, entry: Any) -> str:
+    store = runner.session_store
+    status = await asyncio.to_thread(off_status, session_key, store)
+    if status == "status_unread" and entry is None:
+        # A chat without a route may get one that is ON, by a rename or a workspace's claim: as its next message would.
+        try:
+            entry = await runner.async_session_store.get_or_create_session(event.source)
+        except Exception:
+            logger.warning("no route for the /yolo status of %s", session_key, exc_info=True)
+            return status
+        status = "status_on" if entry.yolo is True else await asyncio.to_thread(off_status, session_key, store)
+    return status

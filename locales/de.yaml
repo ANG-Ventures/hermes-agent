@@ -383,6 +383,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ Skill-Neuladen fehlgeschlagen: {error}"
   reset:
+    failed: "⚠️ `/new` wurde nicht abgeschlossen: Es konnte nicht gespeichert werden."
     header_default: "✨ Sitzung zurückgesetzt! Neuanfang."
     header_new: "✨ Neue Sitzung gestartet!"
     header_titled: "✨ Neue Sitzung gestartet: {title}"
@@ -716,6 +717,7 @@ gateway:
     shared_refused: "Der YOLO-Modus kann in einem geteilten Chat oder Thread nicht eingeschaltet werden — andere Mitglieder würden ihn erben. Nutze eine Direktnachricht."
     status_on: "⚡ Der YOLO-Modus ist für diese Sitzung **AN**."
     status_off: "⚠️ Der YOLO-Modus ist für diese Sitzung **AUS**."
+    status_unread: "⚠️ Der YOLO-Modus ist für diese Sitzung gerade **AUS**, aber die gespeicherte Einstellung konnte nicht gelesen werden: Er kann wieder AN sein, sobald sie lesbar ist. Sende `/yolo off`, damit er aus bleibt."
     usage: "Verwendung: `/yolo [on|off|status]`. Es wurde nichts geändert."
   shared:
     fallback_model_suffix: " — Fallback für `{primary}`"

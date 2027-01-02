@@ -17,12 +17,13 @@ def reply(store, on, key=KEY):
 
 
 def new(store, key=KEY):
-    """As /new: the reset, then the boundary's clear, which only logs a failure."""
+    """As /new: the reset, then the boundary's clear; returns what the reply adds when that was not stored."""
     for call in (lambda: store.reset_session(key), lambda: store.set_session_yolo(key, None)):
         try:
             call()
         except Exception as exc:
             print("NEW FAILED", type(exc).__name__, exc)
+    return "disabled_unsaved" if store.yolo_off_doubt(key) else None
 
 
 def folder(store):

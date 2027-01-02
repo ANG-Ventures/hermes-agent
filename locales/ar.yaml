@@ -383,6 +383,7 @@ gateway:
     item_no_desc: "    - {name}"
     failed: "❌ فشلت إعادة تحميل المهارات: {error}"
   reset:
+    failed: "⚠️ لم يكتمل `/new`: تعذّر حفظه."
     header_default: "✨ أُعيد ضبط الجلسة! بداية جديدة."
     header_new: "✨ بدأت جلسة جديدة!"
     header_titled: "✨ بدأت جلسة جديدة: {title}"
@@ -716,6 +717,7 @@ gateway:
     shared_refused: "لا يمكن تشغيل وضع YOLO في محادثة أو سلسلة مشتركة — سيرثه الأعضاء الآخرون. استخدم رسالة مباشرة."
     status_on: "⚡ وضع YOLO **مُفعّل** لهذه الجلسة."
     status_off: "⚠️ وضع YOLO **مُعطّل** لهذه الجلسة."
+    status_unread: "⚠️ وضع YOLO **مُعطّل** لهذه الجلسة الآن، لكن تعذّرت قراءة الاختيار المحفوظ: قد يعود مُفعّلًا عندما تصبح قراءته ممكنة. أرسل `/yolo off` لإبقائه معطّلًا."
     usage: "الاستخدام: `/yolo [on|off|status]`. لم يتغيّر شيء."
   shared:
     fallback_model_suffix: " — بديل عن `{primary}`"

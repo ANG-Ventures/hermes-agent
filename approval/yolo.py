@@ -9,8 +9,10 @@ is decided here, so the CLI ``/yolo``, the TUI Shift+Tab, the Desktop zap and a 
 """
 
 import logging
+import threading
 from typing import Any, Callable, Optional
 
+from agent.i18n import t
 from approval import gate as approval
 from approval import preapproved
 
@@ -18,12 +20,27 @@ logger = logging.getLogger(__name__)
 
 Persist = Optional[Callable[[bool], Any]]
 
+# The switches of one gateway chat run one at a time: the store write and the live flip of an ON are two steps, and an
+# OFF between them was undone by the second. A chat's last OFF or /new by its place in the order of arrival: an ON that
+# came before it and runs after it does nothing.
+_switching = tuple(threading.Lock() for _ in range(64))
+_last_off: dict[str, int] = {}
+
+
+def _switch_lock(session_key: str) -> threading.Lock:
+    return _switching[hash(session_key) % len(_switching)]
+
 
 def yolo_request(args: str) -> Optional[str]:
     """What the words behind a typed ``/yolo`` ask for: ``toggle`` (none), ``on``, ``off`` or ``status``. None for
     anything else, which changes nothing."""
     word = " ".join(args.split()).lower() or "toggle"
     return word if word in ("toggle", "on", "off", "status") else None
+
+
+def plain_yolo(name: str) -> str:
+    """The ``gateway.yolo`` message *name* without its chat markup, for a client that shows plain text."""
+    return t(f"gateway.yolo.{name}").replace("**", "").replace("`", "")
 
 
 def _persist(persist: Persist, enabled: bool, session_key: str) -> None:
@@ -51,11 +68,39 @@ def toggle_session_yolo(session_key: str, enabled: Optional[bool] = None, *, per
     return enabled
 
 
-def switch_gateway_yolo(session_key: str, enabled: bool, store: Any, *, stored_only: bool = False) -> str:
+def switch_gateway_yolo(session_key: str, enabled: bool, store: Any, *, stored_only: bool = False,
+                        arrival: Optional[int] = None) -> str:
     """Set the bypass of a route of the gateway's session *store* (None: there is none). Returns what to tell the
     owner, a ``gateway.yolo`` message: ``enabled``, ``disabled``; with ``_unsaved``: only until the next restart;
-    ``enable_refused``: still off, because nothing took the ON, or with *stored_only* only until then. As in ``toggle_session_yolo`` the write runs before
-    the live flip."""
+    ``enable_refused``: still off, because nothing took the ON, or with *stored_only* only until then; ``status_off``:
+    an ON that an OFF or /new which *arrival* says came later has overtaken. As in ``toggle_session_yolo`` the write
+    runs before the live flip."""
+    with _switch_lock(session_key):
+        if arrival is not None:
+            if not enabled:
+                _last_off[session_key] = max(arrival, _last_off.get(session_key, 0))
+            elif arrival < _last_off.get(session_key, 0):
+                return off_status(session_key, store)
+        return _switch_gateway_yolo(session_key, enabled, store, stored_only)
+
+
+def clear_gateway_yolo(session_key: str, store: Any, arrival: int) -> bool:
+    """A conversation boundary: back to the launch policy, here and in *store*. False when that was not stored."""
+    with _switch_lock(session_key):
+        _last_off[session_key] = max(arrival, _last_off.get(session_key, 0))
+        with approval._lock:  # an ON may have been flipped on since ``clear_session``
+            approval._session_yolo.discard(session_key)
+            approval._launch_yolo_applied.discard(session_key)
+        return store is None or bool(store.set_session_yolo(session_key, None))
+
+
+def off_status(session_key: str, store: Any) -> str:
+    """The ``gateway.yolo`` message that is true of a chat whose bypass reads as off."""
+    doubt = store.yolo_off_doubt(session_key) if store is not None else ""
+    return {"unread": "status_unread", "unsaved": "disabled_unsaved"}.get(doubt, "status_off")
+
+
+def _switch_gateway_yolo(session_key: str, enabled: bool, store: Any, stored_only: bool) -> str:
     outcome = "enabled" if enabled else "disabled"
     if store is not None:
         try:
@@ -71,6 +116,10 @@ def switch_gateway_yolo(session_key: str, enabled: bool, store: Any, *, stored_o
             logger.warning("failed to persist session yolo=%s for %s", enabled, session_key, exc_info=True)
             outcome = "enable_refused" if enabled else "disabled_unsaved"
     (approval.enable_session_yolo if outcome.startswith("enabled") else approval.disable_session_yolo)(session_key)
+    with approval._lock:  # the owner's word is newer than the stored value a turn starting now has read
+        approval._launch_yolo_applied.add(session_key)
+    if outcome == "enable_refused" and off_status(session_key, store) == "status_unread":
+        return "status_unread"  # an older ON may be stored
     return outcome
 
 
