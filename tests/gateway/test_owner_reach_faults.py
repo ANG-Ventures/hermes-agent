@@ -434,15 +434,15 @@ async def test_a_question_whose_wait_times_out_is_still_texted_and_called(fleet,
     if end == "timeout, then he writes":
         reach.saw("discord", "message")
     await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S)
-    words = "Ship? The buttons have expired: type your answer in the chat." if end == "timeout" else "Ship?"
-    assert fleet.sent == [(kind, words, "https://discord.com/channels/9/7/55") for kind in sent]
+    expired = {"text": " The buttons have expired.", "call": " The buttons have expired: type your answer in the chat."}
+    assert fleet.sent == [(kind, "Ship?" + (expired[kind] if end == "timeout" else ""), "https://discord.com/channels/9/7/55") for kind in sent]
 
 
 @pytest.mark.parametrize("kind", ["text", "call"])
 def test_a_long_question_does_not_push_out_that_its_buttons_expired(kind):
     question = owner_reach._Question("k", "x" * 500, "", "", 0.0, 0.0, expired=True)
     words = owner_reach._worded(question, "", kind)
-    assert words.endswith("x… The buttons have expired: type your answer in the chat.")
+    assert words.endswith("x…" + owner_reach._EXPIRED[kind])
     assert len(words) == owner_reach.MAX_CHARS[kind]
 
 

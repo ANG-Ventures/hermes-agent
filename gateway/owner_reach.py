@@ -19,6 +19,10 @@ early.
 
 The hooks on the intake and turn paths (``_hook``) never raise into their caller; one that fails is a gap.
 
+The text about a chat question carries a short code (Q12), and a text of his that names it is his answer: the host's
+reader of his texts hands it to ``owner_reach_answers``. The code stays good when the timers end, until the question itself
+is closed.
+
 Questions live in memory only, so a restart forgets them. Off switch: ``<root>/state/owner-reach/OFF``.
 Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty (read at gateway start).
 
@@ -56,7 +60,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
-from gateway import owner_reach_texts
+from gateway import owner_reach_answers, owner_reach_texts
 from gateway.owner_reach_requests import direct_path, is_automatic, is_automatic_message, is_automatic_path
 from utils import atomic_json_write
 
@@ -80,7 +84,7 @@ _APPROVE_REFUSED = frozenset({1, 2, 13})  # approve.py exit codes: nothing was s
 INBOX_READ_CAP_S = 2.0
 CHAT_LINK_CAP_S = 10.0
 WAKE_CAP_S = 120.0  # ``wake-agent`` only queues a job, which then retries for 20 minutes
-_EXPIRED = " The buttons have expired: type your answer in the chat."
+_EXPIRED = {"text": " The buttons have expired.", "call": " The buttons have expired: type your answer in the chat."}
 _HE_SAID = "HE SAID: "
 _ANSWERED = re.compile(r"RESULT: ANSWERED Echo call (\w+)")
 _NAMED_ASK = re.compile(r"\b(A\d+): ")  # as ``approve.py blocking-brief`` names each ask it reads out
@@ -107,6 +111,9 @@ class _Question:
     ask: dict = field(default_factory=dict)  # that ask as ``approve.py show`` printed it
     called: bool = False  # a call that read out the open asks was placed before this one's text
     unread_lines: list[str] = field(default_factory=list)  # text lines that were not read at the last survey
+    clarify_id: str = ""  # the wait that an answer ends, for a question its agent waits for
+    origin: dict = field(default_factory=dict)  # the chat that asked, as the control socket's ``wake`` takes it
+    code: str = ""  # what he starts a text with to answer it; given when its text goes out
     heard_from: float = 0.0  # every gateway must have listened from here on: ``since``, or later after a restart
     hold_until: float = field(init=False)
 
@@ -122,7 +129,7 @@ def _one_line(text: str, limit: int) -> str:
 
 def _worded(q: _Question, words: str, kind: str) -> str:
     """What the door is given to say about ``q``. ``q.text`` stays as asked: ``_names`` compares it."""
-    note = _EXPIRED if q.expired else ""
+    note = _EXPIRED[kind] if q.expired else ""
     return _one_line(words or q.text, MAX_CHARS[kind] - len(note)) + note
 
 
@@ -165,6 +172,7 @@ class OwnerReach:
         self.dir = root / "state" / "owner-reach"
         self.ledger = self.dir / "ledger.jsonl"
         self.questions: dict[str, _Question] = {}
+        self.coded: dict[str, _Question] = {}  # those with a code that are not closed, also when nothing is timed any more
         self.listening_since: Optional[float] = None
         self.deaf = "just started"  # why it last was not listening
         self.serves = False  # a platform with an owner id has run in this process, or should have
@@ -229,7 +237,7 @@ class OwnerReach:
         self._clock_offset = offset
 
     async def arm(self, key: str, text: str, source: Any, *, since: float, message_id: Optional[str],
-                  asks: list[dict], session_key: str, adapter: Any = None) -> None:
+                  asks: list[dict], session_key: str, adapter: Any = None, clarify_id: str = "") -> None:
         platform = source.platform.value
         if not self.is_owner(platform, source.user_id):
             await self._log("not_armed", key, why="the turn does not answer the owner")
@@ -249,7 +257,8 @@ class OwnerReach:
             link = f"{chat_link}/{message_id}" if message_id else chat_link
             if message_id:  # get_attention.py takes "Discord, ..." only with a link to a message
                 where = f"Discord, {name}"
-        self.questions[key] = _Question(key, text, where, link, since, self.clock() + TEXT_AFTER_S, asks, session_key)
+        self.questions[key] = _Question(key, text, where, link, since, self.clock() + TEXT_AFTER_S, asks, session_key,
+                                        clarify_id=clarify_id, origin=owner_reach_answers.origin_of(source, self.profile))
         await self._log("asked", key, where=where, link=link)
 
     @staticmethod
@@ -270,23 +279,46 @@ class OwnerReach:
 
     def withdraw(self, key: str) -> None:
         """The question is no longer open: see ``Asked.closed``. Runs on the agent thread."""
-        if self.questions.pop(key, None) is not None:
+        with self._close_lock:
+            timed, coded = self.questions.pop(key, None), self.coded.pop(key, None)
+        self._note_closed(key, timed, coded)
+
+    def _note_closed(self, key: str, timed: Optional[_Question], coded: Optional[_Question]) -> None:
+        if timed is not None:
             self._note("cancelled", key, why="the question was closed")
+        if coded is not None:
+            self._note("code_closed", key, code=coded.code, why="the question was closed")
+
+    def answer_live(self, code: str, answer: str, refs: list[str]) -> bool:
+        """End the wait of the question with *code* with *answer*, as it stands. False when no agent waits for it."""
+        from approval.clarify_gateway import resolve_gateway_clarify
+        with self._close_lock:  # the agent wakes at once and withdraws the question: that must not record it first
+            q = next((q for q in self.coded.values() if q.code == code), None)
+            if q is None or not q.clarify_id or not resolve_gateway_clarify(q.clarify_id, answer):
+                return False
+            self.coded.pop(q.key)
+            self.questions.pop(q.key, None)
+        self._note("code_closed", q.key, code=code, why="answered by text", refs=refs)
+        return True
+
+    async def stop_timers(self, code: str) -> None:
+        for q in [q for q in list(self.questions.values()) if q.code == code]:
+            await self._drop(q, "he answered it by text")
 
     def close(self, session_key: str) -> None:
         """The agent closed some posted questions of this chat (``_closed``). Runs on the agent thread."""
-        cancelled = []
+        closed = []
         with self._close_lock:
-            for q in list(self.questions.values()):
+            for q in list({**self.coded, **self.questions}.values()):
                 if q.session_key != session_key:
                     continue
                 q.asks = [ask for ask in q.asks if (session_key, ask.get("ref")) not in _closed]
                 if q.asks:
                     q.text = _summary(q.asks)
-                elif self.questions.pop(q.key, None) is not None:
-                    cancelled.append(q.key)
-        for key in cancelled:
-            self._note("cancelled", key, why="the question was closed")
+                else:
+                    closed.append((q.key, self.questions.pop(q.key, None), self.coded.pop(q.key, None)))
+        for key, timed, coded in closed:
+            self._note_closed(key, timed, coded)
 
     # ── deciding ────────────────────────────────────────────────────────────────────────────────
 
@@ -405,12 +437,19 @@ class OwnerReach:
             if not lock_fd(fd, wait=True, timeout=5):
                 return "unknown: ledger lock busy"
             today = time.strftime("%Y-%m-%d", time.localtime(self.clock()))
-            events = [r["event"] for r in _rows(self.ledger) if r["local"].startswith(today)]
+            rows = _rows(self.ledger)
+            events = [r["event"] for r in rows if r["local"].startswith(today)]
             if kind == "text" and events.count("would_text") - events.count("text_refused") >= TEXTS_A_DAY:
                 return f"cap of {TEXTS_A_DAY} texts a day"
             unread = {"unread_lines": q.unread_lines} if kind == "text" and q.unread_lines else {}
+            coded = {}
+            if kind == "text" and not q.ask_id:  # a filed ask has an id of its own
+                q.code = q.code or owner_reach_answers.next_code(rows)
+                coded = {"code": q.code, "origin": q.origin, "link": q.link}
             self._append(f"would_{kind}", q.key, question=text, where=q.where, send=send,
-                         asks=[ask.key for ask in asks], **unread)
+                         asks=[ask.key for ask in asks], **unread, **coded)
+            if coded:
+                self.coded[q.key] = q
             return ""
         finally:
             os.close(fd)
@@ -581,6 +620,8 @@ class OwnerReach:
                 is_open, text = self._open(q), _worded(q, words, kind)
             if why or not is_open:
                 await self._log(f"{kind}_refused", q.key, why="cancelled before the send")
+                if kind == "text":
+                    self.coded.pop(q.key, None)  # no text holds its code
                 await self._drop(q, why)
                 return
             if heard_until < q.due:
@@ -643,7 +684,7 @@ class OwnerReach:
         from terminal_backends.local import build_subprocess_env
         script = self.root / "skills-shared/communication/get-ace-attention/scripts/get_attention.py"
         argv = [str(script), kind, "--question", text]
-        argv += ["--where", q.where, "--link", q.link] if kind == "text" else []
+        argv += ["--where", q.where, "--link", q.link, "--code", q.code] if kind == "text" else []
         argv += [] if self.profile == "default" else ["--agent", self.profile.title()]
         if q.ask_id and kind == "text":
             argv = [str(self._approve_script), "text", "--id", q.ask_id]
@@ -899,13 +940,14 @@ class Asked:
         return bool(result.continuation_message_ids) or len(raw.get("message_ids") or ()) > 1
 
     @_hook
-    async def posted(self, source: Any, result: Any, *, exact: bool = True, adapter: Any = None) -> None:
+    async def posted(self, source: Any, result: Any, *, exact: bool = True, adapter: Any = None,
+                     clarify_id: str = "") -> None:
         """The message is in the chat: start the timer. ``exact``: ``result`` names the message with the question."""
         if _active is None or not self.questions or not result.success:
             return
         await _active.arm(self.key, _summary(self.questions), source, since=self.since,
                           message_id=result.message_id if exact and not self._split(result) else None,
-                          asks=self.questions, session_key=self.session_key, adapter=adapter)
+                          asks=self.questions, session_key=self.session_key, adapter=adapter, clarify_id=clarify_id)
         _active.close(self.session_key)  # what the agent closed while the message was being sent
         if not self.questions:  # closed meanwhile, on the agent thread
             self.closed()

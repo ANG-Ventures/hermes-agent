@@ -1,0 +1,134 @@
+"""His answer by text to a chat question: the code in the text, and the ``owner-answer`` verb that brings his words back."""
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from approval import clarify_gateway
+from gateway import owner_reach, owner_reach_answers
+from gateway.config import Platform
+from gateway.owner_reach import TEXT_AFTER_S
+from gateway.platforms.base import SendResult
+from gateway.session import SessionSource
+from tests.gateway.test_owner_reach import SOURCE, Fleet, fleet  # noqa: F401 -- a fixture
+
+WORDS = "q12: No, the OTHER one\n(call me)"
+
+
+class Runner:
+    def __init__(self):
+        self.woken, self.result = [], {"delivered": True, "error": ""}
+
+    async def _deliver_control_wake(self, params):
+        self.woken.append(params)
+        return self.result
+
+
+def text(words=WORDS, ref="gvoice:m1", **extra):
+    return {"ref": ref, "words": words, "live": True, **extra}
+
+
+async def _asked(fleet, monkeypatch, *, source=SOURCE, wait=True):
+    """A question whose text went out. -> (reach, asked, the agent's wait)"""
+    reach = fleet.start()
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    await fleet.run(60)
+    clarify_gateway.register("c1", "s1", "Ship it?", ["Yes", "No"], authority={})
+    waiter = asyncio.create_task(asyncio.to_thread(clarify_gateway.wait_for_response, "c1", 30 if wait else 0.01))
+    asked = owner_reach.Asked([{"question": "Ship it?", "blocking": True}], "s1")
+    asked.since = fleet.clock()
+    await asked.posted(source, SendResult(success=True, message_id="55"), clarify_id="c1")
+    if not wait:
+        assert await waiter is None
+        asked.expired()
+    await fleet.run(TEXT_AFTER_S + 60)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+    return reach, asked, waiter
+
+
+@pytest.mark.asyncio
+async def test_the_text_carries_a_code_and_his_words_end_the_wait(fleet, monkeypatch):  # noqa: F811
+    _, asked, waiter = await _asked(fleet, monkeypatch)
+    row = next(r for r in fleet.ledger() if r["event"] == "would_text")
+    assert row["code"] == "Q11"
+    runner = Runner()
+    assert (await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text()]}))["delivered"] is True
+    answer = await waiter
+    assert answer.startswith(WORDS + "\n") and "ref gvoice:m1" in answer and runner.woken == []
+    asked.closed()
+    await fleet.run(3600)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]  # no call
+    # the same text again is done; a new one finds the question closed
+    assert (await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text()]}))["delivered"] is True
+    late = await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text(ref="gvoice:m2")]})
+    assert late["closed"] is True and late["delivered"] is False and runner.woken == []
+
+
+@pytest.mark.asyncio
+async def test_after_the_wait_his_words_wake_the_chat_and_stop_the_call(fleet, monkeypatch):  # noqa: F811
+    await _asked(fleet, monkeypatch, wait=False)
+    runner = Runner()
+    runner.result = {"delivered": False, "error": "downgraded"}
+    assert (await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text()]}))["delivered"] is False
+    runner.result = {"delivered": True}
+    for _ in range(2):  # the reader asks again when it did not hear the answer
+        assert (await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text()]}))["delivered"] is True
+    assert len(runner.woken) == 2
+    wake = runner.woken[-1]
+    assert (wake["platform"], wake["chat_id"], wake["user_id"], wake["scope_id"], wake["chat_type"]) == ("discord", "7", "42", "9", "dm")
+    assert WORDS in wake["text"] and "ref gvoice:m1" in wake["text"] and "Ship it?" in wake["text"]
+    await fleet.run(3600)
+    assert [kind for kind, *_ in fleet.sent] == ["text"]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_keeps_the_code(fleet, monkeypatch):  # noqa: F811
+    await _asked(fleet, monkeypatch, wait=False)
+    monkeypatch.setattr(owner_reach, "_active", fleet.start())
+    runner = Runner()
+    await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text()]})
+    assert len(runner.woken) == 1
+    assert owner_reach_answers.next_code(fleet.ledger()) == "Q12"
+
+
+@pytest.mark.asyncio
+async def test_a_text_of_an_unproven_sender_ends_no_wait(fleet, monkeypatch):  # noqa: F811
+    _, _, waiter = await _asked(fleet, monkeypatch)
+    runner = Runner()
+    await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text(live=False, note="a carrier SMS")]})
+    assert not waiter.done() and "a carrier SMS" in runner.woken[0]["text"]
+    clarify_gateway.resolve_gateway_clarify("c1", "x")
+    await waiter
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_code_and_a_question_answered_in_the_chat_are_closed(fleet, monkeypatch):  # noqa: F811
+    _, asked, waiter = await _asked(fleet, monkeypatch)
+    clarify_gateway.resolve_gateway_clarify("c1", "Yes")
+    await waiter
+    asked.closed()
+    runner = Runner()
+    for code in ("Q11", "Q99"):
+        assert (await owner_reach_answers.accept(runner, {"code": code, "texts": [text()]}))["closed"] is True
+    assert runner.woken == []
+
+
+@pytest.mark.parametrize("source, kind, thread", [
+    (SessionSource(Platform.DISCORD, "7", chat_type="channel", prospective_thread_id="8"), "thread", "8"),
+    (SessionSource(Platform.DISCORD, "8", chat_type="thread", thread_id="8"), "thread", "8"),
+    (SessionSource(Platform.TELEGRAM, "7", chat_type="dm"), "dm", None)])
+def test_the_wake_goes_to_the_session_that_asked(source, kind, thread):
+    from gateway.session import build_session_key
+    origin = owner_reach_answers.origin_of(source, "default")
+    assert (origin["chat_type"], origin.get("thread_id")) == (kind, thread)
+    again = SessionSource(source.platform, origin["chat_id"], chat_type=kind, thread_id=thread)
+    assert build_session_key(again) == build_session_key(source)
+
+
+def test_the_verb_answers_on_the_socket_thread(monkeypatch):
+    async def run():
+        monkeypatch.setattr(owner_reach, "_active", None)
+        handler = owner_reach_answers.verb(SimpleNamespace(), asyncio.get_running_loop())
+        return await asyncio.to_thread(handler, {"code": "Q11", "texts": [text()]})
+    assert asyncio.run(run()) == {"delivered": False, "error": "owner reach is off"}
