@@ -29,6 +29,8 @@ left by `source ./activate` or a wrapped `hermes` select another environment.
 
 If the suite does not reach your change, run the directory under `tests/e2e/core/` that does with the same command
 (`providers/`, `compaction/`, `cli_tmux/`, `mcp_plugins/`, `kanban/`), or add a case there.
+The Discord and Telegram tests in `platforms/` skip or fail without the `messaging` extra: after the same `env -i ...` variables, run
+`bash -c 'source ./activate --test-extras all,messaging && scripts/run_tests.sh tests/e2e/core/platforms/<file>'`.
 
 Driving the agent by hand against your own fake model instead: set `HERMES_ONLY_MODEL_ENDPOINT=127.0.0.1:<port>` and
 `HERMES_MODEL_TEST_RIG=1` in the rig's environment first, before any gateway for that home is running. Without them one
