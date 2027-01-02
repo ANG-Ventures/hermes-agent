@@ -23,7 +23,7 @@ class Computer:
     def __init__(self, home):
         self.db, self.files = home / "lcm.db", home / "lcm-large-outputs"
         config = LCMConfig(database_path=str(self.db), fresh_tail_count=8, leaf_chunk_tokens=1500, condensation_fanin=3,
-                           fresh_tail_token_budget_enabled=False)
+                           fresh_tail_token_budget_enabled=False, replay_identity="uid")
         self.engine = lcm_engine.LCMEngine(config=config, hermes_home=str(home))
         self.engine.update_model(model="m", context_length=200_000)
 
@@ -32,8 +32,8 @@ class Computer:
 
     def talk(self, live, first, turns=14):
         for i in range(first, first + turns):
-            live += [{"role": "user", "content": f"question {i}"},
-                     {"role": "assistant", "content": f"answer {i} " + "lorem ipsum " * 60}]
+            live += [{"role": "user", "content": f"question {i}", "message_uid": f"q{i}"},
+                     {"role": "assistant", "content": f"answer {i} " + "lorem ipsum " * 60, "message_uid": f"a{i}"}]
         live = self.engine.compress(live)
         assert self.engine._last_compression_status == "compacted"
         return [{k: v for k, v in row.items() if k != "_src_idx"} for row in live]

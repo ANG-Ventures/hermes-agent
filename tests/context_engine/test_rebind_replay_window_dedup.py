@@ -4,10 +4,11 @@ Live evidence (Apollo lcm.db snapshot 2026-09-24): 84% of rows ingested in a
 week were exact duplicates. Every gateway re-bind of an existing session
 (restart auto-resume, session switch) replays the post-compaction active
 context ``[scaffold + summaries] + [fresh tail]``; the fresh tail was
-re-appended because both replay proofs demand an EXACT contiguous suffix of
+re-appended because both replay proofs demanded an EXACT contiguous suffix of
 the stored tail, and the store routinely holds rows the replay does not carry
 (orphan-recovery tool rows, background-review rows, earlier duplicate
 replays). One missed replay made the next proof harder, so it compounded.
+In mode ``uid`` the host's message ids decide, and such rows do not matter.
 
 These tests drive the REAL ``compress`` (offline L3 summarizer) to build the
 post-compaction context, then bind a fresh engine (a restarted process) to
@@ -35,6 +36,7 @@ def _cfg(tmp_path):
         fresh_tail_count=6,
         context_threshold=0.05,
         incremental_max_depth=3,
+        replay_identity="uid",
     )
 
 
@@ -56,7 +58,12 @@ def _transcript(n_pairs=30):
         })
         msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"result {i} " + ("z" * 60)})
         msgs.append({"role": "assistant", "content": f"done {i}"})
-    return msgs
+    return [{**m, "message_uid": f"u{i}"} for i, m in enumerate(msgs)]
+
+
+def _new(*rows):
+    """New messages with the text of ``rows``."""
+    return [{**m, "message_uid": f"new{i}"} for i, m in enumerate(rows)]
 
 
 def _rows(tmp_path):
@@ -76,7 +83,7 @@ def _compacted(tmp_path):
     eng = _engine(tmp_path)
     compressed = eng.compress(list(_transcript()), current_tokens=10**9)
     assert eng._last_compression_status == "compacted", eng._last_compression_status
-    assert any(eng._is_strong_compaction_scaffold(m) for m in compressed)
+    assert any(m.get("_lcm_summary") for m in compressed)
     return eng, compressed
 
 
@@ -107,8 +114,7 @@ class TestRebindReplayWindowDedup:
         # Backlog shape: the fresh tail was already re-appended once by an
         # earlier missed replay, then a store-only row landed after it.
         eng, compressed = _compacted(tmp_path)
-        tail = [m for m in compressed if not eng._is_strong_compaction_scaffold(m)
-                and not eng._is_replayed_context_scaffold_message(m)
+        tail = [m for m in compressed if not eng._is_replayed_context_scaffold_message(m)
                 and m.get("role") != "system"]
         eng._store.append_batch(SESSION, [dict(m) for m in tail])
         _store_only_row(eng)
@@ -126,7 +132,7 @@ class TestRebindReplayWindowDedup:
         last_asst = compressed[-1]
         assert last_asst.get("role") == "assistant"
         before_user = _count(tmp_path, last_user["content"])
-        _rebind_ingest(tmp_path, compressed + [dict(last_user), dict(last_asst)])
+        _rebind_ingest(tmp_path, compressed + _new(last_user, last_asst))
         assert _rows(tmp_path) == n0 + 2
         assert _count(tmp_path, last_user["content"]) == before_user + 1
 
@@ -135,17 +141,16 @@ class TestRebindReplayWindowDedup:
         _store_only_row(eng)
         n0 = _rows(tmp_path)
         new = {"role": "user", "content": "GENUINELY_NEW_TURN"}
-        _rebind_ingest(tmp_path, compressed + [new])
+        _rebind_ingest(tmp_path, compressed + _new(new))
         assert _rows(tmp_path) == n0 + 1
         assert _count(tmp_path, "GENUINELY_NEW_TURN") == 1
 
     def test_delta_without_scaffold_is_never_deduplicated(self, tmp_path):
-        # Dup-over-loss: an anchorless delta that repeats stored rows is kept.
+        # No loss: an anchorless delta of new messages that repeat stored rows is kept.
         eng, compressed = _compacted(tmp_path)
         _store_only_row(eng)
         n0 = _rows(tmp_path)
         tail = [m for m in compressed if m.get("role") in ("user", "assistant", "tool")
-                and not eng._is_strong_compaction_scaffold(m)
                 and not eng._is_replayed_context_scaffold_message(m)]
-        _rebind_ingest(tmp_path, tail[-2:])
-        assert _rows(tmp_path) > n0
+        _rebind_ingest(tmp_path, _new(*tail[-2:]))
+        assert _rows(tmp_path) == n0 + 2

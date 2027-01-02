@@ -24,8 +24,7 @@ MODES = ("content", "shadow", "uid")
 NOTE = DANGLING_NOTICES[0]
 SUMMARY = "[Recent Summary (d0, node 1)] foo [Expand for details: bar]"
 TEXT_MATCHERS = ("_reconcile_ingest_cursor_from_store", "_find_reconciled_cursor_for_store_tail",
-                 "_tool_call_anchored_replay_cursor", "_compacted_replay_stored_tail_overlap",
-                 "_rebind_replay_stored_window_overlap", "_compute_store_id_map_for_messages")
+                 "_tool_call_anchored_replay_cursor")
 
 
 def row(uid, content, role="user", **extra):
@@ -181,10 +180,14 @@ SHAPES = {
 }
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("head", [False, True], ids=["whole session", "behind a summary"])
+# Behind a summary, text alone finds the stored rows again only by two tool calls that it can place. ``uid`` needs none.
+CASES = [(mode, head, shape) for shape in SHAPES for head in (False, True) for mode in MODES
+         if not head or mode == "uid" or shape == "other calls around it"]
+
+
+@pytest.mark.parametrize("mode, head, shape", CASES, ids=[
+    f"{shape}-{'behind a summary' if head else 'whole session'}-{mode}" for mode, head, shape in CASES])
 @pytest.mark.parametrize("before", ["no copy", "a copy of each", "a copy of the first"])
-@pytest.mark.parametrize("shape", SHAPES)
 def test_three_restarts_store_no_row_twice_and_lose_none(rig, mode, head, before, shape):
     saved = SHAPES[shape]
     old, seed = turns("old", 6) if head else [], loaded(saved)

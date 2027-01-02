@@ -1,10 +1,9 @@
-"""Repeat store-id mapping must not recompute every stored row's replay identity.
+"""Mapping live rows to their stored rows must not compute a stored row's replay identity.
 
-``_get_store_id_map_for_messages`` runs several times per turn over the whole
-uncompacted backlog (compaction preflight, ignored-backlog scan, ledger passes).
-Recomputing each stored row's identity (tool-call JSON canonicalization,
-placeholder restore) on every call made it 28% of gateway GIL samples
-(t_676a681c). The second call must do work proportional to what changed.
+``_get_store_id_map_for_messages`` runs several times per turn over the whole uncompacted backlog (compaction
+preflight, ignored-backlog scan, ledger passes). Deriving each stored row's identity (tool-call JSON canonicalization,
+placeholder restore) on every call made it 28% of gateway GIL samples (t_676a681c). The ids need none of it, and there
+is no cache that a rewritten row could leave stale.
 """
 from __future__ import annotations
 
@@ -28,7 +27,7 @@ def _msgs(n: int) -> list[dict]:
             out.append({"role": "tool", "content": f"out {i}", "tool_call_id": f"c{i - 1}"})
         else:
             out.append({"role": "user", "content": f"question {i}"})
-    return out
+    return [{**m, "message_uid": f"u{i}"} for i, m in enumerate(out)]
 
 
 def _engine(tmp_path, n: int) -> tuple[LCMEngine, list[dict], list[int]]:
@@ -39,59 +38,40 @@ def _engine(tmp_path, n: int) -> tuple[LCMEngine, list[dict], list[int]]:
     return eng, [dict(m) for m in _msgs(n)], store_ids
 
 
-def _count_stored_identity_computes(eng: LCMEngine, monkeypatch) -> dict[str, int]:
-    counter = {"n": 0}
-    original = LCMEngine._compute_message_replay_identity
+@pytest.fixture
+def no_identities(monkeypatch):
+    def compute(*_args, **_kwargs):
+        raise AssertionError("a replay identity was computed")
 
-    def counting(self, msg, *, stored_row=False):
-        if stored_row:
-            counter["n"] += 1
-        return original(self, msg, stored_row=stored_row)
-
-    monkeypatch.setattr(LCMEngine, "_compute_message_replay_identity", counting)
-    return counter
+    monkeypatch.setattr(LCMEngine, "_compute_message_replay_identity", compute)
 
 
 @pytest.mark.parametrize("n", [30, 300])
-def test_second_call_recomputes_only_new_rows(tmp_path, monkeypatch, n):
+def test_each_call_maps_every_row_and_then_the_new_one(tmp_path, no_identities, n):
     eng, active, store_ids = _engine(tmp_path, n)
-    counter = _count_stored_identity_computes(eng, monkeypatch)
+    for _ in range(2):
+        found = eng._get_store_id_map_for_messages(active)
+        assert [found[id(m)] for m in active] == store_ids
 
-    first = eng._get_store_id_map_for_messages(active)
-    assert counter["n"] == n
-    assert [first[id(m)] for m in active] == store_ids
-
-    counter["n"] = 0
-    second = eng._get_store_id_map_for_messages(active)
-    assert counter["n"] == 0, "second call re-derived identities of unchanged rows"
-    assert [second[id(m)] for m in active] == store_ids
-
-    new_msg = {"role": "user", "content": "brand new turn"}
+    new_msg = {"role": "user", "content": "brand new turn", "message_uid": "new"}
     new_id = eng._store.append("S", new_msg)
-    counter["n"] = 0
     third = eng._get_store_id_map_for_messages(active + [dict(new_msg)])
-    assert counter["n"] == 1
     assert list(third.values()) == store_ids + [new_id]
 
 
-def test_rewritten_row_is_recomputed_and_map_matches_a_cold_engine(tmp_path, monkeypatch):
+def test_a_rewritten_row_is_still_mapped_and_the_map_matches_a_cold_engine(tmp_path, no_identities):
     eng, active, store_ids = _engine(tmp_path, 30)
     eng._get_store_id_map_for_messages(active)
 
-    # An in-place rewrite (GC, redaction) changes a row's content under the
-    # same store_id; the cached identity must not survive it.
+    # An in-place rewrite (GC, redaction) changes a row's content under the same store_id.
     gc_target = store_ids[2]
     eng._store._conn.execute("UPDATE messages SET content = 'rewritten' WHERE store_id = ?", (gc_target,))
     eng._store._conn.commit()
-    active[2] = {"role": "tool", "content": "rewritten", "tool_call_id": "c1"}
-
-    counter = _count_stored_identity_computes(eng, monkeypatch)
     warm = eng._get_store_id_map_for_messages(active)
-    assert counter["n"] == 1
 
     cold = LCMEngine(config=LCMConfig())
     cold._bind_storage(str(tmp_path / "lcm-30.db"))
     cold._session_id = "S"
     cold_map = cold._get_store_id_map_for_messages(active)
-    assert [warm.get(id(m)) for m in active] == [cold_map.get(id(m)) for m in active]
+    assert [warm.get(id(m)) for m in active] == [cold_map.get(id(m)) for m in active] == store_ids
     assert warm[id(active[2])] == gc_target

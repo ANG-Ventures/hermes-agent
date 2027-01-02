@@ -20,8 +20,7 @@ from session_rules.turns import MESSAGE_UID, record_absorbed_message
 SID = "s"
 MODES = ("content", "shadow", "uid")
 TEXT_MATCHERS = ("_reconcile_ingest_cursor_from_store", "_find_reconciled_cursor_for_store_tail",
-                 "_tool_call_anchored_replay_cursor", "_compacted_replay_stored_tail_overlap",
-                 "_rebind_replay_stored_window_overlap", "_compute_store_id_map_for_messages")
+                 "_tool_call_anchored_replay_cursor")
 
 
 STAMPED = "[Wed 2026-11-11 23:57:30 PST] proceed"
@@ -524,11 +523,11 @@ def test_the_row_map_goes_by_id(rig, monkeypatch):
     assert [ids.get(id(m)) for m in changed] == [i for i, in r.query("SELECT store_id FROM messages")] + [None]
 
 
-def test_a_row_without_an_id_is_still_mapped_by_text(rig):
+def test_a_row_without_an_id_is_not_mapped(rig):
     r = rig().start().send([row("u1", "one"), row(None, "two", "assistant"), row("u3", "one")])
     live = [row(None, "two", "assistant"), row("u3", "one")]
     ids = r.engine._get_store_id_map_for_messages(live)
-    assert [ids.get(id(m)) for m in live] == [2, 3]
+    assert [ids.get(id(m)) for m in live] == [None, 3]
 
 
 def mapped(r, live):
@@ -542,15 +541,14 @@ def test_a_new_row_next_to_a_row_without_an_id_is_not_mapped_by_text(rig):
 
 
 def test_an_unknown_id_is_not_mapped_to_the_row_of_another_id(rig):
-    """The session has a row without an id, so an unknown one is compared by text, but never with a bound row."""
     r = rig().start().send([row(None, "first"), row("old", "ok", "assistant")])
-    assert mapped(r, [row("u1", "first"), row("new", "ok", "assistant")]) == [1, None]
+    assert mapped(r, [row("u1", "first"), row("new", "ok", "assistant")]) == [None, None]
 
 
 def test_the_row_map_skips_a_hidden_row(rig):
     r = rig().start().send([row("u1", "one"), row("u2", "copy", "assistant"), row(None, "copy", "assistant")])
     hide(r, 2, 3)
-    assert mapped(r, [row("u1", "one"), row("u2", "copy", "assistant")]) == [1, 3]
+    assert mapped(r, [row("u1", "one"), row("u2", "copy", "assistant")]) == [1, None]
 
 
 def test_the_row_map_takes_the_stored_copy_with_the_same_merged_rows(rig):
@@ -567,18 +565,6 @@ def test_a_row_stored_only_with_others_merged_in_is_not_mapped_by_its_id(rig):
     assert mapped(r, [row("a", "one")]) == [None] and mapped(r, [merged_row()]) == [1]
 
 
-def test_text_skips_a_stored_row_that_is_another_message(rig):
-    """The first "ok" is the row of a message the host has shortened since. The second one is still free."""
-    r = rig().start().send([row("known", "ok"), row(None, "ok")])
-    assert mapped(r, [row("known", "[shortened]"), row("legacy", "ok")]) == [1, 2]
-
-
-def test_text_looks_only_between_the_rows_known_by_id(rig):
-    r = rig().start().send([row(None, "ok"), row("k", "known", "assistant"), row(None, "ok"), row("e", "end", "assistant"),
-                            row(None, "ok")])
-    assert mapped(r, [row("k", "[shortened]", "assistant"), row("u", "ok"), row("e", "end", "assistant")]) == [2, 3, 4]
-
-
 @pytest.mark.parametrize("stored, live, want", [("xax", "ax", [2, 3]), ("yxxy", "xy", [2, 4]), ("xyxy", "xy", [1, 2]),
                                                 ("xaxb", "axb", [2, 3, 4]), ("xa", "ax", [2, 1])])
 def test_of_two_copies_of_an_id_the_one_in_order_is_mapped(rig, stored, live, want):
@@ -590,10 +576,10 @@ def test_of_two_copies_of_an_id_the_one_in_order_is_mapped(rig, stored, live, wa
 
 
 def test_a_new_row_does_not_take_the_place_of_an_older_one_with_its_text(rig):
-    """The last "ok" is new: the only stored one after "end" is another message's. The first has a stored row."""
+    """The last "ok" is new: the only stored one after "end" is another message's. The first has no id in the store."""
     r = rig().start().send([row("k", "start"), row(None, "ok"), row("e", "end", "assistant"), row("foreign", "ok")])
     live = [row("k", "start"), row("legacy", "ok"), row("e", "end", "assistant"), row("new", "ok")]
-    assert mapped(r, live) == [1, 2, 3, None]
+    assert mapped(r, live) == [1, None, 3, None]
 
 
 def test_an_id_merged_into_a_row_is_not_the_id_of_that_row(rig):
@@ -613,18 +599,15 @@ def test_a_merged_row_stored_only_in_parts_is_not_mapped_to_one_of_them(rig):
     assert mapped(r, [merged]) == [None]
 
 
-def test_shadow_maps_by_text_and_logs_a_difference_once(rig, caplog):
-    r = rig().start("shadow").send([row("u1", "yes"), row("a1", "private words", "assistant"), row("u2", "yes")])
-    live = [row("u2", "yes")]  # text takes the first "yes"
-    with caplog.at_level(logging.INFO):
-        for _ in range(2):
-            assert r.engine._get_store_id_map_for_messages(live) == {id(live[0]): 1}
-    lines = [m for m in caplog.messages if "name=lcm_store_id_map" in m]
-    assert len(lines) == 1 and "key=u2 " in lines[0] and "today=1 by_id=3" in lines[0]
+@pytest.mark.parametrize("mode", MODES)
+def test_every_mode_maps_by_id(rig, mode):
+    r = rig().start(mode).send([row("u1", "yes"), row("a1", "words", "assistant"), row("u2", "yes")])
+    assert mapped(r, [row("u2", "yes")]) == [3]  # text would take the first "yes"
 
 
-@pytest.mark.parametrize("mode", ["shadow", "uid"])
-def test_a_failed_lookup_maps_by_text(rig, monkeypatch, mode):
+@pytest.mark.parametrize("mode", MODES)
+def test_a_failed_lookup_is_not_an_empty_map(rig, monkeypatch, mode):
+    """An empty map would say that no row is stored."""
     live = turns(4)
     r = rig().start(mode).send(live)
 
@@ -632,7 +615,8 @@ def test_a_failed_lookup_maps_by_text(rig, monkeypatch, mode):
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(reconcile.host_uid, "stored_ids", fail)
-    assert list(r.engine._get_store_id_map_for_messages(live).values()) == [1, 2, 3, 4]
+    with pytest.raises(sqlite3.OperationalError):
+        r.engine._get_store_id_map_for_messages(live)
 
 
 def test_the_change_is_listed_as_fork_surface():

@@ -6,7 +6,6 @@ without a report. The host saw silence, blamed the summary model, dropped the at
 
 from __future__ import annotations
 
-import functools
 import logging
 import re
 import threading
@@ -20,7 +19,6 @@ from agent.compression_facade import _run_under_progress_timeout, _CommitFenceRe
 from agent.context_compressor import DETERMINISTIC_SUMMARY_ROUTE, pin_summary_route, take_deterministic_summary_pin
 from agent.conversation_compression import CompressionCommitFence
 from agent.conversation_compression_deadline import HostStages, compression_deadline_scope
-from plugins.context_engine.lcm import reconcile
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.dag import SummaryNode
 from plugins.context_engine.lcm.engine import LCMEngine
@@ -104,34 +102,6 @@ def _delay(monkeypatch, owner, name, seconds):
         return result
 
     monkeypatch.setattr(owner, name, slow)
-
-
-def test_long_row_map_after_the_summary_is_not_a_stall(engine, monkeypatch):
-    monkeypatch.setattr(reconcile, "match_rows_after", functools.partial(reconcile.match_rows_after, limit=5))
-    _delay(monkeypatch, reconcile, "match_rows_after", lambda rows: 0.05 * len(rows))
-    messages = _messages()
-    started = time.monotonic()
-    (result, prompt), attempts, warnings = _compress(engine, messages, monkeypatch)
-    assert (prompt, len(attempts), warnings) == ("compacted", 1, [])
-    assert time.monotonic() - started > IDLE_SECONDS, "the row map was not slow enough to prove anything"
-    assert len(result) < len(messages)
-
-
-@pytest.mark.parametrize("fails", [False, True])
-def test_stored_row_identities_are_kept_for_one_compaction_only(engine, monkeypatch, fails):
-    """One long chat kept 408 MB of them for as long as its engine lived (t_540bc1fe)."""
-    kept_while_running = []
-
-    def condense(**_kw):
-        kept_while_running.append(len(engine._stored_row_identity_cache))
-        if fails:
-            raise RuntimeError("condense failed")
-
-    monkeypatch.setattr(engine, "_maybe_condense", condense)
-    engine.compress(_messages(), current_tokens=190_000)
-    assert kept_while_running == [60], "a later map call of the same compaction has nothing to reuse"
-    assert engine._last_compression_status == ("degraded_fail_open" if fails else "compacted")
-    assert engine._stored_row_identity_cache == {}
 
 
 def test_slow_steps_that_each_advance_commit_and_are_timed(engine, monkeypatch, caplog):

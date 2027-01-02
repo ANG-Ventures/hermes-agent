@@ -968,14 +968,17 @@ class TestSessionEndFlushAfterCompaction:
     (173 and 118, "skipped scaffold-only prefix")."""
 
     @staticmethod
-    def _compacted(tmp_path):
+    def _compacted(tmp_path, ids=False):
         cfg = LCMConfig(database_path=str(tmp_path / "lcm.db"), leaf_chunk_tokens=120, condensation_fanin=2,
-                        fresh_tail_count=6, context_threshold=0.05, incremental_max_depth=3)
+                        fresh_tail_count=6, context_threshold=0.05, incremental_max_depth=3,
+                        **({"replay_identity": "uid"} if ids else {}))
         eng = LCMEngine(config=cfg, hermes_home=str(tmp_path))
         eng.on_session_start(SESSION, platform="discord")
         history = [{"role": "system", "content": "You are Apollo."}]
         for i in range(30):
             history.extend(_turn(i))
+        if ids:
+            history = [{**m, "message_uid": f"u{i}"} for i, m in enumerate(history)]
         compressed = eng.compress([dict(m) for m in history], current_tokens=10**9)
         assert eng._last_compression_status == "compacted"
         assert len(compressed) < len(history)
@@ -988,11 +991,11 @@ class TestSessionEndFlushAfterCompaction:
         assert _rows(tmp_path) == n0
 
     def test_in_place_compaction_boundary_appends_only_the_new_rows(self, tmp_path):
-        eng, history, compressed = self._compacted(tmp_path)
+        eng, history, compressed = self._compacted(tmp_path, ids=True)
         n0 = _rows(tmp_path)
         eng.on_session_end(SESSION, [dict(m) for m in history])
         eng.on_session_start(SESSION, platform="discord", boundary_reason="compression", old_session_id=SESSION)
-        new = _turn(30, call_prefix="toolu")
+        new = [{**m, "message_uid": f"n{i}"} for i, m in enumerate(_turn(30, call_prefix="toolu"))]
         eng.ingest([dict(m) for m in compressed] + new)
         assert _rows(tmp_path) == n0 + len(new)
 

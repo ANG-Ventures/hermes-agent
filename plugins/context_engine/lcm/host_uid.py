@@ -374,7 +374,7 @@ def bind(store: MessageStore, session_id: str, pairs: Iterable[tuple[int, Unpack
     """Give rows stored before the ids theirs: ``(store_id, uid, *ids merged into it)`` each. Fills NULL only; a row
     that has merged ids and no own id gets one when the merged ids are the same. An id is never put on a second row of
     the session, except on a copy with other messages merged in. The rows are listed under ``host_uid_bound:<session>``
-    in ``metadata``, in the same transaction, so the change can be undone (merged ids a row had before go too):
+    in ``metadata``, in the same transaction. The undo takes the merged ids a row had before too. It can be undone:
 
         UPDATE messages SET host_uid = NULL, host_absorbed_uids = NULL WHERE store_id IN (
             SELECT j.value FROM metadata m, json_each(m.value) j WHERE m.key LIKE 'host_uid_bound:%');

@@ -19,8 +19,7 @@ from plugins.context_engine.lcm.engine import LCMEngine
 from session_rules.turns import MESSAGE_UID
 
 TEXT_MATCHERS = ("_reconcile_ingest_cursor_from_store", "_find_reconciled_cursor_for_store_tail",
-                 "_tool_call_anchored_replay_cursor", "_compacted_replay_stored_tail_overlap",
-                 "_rebind_replay_stored_window_overlap", "_compute_store_id_map_for_messages")
+                 "_tool_call_anchored_replay_cursor")
 
 
 def row(uid, content, role="user", **extra):
@@ -164,14 +163,14 @@ def test_a_new_row_is_counted_when_the_ids_alone_decide(home):
     assert home.ids("s") == [(None, None), ("b", None), ("c", None)]
 
 
-@pytest.mark.parametrize("merged", ['["b"]', '["x"]'])
-def test_a_stored_row_that_has_only_merged_ids_is_unproven_and_left_alone(home, merged):
-    """Its ids may contradict the live row's, and the undo would clear them."""
+@pytest.mark.parametrize("merged, bound", [('["b"]', 2), ('["x"]', 1)])
+def test_a_stored_row_that_has_only_merged_ids_is_bound_when_they_are_the_live_rows(home, merged, bound):
+    """Other ids contradict the live row's, and the row is left alone."""
     home.session("s", [row("a", "one"), row("b", "two"), row("c", "answer", "assistant")])
     with sqlite3.connect(home.path / "lcm.db") as conn:
         conn.execute("UPDATE messages SET host_absorbed_uids = ? WHERE role = 'user'", (merged,))
-    assert home.bind() == home.bind(apply=True) == {"s": ("merged", 2, 1, 1, 0)}
-    assert home.ids("s") == [(None, merged), ("c", None)]
+    assert home.bind() == home.bind(apply=True) == {"s": ("merged", 2, bound, 2 - bound, 0)}
+    assert home.ids("s") == [("a" if bound == 2 else None, merged), ("c", None)]
 
 
 def test_a_session_a_resume_binds_is_left_to_it_unless_it_is_named(home):
