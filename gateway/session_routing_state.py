@@ -31,7 +31,7 @@ logger = logging.getLogger("gateway.session")
 # Spacing between retries of a whole-index save that reached sessions.json but not state.db.
 ROUTING_DB_RETRY_INTERVAL_S = 5.0
 ROUTING_UNREAD_SAY_S = 300.0
-OUTAGE_NOTE = "_outage"  # the key of ``outage_note`` in sessions.json; no reader takes a "_" key for a route
+README = "_README"  # the one key of sessions.json that is no route: other programs refuse a file with a second one
 
 # What a route's resume mark is made of, unset.
 RESUME_RESET: dict[str, Any] = dict(
@@ -279,12 +279,13 @@ class RoutingIndexState:
                 continue
             self.mark_db_sync(failed=True)
 
-    def outage_note(self) -> dict[str, Any]:
-        """What a sessions.json saved while state.db's index is unread says of itself: whose /yolo off the start only
-        assumed, which is no choice after a restart either, whose is an old release's ``yolo: false`` (``_off_in_file``),
-        and when, so that it is no version state.db ever finished. A route that moved has its off under its old key."""
+    def readme(self, text: str) -> str | list[Any]:
+        """The ``README`` of a sessions.json: *text*, and behind it what one saved while state.db's index is unread says
+        of itself (``note_file_offs`` reads it): whose /yolo off the start only assumed, which is no choice after a
+        restart either, whose is an old release's ``yolo: false`` (``_off_in_file``), and when, so that it is no version
+        state.db ever finished. A route that moved has its off under its old key."""
         if not self.awaits_db_reconcile:
-            return {}
+            return text
         assumed, legacy = [], []
         for key, entry in list(self.entries.items()):
             if entry.yolo is False and entry.yolo_unconfirmed:
@@ -293,11 +294,12 @@ class RoutingIndexState:
                     assumed.append(key)
                 elif "yolo_toggle" not in off:
                     legacy.append(key)
-        return {OUTAGE_NOTE: {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy}}
+        return [text, {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy}]
 
     def note_file_offs(self, in_file: dict[str, Any]) -> None:
-        """Keep the rows of sessions.json that have a /yolo off, by what its ``outage_note`` says of them."""
-        note = in_file.get(OUTAGE_NOTE)
+        """Keep the rows of sessions.json that have a /yolo off, by what its ``readme`` says of them."""
+        readme = in_file.get(README)
+        note = readme[-1] if isinstance(readme, list) and readme else None
         assumed, legacy = ((note.get(name) or () for name in ("yolo_assumed", "yolo_legacy"))
                            if isinstance(note, dict) else ((), ()))
         self.file_yolo_offs = {
