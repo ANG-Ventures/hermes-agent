@@ -8,6 +8,7 @@ slot on ``fire_claim["extra_slot"]``; every later step (``claim_dispatch``, ``ma
 reads that stamp, so a crash between claim and completion leaves ``next_run_at`` on the slot.
 """
 from datetime import datetime, timedelta
+from itertools import takewhile
 from typing import Any, Optional
 
 from cron import skew_cuts
@@ -183,6 +184,28 @@ def asked_since(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
     return claimed is not None and queued(job) and not _died_queued(job, claimed)
 
 
+def refused_since(job_id: str, execution_id: str) -> bool:
+    """Was a fire of the job refused after the run *execution_id* was claimed?"""
+    from cron.executions import is_refused, list_executions
+
+    since = takewhile(lambda row: row["id"] != execution_id, list_executions(job_id=job_id))  # newest first
+    return any(is_refused(row) for row in since)
+
+
+def refused_fire_owed(job: dict[str, Any], execution_id: str) -> bool:
+    """A recurring job whose lost run *execution_id* had a fire refused over it, and that still has a queued run-now or
+    a slot that came due since. Recording the lost run on the job would drop both (``mark_job_run``); the run that is
+    owed records its own outcome."""
+    from cron.jobs import _instant_at_or_before, _parse_aware, _hermes_now
+
+    if (job.get("schedule") or {}).get("kind") == "once":
+        return False
+    due = _parse_aware(job.get("next_run_at"))
+    if not (queued(job) or job.get("pending_slot") or due is not None and _instant_at_or_before(due, _hermes_now())):
+        return False
+    return refused_since(job["id"], execution_id)
+
+
 def _past_grace(job: dict[str, Any], now: datetime) -> bool:
     """Nobody started the queued run-now in its grace, and no store outage or dispatch hold explains that."""
     from cron import store_health
@@ -206,12 +229,13 @@ def request_waits(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
             and (job_catches_up(job) or not _past_grace(job, _hermes_now())))
 
 
-def keep_request(job: dict[str, Any]) -> None:
-    """Leave only the queued run-now (``request_waits``): the slot under it is used up."""
-    from cron.jobs import _note_occurrence
+def keep_request(job: dict[str, Any], success: bool, error: Optional[str], status: Optional[str] = None) -> None:
+    """Record the outcome of the run that used up the slot, and leave only the queued run-now (``request_waits``)."""
+    from cron.jobs import _record_run_outcome, _hermes_now
 
-    _note_occurrence(job["id"], finished=False)
-    job[RESTORE_KEY] = None
+    request = {**held_markers(job), RESTORE_KEY: None}
+    _record_run_outcome(job, success, error, None, status, _hermes_now().isoformat())
+    job.update(request)
     _free_dispatch(job)
 
 
@@ -237,18 +261,19 @@ def _free_dispatch(job: dict[str, Any]) -> None:
         repeat["completed"] = min(int(repeat.get("completed") or 0), times - 1)
 
 
-def slot_used_or_release(job_id: str, attempt: dict[str, Any]) -> bool:
+def slot_used_or_release(job_id: str, attempt: dict[str, Any], success: bool = False, error: Optional[str] = None,
+                         status: Optional[str] = None) -> bool:
     """True, and nothing written: the lost run took the job's slot and nothing else waits. Else the pending slot of a
-    one-shot is not the one it was for, or a run-now was queued since: like a hand run's, its ledger row stays and the
-    job only loses the dead claims, as a ``last_run_at`` would say the job ran. Also False without the fire fence, when
-    ``mark_job_run`` writes nothing either."""
+    one-shot is not the one it was for: like a hand run's, its ledger row stays and the job only loses the dead claims,
+    as a ``last_run_at`` would say the job ran. Or a run-now was queued since: the outcome given here is recorded and the
+    run-now stays. Also False without the fire fence, when ``mark_job_run`` writes nothing either."""
     from cron.jobs import _under_fire_fence, _with_job, save_jobs
 
     def apply(jobs, _i, job):
         if left_slot(job, attempt):
             keep_slot(job, attempt)
         elif request_waits(job, attempt):
-            keep_request(job)
+            keep_request(job, success, error, status)
         else:
             return True
         for claim in ("fire_claim", "run_claim"):

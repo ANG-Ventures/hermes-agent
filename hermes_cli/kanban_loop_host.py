@@ -354,13 +354,18 @@ def _also_answers() -> dict[int, frozenset[str]]:
     return {int(port): frozenset(hosts.split(", ")) - {"none"} for port, hosts in _ALSO.findall(_readiness())}
 
 
-def _door_hosts(url: Optional[str]) -> Optional[frozenset[str]]:
+def _door_hosts(url: Optional[str], unnamed: Optional[frozenset[str]] = None) -> Optional[frozenset[str]]:
     """The pool hosts that serve the provider at ``url``; None is all of them. A loopback one is a relay door each host
-    runs itself: green covers the door every green host was asked for, and another door only where it answered."""
+    runs itself: green covers the door every green host was asked for, and another door only where it answered. ``unnamed``: the answer
+    for a loopback one when the table does not name the door it asked for."""
     if not url:
         return frozenset()
     parts, door = urlsplit(url), _DOOR.search(_readiness())
-    if parts.hostname not in ("127.0.0.1", "localhost", "::1") or door is None or parts.port == int(door[1]):
+    if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if door is None:
+        return unnamed
+    if parts.port == int(door[1]):
         return None
     return _also_answers().get(parts.port or 0, frozenset())
 

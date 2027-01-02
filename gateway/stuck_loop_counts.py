@@ -329,3 +329,62 @@ def suspend_stuck_loop_sessions(path: Path, store: Any, threshold: int) -> int:
     if ok:
         drop_restart_failure_counts(path, stuck_keys)
     return len(suspended_keys)
+
+
+def unanswered_messages(rows: Iterable[dict]) -> int:
+    """How many stored messages of a person no finished reply follows."""
+    from gateway.response_filters import is_machinery_display_kind
+    from session_rules.origin import is_human
+    from session_rules.turns import is_interrupted_fragment
+    waiting = 0
+    for row in rows:
+        if row.get("role") == "user":
+            waiting += bool(row.get("content") and is_human(row) and not is_machinery_display_kind(row.get("display_kind")))
+        elif (row.get("role") == "assistant" and row.get("content") and not row.get("tool_calls")
+              and row.get("finish_reason") != "interrupt_close" and not is_interrupted_fragment(row)):
+            waiting = 0
+    return waiting
+
+
+def unanswered_notice(count: int, person: str = "") -> str:
+    """*person*: who wrote them, in a channel where each person has a conversation of their own."""
+    whose, it = f"{person}, your" if person else "The", "it" if count == 1 else "them"
+    what = f"{whose} last message here was" if count == 1 else f"{whose} last {count} messages here were"
+    return (f"⚠️ {what} not answered. The gateway stopped several times in a row while it was working in this chat, "
+            f"so I did not try again. Please send {it} again if you still need an answer. Your next message starts a "
+            "new conversation; /resume brings the old one back.")
+
+
+async def tell_unanswered(runner: Any) -> None:
+    """Owe each chat a breaker suspended mid-turn a notice that its message was not answered. Every start runs it, so
+    a suspension made during a stop, or by a start that was killed, is told too. The notice is in the delivery ledger
+    before the resume mark is cleared; until then the chat's messages do not count as finished
+    (``SessionStore.owes_unanswered_notice``)."""
+    from gateway.bot_peer_notices import automatic_notices_allowed
+    from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_boot_notice
+    from gateway.run import _is_messaging_resume_source
+    from gateway.session_lifecycle import awaits_unanswered_notice
+
+    store = runner.async_session_store
+    for entry in await store.snapshot_entries():
+        origin, key = entry.origin, entry.session_key
+        if not awaits_unanswered_notice(entry) or not _is_messaging_resume_source(origin):
+            continue
+        try:
+            count = unanswered_messages(await store.load_transcript_rows(entry.session_id))
+            if count and automatic_notices_allowed(origin):
+                if not await asyncio.to_thread(ledger_enabled):
+                    logger.warning("Suspended chat %s has an unanswered message and cannot be told: "
+                                   "gateway.delivery_ledger is off", key)
+                    continue
+                own = origin.chat_type != "dm" and origin.user_id and key.endswith(f":{origin.user_id}")
+                text = unanswered_notice(count, origin.user_name or "" if own else "")
+                await asyncio.to_thread(
+                    record_boot_notice, content=text, session_key=key, platform=origin.platform.value,
+                    obligation_id=compute_obligation_id(key, f"unanswered:{entry.last_resume_marked_at}", text),
+                    chat_id=origin.chat_id, thread_id=origin.thread_id, adapter_profile=entry.transport_profile,
+                    routing_metadata={k: getattr(origin, k) for k in ("scope_id", "user_id", "profile")})
+                logger.warning("PHASE=unanswered_notice key=%s messages=%d", key, count)
+            await store.clear_resume_pending(key, marked_at=entry.last_resume_marked_at)
+        except Exception:
+            logger.warning("Suspended chat %s: its unanswered message is not told yet", key, exc_info=True)

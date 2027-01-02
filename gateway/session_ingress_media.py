@@ -242,6 +242,7 @@ def ingress_fingerprint(payload, raw=None):
     envelope.pop('one_message', None)  # nor this one
     envelope.pop('delivery_id', None)  # nor this one
     envelope.pop('sent', None)  # nor this one
+    envelope.pop('inbound_record', None)  # nor this one
     if 'media' in envelope:
         envelope['media'] = [[media['sha256'], media['size']] for media in envelope['media']]
     received = {**payload, 'native_text_v1': envelope}

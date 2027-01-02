@@ -4,7 +4,10 @@ from __future__ import annotations
 import argparse
 import os
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -104,6 +107,18 @@ def test_a_release_runs_under_the_sqlite_provider_too(home, capsys):
         path.unlink()
     code, out = _run(capsys, "release", session_id="b", accept_loss=True)
     assert code == 0 and out[-1].split("\t")[::3] == ["b", "released"] and _states(home)["b"] is None
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("limit, code", [("-Sn 256", 0), ("-n 256", 1)], ids=["soft", "soft and hard"])
+def test_prepare_raises_its_own_soft_limit_of_open_files(limit, code, home):
+    """A Mac gives a shell 256. Where the hard limit is as low, the refusal is the one line and nothing is made."""
+    done = subprocess.run(
+        ["sh", "-c", f'ulimit {limit} && exec "$@"', "sh", sys.executable, "-m", "hermes_cli.main", "sessions", "prepare"],
+        cwd=Path(__file__).parents[2], capture_output=True, text=True, timeout=120)
+    assert (done.returncode, _prepared(home)) == (code, code == 0), done.stdout + done.stderr
+    assert "Traceback" not in done.stderr
+    assert ("257 made" if code == 0 else "session files need 400") in done.stdout
 
 
 def test_prepare_heat_and_fold_print_one_line_per_session(home, capsys):

@@ -1,5 +1,5 @@
 """``gateway.*`` defaults for the person who runs the gateway: reaching him, and his off switches.
-Also ``delegation.boomerang.*``. Pure data, like ``config_defaults``."""
+Also ``delegation.boomerang.*`` and ``goals.*``. Pure data, like ``config_defaults``."""
 
 from typing import Any
 
@@ -69,3 +69,37 @@ BOOMERANG_DEFAULTS: dict[str, Any] = {"wake_child": {
     "placement": {},  # <event type>: "studio" (a gateway thread, every type not named) | "pool" (main_train only)
     "pool_profile": "",  # worker profile a pool child runs as; required for placement "pool"
 }}
+
+# The ``goals`` block (/goal); every key is explained in the user guide's goals page.
+GOALS_DEFAULTS: dict[str, Any] = {
+    # Max continuation turns before auto-pause (/goal resume) — guards against judge false
+    # negatives and unbounded spend.
+    "max_turns": 20,
+    # Gateway: a turn whose tool calls were all reads (or none: a NO_REPLY, a page answered in
+    # chat) and that the user did not author queues no continuation; the idle check-in is the
+    # next nudge. True restores a continuation after every judged-continue turn.
+    "nudge_on_read_only_turns": False,
+    # Gateway: true lets a continuation the goal queued itself queue the next one (old behaviour).
+    # False: the next goal turn is a message, a completion event or the idle check-in.
+    "self_chain": False,
+    # Gateway: true posts the routine "↻ Continuing toward goal (n/m)" line in chat after every
+    # judged-continue turn. False (default) keeps it in the log; pauses, parks and completions post.
+    "announce_continuations": False,
+    # Gateway: once an hour, an ACTIVE goal/loop whose session no routed key holds and that
+    # was idle this many days is retired as ``orphaned`` (/goal resume restores). 0 = off.
+    "orphan_gc_days": 7,
+    # Gateway: before the goal loop starts a turn of its own, run ``command <session id>``. It prints one
+    # JSON line {"verdict": "work"|"nothing"|"unknown", "items": [...], "out": [...]}; on ``nothing`` the
+    # goal waits for an event instead. off = never run; shadow = run and log only; on = act on it.
+    "pre_turn_probe": {
+        "mode": "off",
+        "sessions": [],  # only these session ids; empty = every goal
+        "command": "",
+        "timeout_s": 60,
+        "max_wait_minutes": 120,  # longest a goal waits without a turn, whatever the probe says
+        "recheck_minutes": 10,  # how often a waiting goal is probed
+        # Turns a goal still gets while the probe says ``nothing``, then one every max_wait_minutes.
+        # 58, not 60: inside the providers' one-hour prompt cache.
+        "quiet_schedule_minutes": [30, 30, 58, 58],
+    },
+}

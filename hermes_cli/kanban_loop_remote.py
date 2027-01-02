@@ -486,14 +486,15 @@ def pack_turns(home: Path) -> dict[str, Any]:
         return {"turns_unread": f"{type(exc).__name__}: {exc}"}
 
 
-def send_transcript_home(link: Link, home: Path) -> None:
+def send_transcript_home(link: Link, home: Path, **shown: Any) -> None:
     """Send a snapshot of the per-run store, and the run's turns, over ``link`` for the stub to import. Never raises: a
-    store that was not imported stays on this host, and the dispatcher fetches it (``kanban_loop_transcript``)."""
+    store that was not imported stays on this host, and the dispatcher fetches it (``kanban_loop_transcript``).
+    ``shown``: a helper's grant."""
     store = home / "state.db"
     if not store.exists():
         return
     try:
-        why = "" if link.request("transcript", store=pack_store(store), **pack_turns(home)) else "the stub refused it"
+        why = "" if link.request("transcript", store=pack_store(store), **pack_turns(home), **shown) else "the stub refused it"
     except Exception as exc:
         why = f"{type(exc).__name__}: {exc}"
     if why:

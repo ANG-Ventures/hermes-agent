@@ -9472,8 +9472,9 @@ def _validate_comment_args(
 
 
 def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False) -> None:
-    """Refuse a ``deadman: hold`` line the deadman would not honour, and an operator's ``merge-hold: release`` line with
-    more text on it (:func:`kanban_records_pr_state.check_release`), judged on the author as
+    """Refuse a ``deadman: hold`` line the deadman would not honour, an operator's ``merge-hold: release`` line with
+    more text on it and a ``merge-hold:`` line that names no checkable end
+    (:func:`kanban_records_pr_state.check_release`, ``check_merge_hold``), judged on the author as
     :func:`add_comment` STORES it (subagent marker included). A caller that writes its comment after
     a lifecycle transition calls this first, so a refusal never strands the transition (Prism e233b2a07b96)."""
     from hermes_cli.kanban_close_on_guard import check_hold_author
@@ -9482,6 +9483,7 @@ def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool =
         author = author.strip() + SUBAGENT_AUTHOR_MARKER
     check_hold_author(task_id, author, body)
     _krstate.check_release(author, body, unproven=unproven)
+    _krstate.check_merge_hold(task_id, author, body)
 
 
 # Bound on an unhonoured ``--author`` label kept for forensics (see add_comment).

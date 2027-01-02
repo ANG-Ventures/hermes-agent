@@ -17,6 +17,7 @@ from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_home_files as khf
+from hermes_cli import kanban_move_fit as fitness
 from hermes_cli import kanban_worker_pool as kwp
 
 from tests.hermes_cli import test_kanban_coordinator as _moves
@@ -631,6 +632,6 @@ def test_a_new_home_that_would_book_pins_unjudged_is_not_fit():
     does not travel with the board."""
     old = {"host": "a", "commit": "1" * 40, "pool_hosts": 2, "problems": [], "unified": True}
     with pytest.raises(kco.MoveRefused, match="kanban.admission"):
-        kco._refuse_unfit(old, {**old, "host": "b", "unified": False})
-    kco._refuse_unfit({**old, "unified": False}, {**old, "host": "b", "unified": False})
-    kco._refuse_unfit(old, {**old, "host": "b"})
+        fitness.refuse_unfit(old, {**old, "host": "b", "unified": False})
+    fitness.refuse_unfit({**old, "unified": False}, {**old, "host": "b", "unified": False})
+    fitness.refuse_unfit(old, {**old, "host": "b"})

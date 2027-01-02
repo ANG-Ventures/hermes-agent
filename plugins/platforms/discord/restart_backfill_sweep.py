@@ -26,8 +26,9 @@ A message this gateway heard live is never read back, by age or by position. One
 row (a command, a typed answer to a question, a typed approval, one a gate refused, one dropped by ``/new``,
 ``/queue clear``, ``/mute`` or the emergency stop) is not run by a later start; one it had not finished is, inside
 ``UNFINISHED_WITHIN_S``: a message counts as finished only when the transcript holds it or the gateway said it
-consumed, refused or dropped it, not when it was parked, queued or handed to a turn. Within one process a message
-it heard or ran is not given again.
+consumed, refused or dropped it, not when it was parked, queued or handed to a turn. One whose chat a breaker
+suspended mid-turn is finished only once the chat is owed the notice that it was not answered. Within one process a
+message it heard or ran is not given again.
 
 A command, heard live or typed while away, is unfinished until it begins (``note_command_starts``): parked while the
 gateway starts or queued behind a turn when the process died, it is run by the next start. It is written down as
@@ -232,6 +233,9 @@ async def _recover_unfinished(sweep: _Sweep, channel: Any, mid: int, msg: Any = 
     answered, present = already_taken(sweep.adapter, None, str(mid))
     if answered and not present and turn:
         answered, present = already_taken(sweep.adapter, None, str(turn))  # it ran inside that turn
+    if present and any(sweep.adapter._session_store.owes_unanswered_notice(str(one)) for one in (mid, turn) if one):
+        sweep.skipped_held += 1
+        return True  # its turn was cut, will not resume, and nobody was told: unfinished until the chat is
     if answered and (present or mid <= sweep.stale):
         sweep.left_out += not present and mid <= sweep.oldest
         sweep.given_up += not present and mid > sweep.oldest

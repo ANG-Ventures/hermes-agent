@@ -21,8 +21,9 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from fabric.connector.core.auth import LinkRefused
+from fabric.connector.core.media import NotTheFile, file_of
 from fabric.connector.core.server import ConnectorServer, Frame, Link
-from fabric.connector.telegram.inbound import ID_MARK
+from gateway.inbound_record import ID_MARK
 from gateway.platforms.base import SendResult
 from gateway.relay.media import MEDIA_MAX_BYTES, filename_from_header
 
@@ -160,14 +161,19 @@ class TelegramOutbound:
         path = self._server.media.get(media_id)
         if path is None:
             return _failed("the uploaded file is no longer here")
+        try:
+            file = str(await asyncio.to_thread(file_of, action, path))
+        except (NotTheFile, OSError) as refused:
+            logger.error("connector: a file for chat %s was not posted: %s", chat_id, refused)
+            return _failed(str(refused))
         if kind == "image":
-            result = await adapter.send_image_file(chat_id, str(path), caption, **where)
+            result = await adapter.send_image_file(chat_id, file, caption, **where)
         elif kind == "video":
-            result = await adapter.send_video(chat_id, str(path), caption, **where)
+            result = await adapter.send_video(chat_id, file, caption, **where)
         elif kind in {"voice", "audio"}:
-            result = await adapter.send_voice(chat_id, str(path), caption, is_voice=kind == "voice", **where)
+            result = await adapter.send_voice(chat_id, file, caption, is_voice=kind == "voice", **where)
         else:
-            result = await adapter.send_document(chat_id, str(path), caption, file_name=action.get("filename"), **where)
+            result = await adapter.send_document(chat_id, file, caption, file_name=action.get("filename"), **where)
         if result.success and path.parent.parent == self._uploads:  # else the same frame may come again
             await asyncio.to_thread(shutil.rmtree, path.parent, True)
         return _answer(result)

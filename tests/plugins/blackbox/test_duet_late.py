@@ -325,32 +325,152 @@ def test_a_step_with_no_amount_says_why(no_watcher):
     assert row("cut") == ("partial", pytest.approx(0.5)) and _reasons("cut") == ["in_later_turn", dr.CARRIED, None]
 
 
-def test_a_worker_turn_that_came_home_gets_its_late_amount_from_the_root_homes_watcher(ledger, tmp_path, monkeypatch):
-    """The worker's process is gone, and its turn came home long after it ended. One ledger that cannot be read does not
-    keep the others back. (t_738fa86f: $60.39 on 2026-12-31)"""
-    from plugins.blackbox import duet_late, move, store
-    end, row, sweep, owed = ledger
-    profile, run = tmp_path / "profiles" / "daedalus", tmp_path / "run" / "profiles" / "daedalus"
+def _home(root, name):
+    """A live profile's home."""
+    home = root / "profiles" / name
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("{}")
+    return home
+
+
+def _rows(home):
+    from plugins.blackbox import store
+    with store._connect(home / "blackbox" / "turns.db") as conn:
+        return [tuple(r) for r in conn.execute("SELECT turn_id, cost_status, round(cost_usd, 4) FROM turns ORDER BY 1")]
+
+
+def _in(home, monkeypatch, end, **turns):
+    """Turns in ``home``'s ledger that ended past WATCH_S."""
     with monkeypatch.context() as there:
-        there.setattr(duet_late, "watch", lambda record: None)
-        there.setenv("HERMES_HOME", str(run))
-        end("unsettled", _step(1))
-        end("settled", _step(2, "1.0"))
-        _ended_long_ago("unsettled", "settled")
-        sent = move.pack(run)
+        there.setenv("HERMES_HOME", str(home))
+        for turn_id, receipt in turns.items():
+            end(turn_id, receipt)
+        _ended_long_ago(*turns)
+
+
+@pytest.fixture
+def tick(monkeypatch):
+    """The dispatcher's tick, with the hook as the plugin registers it."""
+    import plugins.blackbox as bb
+    from plugins.blackbox import duet_late
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.plugins import get_plugin_manager
+    monkeypatch.setattr(duet_late, "_profiles_due", 0.0)
+    hooks = {}
+
+    class Ctx:
+        def register_hook(self, name, fn):
+            hooks[name] = [fn]
+
+        def __getattr__(self, name):
+            return lambda *a, **kw: None
+    bb.register(Ctx())
+    monkeypatch.setattr(get_plugin_manager(), "_hooks", hooks)
+    return lambda **kw: kb._fire_dispatch_tick_hook(kb.DispatchResult(), board="default", **kw)
+
+
+def test_a_worker_turn_that_came_home_gets_its_late_amount_with_no_duet_turn_here(
+        no_watcher, tick, tmp_path, monkeypatch):   # Prism 9969398e9dd4
+    """The worker's process is gone, and its turn came home long after it ended. This process dialed no shim. One ledger
+    that cannot be read does not keep the others back. (t_738fa86f: $60.39 on 2026-12-31)"""
+    from types import SimpleNamespace
+
+    from plugins.blackbox import duet_late, move, store
+    end, row, sweep, owed = no_watcher
+    profile, run = _home(tmp_path, "daedalus"), tmp_path / "run" / "profiles" / "daedalus"
+    _in(run, monkeypatch, end, unsettled=_step(1), settled=_step(2, "1.0"))
+    with monkeypatch.context() as there:
         there.setenv("HERMES_HOME", str(profile))
-        assert move.take(sent, "pool-1") == 2
-    torn = tmp_path / "profiles" / "a-torn-one" / "blackbox" / "turns.db"
-    torn.parent.mkdir(parents=True)
+        assert move.take(move.pack(run), "pool-1") == 2
+    torn = _home(tmp_path, "a-torn-one") / "blackbox" / "turns.db"
+    torn.parent.mkdir()
     torn.write_bytes(b"no database" * 99)
     owed.update(unsettled=[_late(1, 4.2372)], settled=[_late(3, 0.5)])
-
-    def booked():
-        with store._connect(profile / "blackbox" / "turns.db") as conn:
-            return [tuple(r) for r in conn.execute("SELECT turn_id, cost_status, round(cost_usd, 4) FROM turns ORDER BY 1")]
-    end("root", _step(9, "1.0"))
+    url = dr.shim_url()
+    monkeypatch.setattr(dr, "_shim_url", None)
+    monkeypatch.setattr(duet_late, "get_provider_profile", lambda name: SimpleNamespace(base_url=url))
+    before = _rows(profile)
+    tick(dry_run=True)
+    assert duet_late._profiles_due == 0.0 and _rows(profile) == before
+    tick()
     want = [("settled", "estimated", 1.5), ("unsettled", "estimated", 4.2372)]
-    _until(booked, want)
-    duet_late.sweep_profiles(dr.shim_url())     # once: the shim gives the same amounts again
-    assert booked() == want
+    _until(lambda: _rows(profile), want)
+    duet_late.sweep_profiles(url)     # once: the shim gives the same amounts again
+    assert _rows(profile) == want
     assert store.get_turn("unsettled") is None
+
+
+def test_the_dispatchers_ticks_start_one_pass_each_ten_minutes(no_watcher, tick, monkeypatch):
+    from plugins.blackbox import duet_late
+    passes = []
+    monkeypatch.setattr(duet_late, "sweep_profiles", passes.append)
+    tick()
+    tick()
+    _until(lambda: len(passes), 1)
+    monkeypatch.setattr(duet_late, "_profiles_due", time.monotonic())
+    tick()
+    _until(lambda: len(passes), 2)
+
+
+def test_a_settled_worker_turn_of_this_homes_own_ledger_is_asked_about(no_watcher):   # Prism 5729ce04624c
+    from plugins.blackbox import duet_late, store
+    end, row, sweep, owed = no_watcher
+    for t in ("worker", "chat"):
+        end(t, _step(1, "1.0"))
+        owed[t] = [_late(3, 0.5)]
+    _ended_long_ago("worker", "chat")
+    with store._connect() as conn:
+        conn.execute("UPDATE turns SET placement_host = 'pool-1' WHERE turn_id = 'worker'")
+    for _ in range(2):
+        duet_late.sweep_profiles(dr.shim_url())
+        assert row("worker") == ("estimated", pytest.approx(1.5))
+        assert row("chat") == ("estimated", pytest.approx(1.0))   # its own process watched it
+
+
+def test_one_pass_waits_once_for_a_shim_that_is_away(no_watcher, tmp_path, monkeypatch):   # Prism a78c588be302
+    from plugins.blackbox import duet_late
+    import plugins.blackbox as bb
+    end, row, sweep, owed = no_watcher
+    homes = [_home(tmp_path, name) for name in ("one", "two", "three")]
+    for n, home in enumerate(homes):
+        _in(home, monkeypatch, end, **{"t%d" % n: _step(n)})
+    gone = "http://127.0.0.1:1/v1"
+    monkeypatch.setattr(bb, "_config", lambda: {"enabled": True, "duet_late_urls": [gone]})
+    real, asked = duet_late._ask, []
+    monkeypatch.setattr(duet_late, "_ask", lambda url, *a: asked.append(url) or real(url, *a))
+    duet_late.sweep_profiles(dr.shim_url())
+    assert asked.count(gone) == 1 and len(asked) == 4
+    for home in homes:   # that shim may still have the amount: no turn is closed
+        with monkeypatch.context() as there:
+            there.setenv("HERMES_HOME", str(home))
+            assert _reasons("t%d" % homes.index(home)) == [dr.CARRIED]
+
+
+def test_one_pass_has_a_time_limit(no_watcher, tmp_path, monkeypatch):   # Prism e08770d33694
+    from plugins.blackbox import duet_late
+    end, row, sweep, owed = no_watcher
+    for n, name in enumerate(("one", "two")):
+        _in(_home(tmp_path, name), monkeypatch, end, **{"%s%d" % (name, i): _step(10 * n + i) for i in range(3)})
+    clock, asked = [1000.0], []
+
+    def slow(url, turn_id, *a):
+        asked.append(turn_id)
+        clock[0] += duet_late.PASS_S / 2
+        return True, []
+    monkeypatch.setattr(duet_late, "_ask", slow)
+    with monkeypatch.context() as m:
+        m.setattr(duet_late.time, "monotonic", lambda: clock[0])
+        duet_late.sweep_profiles(dr.shim_url())
+    assert len(asked) == 2
+
+
+def test_a_removed_profiles_ledger_is_left_alone(no_watcher, tmp_path, monkeypatch):   # Prism 4c38cbc26ffc
+    from plugins.blackbox import duet_late
+    from hermes_constants import mark_named_profile_deleted
+    end, row, sweep, owed = no_watcher
+    home = _home(tmp_path, "gone")
+    _in(home, monkeypatch, end, t1=_step(1))
+    owed["t1"] = [_late(1, 4.2372)]
+    mark_named_profile_deleted(home, incomplete=True)   # a delete that was cut off: the files are still there
+    duet_late.sweep_profiles(dr.shim_url())
+    assert _rows(home) == [("t1", "unknown", None)]

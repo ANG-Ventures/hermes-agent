@@ -9578,6 +9578,9 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     return parsed if parsed >= minimum else default
 
 
+_STUB_MODULES = ("hermes_cli.kanban_loop_stub", "hermes_cli.kanban_native_worker")
+
+
 def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
     """Put the running install's package root on a module-form worker's path.
 
@@ -9590,7 +9593,13 @@ def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
     root is version-safe to propagate; ``hermes_cli.main``'s own bootstrap
     then owns dependency activation as usual. A resolved shim path owns its
     imports and is left alone. Same pin cron's external worker uses (#112729).
+
+    A delegation unit and a worker's stub start from their commit's folder when ``commit_folders`` is on.
     """
+    if cmd[1:3] == ["-P", "-m"] and (cmd[3] in _STUB_MODULES or cmd[-1] == "delegation-unit"):
+        from hermes_cli.commit_folders import enter
+        if enter(cmd, env):
+            return
     if cmd[1:4] != ["-P", "-m", "hermes_cli.main"]:
         return
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath

@@ -86,7 +86,7 @@ def admission_fingerprint(*, canonical_target: str, payload: Any) -> str:
 
 
 REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
-_NATIVE_NOTES = frozenset({"written", "one_message", "delivery_id", "sent"})
+_NATIVE_NOTES = frozenset({"written", "one_message", "delivery_id", "sent", "inbound_record"})
 
 
 def retry_input(payload: Any) -> Any:
@@ -105,8 +105,8 @@ def retry_input(payload: Any) -> Any:
             for row in turn["history"]
         ]
         payload = {**payload, "api_turn_v1": {**turn, "history": history}}
-    # Who wrote which part of the text, whether it is one message, what its adapter names the delivery by and which
-    # messages it joins: the gateway's own notes, absent from a row an earlier build committed.
+    # Who wrote which part of the text, whether it is one message, what its adapter names the delivery by, which
+    # messages it joins and the adapter's record of the sender: the gateway's own notes, absent from a row an earlier build committed.
     native = payload.get("native_text_v1") if isinstance(payload, dict) else None
     if isinstance(native, dict) and not native.keys().isdisjoint(_NATIVE_NOTES):
         payload = {**payload, "native_text_v1": {key: value for key, value in native.items()
