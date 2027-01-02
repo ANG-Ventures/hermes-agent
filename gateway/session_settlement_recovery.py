@@ -424,11 +424,12 @@ async def replies_before(authority, ref, live, row):
     from gateway.obligation_resend import chat_resends
     store, since = authority_persistence(authority), _sent_at(authority, live, row)
     resends = chat_resends(authority.runner)
+    dated = row.get('admitted_at') is not None or row['owner_epoch'] != authority.epoch  # else: sent in this life
 
     def read():
         unknown = None
         try:
-            if ledger_enabled() and whole_since() > since:
+            if ledger_enabled() and whole_since() > since and dated:
                 unknown = 'unknown'
             waits = [(reply, fate, saved) for reply, (fate, saved) in _ledger(live.route)[0].items()
                      if fate != 'delivered' and saved >= since]

@@ -8,6 +8,7 @@ import asyncio
 
 import pytest
 
+from gateway.config import Platform
 from persistence.core.errors import AuthorityRefusal
 from tests.gateway.test_prompt_queued_controls import Turn, _call, _connection, _ledger, interactive
 from tests.gateway.test_session_authority_cancel_settlement import REF, _authority, _submit
@@ -51,9 +52,12 @@ async def test_stop_holds_the_queued_message_until_the_person_resumes(tmp_path, 
         assert ('follow-up', 'queued', None) in _ledger(authority.persistence)
         assert _held(frames) is True, 'viewers are not told the queue is held'
 
+        # A chat on the in-process queue, which a desktop view stopped.
+        authority.sessions['s'].source.platform, authority.runner.chat_queue_in_process = Platform.TELEGRAM, True
         resumed = await _call(conn, 'prompt.resume_queue')
         assert 'error' not in resumed, resumed
         await asyncio.wait_for(authority.sessions['s'].task, 30)
+        assert authority.persistence.state_meta.list_prefix('gateway.queue_') == (), 'a desktop resume leaves a row'
     assert turn.ran == ['running', 'follow-up']
     assert _held(frames) is False
 

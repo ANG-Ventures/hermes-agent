@@ -377,6 +377,7 @@ Semantics are honest at-least-once:
 - With `gateway.chat_queue_in_process: false`, messages queued in a chat before a response was saved, held by
   `/stop` or not, wait until that response is out, also across restarts. If it was given up (3 attempts, or a
   day old), the chat is told so before they run. If they wait longer than 15 minutes, the chat is told once.
+  If the ledger cannot be read, or was lost after they were sent, they wait too and the chat is told once.
   `/queue run` runs them without waiting.
 - A **file attached to a response** is redelivered by the same two rules. If the file is gone or its
   content has changed since the response, the chat gets a notice with its name instead.

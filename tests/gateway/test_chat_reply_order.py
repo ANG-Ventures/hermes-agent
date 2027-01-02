@@ -13,6 +13,7 @@ import pytest
 
 from agent.i18n import t
 from gateway.config import GatewayConfig, Platform
+from gateway.obligation_resend import chat_resends
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from tests.gateway.test_shared_busy_receive_loop import Adapter, _statuses
@@ -260,17 +261,20 @@ async def test_a_chat_is_told_once_that_its_messages_wait_behind_a_send_that_doe
 
 @pytest.mark.asyncio
 async def test_a_new_conversation_during_a_wait_leaves_the_chats_later_waits_working(monkeypatch, durable_chat_queue):
-    monkeypatch.setattr('gateway.session_settlement_recovery._OWED_REREAD_S', 0.3)
+    from hermes_constants import get_hermes_home
+    (get_hermes_home() / 'config.yaml').write_text('records: {turn_facts: "on"}\n')  # when a message was sent is stored
     chat = await _chat(monkeypatch)
+    monkeypatch.setattr('gateway.platforms.base._SEND_RETRY_INLINE_WAIT_CAP_SECS', 0)  # the ledger sends it again
+    chat.runner._running = True
     send, refused = chat.adapter.send, []
 
-    async def refuse_once(chat_id, content, *args, **kwargs):
-        for reply, seconds in (('reply to one', 300), ('reply to three', 3)):
+    async def refuse(chat_id, content, *args, **kwargs):
+        for reply, seconds in (('reply to one', 6), ('reply to three', 2)):
             if content.endswith(reply) and reply not in refused:
                 refused.append(reply)
-                return SendResult(success=False, error=f'flood_control:{seconds}')
+                return SendResult(success=False, error=f'flood_control:{seconds}', retry_after=seconds)
         return await send(chat_id, content, *args, **kwargs)
-    monkeypatch.setattr(chat.adapter, 'send', refuse_once)
+    monkeypatch.setattr(chat.adapter, 'send', refuse)
 
     async def queued_behind(first, second):
         chat.turns[first] = asyncio.Event()
@@ -282,10 +286,13 @@ async def test_a_new_conversation_during_a_wait_leaves_the_chats_later_waits_wor
         await asyncio.sleep(1)
         assert second not in chat.ran
     await queued_behind('one', 'two')
+    [first] = chat.authority.sessions.values()
+    route = first.route
     await chat.say('/new')
-    await asyncio.sleep(1)
+    await async_wait_until(lambda: first.route != route, what='the chat on another session, while the first one waits')
+    chat_resends(chat.runner)._wake()  # as the next settled reply does: the first wait looks again, and ends
     await queued_behind('three', 'four')
-    await async_wait_until(lambda: 'four' in chat.ran, timeout=20, what='the message that waited after /new')
+    await async_wait_until(lambda: 'four' in chat.ran, timeout=40, what='the message that waited after /new')
     assert any(text.endswith('reply to three') for text in chat.adapter.sent)
 
 
