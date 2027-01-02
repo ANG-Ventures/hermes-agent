@@ -43,7 +43,9 @@ if TYPE_CHECKING:
     from persistence import Persistence
 
 _BUSY_TIMEOUT_S = 5.0
-_USER_VERSION = 1  # a release that changes the schema raises it; an older one then leaves the file alone
+# A release that changes these tables raises it; an older one then leaves the file alone. _MERGES does not: an older
+# release can ignore those tables, and a merge it makes is then not in them, which proves no receiver.
+_USER_VERSION = 1
 _log = logging.getLogger(__name__)
 
 # Run inside a write's transaction (:func:`_migrate`), so two first writers cannot race and no reader sees half of it.
@@ -73,6 +75,16 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_conversations_current ON conversations (current_session_id)",
     # The recorded renames these rows have followed: a second time would take the rows of a later profile of that name.
     "CREATE TABLE IF NOT EXISTS followed_renames (rename_id TEXT PRIMARY KEY, followed_at INTEGER NOT NULL)",
+)
+# What a merge takes from the other tables, made by the first merge: a store without one has neither.
+_MERGES = (
+    # The address a merged row had: its own columns are wiped, so the survivor can take it.
+    """CREATE TABLE IF NOT EXISTS merged_addresses (
+  conversation_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, chat_id TEXT NOT NULL, thread_id TEXT NOT NULL,
+  participant_id TEXT NOT NULL, participant_alt_id TEXT)""",
+    # What each side of a merge ran itself. conversation_sessions gives the survivor the merged one's sessions too.
+    """CREATE TABLE IF NOT EXISTS own_sessions (
+  conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (conversation_id, session_id))""",
 )
 
 
@@ -562,6 +574,9 @@ def _list_session(conn: sqlite3.Connection, profile: str, session_id: str, conve
     conn.execute(
         "INSERT OR IGNORE INTO conversation_sessions (profile, session_id, conversation_id, started_at) "
         "VALUES (?, ?, ?, ?)", (profile, session_id, conversation_id, int(time.time())))
+    if _merges_kept(conn):
+        conn.execute("INSERT OR IGNORE INTO own_sessions SELECT ?1, ?2 WHERE EXISTS "
+                     "(SELECT 1 FROM own_sessions WHERE conversation_id = ?1)", (conversation_id, session_id))
 
 
 def _holders(conn: sqlite3.Connection, profile: str, session_id: str) -> list[str]:
@@ -983,7 +998,28 @@ def merge(loser_id: str, survivor_id: str) -> bool:
         return True
 
 
+def _merges_kept(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'own_sessions'").fetchone() is not None
+
+
+def _keep_merge(conn: sqlite3.Connection, loser: str, survivor: str) -> None:
+    """Keep what :func:`_merge` is about to wipe or mix: the address of *loser*, and what each of the two ran itself."""
+    for statement in _MERGES:
+        conn.execute(statement)
+    conn.execute("INSERT OR REPLACE INTO merged_addresses SELECT conversation_id, scope_id, chat_id, thread_id, "
+                 "participant_id, participant_alt_id FROM conversations WHERE conversation_id = ?", (loser,))
+    for side in (loser, survivor):
+        if conn.execute("SELECT 1 FROM own_sessions WHERE conversation_id = ?", (side,)).fetchone():
+            continue  # since an earlier merge, :func:`_list_session` keeps them
+        # An older release merged another one into it: its sessions are mixed, and only the current one is surely its own.
+        mixed = conn.execute("SELECT 1 FROM conversations WHERE merged_into = ?", (side,)).fetchone()
+        conn.execute("INSERT OR IGNORE INTO own_sessions " + (
+            "SELECT conversation_id, current_session_id FROM conversations WHERE conversation_id = ?" if mixed else
+            "SELECT conversation_id, session_id FROM conversation_sessions WHERE conversation_id = ?"), (side,))
+
+
 def _merge(conn: sqlite3.Connection, loser: str, survivor: str) -> None:
+    _keep_merge(conn, loser, survivor)
     _update(conn, loser, state="dead", merged_into=survivor, session_key=None,
             scope_id="", chat_id="", thread_id="", participant_id="", participant_alt_id=None)
     conn.execute("UPDATE conversations SET merged_into = ? WHERE merged_into = ?", (survivor, loser))
@@ -1001,51 +1037,73 @@ def ids_for(conversation_id: str) -> frozenset[str]:
             (live, live)))
 
 
-def took_in(conversation_id: str, session_id: str, *, profile: str) -> bool:
-    """Whether a conversation that ran *session_id* was merged into *conversation_id*. A merge wipes the key and address
-    of the merged row, and leaves what it ran."""
-    with _read() as conn:
-        return conn.execute("SELECT 1 FROM conversations WHERE merged_into = ? AND current_session_id = ? "
-                            "AND profile = ?", (conversation_id, session_id, profile)).fetchone() is not None
+def _ids(participant_id: str, participant_alt_id: Optional[str]) -> set[str]:
+    return {i for i in (participant_id, participant_alt_id) if i}
 
 
-def _is_of(chat: Conversation, asked: Address, member: set[str]) -> bool:
-    """Whether *chat*, in the *asked* chat, is the conversation of *member* (the one or two ids the address names)."""
+def _is_of(ids: set[str], asked: Address, member: set[str]) -> bool:
+    """Whether a conversation with *ids*, in the *asked* chat, is *member*'s (the one or two ids the address names)."""
     # Two Slack workspaces can share a channel id and a user id: without the workspace, equal ids prove nothing.
     # A Signal number can move to another account: when both sides name two ids, both must match.
-    ids = {i for i in (chat.participant_id, chat.participant_alt_id) if i}
     return bool((asked.scope_id or asked.platform != "slack") and member & ids and (member <= ids or ids <= member))
 
 
-def _ran_itself(chat: Conversation, session_id: str, *, profile: str) -> bool:
-    """Whether *chat*, or a conversation merged into it as its last session, ran *session_id*. A merge also hands over
-    the older sessions of the merged one, and the store does not tell them from its own: those are no proof."""
-    if chat.current_session_id == session_id or took_in(chat.conversation_id, session_id, profile=profile):
+def _ran_itself(conn: sqlite3.Connection, conversation_id: str, session_id: str) -> bool:
+    """Whether the conversation, live or merged, ran *session_id* itself: a merge also lists the sessions of the merged
+    one under the survivor, and those are no proof."""
+    if conn.execute("SELECT 1 FROM conversations WHERE conversation_id = ? AND current_session_id = ?",
+                    (conversation_id, session_id)).fetchone():
         return True
-    return (len(ids_for(chat.conversation_id)) == 1 and bool(chat.session_key)
-            and has_run(chat.session_key, session_id, profile=profile))
+    if _merges_kept(conn) and conn.execute("SELECT 1 FROM own_sessions WHERE conversation_id = ?",
+                                           (conversation_id,)).fetchone():
+        table = "own_sessions"
+    elif conn.execute("SELECT 1 FROM conversations WHERE merged_into = ?", (conversation_id,)).fetchone():
+        return False  # merged by an older release, which did not keep whose sessions they were
+    else:
+        table = "conversation_sessions"
+    return conn.execute(f"SELECT 1 FROM {table} WHERE conversation_id = ? AND session_id = ?",
+                        (conversation_id, session_id)).fetchone() is not None
+
+
+def _merged_from(conn: sqlite3.Connection, session_id: str, asked: Address, member: set[str], profile: str) -> set[str]:
+    """The conversations that took in one of *member* in the *asked* chat which ran *session_id* itself. An address
+    without a member (a DM, a shared group) is proven by a merged conversation that had none either."""
+    if not _merges_kept(conn):
+        return set()
+    rows = conn.execute(
+        "SELECT m.conversation_id, m.merged_into, a.participant_id, a.participant_alt_id "
+        "FROM merged_addresses a JOIN conversations m USING (conversation_id) "
+        "WHERE m.profile = ? AND m.platform = ? AND a.chat_id = ? AND a.chat_id <> '' AND a.thread_id = ? "
+        "AND (? = '' OR a.scope_id = ?)",
+        (profile, asked.platform, asked.chat_id, asked.thread_id, asked.scope_id, asked.scope_id)).fetchall()
+    everyone = not asked.participant_id and bool(asked.scope_id or asked.platform != "slack")
+    return {survivor for merged, survivor, *pair in rows
+            if (_is_of(_ids(*pair), asked, member) or everyone and not _ids(*pair))
+            and _ran_itself(conn, merged, session_id)}
 
 
 def successor(session_id: Optional[str], asked: Address, member: set[str], *, profile: str) -> Optional[Conversation]:
     """The conversation in the *asked* chat that answers for a route of *member* (their ids) that ran *session_id* and
-    has no conversation now. A conversation that carries their id is looked at first: the session index also follows
-    a /resume by another member. It answers only when it is the one match and is proven theirs. An id alone is no
-    proof: a number or a mailbox can have moved, or be shared. Without a match, only the conversation theirs was
-    merged into answers."""
+    has no conversation now. A conversation that carries their id is looked at first. It answers only when it is the
+    one match and is proven theirs: it, or a conversation of theirs merged into it, ran the session, or it carries both
+    ids. An id alone is no proof: a number or a mailbox can have moved, or be shared. Nor is the session alone: another
+    member can have resumed it. Without a match, only the conversation that theirs was merged into answers."""
     with _read() as conn:
+        conn.execute("BEGIN")  # one snapshot: a merge between two reads would mix its two sides
         here = [Conversation(**dict(row)) for row in conn.execute(
             f"SELECT {_COLUMNS} FROM conversations c WHERE c.profile = ? AND c.platform = ? AND c.chat_id = ? "
             "AND c.chat_id <> '' AND c.thread_id = ? AND (? = '' OR c.scope_id = ?) AND c.state = 'live' "
             "AND c.current_session_id <> ''",
             (profile, asked.platform, asked.chat_id, asked.thread_id, asked.scope_id, asked.scope_id))]
-    own = [chat for chat in here if _is_of(chat, asked, member)]
-    if own:
-        ids = {own[0].participant_id, own[0].participant_alt_id}
-        linked = session_id and _ran_itself(own[0], session_id, profile=profile)
-        return own[0] if len(own) == 1 and (linked or len(member) == 2 and member == ids) else None
-    found = of_session(session_id, profile=profile) if session_id else None
-    chat = next((chat for chat in here if chat.conversation_id == found), None)
-    return chat if chat and session_id and took_in(chat.conversation_id, session_id, profile=profile) else None
+        took_in = _merged_from(conn, session_id, asked, member, profile) if session_id else set()
+        own = [chat for chat in here if _is_of(_ids(chat.participant_id, chat.participant_alt_id), asked, member)]
+        if own:
+            chat = own[0]
+            linked = session_id and (took_in == {chat.conversation_id}
+                                     or _ran_itself(conn, chat.conversation_id, session_id))
+            both = len(member) == 2 and member == _ids(chat.participant_id, chat.participant_alt_id)
+            return chat if len(own) == 1 and (linked or both) else None
+    return next((chat for chat in here if took_in == {chat.conversation_id}), None)
 
 
 def get(conversation_id: str) -> Optional[Conversation]:

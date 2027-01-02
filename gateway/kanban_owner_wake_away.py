@@ -1,10 +1,11 @@
 """The owner-wake scan when the board is on another computer: how its home reads a board row by row
 (:class:`_RowByRow`), and how a gateway asks that home instead of reading the copy left here (:func:`_scan_boards`).
-Also how a gateway takes over the board's copy of the scan state (:func:`restore_checkpoint`).
+Also how a gateway takes over the board's copy of the scan state (:func:`restore_checkpoint`), and its own state file (:func:`restore_file`).
 Split from ``gateway.kanban_owner_wake`` (its size); what it needs from there is imported where it is used, because
 that module imports this one."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -246,20 +247,49 @@ def home_scan(state: dict, now: float) -> dict:
             "record": RECORD, "owed_wakes": record_switch.mode("owed_wakes")}
 
 
+# What loses a wake when it is gone: the held wakes, and the positions that say what was read.
+_HELD = frozenset({"cursors", "pending", "comment_floor"})
+
+
+def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
+    """The parts of *saved* that can be read, and the names of the others."""
+    # An empty list would read as "nothing held" and replace the held wakes without an error.
+    bad = {part for part in ("cursors", "reached", "owed", "pending") if not isinstance(saved.get(part, {}), dict)}
+    for part in saved.keys() - bad:
+        try:
+            copy.copy(state)._restore({part: saved[part]})
+        except (ValueError, TypeError, AttributeError):
+            bad.add(part)
+    good = {part: value for part, value in saved.items() if part not in bad}
+    if bad and "owed" not in good:
+        good.pop("reached", None)   # it is past the rows in ``owed``, which would be lost without them
+    return good, bad
+
+
+def restore_file(state: WakeState, saved: Any) -> None:
+    """Take over the state file. A part that cannot be read costs that part, not every owner wake until someone repairs
+    the file. When it is one that holds wakes or positions (``_HELD``), the file does not count as read, so the
+    board's copy is taken before it (:func:`restore_checkpoint`)."""
+    if not isinstance(saved, dict):
+        return
+    good, bad = _readable(state, saved)
+    state._restore(good)
+    if bad:
+        logger.warning("owner-wake state %s: cannot read %s; kept the rest, %d held cards",
+                       state.path, sorted(bad), len(state.pending))
+        if bad & _HELD:
+            state._persisted = None
+
+
 def restore_checkpoint(state: WakeState, saved: dict) -> None:
     """Take over *saved*, the board's copy of the scan state. Raises, with *state* as it was, when a part cannot be read
     and there is a state file: the file's older position reads those events again. Without a file nothing else has the
-    held wakes and the position, so those are kept."""
-    # An empty list would read as "nothing held" and replace the held wakes without an error.
-    lists = [part for part in ("cursors", "reached", "owed", "pending") if not isinstance(saved.get(part, {}), dict)]
-    # Not ``reached``: it is past the rows in ``owed``, which would be lost without them.
-    held = {part: saved[part] for part in ("cursors", "pending") if part in saved and part not in lists}
-    try:
-        if lists:
-            raise ValueError(f"owner checkpoint: not a map: {lists}")
-        state._restore(saved)
-    except (ValueError, TypeError, AttributeError):
-        if state._persisted is not None:
-            raise
-        state._restore(held)
-        logger.warning("owner checkpoint partly unreadable, no state file: kept %d held cards", len(state.pending))
+    other parts, so those are taken, and *state* keeps what it has of the unreadable ones."""
+    good, bad = _readable(state, saved)
+    if bad and state._persisted is not None:
+        raise ValueError(f"owner checkpoint: cannot read {sorted(bad)}")
+    mine = json.loads(state._serialize())
+    state._restore({**{part: mine[part] for part in bad if part in mine}, **good})
+    if bad:
+        logger.warning("owner checkpoint partly unreadable (%s), no usable state file: kept %d held cards",
+                       sorted(bad), len(state.pending))

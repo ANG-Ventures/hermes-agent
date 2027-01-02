@@ -77,7 +77,7 @@ from gateway import kanban_wake_freshness as _fresh
 from gateway import kanban_owner_wake_rows as _rows
 from gateway import wake_digest
 from gateway.kanban_home_link import held_unread, wake_mode
-from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan, restore_checkpoint  # noqa: F401
+from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan, restore_checkpoint, restore_file  # noqa: F401
 from hermes_cli.kanban_pr_status_kinds import prism_text as _prism_text, split_review
 
 logger = logging.getLogger(__name__)
@@ -866,7 +866,7 @@ class WakeState:
         except (OSError, ValueError):
             return
         self._file_sha = hashlib.sha256(blob).hexdigest()
-        self._restore(raw)
+        restore_file(self, raw)
 
     def checkpoint(self, snapshot=None) -> str:
         """The board's copy. It names the file it is newer than: when the write of the file then fails, the next

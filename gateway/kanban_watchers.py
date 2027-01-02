@@ -1933,11 +1933,11 @@ class GatewayKanbanWatchersMixin:
         source = SessionSource(platform=plat, profile=profile, **sub)
         key = self.session_store._generate_session_key(source)
         cid = conversations.of_key(key, profile=owner)
+        from gateway.config import session_isolation_flags
+        group, thread = session_isolation_flags(self.session_store.config, plat)
+        asked = conversations.address_of(source, shared=bool(not group or (source.thread_id and not thread)))
         if not cid:
-            from gateway.config import session_isolation_flags
-            group, thread = session_isolation_flags(self.session_store.config, plat)
-            shared = not group or (source.thread_id and not thread)
-            addressed = conversations.by_address(owner, conversations.address_of(source, shared=bool(shared)))
+            addressed = conversations.by_address(owner, asked)
             if addressed:
                 cid = addressed.conversation_id
         chat = conversations.get(cid) if cid else None
@@ -1945,8 +1945,7 @@ class GatewayKanbanWatchersMixin:
         if not chat or not (chat.current_session_id or old):
             # No route answers at this key. Never create one here. A DM's address names a chat, not a member.
             member = set() if source.chat_type == "dm" else set(filter(None, (source.user_id, source.user_id_alt)))
-            chat = conversations.successor(old and old.session_id, conversations.address_of(source, shared=True),
-                                           member, profile=owner) or chat
+            chat = conversations.successor(old and old.session_id, asked, member, profile=owner) or chat
         if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
             raise StoredRouteGone("no live conversation for control wake")
         return self._build_wake_source(plat, adapter, sub, profile=profile, conversation=chat)

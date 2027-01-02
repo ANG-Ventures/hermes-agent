@@ -275,14 +275,14 @@ def test_control_uses_the_conversation_it_checked(request, monkeypatch):
         ids[name] = conversations.upsert(route.origin, profile="default", session_key=route.session_key,
                                          session_id=route.session_id)
     assert conversations.merge(board.cid, ids["survivor"])
-    took_in = conversations.took_in
+    successor = conversations.successor
 
     def then_merge(*args, **kwargs):
-        answer = took_in(*args, **kwargs)
+        answer = successor(*args, **kwargs)
         assert answer and conversations.merge(ids["survivor"], ids["third"])
         return answer
 
-    monkeypatch.setattr(conversations, "took_in", then_merge)
+    monkeypatch.setattr(conversations, "successor", then_merge)
     _control_to(board, "member")
     assert conversations.get(ids["survivor"]).conversation_id == ids["third"]
     assert [event.source.user_id for event in board.adapter.handled] == ["survivor"]
@@ -575,6 +575,56 @@ def test_wakes_only_in_a_partly_unreadable_checkpoint_survive_a_missing_file(req
         state.write_owner_wake_state(11)
     assert caplog.text.count("owner checkpoint partly unreadable") == 1
     assert json.loads(kanban_wakes.local_owner_checkpoint("default", None)[1])["pending"] == saved["pending"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"last_wake": {"x": "invalid"}}, {"comment_floor": {"default": None}}, {"owed": {"default|41": "x"}, "reached": {"default": 60}},
+    {"cursors": {"default": "x"}}, {"pending": []}], ids=lambda bad: next(iter(bad)))
+@pytest.mark.parametrize("copy", ["none", "newer", "older"])
+def test_a_state_file_with_one_unreadable_part_keeps_the_others(request, caplog, bad, copy):
+    """It raised out of ``runner_state``, so no owner wake went out until someone repaired the file. An *older* board
+    copy is one that a gateway with the switch off has written the file after."""
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    here, there = ({tid: {"items": [{"event_id": 42}]}} for tid in (board.tid, "t_copy"))
+    path = owner.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved = {"rows": copy == "newer", "cursors": {"default": 42}, "pending": here, **bad}
+    path.write_text(json.dumps(saved))
+    if copy != "none":
+        kanban_wakes.local_owner_checkpoint("default", json.dumps({"rows": True, "cursors": {"default": 30}, "pending": there}))
+    state = owner.runner_state(board.runner())
+    assert f"cannot read ['{next(iter(bad))}']" in caplog.text
+    kept = ({} if "cursors" in bad else {"default": 42}, {} if "pending" in bad else here)
+    assert (state.cursors, state.pending) == kept
+    state.prepare_checkpoint("default")
+    # The copy also replaces an off gateway's file when that one lost what it held, or how far it had read.
+    from_copy = copy == "newer" or copy == "older" and bad.keys() & {"cursors", "pending", "comment_floor"}
+    assert (state.cursors, state.pending) == (({"default": 30}, there) if from_copy else kept)
+    state.cursors["default"] = 70
+    state.write_owner_wake_state(11)
+    caplog.clear()
+    again = owner.runner_state(board.runner())
+    assert (again.cursors, again.pending, caplog.text) == ({"default": 70}, state.pending, "")
+
+
+def test_an_unreadable_file_and_copy_give_what_either_can_say(request):
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    held = {board.tid: {"items": [{"event_id": 42}]}}
+    path = owner.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"rows": True, "cursors": {"default": "x"}, "pending": held}))
+    kanban_wakes.local_owner_checkpoint("default", json.dumps({"rows": True, "cursors": {"default": 42}, "pending": []}))
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    assert (state.cursors, state.pending) == ({"default": 42}, held)
 
 
 def _named_board(slug):

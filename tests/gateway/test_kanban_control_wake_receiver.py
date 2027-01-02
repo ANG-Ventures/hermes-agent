@@ -246,6 +246,125 @@ def own_number_only_conversation_merged_into_the_full_one(c):
     return SIGNAL, own
 
 
+def _b(c, **ids):
+    return c.route(**{**SIGNAL, "user_id": OTHER_NUMBER, "user_id_alt": "UUID-B", **ids})
+
+
+def _c(c):
+    return c.route(**dict(SIGNAL, user_id="C"), user_id_alt="UUID-C")
+
+
+def third_member_resumed_the_session_and_was_merged_into_b(c):
+    """C resumes A's session, C is merged into B, and A has no conversation left in the chat."""
+    asked, b = c.route(**SIGNAL), _b(c)
+    assert conversations.merge(c.conv(_c(c), asked.session_id), c.conv(b))
+    return SIGNAL, None
+
+
+def third_member_resumed_and_b_carries_the_asked_number(c):
+    """The same, and the one id that B carries is the asked number."""
+    asked, b = c.route(**SIGNAL, user_id_alt="UUID-A"), c.route(**SIGNAL)
+    assert conversations.merge(c.conv(_c(c), asked.session_id), c.conv(b))
+    return dict(SIGNAL, user_id_alt="UUID-A"), None
+
+
+def third_member_resumed_then_two_merges(c):
+    asked, b, d = c.route(**SIGNAL), _b(c), c.route(**dict(SIGNAL, user_id="D"))
+    first = c.conv(b)
+    assert conversations.merge(c.conv(_c(c), asked.session_id), first) and conversations.merge(first, c.conv(d))
+    return SIGNAL, None
+
+
+def merged_into_b_then_b_into_d(c):
+    asked, b, d = c.route(**SIGNAL), _b(c), c.route(**dict(SIGNAL, user_id="D"))
+    first = c.conv(b)
+    assert conversations.merge(c.conv(asked), first) and conversations.merge(first, c.conv(d))
+    return SIGNAL, d
+
+
+def merged_into_b_while_a_third_member_resumed_and_was_merged_too(c):
+    asked, b = c.route(**SIGNAL), _b(c)
+    survivor = c.conv(b)
+    assert conversations.merge(c.conv(_c(c), asked.session_id), survivor)
+    assert conversations.merge(c.conv(asked), survivor)
+    return SIGNAL, b
+
+
+def merged_into_b_while_a_third_member_runs_the_session(c):
+    asked, b = c.route(**SIGNAL), _b(c)
+    assert conversations.merge(c.conv(asked), c.conv(b))
+    c.conv(_c(c), asked.session_id)
+    return SIGNAL, b
+
+
+def two_holders_of_the_number_merged_into_two_members(c):
+    """Both ran the session: whose the address is stays open."""
+    asked = c.route(**SIGNAL)
+    for who, into in (("UUID-X", "B"), ("UUID-Y", "D")):
+        other = c.conv(c.route(**SIGNAL, user_id_alt=who), asked.session_id)
+        assert conversations.merge(other, c.conv(c.route(**dict(SIGNAL, user_id=into))))
+    return SIGNAL, None
+
+
+def merged_after_it_had_moved_to_another_session(c):
+    asked, b = c.route(**SIGNAL), _b(c)
+    merged = c.conv(asked)
+    assert c.conv(asked, "later") == merged and conversations.merge(merged, c.conv(b))
+    return SIGNAL, b
+
+
+def own_older_session_after_it_took_another_one_in(c):
+    """Prism b11a5d4ccf81: the session is in its own history, which a merge mixed with the merged one's."""
+    asked, own = c.route(**SIGNAL), c.route(**SIGNAL, user_id_alt="UUID-A")
+    cid = c.conv(own, asked.session_id)
+    assert c.conv(own, "later") == cid and conversations.merge(c.conv(_c(c)), cid)
+    return SIGNAL, own
+
+
+def own_session_run_after_it_took_another_one_in(c):
+    asked, own = c.route(**SIGNAL), c.route(**SIGNAL, user_id_alt="UUID-A")
+    cid = c.conv(own)
+    assert conversations.merge(c.conv(_c(c), asked.session_id), cid)
+    assert c.conv(own, asked.session_id) == c.conv(own, "later") == cid
+    return SIGNAL, own
+
+
+def _merged_by_an_older_release(merged, survivor):
+    conversations.merge(merged, survivor)
+    with sqlite3.connect(conversations.conversations_db_path()) as conn:
+        conn.execute("DROP TABLE merged_addresses")
+        conn.execute("DROP TABLE own_sessions")
+
+
+def merge_of_an_older_release(c):
+    """It kept no address: nothing shows whose the merged conversation was."""
+    asked, b = c.route(**SIGNAL), _b(c)
+    _merged_by_an_older_release(c.conv(asked), c.conv(b))
+    return SIGNAL, None
+
+
+def older_release_mixed_the_sessions_before_this_one_merged(c):
+    asked, own = c.route(**SIGNAL, user_id_alt="UUID-A"), c.route(**SIGNAL)
+    cid = c.conv(own)
+    _merged_by_an_older_release(c.conv(_c(c), asked.session_id), cid)
+    assert conversations.merge(c.conv(_b(c)), cid)
+    return dict(SIGNAL, user_id_alt="UUID-A"), None
+
+
+def shared_conversation_merged(c):
+    """A group's conversation that all members share, merged into a member's: an address without a member asks for it."""
+    shared = dict(SIGNAL, user_id=None)
+    asked, b = c.route(**shared), _b(c)
+    assert conversations.merge(c.conv(asked), c.conv(b))
+    return dict(shared, user_id=""), b
+
+
+def member_merged_while_the_shared_address_is_asked(c):
+    asked, b = c.route(**dict(SIGNAL, user_id=None)), _b(c)
+    assert conversations.merge(c.conv(_c(c), asked.session_id), c.conv(b))
+    return dict(SIGNAL, user_id=""), None
+
+
 CASES = [
     number_reused_old_holder_never_recorded, number_reused_old_holder_pruned, number_reused_old_holder_live,
     number_reused_old_holder_has_a_route_only, number_only_conversation_released, number_only_conversation_live,
@@ -259,6 +378,13 @@ CASES = [
     own_conversation_released_then_the_id_is_held, merged_into_b_while_a_partner_shares_the_number,
     merged_history_while_another_member_runs_the_session, merged_history_only,
     own_number_only_conversation_merged_into_the_full_one,
+    third_member_resumed_the_session_and_was_merged_into_b, third_member_resumed_and_b_carries_the_asked_number,
+    third_member_resumed_then_two_merges, merged_into_b_then_b_into_d,
+    merged_into_b_while_a_third_member_resumed_and_was_merged_too, merged_into_b_while_a_third_member_runs_the_session,
+    two_holders_of_the_number_merged_into_two_members, merged_after_it_had_moved_to_another_session,
+    own_older_session_after_it_took_another_one_in, own_session_run_after_it_took_another_one_in,
+    merge_of_an_older_release, older_release_mixed_the_sessions_before_this_one_merged, shared_conversation_merged,
+    member_merged_while_the_shared_address_is_asked,
 ]
 
 
