@@ -3868,9 +3868,11 @@ def _slots_of(job: Optional[dict[str, Any]]) -> _Slots:
 
 
 def _slot_of_an_edited_expr(job: dict[str, Any], slots: _Slots) -> bool:
-    """No stamp says which expression ``next_run_at`` came from, and it is no slot of the present one."""
-    if slots.key_stamped or slots.cause != "schedule" or not slots.next_at or job.get("quota_hold_until") \
-            or (job.get("schedule") or {}).get("kind") != "cron":
+    """No stamp says which expression ``next_run_at`` came from, and it is no slot of the present one. A quota hold
+    waits for a slot only when it moved the job past the provider's deadline; else it waits for the deadline itself."""
+    if slots.key_stamped or slots.cause != "schedule" or not slots.next_at \
+            or (job.get("schedule") or {}).get("kind") != "cron" \
+            or job.get(quota_hold.STATE_KEY) and not quota_hold.deadline_before_slot(job):
         return False
     raw = datetime.fromisoformat(job["next_run_at"])
     return _classify_stale_cron_next_run(

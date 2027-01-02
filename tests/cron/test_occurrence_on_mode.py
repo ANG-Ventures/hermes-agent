@@ -325,23 +325,35 @@ def _legacy(home, next_run_at, **more):
     return "legacy000001"
 
 
-def test_a_schedule_edited_before_the_first_load_misses_no_run(home, clock):
+def _held(until, deadline):
+    return {"quota_hold_until": f"2026-12-{until}:00+00:00", "quota_hold_deadline": {"at": f"2026-12-{deadline}:00+00:00"}}
+
+
+@pytest.mark.parametrize("hold, want", [
+    ({}, ["03 20:40", "03 22:40", "04 00:40", "04 02:40", "04 04:40", "04 06:40"]),
+    (_held("04T07:10", "03T19:15"), ["03 20:40", "03 22:40", "04 00:40", "04 02:40", "04 04:40", "04 06:40"]),
+    (_held("04T07:10", "04T01:15"), ["04 02:40", "04 04:40", "04 06:40"]),  # no run while the provider is closed
+], ids=["no hold", "the provider has reopened", "the provider is still closed"])
+def test_a_schedule_edited_before_the_first_load_misses_no_run(home, clock, hold, want):
     clock["now"] = datetime.fromisoformat("2026-12-03T19:16:00+00:00")
-    jid = _legacy(home, "2026-12-04T07:10:00+00:00")  # a slot of "10 7 */3 * *"; nothing on the job says so
+    jid = _legacy(home, "2026-12-04T07:10:00+00:00", **hold)  # a slot of "10 7 */3 * *"; nothing on the job says so
     fired = []
     while clock["now"] <= datetime.fromisoformat("2026-12-04T07:16:00+00:00"):
         if _dispatch():
             assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
             fired.append(clock["now"].strftime("%d %H:%M"))
         clock["now"] += timedelta(minutes=2)
-    assert fired == ["03 20:40", "03 22:40", "04 00:40", "04 02:40", "04 04:40", "04 06:40"]
+    assert fired == want
 
 
 @pytest.mark.parametrize("now, slot, stamp, want", [
     ("2026-12-03T19:16", "2026-12-04T07:10", {"next_run_expr": "10 7 */3 * *"}, "2026-12-03T20:40"),
     ("2026-12-04T07:11", "2026-12-04T07:10", {}, "2026-12-04T08:40"),  # due, and not run for the old expression
     ("2026-12-03T19:16", "2026-12-03T22:40", {}, "2026-12-03T22:40"),  # a slot of the present one is kept
-], ids=["stamped edit", "due slot of the old expression", "slot of the present expression"])
+    ("2026-12-03T19:16", "2026-12-03T22:40", _held("03T22:40", "03T21:15"), "2026-12-03T22:40"),
+    ("2026-12-03T19:16", "2026-12-03T21:15", _held("03T21:15", "03T21:15"), "2026-12-03T21:15"),  # the deadline itself
+], ids=["stamped edit", "due slot of the old expression", "slot of the present expression", "held to such a slot",
+        "held to the deadline"])
 def test_the_first_load_settles_which_slot_a_job_waits_for(home, clock, now, slot, stamp, want):
     clock["now"] = datetime.fromisoformat(now + ":00+00:00")
     jid = _legacy(home, slot + ":00+00:00", **stamp)
