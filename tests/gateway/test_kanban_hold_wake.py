@@ -78,12 +78,13 @@ def test_block_on_an_operator_card_wakes_the_subscribed_session_when_the_host_is
 
 @pytest.mark.parametrize("why", [BUSY, None])
 def test_a_date_that_passes_under_a_start_hold_is_one_turn(env, gate, waits_mode, why):  # health: allow F811 -- a pytest fixture
-    """With waits on, the card goes back to its hold and asks for the release. With them off it starts."""
+    """A hold declared beside the date (waits on): the card goes back to it and asks for the release. A date alone
+    starts the card (t_6688a0d1)."""
     gate["why"] = why
     due = int(time.time()) + 600
     tid = _operator_card(initial_status="blocked")
     with kb.connect_closing() as conn:
-        assert kb.schedule_task(conn, tid, wake_at=due)
+        assert kb.schedule_task(conn, tid, wake_at=due, wait="start_hold" if waits_mode == "on" else None)
     assert _tick(env) == []
     with kb.connect_closing() as conn:
         kb.wake_due_scheduled(conn, now=due)
