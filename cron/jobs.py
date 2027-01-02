@@ -6397,6 +6397,7 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
         # overwritten slot comes back at claim time (an extra fire, cron/extra_fire.py).
         "manual_run_at": manual_run_at, extra_fire.RESTORE_KEY: extra_fire.restore_target(job),
         "manual_run_prompt": (extra_prompt or None),
+        **({RESTART_REQUEUE_COUNT_KEY: None} if extra_fire.ends_replay(job) else {}),
         **({SKIP_MISSED_ON_RESUME: None} if job.get(SKIP_MISSED_ON_RESUME) else {}),
     })
 
@@ -7920,12 +7921,11 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     from cron.missed_runs import _book_missed, job_catches_up
 
     overdue_s = late_s = _elapsed_seconds(d.scan.now, d.next_run_dt)
-    takes_slot = not extra_fire.queued(d.job) or extra_fire.takes_slot(d.job, d.scan.now)
-    if takes_slot and (due := extra_fire.own_time(d.job)):  # a boot or a run-now can have moved the slot; its run is late all the same
-        late_s = max(overdue_s, _elapsed_seconds(d.scan.now, due))
+    if (not extra_fire.queued(d.job) or extra_fire.takes_slot(d.job, d.scan.now)) and (due := extra_fire.own_time(d.job)):
+        late_s = max(overdue_s, _elapsed_seconds(d.scan.now, due))  # a boot or a run-now can have moved the slot
+    if late_s > ONESHOT_GRACE_SECONDS:
+        d.job[LATE_FIRE_KEY] = int(late_s)  # whatever excuses the wait below, the run is late
     if overdue_s <= ONESHOT_GRACE_SECONDS:
-        if takes_slot and late_s > ONESHOT_GRACE_SECONDS:
-            d.job[LATE_FIRE_KEY] = int(late_s)
         return False
     cron_dir, due_at = _current_cron_store().cron_dir, d.next_run_dt.timestamp()
     claim = d.job.get("run_claim")
@@ -7935,10 +7935,8 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     d.outage = store_health.outage_covers(cron_dir, due_at, ONESHOT_GRACE_SECONDS) or bool(
         isinstance(claim, dict) and claim.get("outage") and not d.job.get("fire_claim"))
     if d.outage:
-        d.job[LATE_FIRE_KEY] = int(late_s)
         return False
     if manual_run and unclaimed and extra_fire.queued(d.job):
-        d.job[LATE_FIRE_KEY] = int(late_s)
         return False  # a run-now past its grace is gone by now (``_drop_expired_run_now``), unless something excuses it
     catchup_s = _oneshot_catchup_seconds()
     # A run before this slot (a run-now, ``extra_fire.settle``) is not a run of it.
@@ -7946,7 +7944,6 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     ran = last_run is not None and _instant_after(last_run, d.next_run_dt)
     if (unclaimed and not manual_run and overdue_s <= catchup_s and not ran
             and d.job.get("catch_up") is not False):
-        d.job[LATE_FIRE_KEY] = int(late_s)
         logger.warning(
             "Job '%s': one-shot due %s is %.0f min past due (inside the %ds restart catch-up "
             "window) — firing late now",
@@ -7958,8 +7955,6 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
             cron_dir, due_at, ONESHOT_GRACE_SECONDS) <= ONESHOT_GRACE_SECONDS:
         return False
     if job_catches_up(d.job):
-        if unclaimed and not manual_run:
-            d.job[LATE_FIRE_KEY] = int(late_s)
         logger.info("Job '%s' missed its one-shot time %s; firing it once now (catch_up on).",
                     d.label, d.next_run)
         return False

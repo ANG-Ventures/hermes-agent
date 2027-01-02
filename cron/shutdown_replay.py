@@ -334,6 +334,8 @@ def release_orphaned_claims(*, scripts_only: bool = False) -> List[str]:
                          and extra_fire.never_started(attempt)):
                 if kept:
                     extra_fire.keep_slot(job, attempt)  # as above: it runs by itself, so there is nothing to page for
+                else:
+                    extra_fire.leave_replay(job)
                 logger.warning("cron.shutdown_replay.unstarted job=%s kept slot=%s", job_id, job["next_run_at"])
                 continue
             logger.warning(
