@@ -1077,8 +1077,8 @@ def _merged_from(conn: sqlite3.Connection, session_id: str, asked: Address, memb
     rows = conn.execute(
         "SELECT m.conversation_id, m.merged_into, a.participant_id, a.participant_alt_id "
         "FROM merged_addresses a JOIN conversations m USING (conversation_id) "
-        "WHERE a.survivor_id = m.merged_into AND m.profile = ? AND m.platform = ? AND a.chat_id = ? AND a.chat_id <> '' AND a.thread_id = ? "
-        "AND (? = '' OR a.scope_id = ?)",
+        "WHERE a.survivor_id = m.merged_into AND m.profile = ? AND m.platform = ? "
+        "AND a.chat_id = ? AND a.chat_id <> '' AND a.thread_id = ? AND (? = '' OR a.scope_id = ?)",
         (profile, asked.platform, asked.chat_id, asked.thread_id, asked.scope_id, asked.scope_id)).fetchall()
     everyone = bool(asked.scope_id or asked.platform != "slack")
     return {survivor for merged, survivor, *pair in rows
