@@ -4,6 +4,7 @@
 ``kanban-archive.db`` was damaged by it every night: they are written back into the copy, so the WAL no longer fits it.
 """
 import contextlib
+import errno
 import json
 import os
 import shutil
@@ -302,6 +303,57 @@ def test_a_copy_keeps_the_write_lock_this_process_holds(home, tmp_path, monkeypa
         assert _second_process_begins(home / rel) == "database is locked"
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("rel", ["state.db", "memory_store.db"])
+@pytest.mark.parametrize("way", ["quick", "full", "export"])
+def test_a_copy_that_fails_keeps_the_write_lock_this_process_holds(home, tmp_path, monkeypatch, way, rel):
+    """Prism 488210b6ca21: the look at whether a database that could not be copied is zeroed dropped the lock."""
+    from persistence.sqlite.admin import _backup
+    from hermes_cli import backup_sqlite
+
+    for module in (backup_sqlite, _backup):
+        monkeypatch.setattr(module._safe_copy_db, "__kwdefaults__", {"timeout_seconds": 0.2})
+    with contextlib.closing(sqlite3.connect(home / rel, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        conn.execute("BEGIN EXCLUSIVE")
+        if way == "quick":
+            _, manifest = _snapshot(home)
+            assert manifest["failed_dbs"] == [rel]
+        elif way == "full":
+            backup.run_backup(Namespace(output=str(tmp_path / "out.zip")))
+        else:
+            with pytest.raises(ValueError):
+                _export(home, monkeypatch, tmp_path / "out.tar.gz")
+        assert _second_process_begins(home / rel) == "database is locked"
+
+
+@pytest.mark.platforms("posix")
+def test_asking_whether_an_empty_file_is_a_database_keeps_its_lock(tmp_path):
+    """Prism 15725b491d12: a database nothing was committed to yet is an empty file, and may be locked."""
+    from hermes_cli.sqlite_safe_read import is_database_file
+
+    with contextlib.closing(sqlite3.connect(tmp_path / "new.sqlite", isolation_level=None)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        assert not is_database_file(tmp_path / "new.sqlite")
+        assert _second_process_begins(tmp_path / "new.sqlite") == "database is locked"
+
+
+def test_a_database_held_open_that_needs_a_rollback_is_a_database(tmp_path):
+    """Prism ec9f690a77ff: a read-only connection may not roll a hot journal back, and says so."""
+    from hermes_cli.sqlite_safe_read import is_database_file
+
+    with contextlib.closing(sqlite3.connect(tmp_path / "live", isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        conn.execute("INSERT INTO t VALUES (zeroblob(400000))")
+        conn.execute("PRAGMA cache_size=1")
+        conn.execute("BEGIN")
+        conn.execute("UPDATE t SET v = randomblob(400000)")  # spills: the journal is on disk and hot
+        for side in ("", "-journal"):
+            shutil.copyfile(f"{tmp_path / 'live'}{side}", f"{tmp_path / 'killed'}{side}")
+    with open(tmp_path / "killed", "rb"):
+        assert is_database_file(tmp_path / "killed")
+
+
 def test_a_file_this_process_holds_open_is_a_database_only_if_sqlite_says_so(tmp_path):
     from hermes_cli.sqlite_safe_read import is_database_file
 
@@ -363,9 +415,13 @@ def test_a_source_locked_for_a_moment_is_waited_for(tmp_path, mode):
 @pytest.mark.platforms("posix")
 @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root lists any folder")
 @pytest.mark.parametrize(("locked", "named"), [
-    ("kanban/boards/work", "kanban/boards/work"), ("kanban/boards", "kanban/boards"), ("kanban", "kanban/boards")])
-def test_a_folder_that_cannot_be_listed_is_named_and_the_quick_backup_exits_1(home, capsys, locked, named):
+    ("kanban/boards/work", "kanban/boards/work"), ("kanban/boards", "kanban/boards"), ("kanban", "kanban/boards"),
+    ("sessions/ab", "sessions/ab"), ("sessions", "sessions")])
+def test_a_folder_that_cannot_be_listed_is_named_and_the_quick_backup_exits_1(home, capsys, monkeypatch, locked, named):
+    monkeypatch.setattr("hermes_cli.config._secure_dir", lambda path: None)  # else it opens the user's own sessions/ again
     _live(home / BOARD).close()
+    _live(home / "state.db").close()
+    _live(home / "sessions/ab/notes.db").close()  # state.db does not name it
     (home / locked).chmod(0)
     try:
         with pytest.raises(SystemExit) as exc:
@@ -401,3 +457,17 @@ def test_judging_a_snapshot_leaves_no_file_beside_its_copies(home):
     before = sorted(path.name for path in snap.rglob("*"))
     assert snapshot_faults(snap, manifest["files"]) == []
     assert sorted(path.name for path in snap.rglob("*")) == before
+
+
+def test_judging_a_snapshot_on_a_read_only_mount_finds_no_fault(home, monkeypatch):
+    """Prism e31164524348: there an unlink is refused also for a file that does not exist."""
+    from hermes_cli.backup_restore import snapshot_faults
+
+    _live(home / BOARD).close()
+    snap, manifest = _snapshot(home)
+
+    def refused(self, missing_ok=False):
+        raise OSError(errno.EROFS, os.strerror(errno.EROFS), str(self))
+
+    monkeypatch.setattr(Path, "unlink", refused)
+    assert snapshot_faults(snap, manifest["files"]) == []

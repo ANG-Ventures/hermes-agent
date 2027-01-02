@@ -132,8 +132,8 @@ def sweep_import_staging(folder: Path, failed: Optional[dict[Path, OSError]] = N
 def import_staging_folders(home: Path) -> list[Path]:
     """The folders under ``home`` named as an import names the one it stages a new database in
     (``home_data_layout.is_import_staging_folder``), where an import puts databases: in a home and the folders directly
-    in it, in a board's folder, and the same in each profile. Only their names say so, so they are for naming to a
-    person: nothing here or elsewhere removes one."""
+    in it, in a board's folder, and the same in each profile; none that is reached through a link. Only their names
+    say so, so they are for naming to a person: nothing here or elsewhere removes one."""
     return sorted({path for where in ("", "*/", "kanban/boards/*/", "profiles/*/*/", "profiles/*/kanban/boards/*/")
                    for path in home.glob(f"{where}.*.db.????????")
-                   if is_import_staging_folder(path.name) and path.is_dir() and not path.is_symlink()})
+                   if is_import_staging_folder(path.name) and path.is_dir() and os.path.realpath(path) == os.path.abspath(path)})

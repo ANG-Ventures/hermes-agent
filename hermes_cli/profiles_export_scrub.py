@@ -476,8 +476,9 @@ def copy_cloned_file(source: str, target: str) -> str:
         return target
     logger.warning("clone: %s was copied as plain files, without SQLite; if it was being written, the copy may be damaged", source)
     for side in SQLITE_SIDECARS:
-        with suppress(FileNotFoundError):
-            shutil.copy2(f"{source}{side}", f"{target}{side}")
+        if not os.path.islink(f"{source}{side}"):  # the tree copy makes the link itself; written through, it leads anywhere
+            with suppress(FileNotFoundError):
+                shutil.copy2(f"{source}{side}", f"{target}{side}")
     return shutil.copy2(source, target)
 
 

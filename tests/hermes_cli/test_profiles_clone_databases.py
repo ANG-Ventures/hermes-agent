@@ -1,6 +1,7 @@
 """``hermes profile create --clone-all`` copies a database through SQLite, not as a raw file (t_f573fb20)."""
 import contextlib
 import logging
+import os
 import shutil
 import sqlite3
 from pathlib import Path
@@ -81,3 +82,31 @@ def test_a_database_that_stays_locked_does_not_stop_the_clone_and_is_named(sourc
             clone = _clone()
     assert _rows(clone / "History") == ("ok", 1)
     assert [r for r in caplog.records if "copied as plain files" in r.getMessage() and "History" in r.getMessage()]
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("link_first", [True, False])
+def test_a_locked_databases_linked_sidecar_stays_a_link_and_its_target_is_not_written(source, monkeypatch, link_first):
+    """Prism 091b71a8c957: the clone has the link already, and the plain copy of the sidecar wrote through it."""
+    monkeypatch.setattr("hermes_cli.profiles_export_scrub._CLONE_LOCK_WAIT_SECONDS", 0.0)
+    (source / "notes").mkdir()
+    outside = source / "profiles" / "saved"  # what the link leads to from the clone's own folder
+    real = os.scandir
+
+    def scandir(path):
+        with real(path) as entries:
+            found = sorted(entries, key=lambda e: e.name.endswith("-shm") is not link_first)
+        return contextlib.nullcontext(iter(found))
+
+    with contextlib.closing(sqlite3.connect(source / "notes/History", isolation_level=None)) as browser:
+        browser.execute("CREATE TABLE t (v)")
+        browser.execute("BEGIN EXCLUSIVE")
+        (source / "notes/History-shm").symlink_to("../../saved")
+        (source.parent / "saved").write_text("beside the home")
+        outside.parent.mkdir(exist_ok=True)
+        outside.write_text("beside the clone")
+        monkeypatch.setattr(shutil.os, "scandir", scandir)
+        clone = _clone()
+    assert os.readlink(clone / "notes/History-shm") == "../../saved"
+    assert outside.read_text() == "beside the clone"
+    assert _rows(clone / "notes/History") == ("ok", 0)

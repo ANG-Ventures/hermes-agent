@@ -558,7 +558,7 @@ def quick_snapshot_entries(state_files, home: Path, manifest, failed_dbs: list[s
     # A link to a file that is gone: there is a store, and no copy of it. The cron pair names its own.
     failed_dbs += [rel for rel in state_files if rel.endswith(".db") and rel not in failed_dbs
                    and (home / rel).is_symlink() and not (home / rel).exists()]
-    for rel in state_files:
+    for rel in (*state_files, "sessions", *(f"sessions/{shard.name}" for shard in (home / "sessions").glob("[0-9a-f][0-9a-f]"))):
         name_unlistable(home / rel, rel, failed_dbs)
     session_files = sorted({*session_files, *quick_session_files(home)})
     if "state.db" in manifest:

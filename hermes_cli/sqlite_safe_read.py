@@ -378,16 +378,19 @@ def has_database_header(path: Path) -> bool:
         size = os.stat(path).st_size
     except OSError:
         return False
+    if not size:  # not opened: a database nothing was committed to yet is empty too, and may be locked
+        return False
     # A database is whole pages, of 512 bytes or a multiple: for any other file the descriptor table need not be read.
-    if not size or size % 512 or not process_holds_open_fd(path):
+    if size % 512 or not process_holds_open_fd(path):
         return (read_header_bytes_preopen(path, length=16) or b"") == _HEADER_MAGIC
     try:
         uri = f"{Path(path).resolve().as_uri()}?mode=ro"
         with contextlib.closing(connect_tracked(uri, uri=True, timeout=0.0, tracking_path=path)) as conn:
             conn.execute("PRAGMA schema_version").fetchall()
         return True
-    except sqlite3.Error as exc:  # locked, or damaged behind its header: a database all the same
-        return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CORRUPT)
+    except sqlite3.Error as exc:  # locked, damaged behind its header, or with a journal to roll back: a database all the same
+        return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (
+            sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_READONLY)
 
 
 def is_database_sidecar(path: Path) -> bool:
@@ -406,7 +409,8 @@ def no_new_sidecars(path: Path):
         yield
     finally:
         for side in made:
-            path.with_name(path.name + side).unlink(missing_ok=True)
+            with contextlib.suppress(OSError):  # a read-only mount refuses this for a file that is not there, too
+                path.with_name(path.name + side).unlink()
 
 
 @contextlib.contextmanager

@@ -320,3 +320,13 @@ b.atomic_replace = replace
         out = capsys.readouterr().out
         assert f"{folder.relative_to(home)}/" in out and "3 day(s)" in out and ".notes.db.d" not in out
         assert (folder / "kanban.db").is_file()
+
+
+def test_doctor_does_not_name_a_staging_folder_that_lies_behind_a_link(tmp_path, monkeypatch, capsys):
+    """Prism da7469c80376: it is not in this home, and the message says to delete it."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (tmp_path / "elsewhere" / ".jobs.db.abcd1234").mkdir(parents=True)
+    (home / "cron").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    _doctor(home, monkeypatch, fix=False)
+    assert ".jobs.db.abcd1234" not in capsys.readouterr().out

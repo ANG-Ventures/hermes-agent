@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 import pytest
 import hermes_cli.gateway_setup_service as service_setup
+from tests.fixtures.scripted_sqlite_copy import ScriptedSource, fake_copy_clock
 
 
 # ---------------------------------------------------------------------------
@@ -32,23 +33,6 @@ def _no_real_gateway_service(monkeypatch):
 
     monkeypatch.setattr(service_setup, "ensure_gateway_service", lambda **kw: False)
     monkeypatch.setattr(gateway_mod, "_is_service_running", lambda: False)
-
-
-def _fake_copy_clock(monkeypatch, monotonic) -> None:
-    """Script the SQLite copy guard's clock. Only backup_sqlite's ``time`` name is swapped: a patched
-    ``time.monotonic`` is process-wide, so the async log writer's thread would consume scripted ticks."""
-    from hermes_cli import backup_sqlite
-
-    monkeypatch.setattr(backup_sqlite, "time", SimpleNamespace(
-        monotonic=monotonic, sleep=time.sleep, time=time.time))
-
-
-class _ScriptedSource:
-    """What a scripted source connection answers to the copy's question about the journal mode."""
-    journal_mode = "delete"
-
-    def execute(self, _sql):
-        return SimpleNamespace(fetchall=lambda: [(self.journal_mode,)])
 
 
 def _advance_backup_clock(seconds: float = 1.1) -> None:
@@ -2103,7 +2087,7 @@ class TestSafeCopyDb:
 
         clock = iter((100.0, 100.5, 101.1))
 
-        class FakeSourceConnection(_ScriptedSource):
+        class FakeSourceConnection(ScriptedSource):
             def backup(self, _destination, *, pages, progress, sleep):
                 assert pages > 0
                 assert sleep > 0
@@ -2133,7 +2117,7 @@ class TestSafeCopyDb:
             return next(connections)
 
         monkeypatch.setattr(sqlite3, "connect", fake_connect)
-        _fake_copy_clock(monkeypatch, lambda: next(clock))
+        fake_copy_clock(monkeypatch, lambda: next(clock))
         monkeypatch.setattr(Path, "unlink", assert_closed_before_unlink)
 
         assert backup_mod._safe_copy_db(src, dst, timeout_seconds=1.0) is False
@@ -2168,7 +2152,7 @@ class TestSafeCopyDb:
         assert per_step * steps > old_flat_cap
         clock = iter([0.0] + [per_step * (i + 1) for i in range(steps + 2)])
 
-        class FakeSourceConnection(_ScriptedSource):
+        class FakeSourceConnection(ScriptedSource):
             journal_mode = "wal"  # the one-step copy
 
             def backup(self, _destination, *, pages, progress, sleep):
@@ -2188,7 +2172,7 @@ class TestSafeCopyDb:
         monkeypatch.setattr(
             sqlite3, "connect", lambda *a, **k: next(connections)
         )
-        _fake_copy_clock(monkeypatch, lambda: next(clock))
+        fake_copy_clock(monkeypatch, lambda: next(clock))
 
         assert backup_mod._safe_copy_db(src, dst) is True
 
@@ -2237,7 +2221,7 @@ class TestSafeCopyDb:
         clock = iter([0.0] + [stall * (i + 1) for i in range(calls + 2)])
         steps_taken = []
 
-        class FakeSourceConnection(_ScriptedSource):
+        class FakeSourceConnection(ScriptedSource):
             def backup(self, _destination, *, pages, progress, sleep):
                 # Locked source: not one page ever copies.
                 for _ in range(calls):
@@ -2257,7 +2241,7 @@ class TestSafeCopyDb:
         monkeypatch.setattr(
             sqlite3, "connect", lambda *a, **k: next(connections)
         )
-        _fake_copy_clock(monkeypatch, lambda: next(clock))
+        fake_copy_clock(monkeypatch, lambda: next(clock))
 
         with caplog.at_level(logging.WARNING, logger="hermes_cli.backup"):
             assert backup_mod._safe_copy_db(src, dst) is False
@@ -2292,7 +2276,7 @@ class TestSafeCopyDb:
 
         steps_taken = []
 
-        class FakeSourceConnection(_ScriptedSource):
+        class FakeSourceConnection(ScriptedSource):
             def backup(self, _destination, *, pages, progress, sleep):
                 for remaining in cycle:
                     steps_taken.append(remaining)
@@ -2313,7 +2297,7 @@ class TestSafeCopyDb:
         monkeypatch.setattr(
             sqlite3, "connect", lambda *a, **k: next(connections)
         )
-        _fake_copy_clock(monkeypatch, lambda: next(clock))
+        fake_copy_clock(monkeypatch, lambda: next(clock))
 
         assert backup_mod._safe_copy_db(src, dst) is False
         assert not dst.exists()
@@ -2342,7 +2326,7 @@ class TestSafeCopyDb:
         clock = iter([step * i for i in range(len(remainings) + 1)])
         steps_taken = []
 
-        class FakeSourceConnection(_ScriptedSource):
+        class FakeSourceConnection(ScriptedSource):
             journal_mode = "wal"  # the one-step copy
 
             def backup(self, _destination, *, pages, progress, sleep):
@@ -2360,7 +2344,7 @@ class TestSafeCopyDb:
 
         connections = iter((FakeSourceConnection(), FakeDestinationConnection()))
         monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: next(connections))
-        _fake_copy_clock(monkeypatch, lambda: next(clock))
+        fake_copy_clock(monkeypatch, lambda: next(clock))
 
         with caplog.at_level(logging.WARNING, logger="hermes_cli.backup_sqlite"):
             assert backup_sqlite._safe_copy_db(src, dst, timeout_seconds=1.0) is False
@@ -2396,7 +2380,7 @@ class TestSafeCopyDb:
             [0.0] + [per_step * (i + 1) for i in range(len(remainings) + 2)]
         )
 
-        class FakeSourceConnection(_ScriptedSource):
+        class FakeSourceConnection(ScriptedSource):
             journal_mode = "wal"  # the one-step copy
 
             def backup(self, _destination, *, pages, progress, sleep):
@@ -2414,7 +2398,7 @@ class TestSafeCopyDb:
         monkeypatch.setattr(
             sqlite3, "connect", lambda *a, **k: next(connections)
         )
-        _fake_copy_clock(monkeypatch, lambda: next(clock))
+        fake_copy_clock(monkeypatch, lambda: next(clock))
 
         assert backup_mod._safe_copy_db(src, dst) is True
 
@@ -2450,7 +2434,7 @@ class TestSafeCopyDb:
             writer.commit()
             return float(ticks["n"])
 
-        _fake_copy_clock(monkeypatch, clock)
+        fake_copy_clock(monkeypatch, clock)
         try:
             ok = backup_sqlite._safe_copy_db(src, dst)
         finally:
@@ -2505,7 +2489,7 @@ class TestSafeCopyDb:
                 outcomes.append(str(exc))
             return float(ticks["n"])
 
-        _fake_copy_clock(monkeypatch, clock)
+        fake_copy_clock(monkeypatch, clock)
         try:
             ok = backup_sqlite._safe_copy_db(src, dst)
         finally:

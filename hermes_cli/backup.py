@@ -46,7 +46,7 @@ from hermes_cli.home_data_layout import (
     profile_root_entry)
 from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
-from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
+from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, process_holds_open_fd
 
 from hermes_cli.backup_links import drop_when_linked, linked_session_files, linked_store_errors, linked_while_copied, refuse_linked_session_files
 from hermes_cli.backup_restore import (
@@ -1969,7 +1969,7 @@ def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str], left_
     if dst.exists():
         return True
     print(f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel} — file may be locked or corrupted")
-    if is_zeroed_sqlite_file(src):
+    if not process_holds_open_fd(src) and is_zeroed_sqlite_file(src):  # its raw read would drop this process's locks
         print(f"  ⚠ Snapshot: {rel} looks ZEROED (no SQLite header; {src.stat().st_size} bytes)")
     return False
 
