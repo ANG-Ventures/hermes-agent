@@ -11,7 +11,7 @@ from contextlib import nullcontext, suppress
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional
 
-from gateway.obligation_resend import chat_key, older_replies_first
+from gateway.obligation_resend import chat_key, keep_failed, older_replies_first
 from hermes_cli.observability.shared_metrics_gateway import stop_reply_clock
 
 logger = logging.getLogger("gateway.platforms.base")
@@ -210,6 +210,7 @@ async def finalize_final_obligation(adapter: Any, obligation_id: str, result: An
         error = str(getattr(result, "error", "") or "")
         kind = getattr(result, "error_kind", None)
         delay = getattr(result, "retry_after", None)
+        keep_failed(adapter.gateway_runner, obligation_id, result)  # first: a sweep may take the row at once
         await asyncio.to_thread(mark_failed, obligation_id, error, error_kind=kind, retry_after=delay)
         if not kind and delay is None and is_reconnect_only(error):
             redeliver = getattr(

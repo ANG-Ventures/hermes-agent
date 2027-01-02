@@ -838,7 +838,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway import ask_store, inbound_record, inbox_log
 from gateway.conversation_outage import ingress_key, tell_sender
 from gateway.inbound_reply_context import defuse_pasted_origin
-from gateway.obligation_resend import TEARDOWN
+from gateway.obligation_resend import TEARDOWN, without_send_key
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception as _consume_detached_handler_exception, defer_turn_cleanup,
@@ -4644,7 +4644,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                 # Not a diagnostic: the requested result itself was lost and this is its only signal.
                 notice = t("gateway.notify.delivery_failed_retry")
                 try:
-                    await _send(notice)
+                    await self.send(chat_id=chat_id, content=notice, reply_to=reply_to, metadata=without_send_key(metadata))
                 except Exception as notify_err:
                     logger.debug("[%s] Could not send delivery-failure notice: %s", self.name, notify_err)
                 return result

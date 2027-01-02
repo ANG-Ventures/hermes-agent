@@ -601,7 +601,13 @@ class DiscordMediaMixin:
                 file = discord.File(io.BytesIO(data), filename=filename_for(headers))
                 if self._is_forum_parent(channel):
                     return await self._forum_post_file(channel, content=(caption or "").strip(), file=file)
-                msg = await channel.send(content=caption if caption else None, file=file)
+                try:
+                    msg = await channel.send(content=caption if caption else None, file=file)
+                except Exception as e:  # health: allow BLE001 -- raised again unless the answer was lost
+                    if not answer_lost(e):
+                        raise
+                    logger.warning("[%s] No answer to an upload of an %s; its link is not sent after it", self.name, kind)
+                    return SendResult(success=False, error=str(e) or "timed out", raw_response={"delivery_uncertain": True})
                 return SendResult(success=True, message_id=str(msg.id))
         except ImportError:
             logger.warning("[%s] aiohttp not installed, falling back to URL. Run: pip install aiohttp", self.name, exc_info=True)

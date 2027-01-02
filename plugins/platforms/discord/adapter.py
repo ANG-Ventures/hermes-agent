@@ -3615,7 +3615,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 return SendResult(success=False, error="Discord did not say whether it opened the forum post",
                                   raw_response={"partial_overflow": True, "post_unconfirmed": True})
             return SendResult(success=False, error=f"Forum thread creation failed: {e}")
-        if send_key:
+        if send_key and not (metadata or {}).get("only_try"):  # no next try comes for that one
             opened[post_key] = thread
             while len(opened) > _FORUM_POSTS_KEPT:
                 del opened[next(iter(opened))]

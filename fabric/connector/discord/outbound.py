@@ -58,6 +58,7 @@ _EDITS_KEPT = 512
 #: A part of a reply that Discord refused is posted again this long after each refusal, then given up.
 _PART_AGAIN_S = (1.0, 2.0, 4.0)
 INCOMPLETE_LINE = "⚠️ The reply above is incomplete: Discord refused a part of it, and it was not posted."
+UNCONFIRMED_LINE = "⚠️ A part of the reply above may be missing: Discord did not confirm that it was posted."
 _NOT_OUR_CHAT = "not a chat a message of this bot came from, nor one its config names"
 #: "network", as above: the host tries again and then owes the reply. Any other refusal it answers with one
 #: plain-text message cut at 3,500 characters, which counts as the reply.
@@ -254,7 +255,8 @@ class DiscordOutbound:
 
     async def _send_whole(self, action: Frame, reply_to: Any, metadata: dict[str, Any]) -> SendResult:
         """The adapter's send of a reply, delivered only when every part of it is posted. A part Discord refused
-        is posted again (``_PART_AGAIN_S``); one that still is not gets ``INCOMPLETE_LINE`` in the chat, and the
+        is posted again (``_PART_AGAIN_S``); one that still is not gets ``INCOMPLETE_LINE`` in the chat
+        (``UNCONFIRMED_LINE`` when Discord never answered for it), and the
         answer is a failure that names the parts as partly posted. The last try in a forum post goes on past it."""
         adapter, chat_id = self._adapter, action["chat_id"]
         result = await adapter.send(chat_id, action["content"], reply_to=reply_to, metadata=metadata)
@@ -274,7 +276,8 @@ class DiscordOutbound:
                          len(raw["undelivered_chunks"]), raw.get("total_chunks"), _target(action), result.error)
             where = raw.get("thread_id") or metadata.get("thread_id")  # a forum reply is in the thread it opened
             thread = {"thread_id": where} if where else None
-            told = await adapter.send(chat_id, INCOMPLETE_LINE, metadata=thread)
+            line = UNCONFIRMED_LINE if raw.get("owed_unconfirmed") else INCOMPLETE_LINE
+            told = await adapter.send(chat_id, line, metadata=thread)
             if not told.success:
                 logger.error("connector: not said in chat %s that the reply is incomplete: %s", _target(action),
                              told.error)

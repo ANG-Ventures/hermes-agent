@@ -7,6 +7,7 @@ from typing import Any, Optional
 
 from gateway.platforms._shared import answer_lost, request_never_left, thread_archived
 from gateway.platforms.base import SendResult
+from plugins.platforms.discord.send_recovery import DiscordSendRecoveryMixin
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ def _is_archived_thread_error(exc: BaseException) -> bool:
     return getattr(exc, "code", None) in _ARCHIVED_CODES or any(f"error code: {code}" in text for code in _ARCHIVED_CODES)
 
 
-class DiscordSplitSendMixin:
+class DiscordSplitSendMixin(DiscordSendRecoveryMixin):
     """The chunk loop of ``send()`` and its resume, under the ``partial_overflow`` contract of ``_send_with_retry``."""
 
     name: str
@@ -98,8 +99,8 @@ class DiscordSplitSendMixin:
         ones after it are sent all the same."""
         prior = len(delivered)
         reference = self._reply_reference_for_send(reply_to, channel)
-        failure, owed, unknown, archived = None, [], False, False
-        send_key = (metadata or {}).get("send_key")  # a holder's: every try of one reply carries the same
+        failure, owed, lost, unknown, archived = None, [], 0, False, False
+        send_key = (metadata or {}).get("send_key")  # every try of one reply carries the same
         for position, chunk in enumerate(chunks):
             chunk_reference = reference if self._reply_to_mode == "all" or not delivered else None
             # Discord posts a nonce once (for a few minutes): a try that arrived and was never answered is not
@@ -122,6 +123,7 @@ class DiscordSplitSendMixin:
                 # nor to post again. But a holder's ``only_try`` goes on itself: nobody else posts the rest.
                 may_be_there = in_post and not (metadata or {}).get("only_try")
                 unknown = answer_lost(e) and not failure.retryable and (may_be_there or isinstance(e, TimeoutError))
+                lost += answer_lost(e)
                 archived = _is_archived_thread_error(e)
                 if archived:
                     await self._archived_thread_receipt(channel, target, content, reply_to, metadata)
@@ -133,6 +135,8 @@ class DiscordSplitSendMixin:
             delivered.append(str(msg.id))
         if failure is not None:
             self._name_owed_chunks(failure, owed, delivered, unknown=unknown)
+            if delivered and lost == len(owed):  # no part was refused or left out: each may be there
+                failure.raw_response = {**(failure.raw_response or {}), "owed_unconfirmed": True}
             if archived:
                 failure.raw_response = {**(failure.raw_response or {}), "thread_archived": True}
         self._note_sent(target, delivered, prior, content, metadata)

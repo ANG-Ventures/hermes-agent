@@ -1688,10 +1688,12 @@ async def test_a_forum_report_without_a_key_is_whole_after_a_disconnect(held, ho
         post.posted.clear()
         answer = await _raw(host, op="send", chat_id="12", content=text)
         shown = [m["text"] for m in client.shown()]
-        assert [one[:1] for one in shown if one != outbound_module.INCOMPLETE_LINE] == (
+        assert outbound_module.INCOMPLETE_LINE not in shown, "it says that the part was refused and is not there"
+        assert [one[:1] for one in shown if one != outbound_module.UNCONFIRMED_LINE] == (
             ["a", "b", "c", "d"] if arrived or lost == 1 else ["a", "c", "d"])
         assert answer["success"] is (lost == 1)
-        assert (outbound_module.INCOMPLETE_LINE in shown) is (lost == 99)
+        assert (outbound_module.UNCONFIRMED_LINE in shown) is (lost == 99)
+    assert not held._forum_posts, "no next try asks for these posts: they only pushed out those of keyed replies"
 
 
 @pytest.mark.asyncio
@@ -1711,6 +1713,34 @@ async def test_images_discord_never_answered_for_are_posted_once(held, monkeypat
     result = await held.send_multiple_images(CHAT, [(f"file://{tmp_path / name}", "") for name in ("one.png", "two.png")])
     assert len(tries) == 1 and not result.success
     assert list(result.raw_response["undelivered_images"].values()) == ["", ""]
+
+
+@pytest.mark.asyncio
+@NO_ANSWER
+@pytest.mark.parametrize("call", ["send_image", "send_animation"])
+async def test_an_image_by_url_discord_never_answered_for_is_not_followed_by_its_link(held, monkeypatch, call, error):
+    monkeypatch.setattr("plugins.platforms.discord.adapter.is_safe_url", lambda _url: True)
+    tries = []
+
+    async def download(*_, **__):
+        if failing:
+            raise TimeoutError
+        return 200, b"image", {"content-type": "image/png"}
+
+    async def no_answer(content=None, **more):
+        tries.append("file" if more.get("file") else content)
+        if more.get("file"):
+            raise error
+        return SimpleNamespace(id=1)
+    monkeypatch.setattr("plugins.platforms.discord.adapter._read_url_image_with_redirect_guard", download)
+    held._client.channels[13].send = no_answer
+    failing = False
+    result = await getattr(held, call)(CHAT, "https://example.com/a.png")
+    assert tries == ["file"] and not result.success and result.raw_response["delivery_uncertain"]
+    failing = True  # the download timed out: nothing was posted, so the link goes out
+    tries.clear()
+    assert (await getattr(held, call)(CHAT, "https://example.com/a.png")).success
+    assert tries == ["https://example.com/a.png"]
 
 
 @pytest.mark.asyncio

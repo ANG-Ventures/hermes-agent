@@ -175,6 +175,24 @@ async def rig(monkeypatch):
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_a_reply_cut_in_the_middle_is_resent_from_the_cut(rig, monkeypatch):
+    """The whole reply was sent again, so its first messages were shown twice (t_309adf95)."""
+    async def cut(*_args, **_kwargs):
+        return SendResult(success=False, error="send_path_degraded", raw_response={
+            "partial_overflow": True, "undelivered_chunks": ("the rest",), "delivered_message_ids": ("1",)})
+
+    async def resume(_chat_id, result, *, reply_to, metadata):
+        rig.wire.sent.extend(result.raw_response["undelivered_chunks"])
+        return SendResult(success=True)
+    monkeypatch.setattr(rig.wire, "_send_with_retry", cut)
+    monkeypatch.setattr(rig.wire, "_resume_partial_send", resume)
+    await rig.live("the beginning, the rest")
+    rig.sweep()
+    await async_wait_until(lambda: rig.wire.sent, what="the resend")
+    assert rig.wire.sent == ["the rest"]
+
+
 # ---- a blocked chat holds no other chat ---------------------------------------------------------
 
 @pytest.mark.asyncio
