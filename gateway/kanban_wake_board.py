@@ -38,14 +38,17 @@ def surfaced_comment(entry: dict, summary: str) -> Optional[int]:
 
 
 @on_board_home()
-def verdict_at_home(entry: dict, child_final_message: Any, handback: bool, wake_home: bool) -> dict:
+def verdict_at_home(entry: dict, child_final_message: Any, handback: bool, wake_home: bool, claims: str) -> dict:
     """:func:`execute_verdict` on the board's home, where the claim is a row beside the card: the same checks, the one
-    write and its receipt. An answer that is lost may have been applied; its receipt says so to who asks again."""
+    write and its receipt. An answer that is lost may have been applied; its receipt says so to who asks again.
+    ``claims``: whose claim it is. The gateway asks from the profile of the card's chat, which may be another one."""
     from gateway import kanban_boomerang_wake as ah
-    return ah.execute_verdict(entry, child_final_message, handback=handback, wake_home=wake_home)
+    state: Any = ah.BoomerangWakeState()
+    state.profile = claims
+    return ah.execute_verdict(entry, child_final_message, state=state, handback=handback, wake_home=wake_home)
 
 
-def without_the_board(entry: dict, action: str, summary: str, finding: dict, final: Any, handback: bool,
+def without_the_board(entry: dict, state: Any, action: str, summary: str, finding: dict, final: Any, handback: bool,
                       wake_home: bool) -> Optional[dict]:
     """The result of a verdict the executor here writes nothing for: a ``surface``, and with the board on another computer
     every other one, which its home applies. None: the board is here and the executor goes on."""
@@ -58,7 +61,7 @@ def without_the_board(entry: dict, action: str, summary: str, finding: dict, fin
         return None
     if action == "approve":     # an operator's stamp, by this computer's writer: no verb of a helper goes that far
         return ah._yes_surface(entry, action, f"{pointer.line()}; an approve is not sent there", summary, finding)
-    return verdict_at_home(entry, final, handback, wake_home)
+    return verdict_at_home(entry, final, handback, wake_home, state.profile)
 
 
 def _candidates_to_wire(cands: dict) -> dict:

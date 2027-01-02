@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import os
+import socket
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
@@ -68,18 +69,29 @@ def rows_on() -> bool:
 # -- the gateway's switches ---------------------------------------------------------------------------------------------
 
 def switches() -> dict:
-    """This computer's switches of the helpers, and whose claims they are: this gateway's, by its profile."""
+    """This computer's switches of the helpers, and whose claims they are (:func:`claims_name`)."""
     from gateway.kanban_watchers_notifier import claimant_id
     from hermes_cli.config import load_config_readonly
-    from hermes_constants import get_hermes_home, profile_name_for_home
+    from hermes_constants import get_hermes_home
     try:
         rows = ((load_config_readonly() or {}).get("kanban") or {}).get("boomerang_wake_rows") or {}
     except Exception:  # health: allow BLE001 -- as row_enabled: an unreadable config leaves every row on
         rows = {}
-    return {"profile": profile_name_for_home(get_hermes_home()) or "default", "boot": claimant_id(),
+    return {"profile": claims_name(get_hermes_home()), "boot": claimant_id(),
             "stops": sorted(p.name for p in (get_hermes_home() / "state").glob("boomerang*.disabled")),
             "env": {k: v for k, v in os.environ.items() if k.startswith("BOOMERANG_")},
             "rows_off": sorted(k for k, v in rows.items() if v is False) if isinstance(rows, dict) else []}
+
+
+def claims_name(home: Path) -> str:
+    """The name on the board of the helpers' claims of the gateway of ``home``: its profile. The computer a board moved to
+    may run a gateway of the same profile, which would take the first computer's open claims for its own, left by a
+    restart, and start their helpers again. So there, and not where the board was first, the computer is in the name."""
+    from hermes_cli import kanban_coordinator as kco
+    from hermes_constants import profile_name_for_home
+    name, here = profile_name_for_home(home) or "default", socket.gethostname()
+    origin = kco._pointer_file(kco._home()).origin
+    return f"{name}@{here}" if origin and not kco.same_host(origin, here) else name
 
 
 @contextlib.contextmanager

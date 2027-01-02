@@ -2107,7 +2107,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
                 or not _first_line(resolution.get("check")) or not finding["evidence"]):
             return {"ok": False, "action": "surface", "reason": "block resolution not established",
                     "summary": summary, "surface": True, **finding}
-    done = wake_board.without_the_board({**entry, **live}, action, summary, finding, child_final_message, handback, wake_home)
+    done = wake_board.without_the_board({**entry, **live}, state, action, summary, finding, child_final_message, handback, wake_home)
     if done is not None:
         return done
     conn = _fresh.on_board(live, kb.connect, board=live.get("board"))

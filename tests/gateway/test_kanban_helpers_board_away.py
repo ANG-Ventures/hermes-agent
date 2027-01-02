@@ -7,7 +7,9 @@ commands from the environment a helper's shell gets, and answers with a verdict.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import os
 import subprocess
 import sys
 import time
@@ -34,6 +36,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_helper_door as door_of
 from hermes_cli.kanban import _slash_parser
+from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from terminal_backends.local import build_subprocess_env
 from tests.gateway.test_kanban_wake_defer import RecordingAdapter, _tick
 from tests.hermes_cli import kanban_records_board as rec
@@ -80,7 +83,7 @@ def rig(hosts, tmp_path, monkeypatch):
                                   input=stdin, stdin=None if stdin else subprocess.DEVNULL,
                                   check=False,        # the far side of the stand-in for ssh has this environment too: it needs the path
                                   env={**build_subprocess_env(), "PYTHONPATH": str(Path(ah.__file__).parents[1])})
-        ah.BoomerangWakeState().update_claim(ah._WAKE_ENTRY.get()["key"], child_session="child-1")   # as its watcher notes it
+        ah.BoomerangWakeState(a / "gateway" / ah.STATE_FILENAME).update_claim(ah._WAKE_ENTRY.get()["key"], child_session="child-1")   # as its watcher notes it
         with delegated_child_context("child-1"):
             r.work(hermes)
         children.append(goal)
@@ -107,6 +110,7 @@ def rig(hosts, tmp_path, monkeypatch):
         if name != "a":
             kbc.connect().close()       # the copy the board left here: it has none of these cards
             kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", name, _two.REMOTE_CMD, 1))
+            kco.write_pointer(r.board, kco.Pointer(epoch=1, origin="a-host"))
             there.reserve([r.board])
     r.board_on = board_on
 
@@ -137,6 +141,17 @@ def rig(hosts, tmp_path, monkeypatch):
         there.release(home)
 
 
+def _open_claims(home):
+    """What a gateway of ``home`` takes for its own: it starts again the helpers of those it has no thread for."""
+    code = ("import json; from gateway import kanban_boomerang_wake as ah; from gateway.runtime_ownership import process_ownership\n"
+            "process_ownership.owns = lambda _home: True\n"       # the test holds the lock of b
+            "print(json.dumps([c['task_id'] for c in ah.BoomerangWakeState().claims().values()]))")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, env={
+        **os.environ, "PYTHONPATH": str(Path(ah.__file__).parents[1]), "HERMES_HOME": str(home), "HERMES_KANBAN_HOME": str(home)})
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.splitlines()[-1])
+
+
 def _reads_and_writes(rig, out):
     def work(hermes):
         out["show"] = hermes("show", rig.card)
@@ -147,6 +162,7 @@ def _reads_and_writes(rig, out):
         out["verb"] = hermes("complete", rig.card, "--summary", "done by a helper")
         out["operator"] = hermes("comment", rig.card, "granted", "--grant", "g-1")
         out["env"] = build_subprocess_env()
+        out["claims"] = [_open_claims(home) for home in (rig.a, rig.board)]
     rig.work = work
 
 
@@ -176,6 +192,7 @@ def test_a_main_train_event_is_read_by_a_helper_and_its_comment_is_on_the_card(r
     if home == "a":
         assert asked == [] and KANBAN_HELPER_DOOR_ENV not in out["env"]
         return
+    assert out["claims"] == [[rig.card], []]        # the gateway of the board's home has the same profile name
     assert out["other"].returncode != 0 and f"for {rig.card} on board default only" in out["other"].stderr
     assert out["other read"].returncode != 0 and out["operator"].returncode != 0
     assert rig.comments(rig.other) == []
@@ -186,7 +203,7 @@ def test_a_main_train_event_is_read_by_a_helper_and_its_comment_is_on_the_card(r
         state.drop_handback(delegation)     # as its delivery does
     archive = state.archive_path
     assert [json.loads(line)["outcome"] for line in archive.read_text().splitlines()] == ["acknowledge"]
-    assert not list((rig.board / "gateway").glob("*wake*.json*"))
+    assert not [f for f in (rig.board / "gateway").glob("*wake*.json*") if rig.card in f.read_text()]   # its own gateway's
 
 
 @pytest.mark.parametrize("path", ["notifier", "owner-wake"])
@@ -199,6 +216,8 @@ def test_a_helpers_answer_changes_the_card_on_either_wake_path(rig, path):
     rig.board_on("b", "blocked", {"kind": "transient", "reason": "the host did not answer"},
                  subscribed=path == "notifier")
     rig.hosts("b")
+    ah.stop_file_path().parent.mkdir(exist_ok=True)
+    ah.stop_file_path().touch()         # the home's own gateway starts no helpers; the one that asks does
     with kbc.connect_closing() as conn:
         conn.execute("UPDATE tasks SET status = 'blocked', block_kind = 'transient' WHERE id = ?", (rig.card,))
     rig.hosts("a")
@@ -213,6 +232,26 @@ def test_a_helpers_answer_changes_the_card_on_either_wake_path(rig, path):
     rig.hosts("b")
     with kbc.connect_closing() as conn:
         assert kb.get_task(conn, rig.card).status in ("ready", "todo") and kb.get_task(conn, rig.other).status == "ready"
+
+
+def test_the_answer_goes_to_the_claim_when_the_chat_is_another_profiles(rig):
+    """A helper runs in the profile of its card's chat, and its claim is the gateway's."""
+    @contextlib.asynccontextmanager
+    async def ops(_runner, _source):
+        token = set_hermes_home_override(rig.a / "profiles" / "ops")
+        try:
+            yield
+        finally:
+            reset_hermes_home_override(token)
+    (rig.a / "profiles" / "ops").mkdir(parents=True)
+    rig.mp.setattr(GatewayRunner, "_async_profile_scope_for_source", ops)
+    homes = []
+    rig.work = lambda _hermes: homes.append(get_hermes_home().name)
+    rig.board_on("b")
+    rig.tick()
+    assert homes == ["ops"] and rig.adapter.handled == []
+    assert [c["outcome"] for c in ah.BoomerangWakeState().claims().values()] == ["acknowledge"]
+    assert [author for author, _ in rig.comments(rig.card)] == [ah.AUTHOR]
 
 
 @pytest.mark.parametrize("who", ["another chat", "its own chat"])
@@ -336,7 +375,6 @@ def test_only_marked_steps_run_on_the_home_and_under_the_askers_switches(tmp_pat
     here = tmp_path / "boomerang-x.disabled"
     monkeypatch.setenv("BOOMERANG_STALE_GUARD", "1")
     with board_home.asked_by({"stops": [here.name], "env": {"BOOMERANG_STALE_GUARD": "0", "PATH": "x"}, "rows_off": ["r"]}):
-        import os
         assert board_home.stopped(here) and ah.row_enabled("r") is False and ah.row_enabled("s") is True
         assert os.environ["BOOMERANG_STALE_GUARD"] == "0" and os.environ["PATH"] != "x"
     assert not board_home.stopped(here) and os.environ["BOOMERANG_STALE_GUARD"] == "1"

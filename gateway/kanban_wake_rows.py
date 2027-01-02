@@ -73,9 +73,9 @@ class RowState(ah.BoomerangWakeState):
 
     def __init__(self, path=None):
         super().__init__(path)
-        from hermes_constants import profile_name_for_home
+        from hermes_cli.kanban_board_home import claims_name
         self.home = self.path.parent.parent
-        self.profile = profile_name_for_home(self.home) or 'default'
+        self.profile = claims_name(self.home)
         self.boards = {'default'}
         self.slugs = {'default': 'default'}   # a board's name in the manifest or a claim -> its name now
         self.refs = {}

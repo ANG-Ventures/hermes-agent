@@ -1366,11 +1366,11 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
     if kind == "blocked":
         trig = classify_block(_legacy_block(payload), conn=conn, task_id=r["task_id"],
                               event_id=item["event_id"], mode=modes["waits"])
-        if trig is None and (each is None or each.assess) and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
+        if trig is None and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
             # Admission only: the boomerang classifier still owns the disposition.
             from gateway.kanban_boomerang_wake import enabled
 
-            if enabled():
+            if enabled() if each is None else each.assess:      # the asking gateway's stop file, not this home's
                 trig = "blocked_assess"
         if trig is None:
             return None
