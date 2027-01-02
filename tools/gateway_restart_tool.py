@@ -1,9 +1,10 @@
 """``gateway_restart``: an agent asks for a restart of the gateway it runs in.
 
 The terminal guard refuses a restart command typed inside the gateway (it would kill its own turn). This is the
-call that refusal names. On a host with a restart gate (``fleet/restart-approval.py``) the owner's own message is the
-only yes: the call spends the gate's unspent record of it, or has the gate record the message ``owner_message`` names
-and spends that. It never prompts there. On a host without one it asks through the ordinary approval prompt, every time
+call that refusal names. On a host with a restart gate (``fleet/restart-approval.py``) the yes is the owner's own message:
+the call spends the gate's unspent record of it, or has the gate record the message ``owner_message`` names and spends
+that. With no message, ``waiting_commit`` asks the gate to release the restart by the owner's standing rule instead; the
+gate alone decides whether it has one and whether it holds now. It never prompts there. On a host without one it asks through the ordinary approval prompt, every time
 and whatever ``approvals.mode`` says, and files a deferred request
 (``gateway/deferred_restart.py``) only on a yes from an admin listed for the chat (or the gateway's one owner, in
 their direct chat), whatever ``approvals.approvers`` says: a restart cuts every chat on the gateway. The gateway
@@ -46,7 +47,9 @@ _GATE_TIMEOUT_S = 90  # the gate reads his message back from the chat, for some 
 _NEEDS_HIS_MESSAGE = (
     "Nothing was filed, and nobody was asked: this restart needs a message in which the owner says to restart. If he has "
     "said so, call this again with owner_message set to the ref of that message. If he has not, say in an ordinary chat "
-    "message that a restart is needed and why, and use the ref of his answer.")
+    "message that a restart is needed and why, and use the ref of his answer. Where his standing rule allows it, a restart "
+    "that loads finished code needs no message: pass waiting_commit, the merged commit on disk that waits for it.")
+_GATE_RULE = "rule:own-gateway"  # the gate's name for that standing rule
 
 
 class _Word(NamedTuple):
@@ -208,6 +211,23 @@ def _record_word(script: Path, owner_message: str, reason: str) -> str | None:
             f"{done.stderr.strip() or f'it gave no reason (exit {done.returncode})'}\nNothing was filed.")
 
 
+def _record_rule(script: Path, waiting_commit: str, reason: str) -> tuple[_Word | None, str]:
+    """Have the gate record a release by the owner's standing rule for *waiting_commit*: the record, or why it did not.
+
+    The gate judges the rule (who asks, what waits, how long ago the last restart was), here and again at the spend."""
+    try:
+        done = _run_gate(script, "record", f"--source={_GATE_RULE}", "--scope", _gate_scope(),
+                         f"--waiting={waiting_commit}", f"--reason={reason}", f"--recorded-by={_requester()}",
+                         timeout=_GATE_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("The restart gate did not finish recording: %s", type(exc).__name__)
+        return None, f"The restart gate gave no answer ({type(exc).__name__}). Nothing was filed. Call this again."
+    if done.returncode == 0 and (path := done.stdout.strip()):
+        return _Word(Path(path).name, ""), ""
+    why = done.stderr.strip() or f"it gave no reason (exit {done.returncode})"
+    return None, f"The restart gate did not release this by the owner's standing rule: {why}\nNothing was filed."
+
+
 def _spent_for(answer: dict[str, Any], request_id: str) -> bool:
     """Whether the gate's *answer* holds a spend for this gateway by this one request: a spend names its caller."""
     return any(((row.get("consumed") or {}).get(_gate_scope()) or {}).get("caller") == f"{_GATE_CALLER}:{request_id}"
@@ -259,10 +279,16 @@ def _newly_filed(request, approval: str) -> str:
     return _filed(request, "filed")
 
 
-def _file_on_his_word(script: Path, coordinator, session_key: str, reason: str, owner_message: str) -> str:
-    """The call on a host with a restart gate: his recorded word, or the message *owner_message* names, files the
-    request. Nobody is prompted, whatever comes of it. Runs under ``_FILE_LOCK``."""
+def _file_on_his_word(script: Path, coordinator, session_key: str, reason: str, owner_message: str,
+                      waiting_commit: str) -> str:
+    """The call on a host with a restart gate: his recorded word, the message *owner_message* names, or with neither his
+    standing rule for *waiting_commit* files the request. Nobody is prompted, whatever comes of it. Runs under
+    ``_FILE_LOCK``."""
     word, why = _recorded_word()
+    if word is None and not owner_message and waiting_commit:
+        word, refusal = _record_rule(script, waiting_commit, reason)
+        if word is None:
+            return tool_error(refusal)
     if word is None and not owner_message:
         if why.startswith("the restart gate gave no answer"):
             return tool_error(f"Nothing was filed: {why}. Call this again; if that repeats, tell the owner so.")
@@ -287,7 +313,7 @@ def _file_on_his_word(script: Path, coordinator, session_key: str, reason: str, 
     return _newly_filed(request, word.file)
 
 
-def gateway_restart_tool(reason: str, owner_message: str = "") -> str:
+def gateway_restart_tool(reason: str, owner_message: str = "", waiting_commit: str = "") -> str:
     reason = " ".join(str(reason or "").split())[:_MAX_REASON_CHARS]
     if not reason:
         return tool_error("gateway_restart needs a reason. Nothing was filed.")
@@ -299,7 +325,8 @@ def gateway_restart_tool(reason: str, owner_message: str = "") -> str:
         if pending := coordinator.pending_for_session(session_key):
             return _filed(pending, "already filed")
         if script := _gate_script():
-            return _file_on_his_word(script, coordinator, session_key, reason, str(owner_message or "").strip())
+            return _file_on_his_word(script, coordinator, session_key, reason, str(owner_message or "").strip(),
+                                     str(waiting_commit or "").strip())
     if refusal := _nobody_to_ask(session_key):
         return tool_error(f"gateway_restart needs an admin's yes, and {refusal}. Nothing was filed.")
     who, approvers, refusal = _approvers(runner, session_key)
@@ -331,8 +358,9 @@ GATEWAY_RESTART_SCHEMA = {
     "description": (
         "Request a restart of the gateway process this chat runs in. It restarts after your current turn ends, then "
         "this session resumes. When the owner has said to restart, pass owner_message, the ref of that message, on the "
-        "first call: nobody is asked again. If he has not, say in an ordinary chat message that a restart is needed "
-        "and why, and pass the ref of his answer. (A host with no restart gate asks an admin to approve instead.) The "
+        "first call: nobody is asked again. If he has not and finished code waits for the restart, pass waiting_commit: "
+        "his standing rule may allow it without a message. If that is refused, say in an ordinary chat message that a "
+        "restart is needed and why, and pass the ref of his answer. (A host with no restart gate asks an admin to approve instead.) The "
         "only way to restart it from here: shell restart commands are refused."
     ),
     "parameters": {
@@ -344,6 +372,9 @@ GATEWAY_RESTART_SCHEMA = {
                               "description": "Ref of the message in which the owner said to restart: a Discord message "
                                              "link, telegram:<message id>, matrix:<event id>, imessage:<guid>, "
                                              "answer:<question id> (his tap on your question) or ask:<id>."},
+            "waiting_commit": {"type": "string",
+                               "description": "With no owner_message: sha of the merged commit on disk that the restart "
+                                              "loads, or the name of the changed settings file (config.yaml)."},
         },
         "required": ["reason"],
     },
@@ -353,6 +384,7 @@ GATEWAY_RESTART_SCHEMA = {
 registry.register(
     name="gateway_restart", toolset="terminal", schema=GATEWAY_RESTART_SCHEMA,
     handler=lambda args, **kw: gateway_restart_tool(
-        reason=args.get("reason", ""), owner_message=args.get("owner_message", "")),
+        reason=args.get("reason", ""), owner_message=args.get("owner_message", ""),
+        waiting_commit=args.get("waiting_commit", "")),
     check_fn=check_gateway_restart_requirements, emoji="🔄",
 )
