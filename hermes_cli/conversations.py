@@ -1019,9 +1019,10 @@ def _is_of(chat: Conversation, asked: Address, member: set[str]) -> bool:
 
 def successor(session_id: Optional[str], asked: Address, member: set[str], *, profile: str) -> Optional[Conversation]:
     """The conversation in the *asked* chat that answers for a route of *member* (their ids) that ran *session_id* and
-    has no conversation now. The member's own conversation under another of their ids comes first: the session index
-    also follows a /resume by another member. Two that match leave open whose the address is, so neither answers.
-    Without one, only the conversation theirs was merged into does."""
+    has no conversation now. A conversation that carries their id is looked at first: the session index also follows
+    a /resume by another member. It answers only when it is the one match and is proven theirs. An id alone is no
+    proof: a number or a mailbox can have moved, or be shared. Without a match, only the conversation theirs was
+    merged into answers."""
     with _read() as conn:
         here = [Conversation(**dict(row)) for row in conn.execute(
             f"SELECT {_COLUMNS} FROM conversations c WHERE c.profile = ? AND c.platform = ? AND c.chat_id = ? "
@@ -1030,7 +1031,9 @@ def successor(session_id: Optional[str], asked: Address, member: set[str], *, pr
             (profile, asked.platform, asked.chat_id, asked.thread_id, asked.scope_id, asked.scope_id))]
     own = [chat for chat in here if _is_of(chat, asked, member)]
     if own:
-        return own[0] if len(own) == 1 else None
+        ids = {own[0].participant_id, own[0].participant_alt_id}
+        linked = session_id and own[0].session_key and has_run(own[0].session_key, session_id, profile=profile)
+        return own[0] if len(own) == 1 and (linked or len(member) == 2 and member == ids) else None
     found = of_session(session_id, profile=profile) if session_id else None
     chat = next((chat for chat in here if chat.conversation_id == found), None)
     return chat if chat and session_id and took_in(chat.conversation_id, session_id, profile=profile) else None

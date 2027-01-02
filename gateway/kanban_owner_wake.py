@@ -899,7 +899,14 @@ class WakeState:
             logger.info("owner checkpoint import: pending=%d cursors=%d", len(self.pending), len(self.cursors))
         elif (self._persisted is None or getattr(self, "_row_mirror", False)
               or json.loads(previous).get("supersedes") == self._file_sha):
-            self._restore(json.loads(previous))
+            saved = json.loads(previous)
+            try:
+                self._restore(saved)
+            except (ValueError, TypeError, AttributeError):
+                if self._persisted is not None:   # the file's older position reads those events again
+                    raise
+                self._restore({part: saved.get(part) for part in ("cursors", "pending")})   # nothing else has them
+                logger.warning("owner checkpoint partly unreadable, no state file: kept %d held cards", len(self.pending))
         elif previous != snapshot:
             # An intervening off/shadow writer owns the new scan position.
             local, _ = kanban_wakes.local_owner_checkpoint(profile, snapshot)

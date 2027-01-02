@@ -403,8 +403,9 @@ def _converse(board, session_id=None, **ids):
 
 
 @pytest.mark.parametrize("merged", [True, False])
-def test_control_prefers_the_members_other_id_to_the_session_history(request, merged):
-    """Two other members resumed the asked route's session; the asked member talks under their other id now."""
+def test_control_refuses_a_shared_id_over_the_session_history(request, merged):
+    """Two other members resumed the asked route's session. A third conversation carries the asked id, but never ran
+    that session: neither it nor they are proven to be the asked member."""
     from dataclasses import replace
     from hermes_cli import conversations
 
@@ -415,13 +416,15 @@ def test_control_prefers_the_members_other_id_to_the_session_history(request, me
     _, third = _converse(board, asked.session_id, user_id="third")
     if merged:
         assert conversations.merge(third, second)
-    assert _control_to(board, "asked")["delivered"]
-    assert [event.source.user_id_alt for event in board.adapter.handled] == ["asked-alt"]
+    answer = _control_to(board, "asked")
+    assert not answer["delivered"] and "no live conversation" in answer["error"], answer
+    assert not board.adapter.handled
 
 
 @pytest.mark.parametrize("released", [True, False])
-def test_control_finds_the_members_other_id_without_a_route_at_the_asked_key(request, released):
-    """No route is left at the asked key: none was ever saved there, or its conversation gave it up."""
+def test_control_refuses_an_id_alone_without_a_route_at_the_asked_key(request, released):
+    """No route is left at the asked key (none was ever saved there, or its conversation gave it up), so no session
+    links the address to the conversation that carries the id now."""
     from dataclasses import replace
     from hermes_cli import conversations
 
@@ -431,8 +434,9 @@ def test_control_finds_the_members_other_id_without_a_route_at_the_asked_key(req
         conversations.upsert(replace(board.entry.origin, user_id="asked"), profile="default", session_key=key, session_id="s")
         conversations.release(key, profile="default", session_id="s")
     _converse(board, user_id="asked", user_id_alt="asked-alt")
-    assert _control_to(board, "asked")["delivered"]
-    assert [event.source.user_id_alt for event in board.adapter.handled] == ["asked-alt"]
+    answer = _control_to(board, "asked")
+    assert not answer["delivered"] and answer["error"].startswith("StoredRouteGone:"), answer
+    assert not board.adapter.handled
 
 
 def test_control_refuses_an_id_that_two_accounts_hold(request):
@@ -495,6 +499,29 @@ def test_an_unreadable_checkpoint_keeps_every_pending_wake(request):
         state.cursors["default"] = cursor
         state.write_owner_wake_state(11)
         assert list(json.loads(state.path.read_text())["pending"]) == [board.tid]
+
+
+@pytest.mark.parametrize("bad", ["last_wake", "owed"])
+def test_wakes_only_in_a_partly_unreadable_checkpoint_survive_a_missing_file(request, caplog, bad):
+    """Without the file nothing else has the held wake: it is kept, and is still there after the next write."""
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    saved = {"rows": True, "cursors": {"default": 50}, "reached": {"default": 60}, bad: {"x": "invalid"},
+             "pending": {board.tid: {"items": [{"event_id": 50}]}}}
+    kanban_wakes.local_owner_checkpoint("default", json.dumps(saved))
+    for floor in (1, 2):
+        state = owner.runner_state(board.runner())
+        assert floor == 2 or not state.path.exists()
+        state.prepare_checkpoint("default")
+        # ``reached`` is past the rows still owed; without them the scan starts again from the older position.
+        assert (state.cursors, list(state.pending)) == ({"default": 50}, [board.tid])
+        state.comment_floor["default"] = floor
+        state.write_owner_wake_state(11)
+    assert caplog.text.count("owner checkpoint partly unreadable") == 1
+    assert json.loads(kanban_wakes.local_owner_checkpoint("default", None)[1])["pending"] == saved["pending"]
 
 
 def _named_board(slug):
