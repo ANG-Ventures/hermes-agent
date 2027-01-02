@@ -1843,6 +1843,9 @@ def _restart_payload(
         "goal": goals[0] if len(goals) == 1 else f"{len(goals)} parallel subagents",
         "goals": goals,
         "is_batch": len(goals) > 1 or (record.get("source") or {}).get("kind") == "batch",
+        # Forks wait for the session's next answer and may be refused: the notice may not promise a result.
+        "forks": sum(1 for task in tasks if isinstance(task, dict)
+                     and (task.get("inherit_context") or task.get("inherit_mode"))),
     }
 
 

@@ -714,13 +714,20 @@ def format_process_notification(evt: dict) -> str | None:
         # Fork: durable async-delegation recovery after a gateway restart (async_delegation_store).
         goals = evt.get("goals") or []
         task_text = goals[0] if len(goals) == 1 else f"{len(goals)} parallel subagents"
+        verb, follow_up = "relaunched it", "No action is required; the terminal result will re-enter as a fresh turn."
+        if evt.get("forks"):
+            verb = "will start it again"
+            follow_up = ("It contains forks of this conversation: they start after this session's next answer and are "
+                         "told that they are not the first attempt.\n"
+                         "Do not dispatch this work again now. Its result will re-enter as a fresh turn; if that turn "
+                         "says a fork was refused, dispatch that task again then.")
         return (
             f"[ASYNC DELEGATION RESTARTED — {evt.get('delegation_id', 'unknown')}]\n"
             "The gateway restarted while this background work was active. "
-            f"Hermes durably claimed and relaunched it (generation {evt.get('attempt_generation', '?')}, "
+            f"Hermes durably claimed and {verb} (generation {evt.get('attempt_generation', '?')}, "
             f"recovery launch {evt.get('redispatch_count', '?')}/2).\n"
             f"Original task: {task_text}\n"
-            "No action is required; the terminal result will re-enter as a fresh turn."
+            f"{follow_up}"
             + (f"\nEvent: {evt['event_id']}" if evt.get("event_id") else "")
         )
     if evt_type == "async_delegation":

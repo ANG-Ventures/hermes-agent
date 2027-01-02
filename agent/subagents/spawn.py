@@ -4029,6 +4029,8 @@ def _build_durable_background_spec(
 
         _mode = _fork.resolve_inherit_mode(
             persisted["inherit_context"], task.get("inherit_mode") if "inherit_mode" in task else inherit_mode)
+        if _mode is not None:
+            persisted["inherit_mode"] = _mode   # also a call-level mode: the record has only the tasks
         # Without inheritance the built child still carries the parent's own prefill_messages; the
         # reconstructed parent has none, so the child's effective prefix is persisted either way.
         _built_prefill = getattr(children[index], "prefill_messages", None) if (
@@ -5003,17 +5005,11 @@ def _delegate_task_impl(
             if _recovery_spec and t.get("route_source") in ("explicit-child", "delegation-default"):
                 _task_inherits_route = False
             _route_parent = parent_agent
-            if _recovery_spec and _task_inherits_route and "parent_route" not in t:
-                if not isinstance(recovery_execution.get("fallback_chain"), list):
-                    raise ValueError("boomerang routing-unavailable: legacy record has unresolved parent fallback policy")
-            if _recovery_spec and t.get("parent_route") is not None:
-                from tools.delegate_tool_routing import recover_route_parent
-                task_credential_ref = t.get("credential_ref")
-                if task_credential_ref is None and t.get("route_source") != "live-parent":
-                    task_credential_ref = recovery_execution.get("credential_ref")
-                _route_parent = recover_route_parent(parent_agent, t["parent_route"],
-                    credential_ref=task_credential_ref, delegation_cfg=current_delegation_cfg)
-                _task_inherits_route = True
+            if _recovery_spec:
+                from tools.delegate_tool_routing import recovered_task_parent
+                _route_parent, _task_inherits_route = recovered_task_parent(
+                    parent_agent, t, _recovery_spec, inherits=_task_inherits_route, delegation_cfg=current_delegation_cfg,
+                    transcript=_task_transcripts.get(str(i)) if _show_paths else None)
             child = _build_child_preserving_parent_tools(
                 task_index=i,
                 goal=t["goal"],
