@@ -58,7 +58,7 @@ def links(name):
         return False
 def holds(path):
     try:
-        return path.is_file() and b"fake-service-token" in path.read_bytes()
+        return path.is_file() and str(path) != sys.argv[0] and b"fake-service-token" in path.read_bytes()   # this script names it
     except OSError:
         return False
 started = {p: Path(f"/proc/{p}/environ").read_bytes().decode().split("\\0") for p in os.listdir("/proc") if p.isdigit()}
