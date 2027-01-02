@@ -1241,14 +1241,14 @@ class ReconcileMixin(host_uid.HostUidMixin):
         has one; ``uid`` uses their answer, ``shadow`` uses today's and logs each difference. ``ignored`` marks the
         rows this ingest drops, also those only their stored copy shows to match an ignore pattern. A result the host
         made up on load is never stored."""
-        todays = [idx for idx in range(start, len(messages)) if not host_uid.is_projected_orphan(messages[idx])]
+        todays = [idx for idx in range(start, len(messages)) if self._may_be_stored(messages[idx])]
         if self._config.replay_identity == "shadow":
             if reconciled_this_call:
                 self._host_uid_seen = None
             with self._comparison_guard("comparison"):
                 self._log_id_differences(messages, replay_messages, start, ignored)
         if known is None:
-            return todays
+            return self._rows_without_a_copy(messages, replay_messages, todays)
         with_id = self._rows_missed_by_text(messages, range(start), known)
         with_id += [idx for idx in todays if host_uid.uids_of(messages[idx]) and not self._is_ignored_row(messages[idx])]
         # An ignored row is never stored, so its id must not make a later row with that id a repeat.

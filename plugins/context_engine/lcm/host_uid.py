@@ -500,6 +500,26 @@ def first_time(store: MessageStore, *key: str) -> bool:
 class HostUidMixin:
     """The part of ``ReconcileMixin`` that goes by id alone: whether the ids decide a call, the binding, the row map."""
 
+    # False on the engine of one call for a session without an engine (``_store_without_engine``). Messages without an id
+    # are still compared there: they say which stored rows are old, and which call a result is of (t_0346ac7c).
+    stores_rows_without_id = True
+
+    def _may_be_stored(self: LCMEngine, msg: Dict[str, Any]) -> bool:
+        return not is_projected_orphan(msg) and (self.stores_rows_without_id or bool(uids_of(msg)))
+
+    def _rows_without_a_copy(
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], todays: List[int]
+    ) -> List[int]:
+        """``todays``, the rows to store when text decides. Where rows without an id are not stored, the history has rows
+        the store lacks, so the text finds no start and ``todays`` can be all of it again every turn: a row whose id is
+        stored is then left out."""
+        if self.stores_rows_without_id:
+            return todays
+        found = known(self._store, self._session_id, [uid for idx in todays for uid in uids_of(messages[idx])])
+        new = [todays[at] for at in new_rows([messages[idx] for idx in todays], found)]
+        self._count_changed_texts(messages, replay_messages, [idx for idx in todays if idx not in new], found)
+        return new
+
     def _is_deleted_chat(self: LCMEngine, session_id: str, messages: List[Dict[str, Any]]) -> bool:
         """Whether the host saved this chat once and has no row for it now. Only the host's mark on a saved message
         proves the save: a message gets its id before that, and the save can fail. Without a bound store, or when the

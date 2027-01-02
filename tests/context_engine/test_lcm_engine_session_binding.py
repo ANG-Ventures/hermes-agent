@@ -181,6 +181,64 @@ def test_messages_without_an_id_are_not_stored_again_every_turn(build, caplog, w
     assert caplog.text.count("messages have no host id") == 1
 
 
+def without_ids(messages):
+    return [{k: v for k, v in m.items() if k != MESSAGE_UID} for m in messages]
+
+
+def seed(messages):
+    """Rows of A that an earlier engine stored, in a build from before the ids where a message has none."""
+    from plugins.context_engine.lcm.config import LCMConfig
+    from plugins.context_engine.lcm.engine import LCMEngine
+    engine = LCMEngine(config=LCMConfig.from_env(), hermes_home=str(get_hermes_home()), registers=False)
+    engine.on_session_start(A, platform="")
+    engine.ingest(messages)
+    engine.shutdown()
+
+
+def test_a_message_without_an_id_does_not_hide_a_later_turn_of_the_same_text(build):
+    """t_0346ac7c: with the old rows left out of the comparison, the new turn passed for them."""
+    def turn(name):
+        return [{**m, "content": text} for m, text in zip(chat(name, 2), ("ping", "pong"))]
+
+    build(B)
+    old = without_ids(turn("o"))
+    seed(old)
+    for history in ([*old, *turn("a")], [*old, *turn("a"), *turn("c")]):
+        fire_turn_end(A, history)
+        assert stored() == {A: texts(history)}
+    with sqlite3.connect(get_hermes_home() / "lcm.db") as conn:
+        uids = [uid for uid, in conn.execute("SELECT host_uid FROM messages ORDER BY store_id")]
+    assert uids == [None, None, *(m[MESSAGE_UID] for m in (*turn("a"), *turn("c")))]
+
+
+@pytest.mark.parametrize("old", [[], without_ids(chat("o", 2))])
+def test_a_call_without_an_id_still_tells_a_summary_from_the_result(build, old):
+    """t_0346ac7c: the host's one line for a cleared result replaced the note that the result is missing, for good."""
+    from session_rules.recovery import DANGLING_NOTICES
+    call = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{}"}}]}
+    full = json.dumps({"success": True, "path": "report.txt"})
+
+    def result(text):
+        return {"role": "tool", "tool_call_id": "c1", "content": text, MESSAGE_UID: "t" * 32}
+
+    build(B)
+    seed([*old, result(DANGLING_NOTICES[0])])
+    for sent, kept in (("[write_file] wrote to report.txt (1 lines)", DANGLING_NOTICES[0]), (full, full)):
+        fire_turn_end(A, [*old, call, result(sent)])
+        assert stored() == {A: [*texts(old), kept]}
+
+
+def test_a_message_with_an_id_is_stored_once_beside_old_rows_and_messages_without_one(build):
+    """The text comparison finds no start here: the history has messages that the store was never given."""
+    build(B)
+    old, turns = without_ids(chat("o", 2)), chat("a", 8)
+    seed(old)
+    for n in (2, 4, 6, 8):
+        fire_turn_end(A, [*old, *(m if m["role"] == "assistant" else without_ids([m])[0] for m in turns[:n])])
+    assert stored() == {A: [*texts(old), *texts(turns[1::2])]}
+
+
 def test_what_has_no_engine_on_purpose_is_not_stored(build):
     from agent.delegation_context import delegated_child_context
     build(B)
