@@ -24,11 +24,15 @@ from uuid import uuid4
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from hermes_cli.goals import rotation, status_due
+from hermes_cli.goals import pre_turn_probe, rotation, status_due
 from hermes_cli.goals.freeze import freeze_digest
 from hermes_cli.goals.gate_scope import gate_env, gate_workspace
+from hermes_cli.goals.pre_turn_probe import RECHECK, PreTurnProbe, ProbeAnswer, ProbeMemory, WakeStart
+from hermes_cli.goals.prompts import (BLOCKER_VERIFY_PROMPT_TEMPLATE, CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE,
+    CONTINUATION_PROMPT_TEMPLATE, CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE, CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE,
+    DRAFT_CONTRACT_SYSTEM_PROMPT, GOAL_GATE_FAILED_PREFIX)
 from hermes_cli.goals.status_due import (GOAL_CHECKIN_PREFIX, GOAL_CHECKIN_PROMPT_TEMPLATE, GOAL_PARK_EXPIRED_LINE,
-    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, park_key, wait_again, wait_of)
+    GOAL_REPORT_LINE, GOAL_REPORT_PROMPT_TEMPLATE, GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE, note_status, park_key, wait_of)
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_time import safe_strftime
@@ -90,21 +94,6 @@ DEFAULT_MAX_INCOMPLETE_TURNS = 3
 _NO_NUDGE_TURN_EFFECTS = frozenset({"read", "none"})
 
 
-_STEERING_PRIORITY = (
-    "If the user interrupts, address their message before doing more goal work. "
-    "Answer questions first; never infer permission to resume from a notification."
-)
-
-CONTINUATION_PROMPT_TEMPLATE = (
-    "[Continuing toward your standing goal]\n"
-    "Goal: {goal}\n\n"
-    + _STEERING_PRIORITY + "\n\n"
-    "Continue working toward this goal. Take the next concrete step. "
-    "If you believe the goal is complete, state so explicitly and stop. "
-    "If you are blocked and need input from the user, say so clearly and stop."
-)
-
-
 def is_goal_synthetic_text(text: Any) -> bool:
     """True for turns the goal loop started itself (continuations, quality-gate retries, idle check-ins)."""
     t = str(text or "")
@@ -115,64 +104,6 @@ def is_goal_synthetic_event(event: Any) -> bool:
     """Gateway turns carry producer identity. A pasted prompt is still a person's message."""
     return getattr(event, "wake_kind", None) == "goal" or bool(getattr(event, "_goal_round", None))
 
-
-# With a completion contract: the block tells the agent what "done" means, how to prove it, what
-# not to break, scope, and when to stop — so it targets the verification surface.
-CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE = (
-    "[Continuing toward your standing goal]\n"
-    "Goal: {goal}\n\n"
-    + _STEERING_PRIORITY + "\n\n"
-    "Completion contract:\n"
-    "{contract_block}\n\n"
-    "Continue working toward the outcome above. Take the next concrete step. "
-    "Stay within the stated boundaries and do not violate the constraints. "
-    "Before claiming the goal is done, satisfy the Verification criterion and "
-    "show the concrete evidence (command output, file contents, test result). "
-    "If you hit the stated stop condition or are otherwise blocked and need "
-    "user input, say so clearly and stop."
-)
-
-# With /goal add criteria: surfaced verbatim to the agent and to the judge.
-CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE = (
-    "[Continuing toward your standing goal]\n"
-    "Goal: {goal}\n\n"
-    + _STEERING_PRIORITY + "\n\n"
-    "Goal checklist (✓ previously reported, ○ outstanding; recheck if contradicted):\n"
-    "{subgoals_block}\n\n"
-    "Continue working toward the goal AND all additional criteria. Take "
-    "the next concrete step. If you believe the goal and every "
-    "additional criterion are complete, state so explicitly and stop. "
-    "If you are blocked and need input from the user, say so clearly "
-    "and stop."
-)
-
-# An idle blocker re-check: one short goal turn that verifies the blocker and does nothing else.
-BLOCKER_VERIFY_PROMPT_TEMPLATE = (
-    "[Checking the blocker on your paused goal]\n"
-    "Goal: {goal}\n"
-    "The goal paused waiting on this external condition: {blocker}\n\n"
-    "This automated check is not a user reply. Never infer approval. Use read-only tools to confirm the "
-    "sign-in or the state the goal needed. Take no other action toward the goal. Reply with what "
-    "you found, and say plainly whether the blocker is cleared."
-)
-
-# Fed back when a quality gate fails: bounded output is the evidence to repair against (no judge).
-GOAL_GATE_FAILED_PREFIX = "[Continuing toward your standing goal — a quality gate failed]\nGoal:"
-CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE = (
-    GOAL_GATE_FAILED_PREFIX + " {goal}\n\n"
-    + _STEERING_PRIORITY + "\n\n"
-    "The quality gate command below must pass before this goal can be "
-    "declared done, and it just failed (attempt {attempt}/{max_retries}):\n"
-    "  $ {command}\n"
-    "Exit code: {exit_code}\n"
-    "Output (tail):\n"
-    "```\n"
-    "{output}\n"
-    "```\n\n"
-    "Fix the underlying problem so this gate passes, then re-run it to "
-    "confirm. Do not declare the goal complete while any gate fails. If the "
-    "gate itself is wrong or cannot pass, say so clearly and stop."
-)
 
 _JUDGE_POLICY = (
     "You are a strict judge evaluating whether an autonomous agent has "
@@ -260,27 +191,6 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "otherwise needs the user to act or answer, return NEEDS_USER (with the reason).\n"
     "- Otherwise the goal is NOT done — CONTINUE.\n\n"
     "Is the goal satisfied per its completion contract — done, blocked, needs_user, needs_external, continue, or wait?"
-)
-
-# /goal draft: turn a plain objective into a reviewable contract (after Codex's "draft the goal").
-DRAFT_CONTRACT_SYSTEM_PROMPT = (
-    "You turn a user's plain-language objective into a structured completion "
-    "contract for an autonomous coding agent. The contract has five fields:\n"
-    "- outcome: the single end state that must be true when done\n"
-    "- verification: the specific test / command / artifact that PROVES the "
-    "outcome (must be concrete and checkable)\n"
-    "- constraints: what must NOT change or regress\n"
-    "- boundaries: which files, dirs, tools, or systems are in scope\n"
-    "- stop_when: the condition under which the agent should stop and ask "
-    "for human input instead of pushing on\n\n"
-    "Infer sensible, specific values from the objective and any project "
-    "context implied by it. Prefer concrete verification (a named test "
-    "command, a build, a benchmark) over vague phrases. Keep each field to "
-    "one or two sentences. If a field genuinely cannot be inferred, use an "
-    "empty string for it.\n\n"
-    "Reply ONLY with a single JSON object on one line:\n"
-    '{"outcome": "...", "verification": "...", "constraints": "...", '
-    '"boundaries": "...", "stop_when": "..."}'
 )
 
 
@@ -513,6 +423,7 @@ class GoalState:
     report_unchanged_at: float = 0.0
     # Judged-continue turns in a row that made no tool call (no-progress stop).
     toolless_turns: int = 0
+    probe: ProbeMemory = field(default_factory=ProbeMemory)  # goals.pre_turn_probe: schedule step, own park, own settings
     contract: GoalContract = field(default_factory=GoalContract)
     # /goal gate add <cmd>: ALL must pass before the judge may declare done.
     gates: list[GoalGate] = field(default_factory=list)
@@ -595,6 +506,7 @@ class GoalState:
             incomplete_retry_wait=bool(data.get("incomplete_retry_wait", False)),
             idle_wake_attempt=data.get("idle_wake_attempt"),
             woken_from=data.get("woken_from"),
+            probe=ProbeMemory.from_dict(data.get("probe")),
             checkin_minutes=int(data["checkin_minutes"]) if data.get("checkin_minutes") is not None else -1,
             blocker_verify_pending=bool(data.get("blocker_verify_pending")),
             contract=GoalContract.from_dict(data.get("contract")),
@@ -621,6 +533,7 @@ class GoalState:
         self.waiting_on_delegations = 0
         self.waiting_reason = None
         self.waiting_since = 0.0
+        self.probe = replace(self.probe, parked=False)
         self.waiting_on_events = []
         self.waiting_on_owner = None
 
@@ -631,7 +544,7 @@ class GoalState:
 _IDLE_WAKE_FIELDS = (
     "idle_wakes", "last_idle_wake_at", "waiting_on_pid", "waiting_on_session", "waiting_until",
     "waiting_on_delegations", "waiting_reason", "waiting_since", "incomplete_retry_wait", "idle_wake_attempt",
-    "last_report_at", "woken_from", "waiting_on_events", "waiting_on_owner", "owner_asked",
+    "last_report_at", "woken_from", "waiting_on_events", "waiting_on_owner", "owner_asked", "probe",
 )
 
 
@@ -1735,6 +1648,8 @@ class GoalManager:
         self._evaluating = False
         self._judged: Optional[dict[str, Any]] = None
         self.superseded = False
+        # Set by a call that needs the pre-turn probe's answer: (place, the probe with this goal's settings).
+        self.probe_wanted: Optional[tuple[pre_turn_probe.Place, PreTurnProbe]] = None
 
     def reload(self, *, strict: bool = False) -> Optional[GoalState]:
         """Re-read the persisted goal, dropping this manager's snapshot (another writer may have saved).
@@ -1945,7 +1860,7 @@ class GoalManager:
         if current.turns_used >= current.max_turns:
             return self._budget_pause(current, "continue", "goal edited")
         self._save()
-        return _decision("active", True, self.next_continuation_prompt(), "continue", "goal edited", "")
+        return _decision("active", True, self.next_continuation_prompt(queued=decision.get("continuation_prompt") or ""), "continue", "goal edited", "")
 
     def set_contract(self, contract: GoalContract) -> Optional[GoalState]:
         """Attach or replace the completion contract on the active goal."""
@@ -2558,6 +2473,7 @@ class GoalManager:
         checkin_minutes: float = DEFAULT_CHECKIN_MINUTES, max_checkins: int = DEFAULT_MAX_IDLE_CHECKINS,
         turn_completed: bool = True, max_incomplete_turns: int = DEFAULT_MAX_INCOMPLETE_TURNS,
         human_message: bool = False, goal_self_turn: bool = False, turn_started_at: float = 0.0,
+        probe: Optional[PreTurnProbe] = None,
     ) -> dict[str, Any]:
         """Run gates + judge and update state. Return a decision dict (``status``, ``should_continue``,
         ``continuation_prompt``, ``verdict``, ``reason``, ``message``). Both real user prompts and our
@@ -2596,7 +2512,8 @@ class GoalManager:
                                       user_message=user_message if user_initiated else "", verify_at=verify_at)
         if state is None or state.status != "active":
             return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
-        self._note_turn(state, last_response, turn_completed=turn_completed, real_event=real_event, turn_started_at=turn_started_at)
+        self._note_turn(state, last_response, turn_completed=turn_completed, real_event=real_event, turn_started_at=turn_started_at,
+                        changed=turn_effect == "write")
         # Failed agent turns are not evidence for gates or the judge. Persist the streak so
         # reloading the manager (or restarting the gateway) cannot restart a rapid retry loop.
         blank_success = turn_completed and not last_response.strip()
@@ -2633,7 +2550,7 @@ class GoalManager:
         if not turn_completed and not state.incomplete_retry_wait and self.is_waiting():
             return self._waiting_decision(state)
         if turn_completed and not last_response.strip():
-            return self._silent_decision(state, real_event)
+            return self._silent_decision(state, real_event, probe)
         if not turn_completed:
             self._spend_wait(state)
             # An executed failure spent model budget; unexecuted wakes never reach here (refunded).
@@ -2786,12 +2703,10 @@ class GoalManager:
                     f"(no tool calls). Last judge reason: {reason} Resume with /goal resume.",
                 )
 
-        state.announced_park = None  # the goal moved on: its next park is a new one
-        prompt = self.next_continuation_prompt()
-        if status_due.report_due(state, time.time()):
-            state.last_report_at = time.time()
-            prompt = f"{prompt}\n\n{GOAL_REPORT_LINE}"
-        self._save()
+        found, parked = self._probe_after_turn(state, probe)
+        if parked:
+            return parked
+        prompt = self._continue_prompt(state, found)
         decision = _decision(
             "active", True, prompt, "continue", reason,
             f"↻ Continuing toward goal ({state.turns_used}/{state.max_turns}): {reason}",
@@ -2800,24 +2715,83 @@ class GoalManager:
             decision["hold_overridden"] = hold_overridden
         return decision
 
-    def _note_turn(self, state: GoalState, last_response: str, *, turn_completed: bool, real_event: bool, turn_started_at: float) -> None:
+    def _note_turn(self, state: GoalState, last_response: str, *, turn_completed: bool, real_event: bool, turn_started_at: float,
+                   changed: bool) -> None:
         """What any finished turn tells the timers. A goal status in its reply moves the floor; a real event re-arms
-        check-ins and quiet statuses, even when the agent turn fails before judging."""
-        rearmed = real_event and status_due.note_real_event(state, turn_started_at, time.time())
-        if note_status(state, last_response, turn_completed, time.time()) or rearmed:
+        check-ins and quiet statuses, even when the agent turn fails before judging. ``changed``: the turn did work."""
+        now, answered = time.time(), turn_completed and bool(last_response.strip())
+        moved = real_event and status_due.note_real_event(state, turn_started_at, now)
+        moved |= answered and pre_turn_probe.note_turn(state, event=real_event, changed=changed, now=now)
+        if note_status(state, last_response, turn_completed, now) or moved:
             self._save()
 
-    def _silent_decision(self, state: GoalState, real_event: bool) -> dict[str, Any]:
+    def _continue_prompt(self, state: GoalState, found: str) -> str:
+        """The prompt of the continuation about to be queued, with what the probe ``found`` and a due goal status."""
+        state.announced_park = None  # the goal moved on: its next park is a new one
+        prompt = (self.next_continuation_prompt() or "") + found
+        if status_due.report_due(state, time.time()):
+            state.last_report_at = time.time()
+            prompt = f"{prompt}\n\n{GOAL_REPORT_LINE}"
+        self._save()
+        return prompt
+
+    def _probe_for(self, probe: Optional[PreTurnProbe]) -> Optional[PreTurnProbe]:
+        """``probe`` with this goal's own settings (``set_pre_turn_probe``); None when either turns it off."""
+        return probe.for_goal(self._state) if probe is not None and self._state is not None else None
+
+    def _probe_after_turn(self, state: GoalState, probe: Optional[PreTurnProbe]) -> tuple[str, Optional[dict[str, Any]]]:
+        """Place 1, a continuation is about to be queued: (text for it, None), or ("", the parked decision)."""
+        if (probe := self._probe_for(probe)) is None or probe.mode == "shadow":
+            self.probe_wanted = ("1", probe) if probe else None  # shadow: the caller asks once this decision stands
+            return "", None
+        answer = pre_turn_probe.ask_after_turn(state, self.session_id, probe)
+        if answer.verdict != "nothing":
+            return answer.prompt_lines(), None
+        self._save()
+        reason, wait_s = state.waiting_reason or "", state.waiting_until - state.waiting_since
+        # One chat line for the whole quiet stretch: what is out changes from event to event.
+        return "", _decision("active", False, None, "waiting", reason, self._announce_park(
+            state, f"⏳ Goal parked — {reason}. Next look in {round(wait_s / 60)} min at the latest.", key="probe"))
+
+    def _probe_gate(self, place: pre_turn_probe.Place, since: float, now: float, probe: Optional[PreTurnProbe],
+                    answer: Optional[ProbeAnswer]) -> Optional[WakeStart]:
+        """Places 2 and 3, a wake is due for a goal quiet since ``since``: the turn to start, or None (the goal was
+        parked, or ``probe_wanted`` says the probe has to be asked first)."""
+        gate = pre_turn_probe.gate_wake(self._state, place, since, now, probe, answer)
+        if gate.ask and probe is not None:
+            self.probe_wanted = (place, probe)
+        elif gate.start is None:
+            self._claim_wake()
+        return gate.start
+
+    def _probe_recheck(self, now: float, probe: Optional[PreTurnProbe], answer: Optional[ProbeAnswer]) -> str:
+        """The prompt that wakes a goal from a wait that still holds, when the probe found something new to do."""
+        s = self._state
+        if probe is None or not pre_turn_probe.recheck_due(s, now, probe) or count_active_delegations(self.session_id):
+            return ""
+        if answer is None or answer.place != RECHECK:
+            self.probe_wanted = (RECHECK, probe)
+            return ""
+        if answer.verdict == "work" and pre_turn_probe.found_work(s, answer):
+            return (self.next_continuation_prompt() or "") + answer.prompt_lines()
+        if answer.verdict == "nothing" and pre_turn_probe.forget_work(s):
+            self._claim_wake()
+        return ""
+
+    def _silent_decision(self, state: GoalState, real_event: bool, probe: Optional[PreTurnProbe] = None) -> dict[str, Any]:
         """A completed turn that said nothing. Its judge has no text to read, so the wait this turn's own wake took off
         goes back here, unless the turn set or cleared one itself (``clear_wait`` drops ``woken_from``). A real event's
-        turn restores nothing: it is news. ``max_turns`` bounds a timed wait's cycle, the check-in cap a process's."""
+        turn restores nothing: it is news. ``max_turns`` bounds a timed wait's cycle, the check-in cap a process's.
+        A silent turn of the quiet schedule found nothing: the goal waits for the next entry."""
         wait, state.woken_from = state.woken_from, None
+        timed, state.probe = state.probe.timed or bool(wait and wait["waiting_until"]), replace(state.probe, timed=False)
+        state.turns_used += timed and not real_event
+        if timed and not real_event and state.turns_used >= state.max_turns:
+            state.clear_wait()
+            return self._budget_pause(state, "skipped", "still waiting")
         if wait and not real_event:
-            state.turns_used += bool(wait["waiting_until"])
-            if wait["waiting_until"] and state.turns_used >= state.max_turns:
-                return self._budget_pause(state, "skipped", "still waiting")
-            wait_again(state, wait, time.time())
-        if wait:
+            pre_turn_probe.rest_again(state, wait, time.time(), self._probe_for(probe))
+        if wait or timed:
             self._save()
         return _decision("active", False, None, "skipped", "empty completed response", "")
 
@@ -2839,11 +2813,16 @@ class GoalManager:
     def idle_wake_prompt(
         self, now: Optional[float] = None, *, checkin_minutes: float = DEFAULT_CHECKIN_MINUTES,
         max_checkins: int = DEFAULT_MAX_IDLE_CHECKINS,
+        probe: Optional[PreTurnProbe] = None, answer: Optional[ProbeAnswer] = None,
     ) -> Optional[str]:
         """A due goal status first, in its own turn, else the wake ``_checkin_wake_prompt`` picks. The
         status leaves everything else as it was: a park stays in place, no check-in is spent, and a check-in
-        or an expired park that is also due fires on a later poll. Failed-turn retries go before it."""
+        or an expired park that is also due fires on a later poll. Failed-turn retries go before it.
+
+        ``probe`` (``goals.pre_turn_probe``) may hold a check-in or an expired park back. It is never run here: when
+        its answer is needed, ``probe_wanted`` names the place and the caller calls again with ``answer``."""
         now = time.time() if now is None else now
+        self.probe_wanted = None
         if self._state and status_due.lift_if_off(self._state, now) and not self._claim_wake():
             return None
         s = self._state
@@ -2851,7 +2830,8 @@ class GoalManager:
         if (not status_due.report_due(s, now) or s.incomplete_retry_wait
                 or not _within_idle_horizon(now, idle_since + status_due.extra_report_s(s))
                 or (s.idle_wake_attempt or "").startswith("retry:")):
-            return self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins)
+            return self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins,
+                                             probe=self._probe_for(probe), answer=answer)
         s.idle_wake_attempt, s.woken_from, s.last_report_at = "idle:" + uuid4().hex, None, now  # ty: ignore[invalid-assignment]
         prompt = GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal) + status_due.owner_status_line(s)
         return prompt if self._claim_wake() else None
@@ -2879,7 +2859,8 @@ class GoalManager:
             won = bool(token) and getattr(self._state, "idle_wake_attempt", None) == token
         return won
 
-    def _checkin_wake_prompt(self, now: float, *, checkin_minutes: float, max_checkins: int) -> Optional[str]:
+    def _checkin_wake_prompt(self, now: float, *, checkin_minutes: float, max_checkins: int,
+                             probe: Optional[PreTurnProbe] = None, answer: Optional[ProbeAnswer] = None) -> Optional[str]:
         """Prompt for a turn the gateway should start in an IDLE session for this goal, or None.
 
         - Timed park (``wait_for_seconds``) whose deadline passed: the normal continuation prompt. Not
@@ -2899,19 +2880,27 @@ class GoalManager:
         minutes = s.checkin_minutes if s.checkin_minutes >= 0 else checkin_minutes
         orphan = _orphaned_retry_claim(s.idle_wake_attempt)
         owner = s.waiting_on_owner is not None  # its dated step is news: a silent turn does not put that wait back
-        if (checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan and not (owner and s.waiting_until):
+        if ((checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan and not s.probe.parked
+                and not (owner and s.waiting_until)):
             return None
         wait = None if (retry_wake := s.incomplete_retry_wait or orphan) or owner else wait_of(s)
         if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.waiting_until, s.created_at)):
             return None  # stale/abandoned goal: never wake it out of the blue (a timed park counts from its deadline)
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
         capped = s.idle_wakes >= max(0, int(max_checkins))
-        if s.waiting_until:
+        if wait and (prompt := self._probe_recheck(now, probe, answer)):
+            s.clear_wait()
+            wait["early"], counted = True, False
+        elif s.waiting_until:
             if now < s.waiting_until:
+                return None
+            start = self._probe_gate("2", s.waiting_since or now, now, probe, answer) if wait else WakeStart()
+            if start is None:
                 return None
             s.clear_wait()  # persist timer consumption only with the claim CAS below
             prompt = (self.next_continuation_prompt() or "") + (
-                f"\n\n{status_due.GOAL_OWNER_DATED_LINE if owner else GOAL_PARK_EXPIRED_LINE}" if wait or owner else "")
+                f"\n\n{status_due.GOAL_OWNER_DATED_LINE if owner else GOAL_PARK_EXPIRED_LINE}" if wait or owner else "") + start.text
+            wait = {**wait, "scheduled": start.scheduled} if wait else None
             counted = False
         elif orphan:  # the claimant died before settling: re-offer the same retry
             prompt = self.next_continuation_prompt()
@@ -2930,14 +2919,15 @@ class GoalManager:
         elif owner:
             return None
         else:
-            wait = None
-            quiet = now - max(s.last_turn_at, s.last_idle_wake_at, s.created_at)
-            if capped or quiet < interval:
+            quiet_since = max(s.last_turn_at, s.last_idle_wake_at, s.created_at)
+            quiet = now - quiet_since
+            if capped or quiet < interval or (start := self._probe_gate("3", quiet_since, now, probe, answer)) is None:
                 return None
+            wait = {**wait_of(s), "scheduled": True} if start.scheduled else None
             prompt = GOAL_CHECKIN_PROMPT_TEMPLATE.format(
                 n=s.idle_wakes + 1, max=max_checkins, goal=s.goal, idle_min=int(quiet // 60),
-            )
-            counted = True
+            ) + start.text
+            counted = not start.free
         if not prompt:
             return None
         if not orphan:
@@ -2945,6 +2935,7 @@ class GoalManager:
                 s.idle_wakes += 1
             s.last_idle_wake_at = now
             s.idle_wake_attempt, s.woken_from = _new_retry_claim() if retry_wake else "idle:" + uuid4().hex, wait
+            s.probe = replace(s.probe, timed=pre_turn_probe.is_timed(wait, answer))
         if orphan:
             # The dead claimant may have executed before dying. Charge once and
             # back off, never immediately replay a potentially crashing turn.
@@ -2974,6 +2965,12 @@ class GoalManager:
         """Per-goal check-in interval (minutes; 0 = off for this goal; -1 = config default)."""
         state = self._require_active()
         state.checkin_minutes = max(-1, int(minutes))
+        return self._save()
+
+    def set_pre_turn_probe(self, **settings: Any) -> GoalState:
+        """This goal's own ``pre_turn_probe.GOAL_SETTINGS`` over the config's; none = the config's."""
+        state = self._require_active()
+        state.probe = replace(state.probe, settings=pre_turn_probe.checked_settings(settings))
         return self._save()
 
     def set_quiet_schedule(self, minutes: list[int], *, repeats: bool = False) -> GoalState:
@@ -3013,14 +3010,15 @@ class GoalManager:
         if queued.startswith(CONTINUATION_PROMPT_GATE_FAILED_TEMPLATE.partition("{goal}")[0]):
             if failed := next((gate for gate in s.gates if gate.attempts), None):
                 return failed.failure_prompt(s.goal)
+        found = pre_turn_probe.found_lines(queued)
         if s.has_contract():
             contract_block = s.contract.render_block()
             if s.subgoals:
                 contract_block = f"{contract_block}\n{_render_extra_criteria(s.display_subgoals())}"
-            return CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal=s.goal, contract_block=contract_block)
+            return CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal=s.goal, contract_block=contract_block) + found
         if s.subgoals:
-            return CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE.format(goal=s.goal, subgoals_block=s.render_subgoals_block())
-        return CONTINUATION_PROMPT_TEMPLATE.format(goal=s.goal)
+            return CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE.format(goal=s.goal, subgoals_block=s.render_subgoals_block()) + found
+        return CONTINUATION_PROMPT_TEMPLATE.format(goal=s.goal) + found
 
     def render_contract(self) -> str:
         """Public helper for the /goal show + /goal draft slash commands."""
