@@ -382,8 +382,10 @@ def line_raw_events(conn: sqlite3.Connection) -> None:
         for event_id, task_id, run_id, kind, payload, second in rows:
             line_id = "ln_" + secrets.token_hex(8)
             conn.execute("UPDATE task_events SET line_id=? WHERE id=?", (line_id, event_id))
-            ts = max(second, min(time.time(), second + 0.999))      # replay takes the event's second from it
-            kb._journal_append(conn, task_id, kind, json.loads(payload or "{}"), run_id=run_id, line_id=line_id, ts=ts)
+            wall = time.time()
+            ts = max(second, min(wall, second + 0.999))      # replay takes the event's second from it
+            kb._journal_append(conn, task_id, kind, json.loads(payload or "{}"), run_id=run_id, line_id=line_id, ts=ts,
+                               wall=wall)
     finally:
         _AT_COMMIT.reset(now)
 

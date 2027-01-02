@@ -265,7 +265,8 @@ class Replay:
         # before or after them. Their second is known: what did the clock say at this line, had nobody set it since the
         # anchor? No answer when it was set back before those events (their second is then from another clock), nor across
         # a reboot: of two boots only the order is known.
-        at, gap = kanban_journal.stamp(anchor), kanban_journal.mono_gap(record, anchor)
+        at = kanban_journal.stamp(anchor, "wall") or kanban_journal.stamp(anchor)    # ``ts`` can be before its ``mono``
+        gap = kanban_journal.mono_gap(record, anchor)
         return later or (gap is not None and gap < math.inf and int(at) <= self._newest_at < at + gap / 10**9)
 
     def had_event(self, record: dict, kind: str, second: int) -> bool:

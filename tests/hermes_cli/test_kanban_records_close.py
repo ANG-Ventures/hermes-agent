@@ -1164,6 +1164,42 @@ def test_an_event_without_a_line_does_not_hide_what_came_after_it(conn, monkeypa
     assert close.close_condition(tid) == before and before.state == "waived"
 
 
+def _adopted_event(conn, tid):
+    """The handoff takes over the event that the trigger wrote, and keeps its second."""
+    kb._append_event(conn, tid, "review_requested", {"summary": "done"})
+
+
+@pytest.mark.parametrize("at_the_end", [lambda conn, tid: None, _adopted_event])
+def test_a_slow_transaction_does_not_hide_what_came_after_an_event_without_a_line(
+        conn, monkeypatch, tmp_path, clock, at_the_end):
+    """Prism 1c83ffcf4c8f: the last event with a line got it ten seconds after its own second."""
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    mono = [0]
+    monkeypatch.setattr(journal, "monotonic", lambda: ["a", mono[0] * 10**9])
+
+    def at(wall, since_boot):
+        clock(wall)
+        mono[0] = since_boot
+    at(0.5, 0)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    at(10.5, 10)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status='review' WHERE id=?", (tid,))
+        at(20.5, 20)
+        at_the_end(conn, tid)
+    at(21.5, 21)
+    _raw_event(conn, tid)
+    snapshot = _snapshot(conn, tmp_path)
+    at(5.5, 22)
+    kb.add_comment(conn, tid, "worker", "late")
+    at(6.5, 23)
+    assert _cli("records", "close", "waive", tid, "no") == 0
+    before = close.close_condition(tid)
+    _recover(conn, snapshot)
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["late"]
+    assert close.close_condition(tid) == before and before.state == "waived"
+
+
 @pytest.mark.parametrize("boots", [["a"], ["a", "b"]])
 def test_an_event_without_a_line_does_not_bring_back_a_lost_close(conn, monkeypatch, tmp_path, clock, boots):
     """Only the second of that event tells the lost close from a new one, also after a reboot (Prism 1c83ffcf4c8f)."""
