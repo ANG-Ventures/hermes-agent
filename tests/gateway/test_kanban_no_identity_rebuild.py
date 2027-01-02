@@ -261,6 +261,31 @@ def test_control_follows_merge(request):
     assert board.adapter.handled[0].source.user_id == "survivor"
 
 
+def test_control_uses_the_conversation_it_checked(request, monkeypatch):
+    """The survivor is merged into a third member's conversation right after the check."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    ids = {}
+    for name in ("survivor", "third"):
+        route = board.store.get_or_create_session(replace(board.entry.origin, user_id=name))
+        ids[name] = conversations.upsert(route.origin, profile="default", session_key=route.session_key,
+                                         session_id=route.session_id)
+    assert conversations.merge(board.cid, ids["survivor"])
+    took_in = conversations.took_in
+
+    def then_merge(*args, **kwargs):
+        answer = took_in(*args, **kwargs)
+        assert answer and conversations.merge(ids["survivor"], ids["third"])
+        return answer
+
+    monkeypatch.setattr(conversations, "took_in", then_merge)
+    _control_to(board, "member")
+    assert conversations.get(ids["survivor"]).conversation_id == ids["third"]
+    assert [event.source.user_id for event in board.adapter.handled] == ["survivor"]
+
+
 def _same_chat_route(board, **ids):
     """Another route in the asked chat, and the conversation that lists the asked member's old session under it."""
     from dataclasses import replace
@@ -275,10 +300,10 @@ def _same_chat_route(board, **ids):
     return cid
 
 
-def _control_to_asked(board):
+def _control_to(board, user_id):
     import asyncio
 
-    params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id="asked")
+    params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id=user_id)
     return asyncio.run(board.runner()._deliver_control_wake(params))
 
 
@@ -295,14 +320,14 @@ def test_control_refuses_another_members_chat_in_the_same_group(request):
     sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="asked", user_id_alt="", scope_id="")
     with pytest.raises(StoredRouteGone):
         board.runner()._control_source(Platform.TELEGRAM, board.adapter, sub, None)
-    assert not _control_to_asked(board)["delivered"] and not board.adapter.handled
+    assert not _control_to(board, "asked")["delivered"] and not board.adapter.handled
 
 
 def test_control_follows_the_member_to_their_new_key(request):
     """The member's route is keyed by their other id now; nothing was merged."""
     board = request.getfixturevalue("rig")
     _same_chat_route(board, user_id="asked", user_id_alt="asked-alt")
-    assert _control_to_asked(board)["delivered"]
+    assert _control_to(board, "asked")["delivered"]
     assert board.adapter.handled[0].source.user_id_alt == "asked-alt"
 
 

@@ -1009,6 +1009,19 @@ def took_in(conversation_id: str, session_id: str, *, profile: str) -> bool:
                             "AND profile = ?", (conversation_id, session_id, profile)).fetchone() is not None
 
 
+def successor(session_id: str, asked: Address, member: set[str], *, profile: str) -> Optional[Conversation]:
+    """The conversation in the *asked* chat that answers for a route of *member* (their ids) that ran *session_id* and
+    has no conversation now. After a /resume another chat, or another member of the group, lists that session too: only
+    the member's own conversation, or the one theirs was merged into, answers for them."""
+    found = of_session(session_id, profile=profile)
+    chat = get(found) if found else None
+    if (not chat or (chat.platform, chat.chat_id, chat.thread_id) != (asked.platform, asked.chat_id, asked.thread_id)
+            or asked.scope_id not in ("", chat.scope_id)):
+        return None
+    own = member & {chat.participant_id, chat.participant_alt_id}
+    return chat if own or took_in(chat.conversation_id, session_id, profile=profile) else None
+
+
 def get(conversation_id: str) -> Optional[Conversation]:
     """The conversation *conversation_id* leads to: the survivor for a merged id."""
     with _read() as conn:
