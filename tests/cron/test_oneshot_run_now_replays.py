@@ -734,3 +734,161 @@ def test_the_last_of_several_run_nows_asked_over_a_replay_runs(home, clock, at, 
         jobs.trigger_job(jid, prompt)
     at("09:09:00")
     assert _replay(clock, jid) == [("09:09", "three")]
+
+
+@MODES
+@LANES
+@pytest.mark.parametrize("boot, late", [("08:10:40", None), ("08:20:00", 600), ("14:00:00", 21000)])
+def test_a_run_now_started_again_says_how_late_it_is(home, clock, at, monkeypatch, pages, mode, lane, boot, late):  # health: allow F811 -- pytest fixtures
+    at("08:00:00")
+    jid = _reminder(home, mode, lane)
+    jobs.update_job(jid, {"schedule": "2026-12-28T23:00:00+00:00"})
+    at("08:10:00")
+    jobs.trigger_job(jid, ASKED)
+    at("08:10:20")
+    assert _dispatch() == [jid]
+    executions.create_execution(jid, source="builtin")
+    at(boot)
+    _reboot(monkeypatch)
+    [due] = jobs.get_due_jobs()
+    assert due.get(jobs.LATE_FIRE_KEY) == late
+    assert _start(jid)["manual_run_prompt"] == ASKED
+    assert pages == []
+
+
+@MODES
+@LANES
+@pytest.mark.parametrize("slot, scan, rerun", [
+    ("09:00:00", "09:04:50", "cron resume {} --run-now"),  # the reminder came due first
+    ("23:00:00", "15:00:00", "cron run {}"),  # over the age of a replay
+])
+def test_a_run_now_that_gets_no_second_start_is_reported(home, clock, at, monkeypatch, pages, mode, lane, slot, scan, rerun):  # health: allow F811 -- pytest fixtures
+    """Its boot paged nobody, as it was to be started again."""
+    monkeypatch.setattr(shutdown_replay, "page_alerts", lambda *page: pages.append(page))
+    at("08:55:00")
+    jid = _reminder(home, mode, lane)
+    jobs.update_job(jid, {"schedule": f"2026-12-28T{slot}+00:00"})
+    at("08:58:35")
+    jobs.trigger_job(jid, ASKED)
+    at("08:59:15")
+    assert _dispatch() == [jid]
+    executions.create_execution(jid, source="builtin")
+    _reboot(monkeypatch)
+    assert pages == []
+    at(scan)
+    due = jobs.get_due_jobs()
+    assert [job.get("manual_run_prompt") for job in due] == ([None] if slot < scan else [])
+    jobs.get_due_jobs()
+    [(key, text)] = pages
+    assert key.startswith(f"dropped-{jid}-") and text.endswith(rerun.format(jid))
+
+
+@MODES
+@pytest.mark.parametrize("asked", [False, True])
+def test_the_replay_of_a_reminder_says_how_late_it_is(home, clock, at, monkeypatch, mode, asked):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, mode)
+    at("08:59:50")
+    if asked:  # one run for the run-now and the reminder
+        jobs.trigger_job(jid, ASKED)
+    at("09:00:10")
+    run = _start(jid)
+    at("09:00:30")
+    _drain(jid, run)
+    at("14:00:00")
+    _reboot(monkeypatch)
+    [due] = jobs.get_due_jobs()
+    assert due[jobs.LATE_FIRE_KEY] == 5 * 3600
+    assert _start(jid).get("manual_run_prompt") == (ASKED if asked else None)
+
+
+@MODES
+def test_a_lost_run_now_over_a_finished_reminder_is_reported(home, clock, at, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
+    """Nothing is left to run then, so the command makes a new occurrence."""
+    monkeypatch.setattr(shutdown_replay, "page_alerts", lambda *page: pages.append(page))
+    jid = _reminder(home, mode)
+    at("09:00:00")
+    run = _start(jid)
+    jobs.trigger_job(jid, ASKED)
+    at("09:00:30")
+    _drain(jid, run, "finished")
+    _reboot(monkeypatch)
+    assert _dispatch() == [jid]
+    executions.create_execution(jid, source="builtin")
+    _reboot(monkeypatch)
+    at("15:01:00")
+    assert jobs.get_due_jobs() == [] and jobs.get_job(jid)["last_status"] == "ok"
+    [(_, text)] = pages
+    assert text.endswith(f"cron resume {jid} --run-now")
+
+
+@MODES
+def test_a_run_now_that_only_expired_is_not_reported(home, clock, at, pages, mode):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, mode)
+    at("08:56:00")
+    jobs.trigger_job(jid, ASKED)
+    at("09:01:45")
+    assert _replay(clock, jid) == [("09:01", None)] and pages == []
+
+
+@MODES
+@pytest.mark.parametrize("first", ["run-now ahead", "run-now over the slot", "slot", "slot, then a run-now"])
+@pytest.mark.parametrize("delivered", [False, True])
+def test_a_run_a_stop_cut_is_not_sent_again_when_its_replay_dies(home, clock, at, monkeypatch, pages, mode, first, delivered):  # health: allow F811 -- pytest fixtures
+    """It may have sent its message before the stop. Known to have delivered it, it gets no replay at all."""
+    jid = _reminder(home, mode)
+    at("08:50:00" if first == "run-now ahead" else "08:59:50")
+    if first.startswith("run-now"):
+        jobs.trigger_job(jid, ASKED)
+    at("08:50:10" if first == "run-now ahead" else "09:00:10")
+    run = _start(jid)
+    if first == "slot, then a run-now" and not delivered:
+        jobs.trigger_job(jid, ASKED)
+    assert shutdown_replay.mark_replay_pending(jid, fire_owner=run["fire_claim"]["by"], run_id=run["execution_id"])
+    executions.finish_execution(run["execution_id"], success=False, error=(
+        shutdown_replay.INTERRUPTED_AFTER_DELIVERY_ERROR if delivered else shutdown_replay.INTERRUPTED_ERROR))
+    clock["now"] += timedelta(seconds=20)
+    _reboot(monkeypatch)
+    assert _dispatch() == ([] if delivered else [jid])
+    if not delivered:
+        executions.create_execution(jid, source="builtin")
+        clock["now"] += timedelta(seconds=20)
+        _reboot(monkeypatch)
+        assert len(pages) == 1
+    assert _replay(clock, jid) == ([("09:00", None)] if first == "run-now ahead" else [])
+
+
+@MODES
+@LANES
+@pytest.mark.parametrize("away", [False, True])
+@pytest.mark.parametrize("end", ["finished", "killed", "drained"])
+def test_a_time_cut_to_the_minute_during_the_run_does_not_repeat_it(home, clock, at, monkeypatch, mode, lane, away, end):  # health: allow F811 -- pytest fixtures
+    """An editor without seconds sends 09:00 for 09:00:37 along with another change."""
+    jid = _reminder(home, mode, lane)
+    jobs.update_job(jid, {"schedule": "2026-12-28T09:00:37+00:00"})
+    at("09:00:40")
+    run = _start(jid)
+    at("09:01:00")
+    if away:
+        jobs.update_job(jid, {"schedule": LATER})
+    jobs.update_job(jid, {"schedule": "2026-12-28T09:00+00:00", "name": "another name"})
+    at("09:01:05")
+    if end == "finished":
+        _finish(jid, run)
+    elif end == "drained" and lane == "agent":
+        _drain(jid, run, "finished")
+    if end != "finished":
+        finish_script = _orphan_script(jid, run["execution_id"]) if lane == "script" else None
+        _reboot(monkeypatch)
+        if finish_script:
+            finish_script()
+            _settle_script_outcomes()
+    assert _replay(clock, jid) == []
+
+
+@MODES
+def test_a_time_cut_to_the_minute_before_the_run_is_kept(home, clock, at, mode):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, mode)
+    jobs.update_job(jid, {"schedule": "2026-12-28T09:00:37+00:00"})
+    at("08:59:00")
+    jobs.update_job(jid, {"schedule": SLOT})
+    assert jobs.get_job(jid)["next_run_at"] == SLOT

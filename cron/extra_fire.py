@@ -59,12 +59,21 @@ def due_at_once(job: dict[str, Any]) -> bool:
     return at is not None and due is not None and at.timestamp() != due.timestamp()
 
 
+def _same_time(new: datetime, old: datetime) -> bool:
+    """*new* is *old*, or what an editor that shows no seconds makes of it."""
+    return new in (old, old.replace(second=0, microsecond=0))
+
+
 def edited_slot(job: dict[str, Any], updated: dict[str, Any], now: datetime) -> Optional[str]:
-    """The ``next_run_at`` of a one-shot whose edit sets a schedule. A time that has passed is due from the edit on, so
+    """The ``next_run_at`` of a job whose edit sets a schedule: as computed, but for a one-shot not paused. A time that has passed is due from the edit on, so
     nothing counts it as missed since. An editor that sends the same time along with another change moves nothing: the
-    slot can be one that ran, or one ``settle`` moved."""
-    due = own_time(updated)
-    if due is not None and due == own_time(job) and job.get("next_run_at"):
+    slot can be one that ran, or one ``settle`` moved. Nor does one that cut the time to the minute: *updated* gets the
+    seconds back."""
+    due, own = own_time(updated) if updated.get("state") != "paused" else None, own_time(job)
+    if due is not None and own is not None and job.get("next_run_at") and (
+            due == own or due < now and _same_time(due, own)):
+        if due != own:
+            updated["schedule"] = {**updated["schedule"], "run_at": own.isoformat()}
         return job["next_run_at"]
     return now.isoformat() if due is not None and due < now else updated.get("next_run_at")
 
@@ -196,6 +205,13 @@ def _same_instant(one: Any, other: Any) -> bool:
     return _occ_instant(one) == _occ_instant(other)
 
 
+def _is_replay(job: dict[str, Any]) -> bool:
+    """The queued fire is the replay of a run a clean stop cut (``consume_replay_markers``). That run may have sent its
+    message, so a replay whose gateway dies before the fire claim is not tried again."""
+    return bool(job.get("restart_requeue_count")) and job.get("manual_run_at") is not None and (
+        job["manual_run_at"] == job.get("next_run_at"))
+
+
 def never_started(attempt: dict[str, Any]) -> bool:
     """Whether the gateway of *attempt* (``held``) died between the dispatch and the fire claim, which every run takes
     first. A slot lost there twice is not tried again: the dispatch itself may be what kills the gateway."""
@@ -208,22 +224,30 @@ def never_started(attempt: dict[str, Any]) -> bool:
             and not (unstarted and _unstarted_attempts(attempt["job_id"], attempt.get("scheduled_instant")) > 1))
 
 
-def _redispatch_owed(job: dict[str, Any], now: datetime) -> bool:
-    """The scan started the queued run-now of a one-shot, and its gateway died before the fire claim: the death, not its
-    asker, makes it late. Once, as for a slot (``never_started``), and up to the age of a replay."""
+def lost_dispatches(job: dict[str, Any]) -> int:
+    """How often the scan started the queued run-now of a one-shot and its gateway died before the fire claim."""
     from cron.executions import _transaction
-    from cron.jobs import _elapsed_seconds, _instant_before, _parse_aware
-    from cron.shutdown_replay import _max_age_s
+    from cron.jobs import _instant_before, _parse_aware
 
     asked = _parse_aware(job.get("manual_run_at"))
-    if asked is None or (job.get("schedule") or {}).get("kind") != "once" or _elapsed_seconds(now, asked) > _max_age_s():
-        return False
+    if asked is None or (job.get("schedule") or {}).get("kind") != "once":
+        return 0
     with _transaction() as ledger:
         rows = ledger.execute(
             "SELECT claimed_at FROM executions WHERE job_id=? AND scheduled_instant IS NULL AND source='builtin' "
             "AND started_at IS NULL AND status IN ('claimed', 'unknown')", (str(job["id"]),)).fetchall()
-    died = [at for (text,) in rows if (at := _parse_aware(text)) is not None and not _instant_before(at, asked)]
-    return len(died) == 1
+    return sum((at := _parse_aware(text)) is not None and not _instant_before(at, asked) for (text,) in rows)
+
+
+def _redispatch_owed(job: dict[str, Any], now: datetime) -> bool:
+    """A queued run-now lost that way is late through the death, not its asker. Once, as for a slot (``never_started``),
+    up to the age of a replay, and never a replay itself."""
+    from cron.jobs import _elapsed_seconds, _parse_aware
+    from cron.shutdown_replay import _max_age_s
+
+    asked = _parse_aware(job.get("manual_run_at"))
+    return (asked is not None and not _is_replay(job) and _elapsed_seconds(now, asked) <= _max_age_s()
+            and lost_dispatches(job) == 1)
 
 
 def redispatched(job: dict[str, Any], attempt: dict[str, Any], now: datetime) -> bool:
@@ -256,11 +280,12 @@ def slot_unused(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
         return False
     claim = attempt.get("claim") or {}
     if _USED_KEY in claim or claim.get(_CLAIM_KEY):
-        used = _parse_aware(claim.get(_USED_KEY) or "")
+        used, own = _parse_aware(claim.get(_USED_KEY) or ""), own_time(job)
         # Its own time too: a one-shot moved away and back again during the run is on the slot that run used.
-        return used is None or used.timestamp() not in {at.timestamp() for at in (slot, own_time(job)) if at}
+        return used is None or used.timestamp() != slot.timestamp() and not (own and _same_time(own, used))
     if never_started(attempt):
-        return True
+        # A replay leaves only a slot still to come, never the one of the run it was for.
+        return not _is_replay(job) or queued(job) and not due_at_once(job)
     if not _died_queued(job, attempt) and (ran_for := _parse_aware(attempt.get("scheduled_instant"))) is not None:
         return ran_for.timestamp() != slot.timestamp()
     claimed = _parse_aware(attempt.get("claimed_at"))
@@ -358,7 +383,7 @@ def stop_delayed_request(job: dict[str, Any], stopped: Optional[datetime], now: 
     if not queued(job) or not _future_slot(job[RESTORE_KEY], now):
         return False
     asked, slot = _parse_aware(job["manual_run_at"]), _parse_aware(job[RESTORE_KEY])
-    return (stopped is None or _elapsed_seconds(stopped, asked) <= ONESHOT_GRACE_SECONDS
+    return asked is not None and slot is not None and (stopped is None or _elapsed_seconds(stopped, asked) <= ONESHOT_GRACE_SECONDS
             or _elapsed_seconds(slot, now) > ONESHOT_GRACE_SECONDS)
 
 
@@ -444,6 +469,17 @@ def drop_expired(job: dict[str, Any], now: datetime) -> bool:
     job["next_run_at"] = job[RESTORE_KEY]
     drop_markers(job)
     return True
+
+
+def queue_replay(job: dict[str, Any], attempt: dict[str, Any], slot: Optional[str], now: str) -> None:
+    """Start the run a stop cut once more, ahead of *slot* if one is still to come. The slot under the run-now of the
+    cut run is gone with it: that run was for both."""
+    if asked_since(job, attempt):  # past its grace; its prompt is not the cut run's
+        drop_markers(job)
+    job.pop(RESTORE_KEY, None)
+    if slot:
+        job[RESTORE_KEY] = slot
+    job["next_run_at"] = job["manual_run_at"] = now
 
 
 _MARKERS = ("manual_run_at", RESTORE_KEY, "manual_run_prompt")

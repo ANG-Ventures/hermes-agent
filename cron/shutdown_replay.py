@@ -476,17 +476,13 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                     f"cron one-shot '{name}' ({job_id}) was interrupted by a gateway shutdown, "
                     f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job, keep_slot=bool(slot or asked))}")))
                 continue
-            if slot:
-                if (due := _parse(slot)) is None or due <= now:
-                    extra_fire.keep_slot(job, attempt)
-                    continue  # the slot came during the stop, or a newer run-now waits: that runs, not a replay over it
-                job[extra_fire.RESTORE_KEY] = slot
+            if slot and ((due := _parse(slot)) is None or due <= now):
+                extra_fire.keep_slot(job, attempt)
+                continue  # the slot came during the stop, or a newer run-now waits: that runs, not a replay over it
             if asked:
                 job[extra_fire.RESTORE_KEY] = stamp  # one run for both (``pending_slot``); unstarted, the cut slot stays due
             else:
-                if extra_fire.asked_since(job, attempt):  # past its grace; its prompt is not the cut run's
-                    extra_fire.drop_markers(job)
-                job["next_run_at"] = job["manual_run_at"] = stamp
+                extra_fire.queue_replay(job, attempt, slot, stamp)
             job[J.RESTART_REQUEUE_COUNT_KEY] = int(job.get(J.RESTART_REQUEUE_COUNT_KEY) or 0) + 1
             if asked:
                 out["merged"].append(job_id)
@@ -516,6 +512,19 @@ def _retire_unreplayed(
     if isinstance(repeat, dict) and isinstance(repeat.get("times"), int) and repeat["times"] > 0:
         repeat["completed"] = repeat["times"]
     J._complete_job_record(job)
+
+
+def page_dropped_run_now(job: Dict[str, Any], now: datetime) -> None:
+    """Page once for a run-now of *job* (as it was queued) that died with its gateway and did not get its second start
+    (``extra_fire.redispatched``)."""
+    from cron import extra_fire
+
+    job_id, asked = str(job["id"]), job["manual_run_at"]
+    slot = _parse(job[extra_fire.RESTORE_KEY])
+    rerun = _rerun_command(job, keep_slot=slot is not None and slot > now)
+    page_alerts(_cutoff_key(f"dropped-{job_id}", _parse(asked) or now), (
+        f"cron job '{job.get('name') or job_id}' ({job_id}): the run-now asked for at {asked} never started. Its "
+        f"gateway died first, and it was dropped before it could start again. If it is still wanted, run it: {rerun}"))
 
 
 def page_alerts(key: str, text: str) -> bool:
