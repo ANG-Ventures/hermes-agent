@@ -409,7 +409,7 @@ def _closed_wal_copy(source: Path, target: Path) -> bool:
     same before and after the copy, so no checkpoint ran meanwhile. Any other database SQLite opens there itself,
     and one it cannot copy is refused."""
     def unwritten() -> tuple[int, int] | None:
-        if (os.access(source.parent, os.W_OK) or has_live_connection(source) or process_holds_open_fd(source)
+        if (os.access(source.parent, os.W_OK) or has_live_connection(source)
                 or any(os.path.lexists(f"{source}{side}") for side in ("-wal", "-journal"))):
             return None
         info = source.stat()

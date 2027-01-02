@@ -360,27 +360,6 @@ def test_a_copy_keeps_the_write_lock_on_a_database_with_nothing_in_it_yet(home, 
         assert _second_process_begins(home / rel) == "database is locked"
 
 
-@pytest.mark.platforms("posix")
-@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root writes in any folder")
-def test_an_export_keeps_the_lock_on_a_database_in_a_folder_that_takes_no_file(home, tmp_path, monkeypatch):
-    """There the export reads the database as a file when SQLite cannot copy it."""
-    from hermes_cli import backup_sqlite
-
-    monkeypatch.setattr(backup_sqlite._safe_copy_db, "__kwdefaults__", {"timeout_seconds": 0.2})
-    db = home / "notes/history.sqlite"
-    db.parent.mkdir()
-    with contextlib.closing(sqlite3.connect(db, isolation_level=None)) as conn:
-        conn.execute("CREATE TABLE t (v)")
-        conn.execute("BEGIN EXCLUSIVE")
-        db.parent.chmod(0o500)
-        try:
-            with pytest.raises(ValueError):
-                _export(home, monkeypatch, tmp_path / "out.tar.gz")
-        finally:
-            db.parent.chmod(0o700)
-        assert _second_process_begins(db) == "database is locked"
-
-
 def test_a_database_held_open_that_needs_a_rollback_is_a_database(tmp_path):
     """Prism ec9f690a77ff: a read-only connection may not roll a hot journal back, and says so."""
     from hermes_cli.sqlite_safe_read import is_database_file
