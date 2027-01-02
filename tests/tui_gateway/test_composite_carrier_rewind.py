@@ -192,6 +192,11 @@ def test_only_the_joined_task_list_is_cut_by_its_place(carrier_session, origin_s
         ([Part("human", None, "stale?\nthe task list"), note], "stale?\nthe task list"),
         ([Part("human", None, "stale?"), note, Part("human", None, "I mean the task list, yes")],
          "stale?\n\nI mean the task list, yes"),
+        # a paragraph of their own that equals the joined list
+        ([Part("human", None, "you wrote\n\nthe task list\n\nis it stale?"), note],
+         "you wrote\n\nthe task list\n\nis it stale?"),
+        ([Part("human", None, "stale?"), note, Part("human", None, "I mean\n\nthe task list")],
+         "stale?\n\nI mean\n\nthe task list"),
     ):
         row = {"role": "user", "content": join_parts(parts)}
         record_origin_parts(row, parts)
@@ -205,6 +210,7 @@ def test_only_the_joined_task_list_is_cut_by_its_place(carrier_session, origin_s
     ([("wake", "card done"), ("context_note", "LIST")], "card done"),
     ([("wake", "card done"), ("human", "ship X"), ("context_note", "LIST")], None),
     ([("wake", "card done"), (None, "ship X"), ("context_note", "LIST")], None),
+    ([("summary", "SUMMARY"), ("human", "ship X"), ("context_note", "LIST")], None),
     ([("context_note", "[Internal notification, not user input]"), (None, "a bot's words", 1)], None),
 ])
 def test_which_joined_rows_lose_their_note(parts, kept):

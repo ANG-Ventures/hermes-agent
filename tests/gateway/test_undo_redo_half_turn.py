@@ -104,6 +104,36 @@ def test_a_turn_the_agent_stored_itself_blocks_the_chats_redo(store, monkeypatch
         ["q1", "a1", "q2", "a2", *(text for _role, text, _kind in newer)] if restored else left)
 
 
+def _copy_cron_report(text):
+    from cron.scheduler_delivery import _maybe_mirror_cron_delivery
+    _maybe_mirror_cron_delivery({"id": "j", "name": "nightly"}, "telegram", "reported", text, enabled=True)
+
+
+def _copy_webhook_report(text):
+    from types import SimpleNamespace
+    from gateway.platforms.webhook import WebhookAdapter
+    WebhookAdapter._mirror_delivery(SimpleNamespace(), "telegram", "reported", text, {"mirror": True, "route": "ci"}, None)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("copy_report", [_copy_cron_report, _copy_webhook_report])
+def test_a_report_copied_into_the_chat_does_not_block_its_redo(store, monkeypatch, mode, copy_report):
+    """Nobody typed it and no turn ran for it. A person's message behind it still blocks."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
+    db, sid = store.test_db, store.get_or_create_session(_source("reported")).session_id
+    _seed(db, sid)
+    assert len(store.rewind_session(sid, 2)["rewound_ids"]) == 2
+    copy_report("all fine")
+    assert [m["content"].partition("\n")[2] for m in db.get_messages(sid)][2:] == ["all fine"]
+    assert store.restore_session(sid, 1)["reactivated_count"] == 2
+    assert len(store.rewind_session(sid, 3)["rewound_ids"]) == 3
+    copy_report("all fine")
+    db.append_message(sid, "user", "[Cron delivery: nightly]\nwhat is this?", origin="human")  # a person quotes one
+    assert store.restore_session(sid, 1)["reactivated_count"] == 0
+
+
 def test_the_chats_redo_still_undoes_a_rewind_that_left_a_handoff(store):
     from agent.context_compressor import HISTORICAL_TASK_HEADING, SUMMARY_PREFIX, _SUMMARY_END_MARKER
 

@@ -92,6 +92,9 @@ _LEGACY_OPENINGS = (
     ("[Goal check-in", "continuation"),
 )
 
+# How a copied report opens (``cron.scheduler_delivery._cron_mirror_message``, the webhook adapter's ``_mirror_delivery``).
+_REPORT_OPENINGS = ("[Cron delivery: ", "[Webhook delivery: ")
+
 
 def known_origin(value: Any) -> Optional[str]:
     """*value* when it is an origin this release knows, else ``None``: how a stored or restored value is read. A value
@@ -135,6 +138,14 @@ def legacy_origin(msg: Any) -> Optional[str]:
     if text in _LEGACY_TEXTS:
         return "continuation"
     return next((origin for opening, origin in _LEGACY_OPENINGS if text.startswith(opening)), None)
+
+
+def is_copied_report(row: Mapping[str, Any]) -> bool:
+    """Whether a stored user *row* is a cron or webhook report ``gateway.mirror`` copied into a chat. It stores no origin,
+    so its opening tells; a row with one, or one the host joined others into, is not only that."""
+    return (row.get("role") == "user" and known_origin(row.get(ORIGIN)) is None and not row.get("absorbed_message_uids")
+            and ORIGIN_SPANS not in (row.get("display_metadata") or {})
+            and turns._content_text_for_contains(row.get("content")).startswith(_REPORT_OPENINGS))
 
 
 class Part(NamedTuple):

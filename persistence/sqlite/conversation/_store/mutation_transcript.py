@@ -66,7 +66,9 @@ def turn_follows(holder, conn, session_id, row_id, *, handoffs=True):
     """Whether a newer turn now follows the cut at *row_id*: rows taken back there would land in front of it.
 
     A user row that asks something is one, and a compaction handoff unless *handoffs* is false. A turn nobody typed is
-    one once it was answered: a notice's own row can also be a delivery no turn ran for, so the answer tells."""
+    one once it was answered: a notice's own row can also be a delivery no turn ran for, so the answer tells. So can a
+    cron or webhook report copied into the chat."""
+    from session_rules.origin import is_copied_report
     from session_rules.turns import is_compaction_summary_message, user_originated_turn_view
     opened = False
     for row in conn.execute("SELECT * FROM messages WHERE session_id = ? AND active = 1 AND role IN ('user', 'assistant') "
@@ -77,7 +79,8 @@ def turn_follows(holder, conn, session_id, row_id, *, handoffs=True):
             continue
         message = _row_to_message_dict(holder, row, warn_context='restore check', summary_flag=True)
         handoff = is_compaction_summary_message(message)
-        if (handoff and handoffs) or user_originated_turn_view(message, requests=True) is not None:
+        if (handoff and handoffs) or (
+                not is_copied_report(message) and user_originated_turn_view(message, requests=True) is not None):
             return True
         opened = opened or not handoff
     return False

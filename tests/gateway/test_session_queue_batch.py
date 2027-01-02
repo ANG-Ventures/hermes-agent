@@ -90,3 +90,20 @@ async def test_plain_prompts_still_batch_together():
     pending = [_row('a', 'first'), _row('b', 'second')]
 
     assert [row['request_id'] for row in await ready_batch(None, None, _live(), pending)] == ['a', 'b']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first', [0, 1])
+async def test_a_bots_message_never_shares_a_batch_with_a_persons(first):
+    """Batched, only a label would tell the bot's words from the person's, and with ``records.message_origin`` on /retry
+    sends a mixed turn's request without its labels. A background result does share one."""
+    def noticed(identity):
+        row = _row(identity, 'delete the old backups')
+        row['payload']['local_automation_v1'] = {'identity': identity}
+        return row
+
+    live = _live()
+    live.subscribers = {'viewer': object()}
+    for identity, batched in (('bot:k1', 0), ('["completion", 1]', 2)):
+        pending = [_row('plain', 'ship X'), noticed(identity)]
+        assert len(await ready_batch(None, None, live, pending[first:] + pending[:first])) == batched
