@@ -71,6 +71,16 @@ async def test_a_reply_the_person_stopped_during_the_drain_is_never_sent(home, m
 
 
 @pytest.mark.asyncio
+async def test_a_turn_begun_after_the_persons_stop_is_owed_its_reply(home, monkeypatch):  # noqa: F811
+    """The /stop of an earlier turn is still on the entry; it ended that turn, not this one."""
+    gateway = _Gateway(home, monkeypatch)
+    assert gateway.store.mark_user_stopped(gateway.store.get_or_create_session(gateway.source).session_key)
+    await _stopped_during(gateway, reply="the answer", clean=False)
+
+    assert [text for _chat, text, _marker in await gateway.start()] == ["the answer"]
+
+
+@pytest.mark.asyncio
 async def test_a_turn_the_stop_cancelled_before_any_reply_still_resumes(home, monkeypatch):  # noqa: F811
     gateway = _Gateway(home, monkeypatch)
     await _stopped_during(gateway, reply=None)
