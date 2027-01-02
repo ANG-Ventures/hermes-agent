@@ -99,6 +99,7 @@ VENDORED = "hermes_cli/fleet_placement/VENDORED.json"
 PINNED_HOME_VARS = {"PLACEMENT_CANONICAL": "placement.py", "ADMISSION_CANONICAL": "admission.py",
                     "ADMISSION_DEMAND_CANONICAL": "admission_demand.py"}
 _SLOWEST = re.compile(r"^=+ slowest \d+ durations =+\n(?:\d.*\n)*", re.MULTILINE)
+_TEST_LINE = re.compile(r"^\S+\.py::.*", re.MULTILINE)
 _EXACT_ID = re.compile(r"[^\s*?\[\]:]+\.py::(?:\w+::)*test\w*(?:\[.*\])?")
 _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError)
 
@@ -290,9 +291,11 @@ def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int,
                                   text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, check=False, timeout=timeout_s)
         except subprocess.TimeoutExpired as exc:
-            # bytes on POSIX even with text=True. With -v the last line names the test that was running
+            # bytes on POSIX even with text=True. -v writes a test's name before running it; the stack dump of
+            # faulthandler_timeout can push that line out of the tail, so it is named apart
             output = exc.output.decode("utf-8", "replace") if isinstance(exc.output, bytes) else exc.output or ""
-            return {"crash": f"timed out after {timeout_s}s; its output ends:\n{output[-TAIL_CHARS:]}", "rc": -1}
+            last = (_TEST_LINE.findall(output) or ["no test"])[-1].strip()
+            return {"crash": f"timed out after {timeout_s}s in {last}; its output ends:\n{output[-TAIL_CHARS:]}", "rc": -1}
         if not report.exists():
             return {"crash": proc.stdout[-TAIL_CHARS:], "rc": proc.returncode}
         data = json.loads(report.read_text(encoding="utf-8-sig"))

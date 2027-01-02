@@ -452,12 +452,15 @@ def test_the_parts_of_the_canary_directory_run_and_judge_everything_once(tmp_pat
 
 def test_a_timed_out_process_names_the_test_that_was_running(tmp_path):
     repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])
+    # as in this repo's own settings: a long test gets its threads' stacks dumped, which fills the output's end
+    (repo / "pytest.ini").write_text("[pytest]\nfaulthandler_timeout = 2\n", encoding="utf-8")
     (repo / canary_lane.CANARY_DIR / "test_hang.py").write_text(
         "import time\n\ndef test_before():\n    pass\n\ndef test_hangs():\n    time.sleep(600)\n", encoding="utf-8")
     result = canary_lane.run_lane(repo, python=sys.executable, ptb_python=None, group="dir", timeout_s=15)
     [line] = result.failures
-    assert line.startswith(f"NO REPORT {canary_lane.CANARY_DIR} (rc -1): timed out after 15s")
-    assert "test_hang.py::test_before PASSED" in line and line.rstrip().endswith("test_hang.py::test_hangs")
+    assert line.startswith(f"NO REPORT {canary_lane.CANARY_DIR} (rc -1): timed out after 15s in "
+                           f"{canary_lane.CANARY_DIR}/test_hang.py::test_hangs")
+    assert "its output ends:\n" in line and line.rstrip().endswith("in _run_module_as_main")   # the dump's last frame
 
 
 def test_json_record_counts_and_exit_code(tmp_path, capsys):
