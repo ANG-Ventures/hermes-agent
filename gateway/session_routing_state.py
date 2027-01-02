@@ -79,8 +79,8 @@ def reconciled_route(live: SessionEntry, durable: SessionEntry, loaded: dict[str
         # The start knew no route, or an older one, only because it could not read state.db.
         if "updated_at" in touched:
             durable.updated_at = live.updated_at
-        if "yolo" in touched and durable.yolo and not live.yolo:
-            durable.yolo = live.yolo  # an OFF holds for the chat; an ON was given to the other session
+        if "yolo" in touched and (live.yolo is False or (live.yolo is None and durable.yolo)):
+            durable.yolo = live.yolo  # an OFF holds for the chat, a /new's clear against an ON; an ON was the other session's
         if "user_stopped_at" in touched and live.user_stopped_at is not None:
             for name in ("user_stopped_at", "user_stopped_boot_id", "user_stopped_message_id", *RESUME_RESET):
                 setattr(durable, name, getattr(live, name))
@@ -280,14 +280,13 @@ class RoutingIndexState:
             self.mark_db_sync(failed=True)
 
     def outage_note(self) -> dict[str, Any]:
-        """What a sessions.json saved while state.db's index is unread says of itself: whose /yolo off the start only
-        assumed, which is no choice after a restart either, whose is an old release's ``yolo: false`` (``_off_in_file``),
-        and when, so that it is no version state.db ever finished. A route that moved has its off under its old key."""
-        if not self.awaits_db_reconcile:
-            return {}
+        """What a sessions.json that state.db did not take says of itself: whose /yolo nobody chose since the start,
+        which is no choice after a restart either (a route without one that is not named here was cleared, by a /new),
+        whose is an old release's ``yolo: false`` (``_off_in_file``), and when, so that it is no version state.db ever
+        finished, also where its routes are the same. A route that moved has its off under its old key."""
         assumed, legacy = [], []
         for key, entry in list(self.entries.items()):
-            if entry.yolo is False and entry.yolo_unconfirmed:
+            if not entry.yolo and entry.yolo_unconfirmed:
                 off = self.file_yolo_offs.get(self.outage_moves.get(key, [key])[0])
                 if off is None:
                     assumed.append(key)
@@ -296,14 +295,20 @@ class RoutingIndexState:
         return {OUTAGE_NOTE: {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy}}
 
     def note_file_offs(self, in_file: dict[str, Any]) -> None:
-        """Keep the rows of sessions.json that have a /yolo off, by what its ``outage_note`` says of them."""
+        """Keep the rows of sessions.json that have a /yolo off, by what its ``outage_note`` says of them. In a file with
+        that note a route with no choice is a clear state.db did not take: like an old release's, an off against an on only."""
         note = in_file.get(OUTAGE_NOTE)
         assumed, legacy = ((note.get(name) or () for name in ("yolo_assumed", "yolo_legacy"))
                            if isinstance(note, dict) else ((), ()))
-        self.file_yolo_offs = {
-            key: {name: value for name, value in row.items() if name != "yolo_toggle"} if key in legacy else row
-            for key, row in in_file.items()
-            if isinstance(row, dict) and row.get("yolo_toggle", row.get("yolo")) is False and key not in assumed}
+        self.file_yolo_offs = {}
+        for key, row in in_file.items():
+            if key == OUTAGE_NOTE or key in assumed or not isinstance(row, dict):
+                continue
+            choice = row.get("yolo_toggle", row.get("yolo"))
+            if key in legacy or (choice is None and isinstance(note, dict)):
+                self.file_yolo_offs[key] = {name: value for name, value in row.items() if name != "yolo_toggle"}
+            elif choice is False:
+                self.file_yolo_offs[key] = row
 
     def forget_moves_locked(self) -> None:
         self.outage_moves.clear()

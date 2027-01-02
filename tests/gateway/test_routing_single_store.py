@@ -1451,6 +1451,99 @@ def test_the_same_yolo_off_again_in_the_outage_is_newer_than_the_finished_file(o
     assert _after(open_store, store, key, recover).yolo is False
 
 
+@pytest.mark.parametrize("recovered", ["after the start", "before it"])
+@pytest.mark.parametrize("readable", [False, True])
+@pytest.mark.parametrize("sent", [["off", "new"], ["new"], ["off", "auto reset"]])
+def test_a_yolo_on_does_not_come_back_after_a_new_that_state_db_took_nothing_of(
+        open_store, unread, monkeypatch, sent, readable, recovered):
+    """The old session's row could not be ended, so the chat is on it again after the restart: without its ON. Also where
+    the start could read state.db (*readable*), and only the writes fail."""
+    store, key, old, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})
+    if readable:
+        store.close_all_db_handles()
+        recover()
+        store = open_store()
+        _routes(store)
+    with monkeypatch.context() as down:
+        down.setattr(SessionStore, "_promote_session_reset", lambda *_args, **_kwargs: None)
+        down.setattr(SessionStore, "_create_session_row", lambda *_args, **_kwargs: None)
+        _refuse_saves(store, down)
+        down.setattr(store._routing_persistence.routing, "upsert_routing_entry", store._routing_persistence.routing.replace_routing_entries)
+        for act in sent:
+            if act == "off":
+                store.set_session_yolo(key, False)
+            elif act == "new":
+                store.reset_session(key)
+                store.set_session_yolo(key, None)
+            else:
+                store._entries[key].suspended = True
+                store.get_or_create_session(_source("1"))
+        assert store._entries[key].session_id != old
+        store._state.routing_db_retry_at = float("inf")
+        store.close_all_db_handles()
+    recover()
+    store = open_store()
+    recover = unread(store) if recovered == "after the start" else lambda: None
+    _routes(store)
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.yolo) == (old, False)
+
+
+def test_the_same_yolo_off_again_is_newer_than_the_finished_file_when_only_writes_fail(open_store, monkeypatch):
+    """Off, on, off: state.db refuses both offs, and the second leaves the very routes that the finished file has."""
+    store = open_store()
+    key = store.get_or_create_session(_source("1")).session_key
+    store.set_session_yolo(key, True)
+    for again in (False, True):
+        with monkeypatch.context() as down:
+            _refuse_saves(store, down)
+            store.set_session_yolo(key, False)
+        if not again:
+            store._state.routing_db_retry_at = 0.0
+            _routes(store)
+            assert routing_file_finished(store._routing_persistence, _file(store))
+            store.set_session_yolo(key, True)
+    store.close_all_db_handles()
+    store = open_store()
+    _routes(store)
+    assert _after(open_store, store, key, lambda: None).yolo is False
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_yolo_off_sent_to_an_older_session_is_kept_where_the_row_has_no_choice(open_store, unread, restarted):
+    """No choice would follow a ``--yolo`` launch, which is ON."""
+    key, now = "agent:main:telegram:dm:1", datetime.now()
+    store = open_store()
+    for session in ("a", "b"):
+        store.persistence.sessions.create(NewSession(session_id=session, source="telegram", session_key=key))
+    _seed_rows(store, {key: _row(key, _source("1"), "a", now)}, {key: _row(key, _source("1"), "b", now)})
+    store = open_store()
+    recover = unread(store)
+    store.set_session_yolo(key, False)
+    if restarted:
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.yolo) == ("b", False)
+
+
+@pytest.mark.parametrize("recovered", ["in the same process", "after a restart"])
+def test_a_yolo_off_holds_when_the_route_it_was_sent_to_had_ended(open_store, unread, recovered):
+    """The old file's session had ended, so routing replaces it in the outage; state.db has the chat on another, ON."""
+    key, now = "agent:main:telegram:dm:1", datetime.now()
+    store = open_store()
+    for session in ("a", "b"):
+        store.persistence.sessions.create(NewSession(session_id=session, source="telegram", session_key=key))
+    _seed_rows(store, {key: _row(key, _source("1"), "a", now)}, {key: _row(key, _source("1"), "b", now, yolo=True)})
+    store = open_store()
+    recover = unread(store)
+    store.set_session_yolo(key, False)
+    store.persistence.sessions.end("a", "session_reset")
+    assert store.get_or_create_session(_source("1")).session_id != "a"
+    if recovered == "after a restart":
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    assert _after(open_store, store, key, recover).yolo is False
+
+
 def test_a_yolo_on_after_the_files_off_was_taken_over_stays(open_store, unread):
     """A start with state.db readable takes the off from the file once: the user's next ON is not undone by it."""
     store, key, _, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})

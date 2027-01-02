@@ -1116,9 +1116,13 @@ class SessionPersistenceMixin(SessionStoreHost):
 
     def _track_outage_route_locked(self, entry: SessionEntry, replaced: Optional[SessionEntry]) -> None:
         """Routing is about to publish *entry* for want of a route, or for *replaced*, which had ended. While
-        state.db's index is unread it may know better, unless the user had made *replaced* here."""
+        state.db's index is unread it may know better, unless the user had made *replaced* here. A ``/yolo`` off sent to
+        *replaced* here, or its clear, holds for the chat."""
         if self._state.awaits_db_reconcile and (replaced is None or replaced.touched is not None):
-            entry.track_changes("updated_at")
+            sent = replaced is not None and not replaced.yolo and not replaced.yolo_unconfirmed
+            if sent:
+                entry.yolo = replaced.yolo
+            entry.track_changes("updated_at", *(("yolo",) if sent else ()))
 
     @property
     def _routing_file_is_only_copy(self) -> bool:
@@ -1697,8 +1701,10 @@ class SessionPersistenceMixin(SessionStoreHost):
         self, data: dict[str, Any], db_saved: bool, *, retired_keys=(),
     ) -> None:
         """Write the sessions.json mirror of a full save (on a loop thread, off it once state.db
-        has the save); a failure raises only when state.db was not written."""
+        has the save); a failure raises only when state.db was not written, and then the file says so (``outage_note``)."""
         from gateway.routing_identity import SessionKeyConflict
+        if not db_saved:
+            data = {**self._state.outage_note(), **data}
         try:
             self._dispatch_sessions_json_save(
                 dict(data), retired_keys=retired_keys, must_be_synchronous=not db_saved)
@@ -1791,7 +1797,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 path = self.sessions_dir / "sessions.json"
                 existing = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
                 assert_unique_routing_entries(data, existing, retired_keys=owed)
-                version = write_routing_file(path, {"_README": _SESSIONS_JSON_README, **self._state.outage_note(), **data})
+                version = write_routing_file(path, {"_README": _SESSIONS_JSON_README, **data})
                 owed.clear()
                 return version
             finally:
