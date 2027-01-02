@@ -41,8 +41,8 @@ CALL_SITE_MUTANTS = (
     ),
     (
         "tools.kanban_tools", "tools/kanban_tools.py",
-        "            tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref)\n",
-        "            tid, author=author, body=str(body) + \".\", run_id=run_id, session_ref=session_ref)\n",
+        "            tid, author=author, body=str(body), run_id=run_id",
+        "            tid, author=author, body=str(body) + \".\", run_id=run_id",
         "tool_comment",
     ),
 )
