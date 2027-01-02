@@ -918,8 +918,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
             finally:
                 undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
-                if answered or undelivered or raw == CANCELLED:  # else the wait timed out: he is still reached about it
-                    self._asked.closed()
+                ended = answered or undelivered or raw == CANCELLED  # else the wait timed out: he is still reached about it
+                (self._asked.closed if ended else self._asked.expired)()
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break

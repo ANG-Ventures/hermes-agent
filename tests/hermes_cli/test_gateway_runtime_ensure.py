@@ -653,6 +653,35 @@ def test_dead_unmanaged_start_is_a_prompt_terminal_verdict(tmp_path, monkeypatch
     assert "gateway-stdio.log" in result.detail
 
 
+@pytest.mark.platforms("linux", "macos")
+def test_hermes_chat_prints_the_whole_startup_failure_report(tmp_path, monkeypatch):
+    """``hermes chat`` kept only the report's first line: the reason and the log command were lost."""
+    import asyncio
+    from hermes_cli import gateway_runtime as runtime, gateway_runtime_start as start
+    from hermes_cli.cli_chat_error_copy import agent_init_failure_message
+    from hermes_cli.gateway_client import GatewayUnavailableError, connect_gateway
+
+    log = start.stdio_log_path(tmp_path)
+    log.parent.mkdir()
+    log.write_text("Traceback (most recent call last):\nRuntimeError: no module named boom\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_TUI_GATEWAY_URL", raising=False)
+    monkeypatch.setattr(runtime, "ensure_gateway_runtime", lambda *a, **k: runtime.GatewayDiscovery(
+        "inaccessible", reason_code="runtime_exited", detail=start.startup_failure_report(tmp_path, 0, 3)))
+
+    async def attach():
+        async with connect_gateway():
+            pass
+
+    with pytest.raises(GatewayUnavailableError) as unavailable:
+        asyncio.run(attach())
+    lines = agent_init_failure_message(unavailable.value).splitlines()
+    assert "the gateway exited with status 3 before it could serve" in lines[0]
+    assert "Your message was not sent." in lines[0]
+    assert "  RuntimeError: no module named boom" in lines
+    assert lines[-1] == f"Full log: tail -n 200 '{log}'"  # alone on its line, so it can be copied
+
+
 
 @pytest.fixture
 def fast_runway(monkeypatch):

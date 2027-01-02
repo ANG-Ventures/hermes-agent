@@ -1160,7 +1160,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if unknown and not unknown_ok:
         return _err(f"kanban create: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
-    studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
+    studio_pin_ok = _ksbp.accepted_override(getattr(args, "studio_pin_ok", None), args)
     studio_pin = _ksbp.refusal(args.body)
     if studio_pin and not studio_pin_ok:
         return _err(f"kanban create: {studio_pin}", 2)
@@ -1219,7 +1219,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 _default_priority = live_band_default(conn, _priority_author)
                 if _default_priority is None:
                     _default_priority = create_default_priority(args.created_by)
-            overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+            overrides: dict[str, Any] = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
             _event_mark = kb.SqliteRecordStore(conn).max_event_id()
             task_id = kb.SqliteRecordStore(conn).create_task(
                 title=args.title,
@@ -3550,6 +3550,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     run_id, session_ref = safe_comment_provenance(args.task_id)
+    notes: list[str] = []
     with kb.connect_closing() as conn:
         if run_id is None:
             # Human review lane: the session holding ``claim --review`` on this
@@ -3558,7 +3559,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
         try:
             cid = kb.SqliteRecordStore(conn).add_comment(
                 args.task_id, author, body, run_id=run_id, session_ref=session_ref, claimed_author=claimed,
-                if_latest_release=getattr(args, "if_latest_release", None),
+                if_latest_release=getattr(args, "if_latest_release", None), hold_notes=notes,
             )
         except ReleaseSuperseded as exc:
             return _err(f"kanban: comment not posted (--if-latest-release): {exc}", 3)
@@ -3571,7 +3572,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             return _err(f"kanban: comment not posted: {exc}", 2)
         receipt = poster_receipt(conn, args.task_id, author)
     print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "")
-          + land_held_note(args.task_id, cid, author, body) + chat_comment_note())
+          + "".join(f"\n{note}" for note in notes) + land_held_note(args.task_id, cid, author, body) + chat_comment_note())
     return 0
 
 
@@ -4124,7 +4125,6 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     unknown = _krw.refusal(body)
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
-    studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
     from hermes_cli.kanban_records import placement_edit_view
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
@@ -4143,8 +4143,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
     rc = 0
     with kbc.connect_closing() as conn:
+        card = kb.SqliteRecordStore(conn).get_task(args.task_id)
+        studio_pin_ok = _ksbp.accepted_override(getattr(args, "studio_pin_ok", None), card)
         refusal, studio_pin = _ksbp.edit_preflight(
-            body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
+            body, studio_pin_ok, lambda: card,
             lambda: placement_edit_view(conn, args.task_id),
         )
         why, unknown = _krw.edit_preflight(conn, args.task_id, body, unknown, unknown_ok)
@@ -4152,13 +4154,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             return _err(f"kanban edit: {refusal or why}", 2)
         if retired:
             # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
-            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
-            old_slugs = {s for s, _ in _krr.hits(old.body)} if old is not None else set()
-            if old is None or all(s in old_slugs for s, _ in _krr.hits(body)):
+            old_slugs = {s for s, _ in _krr.hits(card.body)} if card is not None else set()
+            if card is None or all(s in old_slugs for s, _ in _krr.hits(body)):
                 retired = None
             elif not retired_ok:
                 return _err(f"kanban edit: {retired}", 2)
-        overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+        overrides: dict[str, Any] = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
         def edit_fields():
             return kb.SqliteRecordStore(conn).edit_task(
                 args.task_id, title=title, body=body, typed_attrs=typed_attrs,

@@ -331,12 +331,14 @@ def derive_config(cfg: dict) -> dict:
     own: ``send_transcript_home`` brings back only its ``state.db`` and its turns, and the hosts' backups read run homes
     raw."""
     from gateway.config import Platform, platform_value
+    from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW
     platforms = {p.value for p in Platform} | Platform._bundled_plugin_platforms()[0]
     out = {k: v for k, v in cfg.items()
            if k not in ("cron", "gateway", "platforms", "hooks", "persistence") and platform_value(k) not in platforms}
     out = _portable(out)
     if isinstance(out.get("platform_toolsets"), dict):
-        out["platform_toolsets"] = {k: v for k, v in out["platform_toolsets"].items() if k == "cli"}
+        out["platform_toolsets"] = {k: v for k, v in out["platform_toolsets"].items()
+                                    if k in ("cli", DEFAULT_PLATFORM_ROW)}
     out["terminal"] = {**(out.get("terminal") or {}), "backend": "local"}
     out["hooks"] = {"pre_tool_call": [{"command": f"/usr/bin/python3 -I {HOST_GATE}", "matcher": "(?!kanban_).*",
                                        "timeout": 10, "fail_closed": True}]}

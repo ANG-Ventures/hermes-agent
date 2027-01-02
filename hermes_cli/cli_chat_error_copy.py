@@ -91,7 +91,9 @@ def agent_init_failure_message(error: BaseException) -> str:
 
     A gateway that cannot be reached keeps its whole first line: its discovery detail is already
     bounded (``DiscoveryError.bounded_detail``) and ends in the repair command, which the summary
-    limit would cut mid-path. A refused ``--source`` (fork) keeps the rule it ends in. A full disk
+    limit would cut mid-path. The lines after it (``startup_failure_report``: why the start died and
+    where its log is) follow the sentence, so the log command ends its own line. A refused
+    ``--source`` (fork) keeps the rule it ends in. A full disk
     gets its own sentence: the gateway reports it as ``storage_unavailable`` or fails to start at
     all, and neither names the cause."""
     from hermes_cli.gateway_client import GatewayUnavailableError, SourceRefusedError
@@ -99,5 +101,9 @@ def agent_init_failure_message(error: BaseException) -> str:
 
     if out_of_space(error):
         return disk_full_notice("Your message was not sent.")
-    limit = None if isinstance(error, (GatewayUnavailableError, SourceRefusedError)) else _SUMMARY_LIMIT
+    if isinstance(error, GatewayUnavailableError):
+        first, _, report = refusal_text(error).strip().partition("\n")
+        message = t("cli.error.agent_init_failed", error=first.rstrip(":") or type(error).__name__)
+        return f"{message}\n{report}" if report else message
+    limit = None if isinstance(error, SourceRefusedError) else _SUMMARY_LIMIT
     return t("cli.error.agent_init_failed", error=_short(refusal_text(error), limit) or type(error).__name__)

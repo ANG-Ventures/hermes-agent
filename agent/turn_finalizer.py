@@ -603,6 +603,7 @@ def _apply_output_hooks(
             conversation_history=list(messages),
             model=agent.model,
             platform=platform,
+            gateway_session_key=getattr(agent, "_gateway_session_key", None) or "",
             side_question_token=side_question_token,
             review_signals=review_signals,
         )

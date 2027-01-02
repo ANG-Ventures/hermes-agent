@@ -498,3 +498,12 @@ def compression_tip(backend: InMemoryBackend, scope: ProfileScope, session_id: s
     """The live continuation of ``session_id`` as a plain call, for references that resolve it inside their own step."""
     lineage: InMemoryLineageRepository = backend.lineage
     return str(lineage.tip(SessionId(session_id)))
+
+
+def continued_sessions(backend: InMemoryBackend, scope: ProfileScope, session_id: str) -> list[SessionId]:
+    """The session, then each one it continues after a compression, nearest first."""
+    table = _sessions_table(backend, scope)
+    walked = [SessionId(str(session_id))]
+    while (row := table.get(walked[-1])) is not None and _compression_child(table, row) and row["parent_session_id"] not in walked:
+        walked.append(SessionId(row["parent_session_id"]))
+    return walked

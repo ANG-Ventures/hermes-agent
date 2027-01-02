@@ -30,6 +30,7 @@ import zipimport
 
 __all__ = [
     "ROOT_CONTAINER_MODE",
+    "START_SYS_PATH0",
     "active_profile_may_override_home",
     "container_mode_may_be_active",
     "ensure_project_root_on_path",
@@ -43,6 +44,11 @@ __all__ = [
     "read_openai_version",
     "try_fast_version",
 ]
+
+# The entry this process imports Hermes from: ``hermes_bootstrap`` has put the root first by now, and no
+# plugin has loaded yet. A plugin may insert its own folder ahead of it, so a later ``sys.path[0]`` can
+# name that folder instead (``gateway._guard_shadow_cwd``).
+START_SYS_PATH0 = sys.path[0] if sys.path else ""
 
 
 def _read_text(path: str) -> str | None:

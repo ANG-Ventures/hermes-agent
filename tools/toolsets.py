@@ -20,7 +20,7 @@ from hermes_cli.config import get_env_value
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS_REGISTRY
 from hermes_cli.toolset_scope import (
     _TOOLSET_PLATFORM_RESTRICTIONS, toolset_allowed_for_platform as _toolset_allowed_for_platform)
-from hermes_cli.toolset_validation import parse_platform_toolsets_value
+from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value
 from tools.registry import registry as tool_registry
 
 logger = logging.getLogger(__name__)
@@ -1036,8 +1036,11 @@ def _enabled_plugin_toolsets(config: dict, platform: str, toolset_names: list[st
                              scoped: Optional[dict[str, frozenset[str]]] = None) -> set[str]:
     """Plugin toolsets: on by default unless default-off (catalog spotify), registered with
     ``default_platforms`` that leave out this platform, or "known" for this platform
-    (``known_plugin_toolsets``, written on every save) and absent from the saved list."""
-    known_for_platform = set((config.get("known_plugin_toolsets", {}) or {}).get(platform, []) or [])
+    (``known_plugin_toolsets``, written on every save) and absent from the saved list. A platform served by the
+    ``"*"`` row also takes that row's record (the left-core migration writes one per row)."""
+    known = config.get("known_plugin_toolsets", {}) or {}
+    row_key, _row = _saved_platform_row(config, platform)
+    known_for_platform = set(known.get(platform, []) or []) | set(known.get(row_key, []) or [])
     scoped = _plugin_toolset_default_platforms() if scoped is None else scoped
     return {
         pts for pts in plugin_ts_keys
@@ -1071,21 +1074,31 @@ def _coerce_platform_toolsets_value(value, platform: str):
         _warned_invalid_platform_toolsets.add(platform)
         logger.warning(
             "platform_toolsets.%s is %r, expected a YAML list of toolset names "
-            "(e.g. [terminal, file, web]) - falling back to the platform default. "
+            "(e.g. [terminal, file, web]) - falling back to the '*' row if there is one, else the platform default. "
             "Run `hermes tools` to reconfigure.", platform, value)
     return value
 
 
+def _saved_platform_row(config: dict, platform: str) -> tuple[str, Optional[list]]:
+    """``(key, list)`` of the ``platform_toolsets`` row that serves ``platform``: its own, else the ``"*"`` row.
+    ``(platform, None)`` when neither holds a list, i.e. the built-in platform default applies."""
+    rows = config.get("platform_toolsets") or {}
+    for key in (platform, DEFAULT_PLATFORM_ROW):
+        row = _coerce_platform_toolsets_value(rows.get(key), key)
+        if isinstance(row, list):
+            return key, row
+    return platform, None
+
+
 def _get_platform_tools(config: dict, platform: str, *, include_default_mcp_servers: bool = True) -> set[str]:
     """Resolve which individual toolset names are enabled for a platform."""
-    platform_toolsets = config.get("platform_toolsets") or {}
-    toolset_names = _coerce_platform_toolsets_value(platform_toolsets.get(platform), platform)
+    _row_key, toolset_names = _saved_platform_row(config, platform)
     # An explicitly saved list (even a composite like ``hermes-discord``) is an opt-in to the platform's
     # native default-off toolsets — see _default_off_toolsets.
     # Track whether the user explicitly saved a toolset list for this platform (vs. falling back to the
     # platform default). See #35527.
-    explicitly_configured = isinstance(toolset_names, list)
-    if not explicitly_configured:
+    explicitly_configured = toolset_names is not None
+    if toolset_names is None:
         toolset_names = [_platform_default_toolset(platform)]
     # YAML may parse bare numeric names (``12306:``) as int; normalise so sorted() never mixes types.
     toolset_names = [str(ts) for ts in toolset_names]
