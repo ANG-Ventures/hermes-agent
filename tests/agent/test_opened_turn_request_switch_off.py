@@ -38,6 +38,9 @@ CONTENTS = {
     "image": [{"type": "text", "text": WAKE}, IMAGE],
     "summary and image": [{"type": "text", "text": f"{HEAD}\n\n{WAKE}"}, IMAGE],
 }
+# The ones that ask something when a crash recovery's row holds them.
+RESUMED_REQUESTS = {"plain", "goal", "system note", "steer", "image", "summary and request", "request and summary",
+                    "summary and image"}
 EXTRAS = {
     "": {}, "summary flag": {turns.COMPRESSED_SUMMARY_METADATA_KEY: True},
     "notice": {"display_kind": "internal_notification"}, "gateway notice": {"display_kind": "gateway_notice"},
@@ -153,9 +156,20 @@ def mode(request, monkeypatch):
 
 @pytest.mark.parametrize("mode", ["off", "shadow"], indirect=True)
 def test_only_a_crash_recoverys_row_changes(mode):
-    """It opened a turn with its request in it, and /retry passed over it in every mode (Prism 033c013211c2)."""
-    differences = _split_differences()
-    assert differences and {row.get("display_kind") for row in differences} == {"auto_continue"}
+    """It opened a turn with its request in it, and /retry passed over it in every mode (Prism 033c013211c2). To a reader
+    of requests it is the same row without its kind; to a reader of authors, and for any other row, nothing changes."""
+    changed = set()
+    for row in rows():
+        before, _row = split_answer(_base_split_user_originated_turn, row)
+        assert split_answer(turns.split_user_originated_turn, row) == (before, row)
+        resumed = row.get("display_kind") == "auto_continue"
+        plain = {key: value for key, value in row.items() if not (resumed and key == "display_kind")}
+        expected, _row = split_answer(_base_split_user_originated_turn, plain)
+        assert split_answer(lambda m: turns.split_user_originated_turn(m, requests=True), row) == (expected, row)
+        if expected != before:
+            assert resumed
+            changed.add(next(name for name, content in CONTENTS.items() if content == row["content"]))
+    assert changed == RESUMED_REQUESTS
     assert _compaction_differences() == []
 
 

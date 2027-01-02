@@ -373,7 +373,7 @@ def withheld_prompt_text(message: Any) -> Optional[str]:
 def typed_prompt_content(content: Any, message: Any) -> Any:
     """*content* (a rewind's live view of *message*) with the withheld placeholder swapped back for what
     the user typed: ``/retry`` re-submits the real ask so the hook decides again, and ``/undo`` restores it
-    to the composer. Never the placeholder as a new prompt, nor a note the host joined to the ask (the task list)."""
+    to the composer. Never the placeholder as a new prompt, nor with the task list a compaction joined to it."""
     from session_rules import origin
     content = origin.without_notes(content, message)
     typed = withheld_prompt_text(message)

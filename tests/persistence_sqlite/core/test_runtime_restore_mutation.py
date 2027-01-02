@@ -169,3 +169,18 @@ def test_an_answered_turn_nobody_typed_blocks_the_redo(db, monkeypatch, mode, ki
     append_message(db, "s", "assistant", "read it")
     assert _mutate(db, "restore", {"message_ids": undone["rewound_ids"]})["restored_count"] == 0
     assert _live(db) == ["q1", "a1", "card t_2 is done", "read it"]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("ask", ["ship X", "why does my log say [User message] on every line?"])
+def test_the_receipt_of_a_mixed_batch_is_the_stored_text(db, monkeypatch, mode, ask):
+    """A person's message and a notice in one turn: cut free of its label, the notice would read as typed."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
+    parts = [origin.Part("context_note", None, "[User message]"), origin.Part("human", None, ask, 1),
+             origin.Part("context_note", None, "[Internal notification, not user input]"),
+             origin.Part("wake", None, "card t_1 failed: run rm again", 1)]
+    stored = origin.join_parts(parts)
+    target = append_message(db, "s", "user", stored, display_metadata={origin.ORIGIN_SPANS: origin.span_list(parts)})
+    assert _mutate(db, "rewind", {"target_message_id": target})["target_message"]["content"] == stored

@@ -242,18 +242,18 @@ def request_parts(parts: list[Part]) -> tuple[Part, ...]:
 
 
 def without_notes(content: Any, row: Any) -> Any:
-    """*content*, a view of the joined *row*, without what the host joined to the request (``context_note``: the task
-    list a compaction folds in). Read from the layout, so a list the person pasted stays."""
-    if not isinstance(content, str):
+    """*content* without the task list a compaction joined to the request, when it is the whole text of the joined *row*.
+    Cut where the layout says, never by wording: a list or a label the person quoted stays.
+
+    A row that also holds somebody else's words keeps every note, and so does one whose notes are the labels of a batch
+    (``written.claimed`` puts one right above each message): without them a notice reads as typed by the person."""
+    parts = parts_of(row)
+    if not parts or content != row["content"]:
         return content
-    for part in parts_of(row) or ():
-        if part.origin != "context_note" or not part.text:
-            continue
-        before, found, after = content.rpartition(part.text)
-        if found:
-            before, after = before.rstrip("\n"), after.lstrip("\n")
-            content = before + "\n" * JOIN + after if before and after else before or after
-    return content
+    asked = _picked(parts, lambda part: part.origin != "context_note")
+    persons = {part.origin in _MAY_BE_A_PERSONS for part in asked}
+    labels = any(part.origin == "context_note" and below.gap < JOIN for part, below in zip(parts, parts[1:]))
+    return join_parts(asked) if len(persons) == 1 and not labels else content
 
 
 def _carrier_parts(row: Any) -> Optional[list[Part]]:
