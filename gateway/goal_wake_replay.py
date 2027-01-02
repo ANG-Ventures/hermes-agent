@@ -9,7 +9,7 @@ import logging
 from contextlib import nullcontext
 from typing import Any
 
-from agent.runtime_scope import bind_profile_scope
+from agent.runtime_scope import bind_state, scope_for_profile
 from gateway.fork_ext.restart_followups import acknowledge_followup
 from gateway.session import SessionSource
 from gateway.wake_kind import GOAL, WAKE_SUB_KEY
@@ -35,7 +35,7 @@ def _last_status_at(runner: Any, record: dict) -> float:
     """When the chat's goal last sent a status; 0 when that cannot be read, so the check-in stays."""
     try:
         home = runner._profile_scope_key_for_source(SessionSource.from_dict(record["source"]))
-        with bind_profile_scope(home, hydrate_secrets=False) if home is not None else nullcontext():
+        with bind_state(scope_for_profile(home), secrets={}, terminal=False) if home is not None else nullcontext():
             goal = load_goal(runner.session_store.peek_session_id(record["session_key"]) or "")
     except Exception:  # health: allow BLE001 -- whatever failed, one check-in too many is the safe side
         logger.warning("goal of %s not readable for a restart follow-up", record["session_key"], exc_info=True)
