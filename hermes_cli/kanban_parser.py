@@ -360,8 +360,9 @@ _REQUIRES_UNKNOWN_OK = _arg(
 _STUDIO_PIN_OK = _arg(
     "--studio-pin-ok", dest="studio_pin_ok", metavar="REASON",
     help="Create a card (or edit a body to one) that pins the Studio beside a browser need, or declares "
-         "requires: studio-host (normally refused; t_542759ce, t_5ef4be2f). The reason is recorded as a "
-         "studio_pin_override event.",
+         "requires: studio-host (normally refused; t_542759ce, t_5ef4be2f). On a card a worker runs the reason "
+         "must start with 'ssh cannot:' and say why ssh studio cannot do the work (t_e448fb9e). The reason is "
+         "recorded as a studio_pin_override event.",
 )
 _RETIRED_REPO_OK = _arg(
     "--retired-repo-ok", dest="retired_repo_ok", metavar="REASON",
