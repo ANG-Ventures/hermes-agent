@@ -27,13 +27,32 @@ class _Bridge:
 IMAGE = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA=='}}
 
 
+def _with_task_list(text, writer):
+    """The stored row a compaction made of *text* when it folded the live task list into it."""
+    from agent.session_persistence import replace_context_note
+    from tools.todo_tool import TODO_INJECTION_FOOTER, TODO_INJECTION_HEADER
+    row = {'role': 'user', 'content': text, 'origin': writer}
+    note = f'{TODO_INJECTION_HEADER}\n- [ ] 1. old step (pending)\n{TODO_INJECTION_FOOTER}'
+    replace_context_note(row, text, f'{text}\n\n{note}', note)
+    return row
+
+
+RESUMED = '[System note: Your previous turn was interrupted mid-run. The interrupted request was:]\n\nship X'
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
 @pytest.mark.parametrize('content, writer, submitted', [
     ([{'type': 'text', 'text': 'what is '}, {'type': 'text', 'text': 'this?'}], 'human', ['what is this?']),
     ([{'type': 'text', 'text': 'what is this?'}, IMAGE], 'human', None),
     ('card t_1 is done', 'wake', ['card t_1 is done']),
+    (_with_task_list('card t_1 is done', 'wake'), 'wake', ['card t_1 is done']),
+    (_with_task_list('ship X', 'human'), 'human', ['ship X']),
+    ({'role': 'user', 'content': RESUMED, 'origin': 'continuation', 'display_kind': 'auto_continue'},
+     'continuation', [RESUMED]),
 ])
-async def test_retry_refuses_an_unresendable_turn_before_rewinding(tmp_path, monkeypatch, content, writer, submitted):
+async def test_retry_refuses_an_unresendable_turn_before_rewinding(
+        tmp_path, monkeypatch, mode, content, writer, submitted):
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
@@ -54,12 +73,13 @@ async def test_retry_refuses_an_unresendable_turn_before_rewinding(tmp_path, mon
     runner._adapter_for_source = lambda source: runner.adapters.get(source.platform)
     authority = await initialize_session_authority(runner, profile_id='fixture', instance_id='owner')
     db = authority.persistence
-    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: 'on')
+    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: mode)
     try:
         connection = AuthorityConnection(authority, object(), {'user_id': 'human', 'profile_id': 'fixture'})
         ref = create_local_session(authority, connection.actor, {
             'request_id': 'cli', 'source': 'cli', 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
-        seed_messages(db, ref.session_id, {'role': 'user', 'content': content, 'origin': writer},
+        row = content if isinstance(content, dict) else {'role': 'user', 'content': content, 'origin': writer}
+        seed_messages(db, ref.session_id, dict(row),
                       {'role': 'assistant', 'content': 'earlier answer'})
         view = SimpleNamespace(client=_Bridge(connection), session_id=ref.session_id,
                                mutations=PreparedMutations(), submit=AsyncMock(), generation=0)

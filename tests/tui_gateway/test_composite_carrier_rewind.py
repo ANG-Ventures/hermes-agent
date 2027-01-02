@@ -47,7 +47,7 @@ def carrier_session(tmp_path):
                 db,
                 session_key,
                 {"role": message["role"], "content": message.get("content"),
-                 **{key: message[key] for key in ("origin", "display_metadata") if key in message}},
+                 **{key: message[key] for key in ("origin", "display_kind", "display_metadata") if key in message}},
             )
         durable = conversation(db, session_key)
         agent = SimpleNamespace(
@@ -128,6 +128,31 @@ def test_a_retried_row_keeps_its_writer(carrier_session, origin, origin_switch):
     session.pop("_notif_turn_claim", None)
     assert _write_submit_user_row(session, sent, None).get("origin") == origin
     assert _write_submit_user_row(session, "a new ask", None)["origin"] == "human"
+
+
+def test_retry_sends_the_turn_a_crash_recovery_opened(carrier_session, origin_switch):
+    """Not the ask before it, which was answered: that would take back two exchanges. /undo still passes over it."""
+    _db, install = carrier_session
+    note = {"role": "user", "content": "[System note: Your previous turn was interrupted mid-run:]\n\nship X",
+            "origin": "continuation", "display_kind": "auto_continue"}
+    chat = [{"role": "user", "content": "old ask", "origin": "human"}, {"role": "assistant", "content": "old answer"},
+            note, {"role": "assistant", "content": "failed"}]
+    sid, key, session = install(chat)
+    assert _dispatch(sid, "retry")["result"]["message"] == note["content"]
+    assert [m["content"] for m in session["history"]] == ["old ask", "old answer"] and len(transcript_rows(_db, key)) == 2
+    sid, _key, session = install(chat)
+    assert _dispatch(sid, "undo")["result"]["message"] == "old ask" and session["history"] == []
+
+
+@pytest.mark.parametrize("name", ["retry", "undo"])
+def test_a_task_list_joined_to_the_ask_is_not_sent_again(carrier_session, origin_switch, name):
+    from agent.session_persistence import replace_context_note
+
+    _db, install = carrier_session
+    row = {"role": "user", "content": "ship X", "origin": "human"}
+    replace_context_note(row, "ship X", "ship X\n\nthe task list", "the task list")
+    sid, _key, _session = install([row, {"role": "assistant", "content": "failed"}])
+    assert _dispatch(sid, name)["result"]["message"] == "ship X"
 
 
 def test_retry_passes_over_an_imported_review(carrier_session, origin_switch):

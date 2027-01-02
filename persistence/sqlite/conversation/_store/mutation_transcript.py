@@ -67,15 +67,22 @@ def restore_in_transaction(holder, conn, session_id, message_ids):
 
     0 when the transcript moved on since the rewind: a row is gone, already live or was compacted, or a
     newer user turn (or a rewind's replacement handoff) now follows the cut, where the old rows would land
-    out of order. Any viewer can add that turn, so the undoing client's own redo stack cannot tell.
+    out of order. So does a turn nobody typed, once it was answered: a notice's own row can also be a delivery no
+    turn ran for, so the answer tells. Any viewer can add that turn, so the undoing client's own redo stack cannot tell.
     """
     from session_rules.turns import is_compaction_summary_message, user_originated_turn_view
     ids = sorted(set(message_ids))
     match = f"session_id = ? AND active = 0 AND compacted = 0 AND id IN ({_placeholders(ids)})"
     if conn.execute(f"SELECT COUNT(*) FROM messages WHERE {match}", (session_id, *ids)).fetchone()[0] != len(ids):
         return 0
-    for row in conn.execute("SELECT * FROM messages WHERE session_id = ? AND active = 1 AND role = 'user' AND id > ?",
-                            (session_id, ids[0])).fetchall():
+    opened = False
+    for row in conn.execute("SELECT * FROM messages WHERE session_id = ? AND active = 1 AND role IN ('user', 'assistant') "
+                            "AND id > ? ORDER BY id", (session_id, ids[0])).fetchall():
+        if row["role"] == "assistant":
+            if opened:
+                return 0
+            continue
+        opened = True
         message = _row_to_message_dict(holder, row, warn_context='restore check', summary_flag=True)
         if is_compaction_summary_message(message) or user_originated_turn_view(message, requests=True) is not None:
             return 0

@@ -14,4 +14,7 @@ PRODUCER_NOTICE_DISPLAY_KINDS = frozenset({"process_complete", "async_delegation
 # A gateway notice handed to a running turn after its tool results (``agent.gateway_notice``). Not a
 # machinery kind: the turn it joins may be a person's, and that turn still owes a reply.
 GATEWAY_NOTICE_DISPLAY_KIND = "gateway_notice"
+# The note a TUI or Desktop backend resumes a crash-cut turn with (``tui_gateway.session_auto_continue``). It opens a turn
+# and carries the cut request, so a reader of requests takes it; a reader of authors does not.
+AUTO_CONTINUE_DISPLAY_KIND = "auto_continue"
 MACHINERY_DISPLAY_KINDS = frozenset({INTERNAL_NOTIFICATION_DISPLAY_KIND, *PRODUCER_NOTICE_DISPLAY_KINDS})

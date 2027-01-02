@@ -241,6 +241,21 @@ def request_parts(parts: list[Part]) -> tuple[Part, ...]:
     return _picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS or (not known and part.origin in REQUESTS))
 
 
+def without_notes(content: Any, row: Any) -> Any:
+    """*content*, a view of the joined *row*, without what the host joined to the request (``context_note``: the task
+    list a compaction folds in). Read from the layout, so a list the person pasted stays."""
+    if not isinstance(content, str):
+        return content
+    for part in parts_of(row) or ():
+        if part.origin != "context_note" or not part.text:
+            continue
+        before, found, after = content.rpartition(part.text)
+        if found:
+            before, after = before.rstrip("\n"), after.lstrip("\n")
+            content = before + "\n" * JOIN + after if before and after else before or after
+    return content
+
+
 def _carrier_parts(row: Any) -> Optional[list[Part]]:
     """The parts of a legacy summary row that also holds a live request, split where ``turns._split_turn`` splits it.
     Text behind the summary's end marker is of unknown origin: a request sends context there."""

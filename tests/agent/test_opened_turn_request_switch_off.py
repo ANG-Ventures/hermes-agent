@@ -1,4 +1,5 @@
-"""With ``records.message_origin`` off or in shadow, keeping the row that opened a turn changes no answer.
+"""With ``records.message_origin`` off or in shadow, keeping the row that opened a turn changes no answer,
+but for a crash recovery's row.
 
 ``_base_*`` are the two functions as they were before that change (6a693e9b64f). Each is compared with today's, row for
 row, over the kinds of row a transcript stores. Both go when the switch does."""
@@ -151,8 +152,10 @@ def mode(request, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow"], indirect=True)
-def test_no_answer_changes(mode):
-    assert _split_differences() == []
+def test_only_a_crash_recoverys_row_changes(mode):
+    """It opened a turn with its request in it, and /retry passed over it in every mode (Prism 033c013211c2)."""
+    differences = _split_differences()
+    assert differences and {row.get("display_kind") for row in differences} == {"auto_continue"}
     assert _compaction_differences() == []
 
 

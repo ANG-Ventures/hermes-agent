@@ -163,14 +163,16 @@ def _rewind(repo: Any, session_id: str, payload: Mapping[str, Any]) -> tuple[set
 
 
 def _restore(repo: Any, session_id: str, payload: Mapping[str, Any]) -> tuple[set[str], dict[str, Any]]:
-    """The restore handler: the named rewound rows return, all or none, unless a user turn or a summary follows the cut."""
+    """The restore handler: the named rewound rows return, all or none, unless a user turn, an answered turn or a summary follows the cut."""
     store, authority, tables = _ctx(repo)
     physical = rows.physical_target(store, authority, tables, session_id)
     guards.require_idle(store, authority, tables, list(dict.fromkeys([session_id, physical])))
     transcript = tables.get("messages", {}).get("transcripts", {}).get(physical)
     ids = sorted(set(payload["message_ids"]))
     found = [transcript.find(i) for i in ids] if transcript is not None else [None]
-    moved_on = transcript is not None and any(
+    newer = [r.message.role for r in transcript.active() if r.id > ids[0]] if transcript is not None else []
+    answered = "user" in newer and "assistant" in newer[newer.index("user"):]
+    moved_on = answered or transcript is not None and any(
         r.message.role == "user" and r.id > ids[0] and (r.message.compressed_summary or policy.user_originated_turn_view(
             _replay_dict(r, include_row_ids=True, include_summary_markers=True, stamp_snapshot=False)) is not None)
         for r in transcript.active())

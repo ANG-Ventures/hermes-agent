@@ -152,3 +152,20 @@ def test_a_turn_a_wake_opened_after_the_undo_blocks_the_redo(db, monkeypatch, mo
     append_message(db, "s", "user", "card t_1 is done", origin="wake")
     assert _mutate(db, "restore", {"message_ids": undone["rewound_ids"]})["restored_count"] == 0
     assert _live(db) == ["q1", "a1", "card t_1 is done"]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("kind", ["internal_notification", "process_complete", "async_delegation_complete", "hidden"])
+def test_an_answered_turn_nobody_typed_blocks_the_redo(db, monkeypatch, mode, kind):
+    """It never saw the undone rows, and /retry may not send it again. A delivery no turn ran for blocks nothing."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
+    undone = _mutate(db, "rewind", {"target_message_id": _id(db, "q2")})
+    append_message(db, "s", "user", "card t_1 is done", origin="wake", display_kind=kind)
+    assert _mutate(db, "restore", {"message_ids": undone["rewound_ids"]})["restored_count"] == 2
+    undone = _mutate(db, "rewind", {"target_message_id": _id(db, "q2")})
+    append_message(db, "s", "user", "card t_2 is done", origin="wake", display_kind=kind)
+    append_message(db, "s", "assistant", "read it")
+    assert _mutate(db, "restore", {"message_ids": undone["rewound_ids"]})["restored_count"] == 0
+    assert _live(db) == ["q1", "a1", "card t_2 is done", "read it"]
