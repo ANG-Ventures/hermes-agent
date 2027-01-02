@@ -10,6 +10,8 @@
                               them. Raises OSError / ValueError when either file is present and unreadable: a drained
                               host is never read as active because its record is damaged. Its `lost` names the hosts
                               that only the state file knows: their row is missing from the tracked file, or no object.
+                              A `state` that is no word (null, "", a list, or last_change alone) reads as draining; its
+                              `unknown` names those hosts.
     store(roles_path, doc)    splits that document again. The caller holds the fleet-host lock around load + store (the
                               resume compare-and-set lives there); the state file has its own lock as well.
 
@@ -64,6 +66,7 @@ class Roles(dict):
     drops `lost`: give the readers the document itself.
     A record nobody ended stays: a host in the state file alone is out until `fleet-host add` (f57dffbb3c41)."""
     lost: dict = {}
+    unknown: dict = {}                 # {host: the value} where the fields that count have no word for a state
 
 
 def _valid(doc, path, lost_ok=False) -> dict:
@@ -74,8 +77,22 @@ def _valid(doc, path, lost_ok=False) -> dict:
     return doc
 
 
-def _fields(row) -> dict:
+def _word(row: dict) -> bool:
+    return isinstance(row.get("state"), str) and bool(row["state"])
+
+
+def _raw(row) -> dict:
     return {k: row[k] for k in FIELDS if k in row} if isinstance(row, dict) else {}
+
+
+def _fields(row) -> dict:
+    """The runtime fields of `row`. Only the word "active" is active: a state that is no word is a drain (t_7d55d8dc)."""
+    got = _raw(row)
+    return {**got, "state": "draining"} if got and not _word(got) else got
+
+
+def _out(row) -> bool:
+    return _fields(row).get("state", "active") != "active"
 
 
 def strip(doc: dict) -> dict:
@@ -121,26 +138,27 @@ def _pick(ours: dict, tracked: dict, mirror: bool) -> dict:
         return ours
     if not ours:
         return tracked
-    blank = [not f.get("state") for f in (ours, tracked)]
-    if blank[0] != blank[1]:           # null, "" or no state at all reads as active: it hides no drain
-        return tracked if blank[0] else ours
-    if mirror and tracked.get("state", "active") != "active":
+    if mirror and _out(tracked):
         return tracked
     a, b = _at(ours), _at(tracked)
     if a is not None and b is not None and a != b:
         return ours if a > b else tracked
-    return tracked if tracked.get("state", "active") != "active" else ours
+    return tracked if _out(tracked) else ours
 
 
 def _join(tracked: dict, state: dict | None) -> dict:
     ours, mirror = _rows(state), state is None or state["mirror"]
-    out = {}
+    out, unknown = {}, {}
     for h, row in _rows(tracked).items():
         if isinstance(row, dict):
-            row = {**{k: v for k, v in row.items() if k not in FIELDS}, **_pick(_fields(ours.get(h)), _fields(row), mirror)}
+            got = _pick(_raw(ours.get(h)), _raw(row), mirror)
+            if got and not _word(got):
+                unknown[h] = got.get("state")
+            row = {**{k: v for k, v in row.items() if k not in FIELDS}, **_fields(got)}
         out[h] = row
     doc = Roles({**tracked, "hosts": out})
     doc.lost = {h: _fields(r) for h, r in ours.items() if h not in _there(tracked)}
+    doc.unknown = unknown
     return doc
 
 
@@ -194,11 +212,9 @@ def _lock(roles_path):
 def _drains_first(doc: dict, now: dict, was: dict | None) -> dict:
     """The tracked file as it is, with only the not-active rows put in: those of `doc`, and for a host `doc` resumes its
     drain as it reads now, which a reset file or a lost row left in the state file alone."""
-    def out(row):
-        return row.get("state", "active") != "active"
     read = _join({"hosts": {**strip(doc)["hosts"], **_there(now)}}, was)["hosts"]
-    return {**now, "hosts": {**now["hosts"], **{h: r if out(r) else read[h] for h, r in doc["hosts"].items()
-                                                if out(r) or out(read[h])}}}
+    return {**now, "hosts": {**now["hosts"], **{h: r if _out(r) else read[h] for h, r in doc["hosts"].items()
+                                                if _out(r) or _out(read[h])}}}
 
 
 def store(roles_path, doc: dict, mirror: bool | None = None, write=_write) -> None:
@@ -262,4 +278,4 @@ def import_tracked(roles_path, apply: bool = False) -> dict:
         if apply and (take or state is None):
             _write(state_path(roles_path), {**(state or {"schema": 1, "mirror": True}), "hosts": {**have, **take}})
     return {"rows": len(tracked), "with_fields": len(found), "imported": len(take),
-            "not_active": sorted(h for h, f in found.items() if f.get("state", "active") != "active")}
+            "not_active": sorted(h for h, f in found.items() if _out(f))}
