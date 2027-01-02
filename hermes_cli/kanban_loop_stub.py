@@ -54,6 +54,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Collection, Iterator, NamedTuple, Optional
@@ -243,13 +244,13 @@ def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) ->
 
 
 @contextlib.contextmanager
-def sent_home(profile: str, logins: Collection[Login]) -> Iterator[str]:
-    """The home a helper with these ``logins`` is sent, unpacked on its own. To ask :func:`lane_login` there, and not in
+def sent_home(profile: str, logins: Collection[Login], box: Optional[dict] = None) -> Iterator[str]:
+    """The home a helper with these ``logins`` (in a box: with that one route) is sent, unpacked on its own. To ask :func:`lane_login` there, and not in
     the profile's home: some of the resolver's reads take that home's ``.env`` before the variables they are given."""
     from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
     home = Path(resolve_profile_env(normalize_profile_name(profile)))
     with tempfile.TemporaryDirectory(prefix="helper-home-") as tmp:
-        with tarfile.open(fileobj=io.BytesIO(home_tar(home, logins=logins))) as tar:
+        with tarfile.open(fileobj=io.BytesIO(home_tar(home, logins=logins, box=box))) as tar:
             tar.extractall(tmp, filter="data")
         yield tmp
 
@@ -403,10 +404,11 @@ class _HomeTar(tarfile.TarFile):
             return None
 
 
-def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str) -> None:
+def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str, without: Collection[str] = ()) -> None:
     """Add ``home/rel``, following links only inside it: a link that resolves anywhere else or nowhere, and any
     profile's ``auth.json`` under any name, is skipped and logged. Two links are followed out of the profile: its
-    ``plugins`` directory (one for the whole fleet) and a ``SOUL.md`` that is another profile's ``SOUL.md``."""
+    ``plugins`` directory (one for the whole fleet) and a ``SOUL.md`` that is another profile's ``SOUL.md``. Names in
+    ``without`` are left out."""
     from hermes_constants import fleet_home_for
     top, _, rest = rel.partition("/")
     root = (home / top).resolve() / rest if rest else home.resolve() / rel
@@ -417,6 +419,8 @@ def _add_own_files(tar: tarfile.TarFile, home: Path, rel: str) -> None:
     auth = [a for a in (home / "auth.json", fleet / "auth.json", *fleet.glob("profiles/*/auth.json")) if a.exists()]
 
     def own(info: tarfile.TarInfo) -> Optional[tarfile.TarInfo]:
+        if info.name.rsplit("/", 1)[-1] in without:
+            return None
         path = root / info.name[len(rel):].lstrip("/")
         real = path.resolve()
         if (root.resolve() != root or not real.is_relative_to(root) or "auth.json" in (path.name, real.name)
@@ -486,15 +490,19 @@ def _without_keys(value: Any, kept: Callable[[str], bool], secret: bool = False)
     return out
 
 
-def home_tar(home: Path, over: Optional[dict] = None, logins: Optional[Collection[Login]] = None) -> bytes:
+def home_tar(home: Path, over: Optional[dict] = None, logins: Optional[Collection[Login]] = None,
+             box: Optional[dict] = None) -> bytes:
     """The per-run home: derived config (``over`` replaces whole top-level settings of it), soul, memory settings, and the provider and enabled plugins (the model lane is
     one of them). ``logins``: the config holds no written-out credential but what these need; None leaves it as it is. The profile's
-    ``prompt-trim.off`` is not sent: the config that is sent says off instead."""
+    ``prompt-trim.off`` is not sent: the config that is sent says off instead. ``box``: the one route of a helper in a box,
+    which is sent only what ``kanban_helper_sent`` names."""
     import hermes_yaml as yaml
     from agent.prompt_trim import OFF_FILE
+    from hermes_cli import kanban_helper_sent
     from hermes_cli.config import read_user_config_raw
     cfg = read_user_config_raw(home / "config.yaml")
-    sent = derive_config(cfg) | (over or {})
+    derived = derive_config(cfg)
+    sent = (kanban_helper_sent.config(derived, box) if box else derived) | (over or {})
     if (home / OFF_FILE).exists():
         sent["agent"] = {**(sent.get("agent") or {}), "prompt_trim": {"enabled": False}}
     if logins is not None:
@@ -506,11 +514,15 @@ def home_tar(home: Path, over: Optional[dict] = None, logins: Optional[Collectio
     out = io.BytesIO()
     with _HomeTar.open(fileobj=out, mode="w:gz", dereference=True) as tar:
         _add_bytes(tar, "config.yaml", text)
-        _add_memory(tar, home)
         plugins = (cfg.get("plugins") or {}).get("enabled") or []
-        for rel in ("SOUL.md", ".no-bundled-skills", "plugins/model-providers", *(f"plugins/{p}" for p in plugins)):
+        files = ["SOUL.md", ".no-bundled-skills", "plugins/model-providers", *(f"plugins/{p}" for p in plugins)]
+        if box:
+            files = [".no-bundled-skills", "plugins/model-providers"]
+        else:
+            _add_memory(tar, home)
+        for rel in files:
             if ".." not in rel:
-                _add_own_files(tar, home, rel)
+                _add_own_files(tar, home, rel, kanban_helper_sent.NOT_CODE if box else ())
     return out.getvalue()
 
 
@@ -563,12 +575,38 @@ def _log(msg: str) -> None:
     print(f"[loop-stub] {msg}", flush=True)
 
 
-def import_transcript(data: bytes) -> tuple[int, int, int]:
+#: Of a session's row: the chat it belongs to, and where its next message goes.
+_CHAT = ("user_id", "session_key", "chat_id", "chat_type", "thread_id", "display_name", "origin_json", "handoff_state",
+         "handoff_platform", "transport_profile")
+#: All that is taken of the row of a session that was in a box: when it ran and how long it is. No cost, title or prompt.
+_BOXED = ("id", "source", "started_at", "ended_at", "end_reason", "model", "message_count", "tool_call_count")
+
+
+def _of_a_helper(payload: dict, boxed: bool) -> dict:
+    """A card-event helper's moved session as nobody's chat and nobody's child: its home side names no parent for it."""
+    session = payload["session"] | {name: None for name in (*_CHAT, "parent_session_id") if name in payload["session"]}
+    session["source"] = "kanban"
+    if not boxed:
+        return {**payload, "session": session}
+    return {"session": {name: session[name] for name in _BOXED}, "messages": payload["messages"]}
+
+
+def unpacked_to(limit: int, packed: str) -> bytes:
+    """A store as it was sent. One of more than ``limit`` bytes is refused, and not unpacked further than that."""
+    stream = zlib.decompressobj(wbits=31)       # one gzip member, as ``pack_store`` makes it
+    store = stream.decompress(base64.b64decode(packed, validate=True), limit + 1)
+    if len(store) > limit or not stream.eof:
+        raise ValueError(f"cut off, or more than {limit} bytes")
+    return store
+
+
+def import_transcript(data: bytes, only: Optional[str] = None, boxed: bool = False) -> tuple[int, int, int]:
     """Import a per-run store into this profile's store: (sessions added, already present, in the sent store). A
     session already here is left as it is; one that could not be exported counts only in the last number. An empty
     session the gateway's ledger references is in none of them: it cannot move, and holds nothing to keep. The file is
     checked and read whole before the first write. This is the store-to-store move, not the session-file import, which
-    refuses a session over 5 MiB and drops its usage rows."""
+    refuses a session over 5 MiB and drops its usage rows. ``only``: the one session id of a card-event helper's run;
+    whatever else its store holds is not looked at (:func:`_of_a_helper`)."""
     from persistence import SessionLedgered
     from persistence.conversation.sessions import SessionWindow
     from persistence_assembly import (
@@ -588,6 +626,12 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
             raise ValueError(check["message"])
         with open_persistence_reader(path) as store:
             ids = [e.session.session_id for e in store.sessions.search_sessions(window=SessionWindow(limit=None))]
+        if only is not None:
+            if only not in ids:
+                raise ValueError(f"it has no session {only}, the one of this run")
+            if len(ids) > 1:
+                _log(f"transcript: {len(ids) - 1} sessions of other ids left out")
+            ids = [only]
         payloads = []
         for sid in ids:
             try:
@@ -596,12 +640,19 @@ def import_transcript(data: bytes) -> tuple[int, int, int]:
                 if source.count_messages_all(sid):
                     raise
                 _log(f"transcript: {sid} is ledgered and empty, left out")
-        sent = _parents_first([p for p in payloads if p is not None])
+        whole = [p for p in payloads if p is not None]
+        if only is not None:
+            whole = [_of_a_helper(p, boxed) for p in whole]
+        sent = _parents_first(whole)
     landed = [target.import_moved_session(p, profile_name=os.environ["HERMES_PROFILE"]) for p in sent]
     return landed.count("imported"), landed.count("present"), len(payloads)
 
 
-def import_turns(sent: dict, host: Optional[str]) -> None:
+def _unpacked(packed: str) -> bytes:
+    return gzip.decompress(base64.b64decode(packed, validate=True))
+
+
+def import_turns(sent: dict, host: Optional[str], unpacked: Callable[[str], bytes] = _unpacked) -> None:
     """Add the turns a run on ``host`` ``sent`` (``pack_turns``) to this profile's Blackbox store, where cost reports and
     the usage ledger read them: a Claude Duet turn has its dollars nowhere else. Raises when they were not added, also
     when the host could not read them or its commit does not send them yet: the run then still owes them."""
@@ -612,7 +663,7 @@ def import_turns(sent: dict, host: Optional[str]) -> None:
     if sent["turns"] is None:           # the run recorded none
         return
     from plugins.blackbox.move import take
-    _log(f"turns: {take(gzip.decompress(base64.b64decode(sent['turns'], validate=True)), host)} rows added")
+    _log(f"turns: {take(unpacked(sent['turns']), host)} rows added")
 
 
 class Stub:
@@ -691,10 +742,19 @@ class Stub:
             if verdict.get("action") in ("block", "approve"):               # nobody is here to approve
                 return tool_error(str(verdict.get("message") or f"{name} refused by the gate"))
             args.update(verdict.get("args") or {})
+        if why := self.strays(args):
+            return tool_error(f"{name} refused: {why}")
         try:
-            return entry.handler(args, **({"task_id": msg["task_id"]} if msg.get("task_id") else {}))
+            return self.call(entry, args, msg)
         except Exception as exc:
             return tool_error(f"{name}: {type(exc).__name__}: {exc}")
+
+    def call(self, entry: Any, args: dict, msg: dict) -> str:
+        return entry.handler(args, **({"task_id": msg["task_id"]} if msg.get("task_id") else {}))
+
+    def strays(self, args: dict) -> Optional[str]:
+        """Why a board call is not made with the arguments the gates left it; a worker's always is."""
+        return None
 
     def on_tick(self, msg: dict) -> list[str]:
         """Heartbeat when due (the existing bridge keeps its own 60 s interval) and new operator comments."""
@@ -716,12 +776,18 @@ class Stub:
         from agent.turn_finalizer import _record_kanban_budget_exhausted
         _record_kanban_budget_exhausted(self.task, msg["used"], msg["max"], logging.getLogger(__name__))
 
+    def unpacked(self, packed: str) -> bytes:
+        return _unpacked(packed)
+
+    def landed(self, store: bytes) -> tuple[int, int, int]:
+        return import_transcript(store)
+
     def on_transcript(self, msg: dict) -> bool:
         """Whether every session and every turn of the run is in the profile's stores now. False never changes the
         run's exit."""
         try:
-            added, present, total = import_transcript(gzip.decompress(base64.b64decode(msg["store"], validate=True)))
-            import_turns(msg, self.host)
+            added, present, total = self.landed(self.unpacked(msg["store"]))
+            import_turns(msg, self.host, self.unpacked)
         except Exception as exc:
             _log(f"transcript refused, it stays on {self.host}: {type(exc).__name__}: {exc}")
             return False

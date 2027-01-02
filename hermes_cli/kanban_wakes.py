@@ -3,9 +3,13 @@
 Unique on card, cause event and recipient: a second path that sees the same event finds the row. Every state change
 is a compare-and-set on ``gen``; False means another path moved it first.
 A failed read raises ``sqlite3.Error``: the caller keeps its cursor and the wake.
+
+Last, the grant and the one answer of the helper that reads a wake on a pool host, as rows of its card
+(``hermes_cli.kanban_helper_record`` is their one caller, and says what they mean).
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import secrets
@@ -599,6 +603,60 @@ def older_gateways():
                             check=True, timeout=lanes._GIT_TIMEOUT_S).stdout.strip()
     running = lanes.host_gateways()
     return running, [g for g in running if not lanes.code_contains_s1(g.code_sha, tree=tree, s1_sha=needed)]
+
+
+def _grant_refusal(conn: sqlite3.Connection, task_id: str, event_id: int, grant_kind: str, kind: str,
+                   digest: str) -> Optional[str]:
+    """Why ``digest`` opens nothing for the wake on ``event_id`` now, or None. Only the newest grant of an event counts."""
+    newest: dict[str, dict] = {}
+    for row in conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN (?, ?) ORDER BY id",
+                            (task_id, grant_kind, kind)):
+        payload = json.loads(row["payload"] or "{}")
+        if payload.get("claim_event_id") == event_id:
+            newest[row["kind"]] = payload
+    grant = newest.get(grant_kind)
+    if grant is None or not hmac.compare_digest(str(grant["sha256"]), digest):
+        return "no grant for this card and event"
+    if kind in newest:
+        return "its grant is spent: the event has its one answer"
+    return "its grant's time is over" if time.time() > grant["expires_at"] else None
+
+
+def mint_helper_grant(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, seconds: float, *,
+                      board: Optional[str] = None) -> None:
+    """Record the grant of the helper for the wake on ``event_id``. An event the card does not have, or one that has
+    its answer (``kind``), gets none."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board) as conn, _kb.write_txn(conn):
+        if conn.execute("SELECT 1 FROM task_events WHERE id = ? AND task_id = ?", (event_id, task_id)).fetchone() is None:
+            raise ValueError(f"event {event_id} is not one of {task_id}")
+        for row in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, kind)):
+            if json.loads(row["payload"] or "{}").get("claim_event_id") == event_id:
+                raise ValueError(f"event {event_id} has its helper's answer already")
+        _kb._append_event(conn, task_id, grant_kind, {"claim_event_id": event_id, "sha256": digest,
+                                                      "expires_at": time.time() + seconds})
+
+
+def helper_grant_refusal(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, *,
+                         board: Optional[str] = None) -> Optional[str]:
+    """:func:`_grant_refusal` on a read of its own."""
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board, readonly=True) as conn:
+        return _grant_refusal(conn, task_id, event_id, grant_kind, kind, digest)
+
+
+def write_helper_answer(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, record: dict, *,
+                        board: Optional[str] = None) -> bool:
+    """Append the one ``kind`` event that answers the wake on ``event_id``, which spends the grant ``digest`` names.
+    False, and nothing written, when that grant opens nothing: the event has its answer, or it is another's."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board) as conn, _kb.write_txn(conn):
+        if _grant_refusal(conn, task_id, event_id, grant_kind, kind, digest):
+            return False
+        _kb._append_event(conn, task_id, kind, record)
+    return True
 
 
 if __name__ == "__main__":
