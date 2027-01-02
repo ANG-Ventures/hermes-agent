@@ -11,6 +11,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 from gateway.config import Platform
+from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
@@ -194,3 +195,34 @@ class TestGreptileRaces:
 
         asyncio.run(_drive())
         assert adapter.send.await_count == 1  # ack still fired once a loop exists
+
+
+def test_messages_and_commands_typed_in_a_row_during_the_start_all_wait_in_order():
+    """Kill rig, message, command, message, command: each that came while the one before was being parked went to the
+    adapter's slot, where a second command replaced the first, or to the queue behind it, which only a turn empties."""
+    async def _drive(connected):
+        runner, adapter = make_restart_runner()
+        runner.session_store = MagicMock()
+        runner._startup_restore_in_progress = True
+        if not connected:
+            runner.adapters = {}  # its messages come before the runner has the adapter
+        entered, go = asyncio.Event(), asyncio.Event()
+
+        async def parks(event):
+            entered.set()
+            await go.wait()
+            runner._queue_startup_restore_event(event)
+        adapter.set_message_handler(parks)
+        typed = ["/one", "first", "/two", "second", "/three"]
+        await adapter.handle_message(MessageEvent(text=typed[0], source=make_restart_source(), message_id="0"))
+        await asyncio.wait_for(entered.wait(), 10)
+        for n, text in enumerate(typed[1:], 1):
+            await adapter.handle_message(MessageEvent(text=text, source=make_restart_source(), message_id=str(n)))
+        go.set()
+        await asyncio.gather(*adapter._background_tasks)
+        assert not adapter._pending_messages
+        assert sorted(e.text for e in runner._startup_restore_queue) == sorted(typed)
+        assert [e.text for e in runner._startup_restore_queue if e.text != "/one"] == typed[1:]
+
+    for connected in (True, False):
+        asyncio.run(_drive(connected))

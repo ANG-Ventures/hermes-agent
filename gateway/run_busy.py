@@ -24,7 +24,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, kanban_wake_freshness, owner_inbox_note, owner_inbox_steer, wake_digest, written
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain, replay_busy_mode, replied
+from gateway.drain_notice import carry_silently, drain_notice, park_during_start, queues_in_drain, replay_busy_mode, replied
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -2565,6 +2565,16 @@ class GatewayBusySessionMixin:
             if _is_watch_notification_event(event):   # it lands in the empty head slot: evictable (t_270034fa)
                 event._watch_pristine = _watch_content(event)
             return False  # base adapter queues silently behind the active turn
+
+        if (getattr(self, "_startup_restore_in_progress", False) and not event.internal
+                and not getattr(event, "_hermes_startup_restore_replay", False)
+                and not self._is_session_running(session_key)):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            # No turn runs: the chat is busy only while its message before this one is parked. In the adapter's slot a
+            # second command replaced the first, and a message queued behind a command waited until the chat's next
+            # turn: parking a command starts none.
+            park_during_start(self, event)
+            event._gateway_accepted = True
+            return True
 
         # Same authorization gate as the cold path, else unauthorized users in shared threads
         # inject messages into a session they don't own.
