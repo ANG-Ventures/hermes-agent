@@ -96,16 +96,24 @@ def test_agent_build_and_evict_cycles_keep_lcm_db_handles_bounded(lcm_home):
     assert len(_lcm_post_llm_hooks()) <= 1, "register() must replace, not stack, its post_llm_call hook"
 
 
-def test_post_llm_call_hook_still_falls_back_to_the_live_registered_engine(lcm_home):
-    """Hosts that pass no context_compressor and no bound session id still ingest
-    through the engine register() built, for as long as that engine is alive."""
-    engine = _load_lcm_engine()
-    seen = []
-    engine.ingest = lambda history: seen.append(list(history))
+def test_the_hook_closes_the_engine_it_builds_for_a_session_without_one(lcm_home):
+    (lcm_home / "config.yaml").write_text("context:\n  engine: lcm\n", encoding="utf-8")
+    _load_lcm_engine().shutdown()
     (hook,) = _lcm_post_llm_hooks()
+    gc.collect()
+    before = _open_handles_on(lcm_home / "lcm.db")
     history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
-    hook(conversation_history=history, session_id="", platform="")
-    assert seen == [history]
+    gc.disable()  # closed by the hook, not by the collector
+    try:
+        for i in range(3):
+            hook(conversation_history=history, session_id=f"no-engine-{i}", platform="")
+        hook(conversation_history=history, session_id="", platform="")  # no id to store it under
+        assert _open_handles_on(lcm_home / "lcm.db") == before
+    finally:
+        gc.enable()
+    with sqlite3.connect(lcm_home / "lcm.db") as conn:
+        rows = conn.execute("SELECT session_id, COUNT(*) FROM messages GROUP BY session_id ORDER BY 1").fetchall()
+    assert rows == [(f"no-engine-{i}", 2) for i in range(3)]
 
 
 def test_every_connection_opened_by_an_engine_is_closed_by_its_owner(lcm_home, monkeypatch):
