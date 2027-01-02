@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec
+from hermes_cli import kanban_actors, kanban_db as kb, kanban_identity as ident, kanban_records as rec, record_switch
 from hermes_cli import kanban_journal_replay, kanban_linear_in as lin, kanban_linear_out as lo, kanban_open_pr, kanban_superseded_open
 from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
 
@@ -1459,6 +1459,17 @@ def test_a_bare_number_ends_no_wait_of_another_repo(home, monkeypatch):
         assert _live(c) == [(11, 12)]
 
 
+def _undo_rebuild(home):
+    """With ``records.prs`` off, as an operator has to: the undo is refused while it is on."""
+    config = home / 'config.yaml'
+    modes = config.read_text(encoding='utf-8')
+    assert "prs: 'on'" in modes
+    config.write_text(modes.replace("prs: 'on'", "prs: 'off'"), encoding='utf-8')
+    assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+    config.write_text(modes, encoding='utf-8')
+    record_switch.mode('prs', fresh=True)
+
+
 @pytest.mark.parametrize('explicit', [False, True])
 def test_undo_leaves_a_stack_line_said_again_after_the_rebuild(home, monkeypatch, explicit):
     """43eebeca19dc"""
@@ -1470,7 +1481,7 @@ def test_undo_leaves_a_stack_line_said_again_after_the_rebuild(home, monkeypatch
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
         boards.switch(home, links='on', prs='on')
         kb.add_comment(c, tid, 'builder', line, run_id=run)
-        assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+        _undo_rebuild(home)
         rows = [tuple(r) for r in c.execute('SELECT proof, to_head, ended_at FROM pr_links')]
         assert rows == [('worker_run', None if explicit else SHA, None)]
 
@@ -1581,7 +1592,7 @@ def test_a_wait_ended_by_hand_stays_ended_until_it_is_said_again(home, monkeypat
         assert cli('link-end', PR, f'{REPO}#7') == 0
         assert not _live(c)
         if rebuilt:
-            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+            _undo_rebuild(home)
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
         _give(tid, 20)
         assert not _live(c)
@@ -1638,7 +1649,7 @@ def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatc
         assert cli('link-end', PR, f'{REPO}#7') != 0
         assert _live(c) == [(11, 7)]
         if rebuilt:   # the worker's line is live work, so the undo leaves it
-            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+            _undo_rebuild(home)
             assert _live(c) == [(11, 7)]
 
 
@@ -1668,7 +1679,7 @@ def test_a_rebuilt_wait_stays_the_operators_when_the_registry_changes(home, monk
             registry.write_text('{')
         monkeypatch.setattr(kanban_actors, '_KEPT', {})
         if undo:
-            assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
+            _undo_rebuild(home)
             assert not _links(c)
             return
         boards.switch(home, links='on', prs='on', actors='on')

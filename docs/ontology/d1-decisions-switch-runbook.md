@@ -37,8 +37,8 @@ time with `records.mandatory_writes: "shadow"`.
 Set `"off"`. The readers use the comments and events again within a second. The rows are still written, so `on` can follow
 later.
 
-`records rebuild --undo` deletes rows that the switch reads, so it is refused while the switch is `"on"`. It leaves a row that
-live work wrote or said again. After an undo, start at "Before `on`".
+`records rebuild --undo` deletes rows that the switch reads, so it is refused while the switch, `records.prs` or
+`records.reviews` is `"on"`. It leaves a row that live work wrote or said again. After an undo, start at "Before `on`".
 
 ## After a recovery
 

@@ -97,6 +97,7 @@ def test_the_card_that_handed_a_pr_back_first_keeps_it_after_an_upgrade(home, co
         assert _roles(conn) == {first: "implements", later: "works_on"}
     _on(home, "prs")
     assert owner.pr_owner_card(conn, (REPO, NUMBER)) == first
+    mandatory._switch(home, {"prs": "off"})   # an undo is refused while it is on
     assert _rebuild("--undo", "--apply") == 0
     assert _table(conn, "card_prs") == before
 

@@ -363,17 +363,18 @@ def test_an_archive_from_before_the_steps_gets_them_at_import(home, conn, tmp_pa
     assert "records_unfilled" not in caplog.text
 
 
+@pytest.mark.parametrize("name", ["prs", "reviews", "decisions"])
 @pytest.mark.parametrize("args", [("--undo",), ("--undo", "--apply")])
-def test_undo_is_refused_while_the_switch_is_on(home, conn, capsys, args):
+def test_undo_is_refused_while_a_switch_that_reads_its_rows_is_on(home, conn, capsys, args, name):
     tid = _handed_and_swapped(conn)
     conn.execute("DELETE FROM review_steps")
     krs.fill_review_steps(conn, tid)
-    _mode(home, "on")
+    rec.switch(home, **{name: "on"})
     steps = conn.execute("SELECT count(*) FROM review_steps").fetchone()[0]
     base = ("--board", "default", "records", "rebuild")
-    assert _cli(*base, *args) == 1 and "records.reviews is on" in capsys.readouterr().err
+    assert _cli(*base, *args) == 1 and f"records.{name} is on" in capsys.readouterr().err
     assert conn.execute("SELECT count(*) FROM review_steps WHERE source = 'rebuilt'").fetchone()[0] == steps > 0
-    _mode(home, "off")
+    rec.switch(home, **{name: "off"})
     assert _cli(*base, *args) == 0
 
 

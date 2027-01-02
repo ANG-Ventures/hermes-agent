@@ -93,18 +93,22 @@ def override_citation(payload: str | None) -> tuple[int | None, set]:
 def record_override(conn: sqlite3.Connection, task_id: str, payload: str | None, now: int, *,
                     by_actor: str | None = None, proof: str = "session") -> None:
     """What makes it the home's ruling is the session it came from, so ``subject`` is the session. Safe to repeat.
-    A live override that cites what a rebuild wrote takes the row over: an undo of the rebuild must leave it."""
+    A live override that cites what a rebuild wrote takes the row over: an undo of the rebuild must leave it.
+    ``by_actor``: the event's writer. A rebuild and a replay have only the name that the payload gives."""
     def rows() -> None:
+        from hermes_cli.kanban_db import _json_dict
+
         cited, by = override_citation(payload)
+        who = str(by_actor or _json_dict(payload).get("by_profile") or "unknown")
         for session in sorted(by) if cited is not None else ():
             if proof != "rebuilt":
                 conn.execute("UPDATE decisions SET by_actor = ?, proof = ?, created_at = ? WHERE task_id = ? AND "
                              "kind = 'override' AND subject = ? AND source_msg = ? AND proof = 'rebuilt'",
-                             (by_actor or "unknown", proof, now, task_id, session, str(cited)))
+                             (who, proof, now, task_id, session, str(cited)))
             conn.execute("INSERT INTO decisions (task_id, kind, subject, value, by_actor, proof, source_msg, created_at) "
                          "SELECT ?, 'override', ?, 'cited', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM decisions WHERE "
                          "task_id = ? AND kind = 'override' AND subject = ? AND source_msg = ?)",
-                         (task_id, session, by_actor or "unknown", proof, str(cited), now, task_id, session, str(cited)))
+                         (task_id, session, who, proof, str(cited), now, task_id, session, str(cited)))
     rec.write(conn, "decisions", rows)
 
 

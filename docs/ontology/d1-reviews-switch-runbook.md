@@ -19,7 +19,8 @@ not all there. It was answered from the events, so nothing is wrong yet, but tha
 
 Set `"off"`. The readers use the events again within a second. The rows are still written, so `on` can follow later.
 
-`records rebuild --undo` deletes rows that the switch reads, so it is refused while the switch is `"on"`.
+`records rebuild --undo` deletes rows that the switch reads, so it is refused while the switch, `records.prs` or
+`records.decisions` is `"on"`.
 
 ## Back to an older build
 

@@ -120,6 +120,13 @@ def test_a_live_repeat_takes_a_rebuilt_citation_over(home, conn, pruned):
     assert kb.home_ruling_msg_id(conn, tid, "home") == OLD
 
 
+@pytest.mark.parametrize("who", ["apollo", None])
+def test_a_rebuilt_citation_names_who_wrote_the_override(home, conn, who):
+    tid = _before_the_rows(conn, {**OVERRIDES[0][0], "by_profile": who})
+    assert _cli(*REBUILD, "--apply") == 0
+    assert [(d.by_actor, d.proof) for d in krd.decisions(task_id=tid)] == [(who or "unknown", "rebuilt")]
+
+
 def test_a_reader_can_name_the_proof_of_a_live_override(home, conn):
     tid = kb.create_task(conn, title="t")
     kb._append_event(conn, tid, "operator_override", OVERRIDES[0][0])
@@ -140,15 +147,16 @@ def test_a_replayed_override_gets_its_row_back(home, conn, tmp_path, rebuilt):
     tid = _before_the_rows(conn, OVERRIDES[0][0]) if rebuilt else kb.create_task(conn, title="t")
     assert not rebuilt or _cli(*REBUILD, "--apply") == 0
     snapshot = _snapshot(conn, tmp_path / "snapshot.db")
-    for payload, _ in OVERRIDES:
-        kb._append_event(conn, tid, "operator_override", payload)
-    lost = sorted((d.subject, d.source_msg, d.proof) for d in krd.decisions(task_id=tid, conn=conn))
-    assert len(lost) == 3
+    with kb.event_actor("apollo"):   # as both live writers: the payload names the writer that the event is stamped with
+        for payload, _ in OVERRIDES:
+            kb._append_event(conn, tid, "operator_override", {**payload, "by_profile": "apollo"})
+    lost = sorted((d.subject, d.source_msg, d.proof, d.by_actor) for d in krd.decisions(task_id=tid, conn=conn))
+    assert len(lost) == 3 and {who for *_, who in lost} == {"apollo"}
     result = replay.replay_into(None, snapshot, tmp_path / "back.db")
     assert (result.events_restored, result.override_record_failures) == (len(OVERRIDES), 0)
     _mode(home, "on")
     with kb.connect_closing(tmp_path / "back.db") as back:
-        assert sorted((d.subject, d.source_msg, d.proof) for d in krd.decisions(task_id=tid, conn=back)) == lost
+        assert sorted((d.subject, d.source_msg, d.proof, d.by_actor) for d in krd.decisions(task_id=tid, conn=back)) == lost
         assert kb.home_ruling_msg_id(back, tid, "home") == NEW
         with pytest.raises(kb.ForeignSessionMutationError, match="newer human ruling"):
             kb._check_ruling_precedence(back, tid, "block", "home", f"msg {OLD}")

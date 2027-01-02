@@ -74,7 +74,7 @@ def setup_parser(sub):
     parser.add_argument('--apply', action='store_true', help='Commit the records (default: preview only)')
     parser.add_argument('--undo', action='store_true',
                         help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay. '
-                             'Refused while records.reviews or records.decisions is on')
+                             'Refused while records.prs, reviews or decisions is on')
     parser.add_argument('--check', action='store_true',
                         help='Only count what a rebuild would still write, without asking GitHub. Exit 1 while a row of '
                              f"{', '.join(_MANDATORY_TABLES)} is missing, or a card's review, ruling or PR would be lost: until it "
@@ -1221,7 +1221,7 @@ def _command(args):
             board = kanban_board_select.resolve(args)
             path = kb.kanban_db_path(board=board).resolve(strict=True)
             if args.undo:
-                for name, rows in (('reviews', 'steps and cycles'), ('decisions', 'rulings')):
+                for name, rows in (('prs', 'PRs and authors'), ('reviews', 'steps and cycles'), ('decisions', 'rulings')):
                     rec._switch_boards(args, name)   # refuses a pinned board of another home: its switch is not read here
                     if record_switch.mode(name, fresh=True) == 'on':
                         raise ValueError(f"records.{name} is on and reads the {rows} that --undo deletes: "
