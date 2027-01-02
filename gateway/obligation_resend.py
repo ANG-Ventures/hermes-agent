@@ -424,7 +424,7 @@ class ChatResends:
             send = send_relay_obligation(self.runner, adapter, row, content, metadata, send_file)
         elif send_file is not None:
             send = send_file(metadata)
-        elif failed := self.runner.__dict__.get("_failed_sends", {}).pop(row["obligation_id"], None):
+        elif failed := self.runner.__dict__.get("_failed_sends", {}).get(row["obligation_id"]):  # a cut try reads it again
             send = send_again(adapter, row, marker, metadata, failed)
         else:
             send = adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)

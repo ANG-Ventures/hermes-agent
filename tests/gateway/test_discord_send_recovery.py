@@ -31,6 +31,7 @@ class Discord:
         self.asked, self.up, self.fault, self.shown, self.nonces, self.remembers = 0, True, lambda _text: None, [], {}, True
 
     async def send(self, content=None, reference=None, nonce=None, **_kwargs):
+        assert nonce is None or len(nonce) <= 25, "Discord refuses a longer nonce"
         fault = self.fault(content)
         if fault == "refused":
             raise ConnectionRefusedError("connection refused")
