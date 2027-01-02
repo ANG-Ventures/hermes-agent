@@ -132,7 +132,7 @@ def test_a_date_that_passes_under_a_start_hold_wakes_the_owner(board):
     due = int(time.time()) + 600
     task = kb.create_task(conn, title='held', assignee='worker', session_id='home', boomerang_wake=False,
                           initial_status='blocked')
-    assert kb.schedule_task(conn, task, wake_at=due)
+    assert kb.schedule_task(conn, task, wake_at=due, wait='start_hold')
     assert scan('on') == []
     kb.wake_due_scheduled(conn, now=due)
     assert kb.get_task(conn, task).status == 'blocked'

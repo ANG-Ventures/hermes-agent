@@ -1,4 +1,5 @@
-"""A creation hold ends when the operator releases it, not when the card is parked again (t_b4c6350f)."""
+"""A creation hold ends when the operator releases it or says when the card starts: a date, or a condition that is met
+without a person (t_6688a0d1). Another reason to wait leaves it on (t_b4c6350f)."""
 import sqlite3
 import time
 
@@ -54,10 +55,10 @@ def status(c, tid):
     return kb.get_task(c, tid).status
 
 
-@pytest.mark.parametrize('mode', MODES)
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
 @pytest.mark.parametrize('written', ['on', 'off'])   # the switch while the card was made and parked again
-def test_a_date_does_not_release_the_hold(c, home, mode, written):
-    """Live cards t_38910f5c and t_e0d6b443. Off starts the card on its date; on returns it to its hold."""
+def test_a_date_replaces_the_hold(c, home, mode, written):
+    """Live card t_20d4bb82: created blocked, then dated by its operator. It starts on that date in every mode."""
     due = int(time.time()) + 600
     rec.switch(home, waits=written)
     tid = held(c)
@@ -66,37 +67,73 @@ def test_a_date_does_not_release_the_hold(c, home, mode, written):
     rec.switch(home, waits=mode)
     tick(c)
     assert status(c, tid) == 'scheduled'
-    if mode == 'on':
-        assert kinds(c, tid) == ['start_hold', 'time']
+    if mode != 'off':
+        assert kinds(c, tid) == ['time']
+        assert waits.reconcile(c, apply=False) == []
     tick(c, due + 60)
     said = [r[0] for r in c.execute("SELECT kind FROM task_events WHERE task_id=? ORDER BY id", (tid,))]
-    assert said.count('schedule_elapsed') == 1, 'the date is announced either way'
-    if mode == 'off':
-        assert status(c, tid) == 'ready'
-        return
+    assert said.count('schedule_elapsed') == 1
+    assert status(c, tid) == 'ready'
+
+
+def test_a_hold_row_kept_beside_a_date_is_repaired(c):
+    """How t_b4c6350f wrote the dated cards at shadow: the hold stayed open beside the date."""
+    due = int(time.time()) + 600
+    tid = held(c)
+    assert kb.schedule_task(c, tid, wake_at=due)
+    c.execute("UPDATE task_waits SET state='open',closed_at=NULL,closed_by=NULL WHERE kind='start_hold'")
+    assert waits.reconcile(c, apply=False) == [tid]
+    tick(c)
+    assert kinds(c, tid) == ['time']
+    assert waits.reconcile(c, apply=False) == []
+    tick(c, due)
+    assert status(c, tid) == 'ready'
+
+
+def test_a_hold_declared_beside_the_date_outlives_it(c):
+    due = int(time.time()) + 600
+    tid = held(c)
+    assert kb.schedule_task(c, tid, wake_at=due, wait='start_hold')
+    tick(c)
+    assert kinds(c, tid) == ['start_hold']
     for _ in range(2):
-        tick(c, due + 120)
+        tick(c, due)
         assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
     assert kb.get_task(c, tid).next_eligible_at is None
     assert waits.reconcile(c, apply=False) == []
     assert kb.unblock_task(c, tid)
-    tick(c)
     assert (status(c, tid), kinds(c, tid)) == ('ready', [])
 
 
 @pytest.mark.parametrize('mode', MODES)
-def test_a_merge_named_by_a_new_reason_does_not_release_the_hold(c, home, monkeypatch, mode):
-    """Off starts the card when the PR merges."""
+def test_a_merge_named_by_a_new_reason_replaces_the_hold(c, home, monkeypatch, mode):
     rec.switch(home, waits=mode)
     tid = held(c)
     assert kb.block_task(c, tid, kind='capability', reason=PR)
     tick(c)
+    assert status(c, tid) == 'blocked'
     merge(c, monkeypatch)
+    assert status(c, tid) == 'ready'
+
+
+@pytest.mark.parametrize('written', ['on', 'off'])
+def test_an_event_named_by_a_new_reason_replaces_the_hold(c, home, written):
+    """Live card t_eda13c8d. The unblock_when sweep releases a card once every open wait is met."""
+    rec.switch(home, waits=written)
+    tid = held(c)
+    assert kb.block_task(c, tid, kind='capability', reason='Real wait: it fills. unblock_when: event:filled')
+    rec.switch(home, waits='on')
     tick(c)
-    if mode == 'off':
-        assert status(c, tid) == 'ready'
-    else:
-        assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['event'])
+
+
+@pytest.mark.parametrize('reason', ['which colour?', 'unblock_when: ruling:colour'])
+def test_a_question_does_not_release_the_hold(c, reason):
+    tid = held(c)
+    assert kb.block_task(c, tid, kind='needs_input', reason=reason)
+    tick(c)
+    assert status(c, tid) == 'blocked' and 'start_hold' in kinds(c, tid)
+    assert waits.reconcile(c, apply=False) == []
 
 
 @pytest.mark.parametrize('way', ['api', 'raw'])
@@ -118,62 +155,31 @@ def test_a_released_hold_does_not_come_back(c, home, way, switch):
 
 
 def test_a_hold_the_operator_closed_stays_closed(c):
-    due = int(time.time()) + 600
     tid = held(c)
-    assert kb.schedule_task(c, tid, wake_at=due)
+    assert kb.block_task(c, tid, kind='needs_input', reason='which colour?')
     hold, = [w.id for w in waits.open_waits(c, tid) if w.kind == 'start_hold']
-    kb.card_records('waits', ['close', str(hold)], conn=c, reason='go on the date', author='op')
+    kb.card_records('waits', ['close', str(hold)], conn=c, reason='go on the answer', author='op')
     tick(c)
-    assert kinds(c, tid) == ['time']
-    tick(c, due)
-    assert status(c, tid) == 'ready'
+    assert kinds(c, tid) == ['person_step']
 
 
-def test_a_reconcile_that_withdrew_the_hold_is_repaired(c):
-    """The two rows the shadow window closed on the live board."""
+@pytest.mark.parametrize('closer', ['wait_reconcile', None])   # None: how the code before t_b4c6350f closed it at shadow
+def test_a_hold_withdrawn_by_a_question_is_repaired(c, closer):
     tid = held(c)
-    assert kb.schedule_task(c, tid, wake_at=int(time.time()) + 600)
-    c.execute("UPDATE task_waits SET state='withdrawn',closed_by='wait_reconcile' WHERE kind='start_hold'")
+    assert kb.block_task(c, tid, kind='needs_input', reason='which colour?')
+    c.execute("UPDATE task_waits SET state='withdrawn',closed_by=? WHERE kind='start_hold'", (closer,))
     tick(c)
-    assert kinds(c, tid) == ['start_hold', 'time']
-
-
-@pytest.mark.parametrize('moment', ['date', 'merge'])
-def test_a_repark_that_withdrew_the_hold_without_a_closer_did_not_release_it(c, home, monkeypatch, moment):
-    """How the code before t_b4c6350f closed the hold at shadow, whenever the card was parked again."""
-    due = int(time.time()) + 600
-    rec.switch(home, waits='shadow')
-    tid = held(c)
-    if moment == 'date':
-        assert kb.schedule_task(c, tid, wake_at=due)
-    else:
-        assert kb.block_task(c, tid, kind='capability', reason='land it', wait='pr_merged:o/r#1')
-    c.execute("UPDATE task_waits SET state='withdrawn',closed_at=opened_at WHERE kind='start_hold'")
-    rec.switch(home, waits='on')
-    if moment == 'merge':
-        merge(c, monkeypatch)
-    tick(c, due)
-    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['pr_merged'] * (moment == 'merge') + ['start_hold'])
+    assert kinds(c, tid) == ['person_step', 'start_hold']
     assert waits.reconcile(c, apply=False) == []
 
 
-@pytest.mark.parametrize('release', ['merge', 'host', 'sweep'])
-def test_no_release_comes_before_the_first_repair(c, home, monkeypatch, release):
+def test_a_recovered_host_does_not_release_the_hold_before_its_first_repair(c, home):
     """A card held while the switch was off has no row for its hold until it is repaired."""
     rec.switch(home, waits='off')
     tid = held(c)
     rec.switch(home, waits='on')
-    if release == 'host':
-        assert kb.block_task(c, tid, kind='transient', reason='out of process slots')
-        assert kb.requeue_host_transient_blocks(c, note='ok', now=int(time.time()) + 600) == []
-    else:
-        assert kb.block_task(c, tid, kind='capability', reason='land it', wait='pr_merged:o/r#1')
-        if release == 'merge':
-            merge(c, monkeypatch)
-        else:
-            seen = ','.join(str(w.id) for w in waits.open_waits(c, tid, scope='park') if w.kind != 'start_hold')
-            assert not kb.unblock_task(c, tid, expect_waits=seen)
-    assert status(c, tid) == 'blocked'
+    assert kb.block_task(c, tid, kind='transient', reason='out of process slots')
+    assert kb.requeue_host_transient_blocks(c, note='ok', now=int(time.time()) + 600) == []
     tick(c)
     assert (status(c, tid), 'start_hold' in kinds(c, tid)) == ('blocked', True)
     assert kb.unblock_task(c, tid)
@@ -182,20 +188,19 @@ def test_no_release_comes_before_the_first_repair(c, home, monkeypatch, release)
 
 def test_the_hold_outlives_its_event(c):
     tid = held(c)
-    assert kb.schedule_task(c, tid, wake_at=int(time.time()) + 600)
     c.execute("DELETE FROM task_events WHERE task_id=? AND kind='blocked'", (tid,))
+    assert kb.block_task(c, tid, kind='needs_input', reason='which colour?')
     tick(c)
-    assert kinds(c, tid) == ['start_hold', 'time']
+    assert kinds(c, tid) == ['person_step', 'start_hold']
 
 
-def test_parents_still_release_a_hold_that_had_a_date(c):
-    """As for a hold that was never dated: a hold with parents goes when they are done."""
+def test_a_date_does_not_start_a_held_card_before_its_parents(c):
     due = int(time.time()) + 600
     parent = kb.create_task(c, title='parent')
     tid = held(c, parents=[parent])
     assert kb.schedule_task(c, tid, wake_at=due)
     tick(c, due)
-    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+    assert (status(c, tid), kinds(c, tid)) == ('todo', [])
     assert kb.complete_task(c, parent, summary='done')
     tick(c, due)
     assert status(c, tid) == 'ready'
@@ -234,18 +239,15 @@ def test_done_parents_released_the_hold_before_the_card_moves(c, home, monkeypat
 
 
 def test_a_parent_opened_again_puts_the_hold_back(c):
-    due = int(time.time()) + 600
     parent = kb.create_task(c, title='parent')
     tid = held(c, parents=[parent])
-    assert kb.schedule_task(c, tid, wake_at=due)
+    assert kb.block_task(c, tid, kind='needs_input', reason='which colour?')
     assert kb.complete_task(c, parent, summary='done')
     tick(c)
-    assert kinds(c, tid) == ['time']
+    assert kinds(c, tid) == ['person_step']
     c.execute("UPDATE tasks SET status='ready', completed_at=NULL WHERE id=?", (parent,))
     tick(c)
-    assert kinds(c, tid) == ['start_hold', 'time']
-    tick(c, due)
-    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+    assert kinds(c, tid) == ['person_step', 'start_hold']
 
 
 @pytest.mark.parametrize('assignee', ['worker', 'human:apollo'])

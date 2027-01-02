@@ -95,7 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_waits_kind ON task_waits(kind, target) WHERE stat
 
 | kind | target | clears by |
 |---|---|---|
-| `start_hold` | none | operator, or its parents finishing |
+| `start_hold` | none | operator, or its parents finishing; a later park on a date or a machine-checked condition replaces it |
 | `card_done` | `[board:]t_x` | probe |
 | `pr_merged`, `pr_deployed` | `owner/repo#n` | D1 PR row, D5 deployment row |
 | `host_up` | host id (D6) | probe |

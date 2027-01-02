@@ -396,7 +396,7 @@ def _specs(kind, data, body, at):
     if wake and type(data.get(wake)) is int:
         exits = _early_exits(at, data.get('reason'), body) if data.get('kind') == 'deferred' else []
         return [('time', None, data[wake]), *exits]
-    specs = _text_specs(at, data.get('reason'), body)
+    specs = _text_specs(at, data.get('reason'))
     if kind == 'scheduled' and not specs:
         # Only a card scheduled without a date waits on its body. No reader releases a blocked card on it.
         event = body_event(body)
@@ -542,19 +542,27 @@ def _declared_specs(text):
     return out
 
 
-def _text_specs(at, reason, body=None):
-    """What a text declares. ``body`` only tells a merge from a deployment, as in the PR gate."""
+def _text_specs(at, reason):
+    """What a text declares. ``pr_merged:`` names the merge. Only a reason that itself says deploy, or names the deploy
+    tree, waits for the deployment: a path in the card's body is no condition (t_6688a0d1)."""
     from hermes_cli.kanban_pr_gate import _deploy_checks, PrRef
 
     out = []
-    for spec in _declared_specs(reason):
+    for name, target, due in _declared(at, reason):
+        if name == 'pr_merged':
+            repo, number = target.rsplit('#', 1)
+            if _deploy_checks([PrRef(repo, int(number))], reason=_PR_RE.sub(' ', reason), body=None):
+                name = 'pr_deployed'
+        out.append((name, target, due))
+    return out
+
+
+def _declared(at, text):
+    """The predicates of a text as they are written."""
+    out = []
+    for spec in _declared_specs(text):
         try:
-            name, target, due = _predicate(spec, at)
-            if name == 'pr_merged':
-                repo, number = target.rsplit('#', 1)
-                if _deploy_checks([PrRef(repo, int(number))], reason=_PR_RE.sub(' ', reason), body=body):
-                    name = 'pr_deployed'
-            out.append((name, target, due))
+            out.append(_predicate(spec, at))
         except WaitRefused:
             out.extend(_UNKNOWN)
     return out
@@ -565,7 +573,7 @@ def add_text_waits(declared, reason, body, *, deferred):
     from hermes_cli.kanban_db import BlockRefused
 
     now = int(time.time())
-    said = _text_specs(now, reason, body)
+    said = _text_specs(now, reason)
     if any(due is not None or name == 'unknown' for name, _, due in said):
         raise BlockRefused('cannot combine --wait with an invalid or timed unblock_when line')
     for name, target, _ in _early_exits(now, reason, body) if deferred else said:
@@ -576,9 +584,10 @@ def add_text_waits(declared, reason, body, *, deferred):
 
 def _early_exits(at, reason, body):
     """What lifts a deferred park before its date. The sweep leaves a second clock and an unreadable predicate to the
-    date. A deferral may name a condition that a machine can check in the body; a ruling there is prose."""
-    said = _text_specs(at, reason, body)
-    return [spec for spec in said or _text_specs(at, body)
+    date. A deferral may name a condition that a machine can check in the body; a ruling there is prose. The sweep alone
+    releases a deferral early, and on the merge: it has no probe for a deployment."""
+    said = _declared(at, reason)
+    return [spec for spec in said or _declared(at, body)
             if spec[0] not in ('time', 'unknown') and (said or spec[0] != 'ruling')]
 
 
@@ -972,7 +981,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             _, kind, data, _, _ = _current(conn, task_id, None)
         data = _parked_with(conn, task_id, event_id, kind, data)
         specs = _specs(kind, data, row[1], at)
-        kept = set(_kept_holds(conn, task_id)) if status in PARKED else set()
+        kept = set(_kept_holds(conn, task_id, specs)) if status in PARKED else set()
         if kept:
             specs = [spec for spec in specs if spec != START_HOLD]
         if kind == 'scheduled' and data.get('waits') and len(specs) == 1 and specs[0][0] == 'event':
@@ -1047,8 +1056,8 @@ def _left(conn, task_id, origin, opened):
 
 
 def _creation_park(conn, task_id):
-    """``(event id, payload, run)`` of the creation hold while no release followed it. A new reason or a date parks the
-    card again and leaves the hold on: it waits for its operator (t_b4c6350f)."""
+    """``(event id, payload, run)`` of the creation hold while no release followed it. A new reason alone parks the card
+    again and leaves the hold on: it waits for its operator (t_b4c6350f). See ``_says_when``."""
     for eid, payload, at, run in conn.execute(
             "SELECT id,payload,created_at,run_id FROM task_events WHERE task_id=? AND +kind='blocked' ORDER BY id DESC",
             (task_id,)):
@@ -1057,7 +1066,16 @@ def _creation_park(conn, task_id):
     return None
 
 
-def _kept_holds(conn, task_id):
+def _says_when(specs):
+    """Whether a park says when the card starts: a date, or a condition that is met without a person. Only an operator
+    parks a card that is held since its creation, so this replaces the hold (t_6688a0d1). A question, a busy host or no
+    condition does not, and ``--wait start_hold`` beside a date keeps the hold."""
+    return START_HOLD not in specs and any(name not in _OPERATOR and name != 'host_load' for name, _, _ in specs)
+
+
+def _kept_holds(conn, task_id, specs):
+    if _says_when(specs):
+        return []
     return [w.id for w in park(conn, task_id)
             if w.kind == 'start_hold' and not _left(conn, task_id, w.opened_event_id, w.opened_at)]
 
@@ -1067,6 +1085,8 @@ def _with_hold(conn, task_id, specs, eid, waits):
     Done parents release it, so beside another wait it is dropped. Alone it stays: recompute_ready promotes the card."""
     from hermes_cli import kanban_db as kb
 
+    if _says_when(specs):
+        return specs, None, ()
     rows = [w[0] for w in waits if w[1] == 'start_hold' and not _left(conn, task_id, w[2], w[3])]
     hold = _creation_park(conn, task_id)
     if (hold or any(w[0] in rows and w[4] == 'open' for w in waits)) and START_HOLD not in specs:
@@ -1222,7 +1242,8 @@ PAST_DATE = {'reason': 'its date has passed; waiting for the operator to release
 
 def held_past_date(conn, task_id):
     """What keeps a card from starting on its date, in ``on``: ``start_hold``, ``wait`` or None. next_eligible_at is the
-    timer. What the board read from text is an early exit, never an extra gate. The date does not lift a start hold."""
+    timer. What the board read from text is an early exit, never an extra gate. A date replaces the creation hold, so
+    ``start_hold`` is one declared beside the date."""
     # The rows can be gone (undone while the switch was off): repair them before they answer.
     if not recheck(conn, [task_id]):
         return 'wait'

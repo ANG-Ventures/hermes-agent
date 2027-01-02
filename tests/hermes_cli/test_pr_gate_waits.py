@@ -181,6 +181,35 @@ def test_legacy_constraints(board, suffix, expected, backfill):
     assert [(w.kind, w.release_by) for w in waits.open_waits(c, tid)] == [expected]
 
 
+TREE = 'Evidence: ~/.hermes/var/oneshot/x/RESULT.md'
+
+
+@pytest.mark.parametrize('written', ['off', 'on'])
+@pytest.mark.parametrize('kind, where', [('capability', 'reason'), ('deferred', 'reason'), ('deferred', 'body')])
+def test_a_path_in_the_body_does_not_turn_a_merge_into_a_deployment(board, written, kind, where):
+    """Live cards t_29eca970 and t_9b8ac36a: the sweep's text path releases on the merge, the row waited for a deploy."""
+    c, home = board
+    rec.switch(home, waits=written)
+    line = 'unblock_when: pr_merged:ANG-Ventures/hermes-agent#1'
+    tid = kb.create_task(c, title='merge', body=TREE + ('\n' + line if where == 'body' else ''))
+    until = {'until': int(time.time()) + 600} if kind == 'deferred' else {}
+    assert kb.block_task(c, tid, kind=kind, reason='builds on it; ' + (line if where == 'reason' else ''), **until)
+    rec.switch(home, waits='on')
+    waits.reconcile(c)
+    assert [(w.kind, w.target) for w in waits.open_waits(c, tid) if w.kind != 'time'] == [
+        ('pr_merged', 'ang-ventures/hermes-agent#1')]
+
+
+def test_a_merge_row_written_as_a_deployment_is_repaired(board):
+    c, _ = board
+    tid = kb.create_task(c, title='merge', body=TREE)
+    assert kb.block_task(c, tid, kind='deferred', until=int(time.time()) + 600, reason='unblock_when: pr_merged:ANG-Ventures/hermes-agent#1')
+    c.execute("UPDATE task_waits SET kind='pr_deployed' WHERE kind='pr_merged'")
+    assert waits.reconcile(c) == [tid]
+    assert sorted(w.kind for w in waits.open_waits(c, tid)) == ['pr_merged', 'time']
+    assert waits.reconcile(c, apply=False) == []
+
+
 @pytest.mark.parametrize('kind', ['needs_input', 'transient', 'capability'])
 def test_body_line_releases_nobody(board, kind):
     c, _ = board
