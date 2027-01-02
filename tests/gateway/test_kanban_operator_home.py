@@ -16,6 +16,7 @@ from tests.gateway.test_kanban_hold_wake import BUSY, _operator_card, gate  # no
 from tests.gateway.test_kanban_owner_wake import (
     CHAT, FOREIGN, OTHER_CHAT, SENDER, _cfg, _comment, _home_moved, _parked, _tick, env,  # noqa: F401
 )
+from tests.gateway.test_kanban_wake_rows import _fresh_memo  # noqa: F401 -- each test's board counts its events from 1
 from hermes_cli import kanban_db as kb
 from hermes_constants import get_default_hermes_root
 
