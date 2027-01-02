@@ -1221,10 +1221,12 @@ def test_a_lane_is_judged_without_the_profiles_env_file(req, monkeypatch):
     ({"base_url": "http://rig.test/v1?tenant=${USER}"}, False),
     ({"base_url": "http://rig.test/v1", "extra_headers": {"X-Tenant": "${env:USER}"}}, False),
     ({"base_url": "${TERMINAL_RIG_URL}/v1"}, True),         # a process-wide name too, but this one is sent
+    ({"base_url": "http://rig.test/v1", "extra_headers": {"X-Profile": "${HERMES_PROFILE}"}}, True),    # to every helper
 ])
 def test_a_lane_that_reads_a_variable_of_the_host_itself_takes_no_helper(req, monkeypatch, rig, placed):
     """Both looks read ``USER`` of this computer, and the helper called the address of its host's (dc6cc4183e17)."""
     monkeypatch.setenv("USER", "studio")
+    monkeypatch.setenv("HERMES_PROFILE", req["profile"])        # as the gateway starts the home side
     monkeypatch.setenv("TERMINAL_RIG_URL", "http://rig.test")       # the home side has loaded the profile's .env
     _profile(hs.Path(req["home"]), env="RIG_KEY=fake-rig-key-02\nTERMINAL_RIG_URL=http://rig.test\n", config={
         "model": {"default": "y", "provider": "rig"}, "providers": {"rig": {"key_env": "RIG_KEY", **rig}}})
@@ -1267,7 +1269,7 @@ _WORKS = """
     clock.install(link)
     def model():
         lifecycle.invoke_hook("pre_api_request", provider="lane", model="opus")
-        lifecycle.invoke_hook("post_api_request", provider="lane", model="opus", api_duration=7.0)
+        lifecycle.invoke_hook("post_api_request", provider="lane", model="opus", api_duration=7.0)     # of all its tries
     def tool(name, execute):
         tool_executor._run_agent_tool_execution_middleware(None, function_name=name, execute=execute)
     model()
@@ -1309,7 +1311,7 @@ def test_a_run_ended_at_its_limit_says_what_it_had_done(req, allocator, monkeypa
     assert result["why"] == "its 10 minutes were over" and result["model_calls"] == 2
     hs.end_line(hs.Path(req["home"]), req, result)
     said = (hs.Path(req["home"]) / "logs" / hs.LOG_NAME).read_text().splitlines()[-1]
-    assert "model_calls=2 s_per_model_call=7.0 tool_calls=1 " in said
+    assert re.search(r"model_calls=2 s_per_model_call=[0-6]\.\d tool_calls=1 ", said), said
     assert re.search(f'waited_on="{waited_on}"', said), said
 
 

@@ -49,6 +49,22 @@ class Clock:
             self.last = self.waits.pop(key, (self.last, 0))[0]
             self._tell()
 
+    def _model_ends(self, route: str, failed: bool) -> None:
+        """A request the provider answered or failed, counted once, with its own seconds: the turn's ``api_duration`` goes
+        on from the first try of a call through every retry and the pauses between them."""
+        from hermes_cli.kanban_loop_attach import clock_ns
+        with self._one:
+            what, since = self.waits.get("model", ("", 0))
+            if not what.startswith("model "):
+                return
+            self.model.append((clock_ns() - since) / 1e9)
+            if self.routes[-1:] != [route]:
+                self.routes.append(route)
+            self.last = self.waits.pop("model")[0]
+            if failed:          # a pause before the next try, or the end of the turn
+                self.waits["model"] = f"its next step after {what} failed", clock_ns()
+            self._tell()
+
     def _tell(self) -> None:
         """Nothing once the link is closed: from then on calls end because the run does."""
         from hermes_cli.kanban_loop_attach import FENCE_ENV
@@ -64,16 +80,14 @@ class Clock:
         from hermes_cli import lifecycle
         has, fire = lifecycle.has_hook, lifecycle.invoke_hook
         run = tool_executor._run_agent_tool_execution_middleware
+        asks = ("pre_api_request", "post_api_request", "api_request_error")
 
         def invoke(name: str, *args: Any, **kw: Any) -> Any:
             route = f"{kw.get('provider') or '?'}/{kw.get('model') or '?'}"
-            if name == "pre_api_request":       # a call that failed is followed by the next one, in its place
+            if name == "pre_api_request":
                 self._begins("model", f"model {route}")
-            if name == "post_api_request":
-                self.model.append(float(kw.get("api_duration") or 0.0))
-                if self.routes[-1:] != [route]:
-                    self.routes.append(route)
-                self._ends("model")
+            if name in ("post_api_request", "api_request_error"):
+                self._model_ends(route, failed=name == "api_request_error")
             return fire(name, *args, **kw)
 
         def timed(*args: Any, **kw: Any) -> Any:
@@ -85,8 +99,7 @@ class Clock:
                 self.tool.append(time.monotonic() - began)
                 self._ends(key)
 
-        vars(lifecycle).update(has_hook=lambda name: name in ("pre_api_request", "post_api_request") or has(name),
-                               invoke_hook=invoke)
+        vars(lifecycle).update(has_hook=lambda name: name in asks or has(name), invoke_hook=invoke)
         vars(tool_executor).update(_run_agent_tool_execution_middleware=timed)
         self._begins("model", "the start of its turn")
 

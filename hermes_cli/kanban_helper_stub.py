@@ -296,12 +296,18 @@ def _door(url: Optional[str]) -> int:
     return parts.port or 0 if parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost") else 0
 
 
+def _own_env(req: dict) -> dict[str, str]:
+    """The variables every helper is sent besides its lanes' logins."""
+    return {"HERMES_PROFILE": req["profile"], "HERMES_SESSION_SOURCE": "kanban", "HERMES_GATEWAY_INSTALL_DISABLED": "1",
+            "GH_CALLER": f"card:{req['task_id']}:helper"}
+
+
 def _rebuilt(req: dict, logins: dict[int, loop.Login]) -> dict[int, loop.Login]:
     """Of these lanes, by their place in the request, those a helper that is sent all of them can make the address and
     headers of: the host has nothing else to make them from. Asked again without one that cannot, whose variables are
     then not sent either. A helper in a box is sent one lane, so there each is asked about alone."""
     def good(of: dict[int, loop.Login], box: Optional[dict] = None) -> dict[int, loop.Login]:
-        env = {name: value for login in of.values() for name, value in login.env.items()}
+        env = {name: value for login in of.values() for name, value in login.env.items()} | _own_env(req)
         with loop.sent_home(req["profile"], of.values(), box) as sent:
             there = {n: loop.lane_login(_task(req, req["routes"][n]), (sent, env)) for n in of}
         return {n: login for n, login in of.items()
@@ -417,8 +423,7 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
     from hermes_constants import hermes_home_key
-    own = {"HERMES_PROFILE": req["profile"], "HERMES_SESSION_SOURCE": "kanban", "HERMES_GATEWAY_INSTALL_DISABLED": "1",
-           "GH_CALLER": f"card:{req['task_id']}:helper"}
+    own = _own_env(req)
     first, *rest = routes
     boxed = _boxed(req)
     rest = [] if boxed else [r for r in rest if stub.host in r["hosts"]]

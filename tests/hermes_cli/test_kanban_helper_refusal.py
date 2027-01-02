@@ -157,3 +157,25 @@ def test_a_turn_writes_down_what_it_waits_on(lanes, tmp_path, monkeypatch):
     done = attach.did(run)["did"]
     assert (done["model_calls"], done["tool_calls"]) == (said["model_calls"], said["tool_calls"]) == (2, 1)
     assert done["waited_on"] == "nothing, after model custom/first-model"
+
+
+def test_a_model_call_that_failed_is_counted_and_not_waited_on(lanes, tmp_path, monkeypatch):
+    """A run ended in the pause after a 503 said ``model_calls=0`` and that it waited on the model (c0704944baa1)."""
+    port, asked, answers = lanes
+    answers["first"] = (503, "Overloaded: PROVIDER TEXT")
+    run = tmp_path / "loops" / "f"
+    run.mkdir(parents=True)
+    monkeypatch.setenv(attach.FENCE_ENV, str(run))
+    said = _helper(port, tmp_path, keep=(attach.FENCE_ENV,), agent={"api_max_retries": 2})
+    assert asked == ["first", "first", "second"]
+    wrote = (run / "did").read_text(encoding="utf-8")
+    lines = [json.loads(line) for line in wrote.splitlines()]
+    failed = "its next step after model custom/first-model failed"
+    assert [(line["model_calls"], [what for what, _since in line["waits"]]) for line in lines] == [
+        (0, ["the start of its turn"]), (0, ["model custom/first-model"]), (1, [failed]), (1, ["model custom/first-model"]),
+        (2, [failed]), (2, ["model second/second-model"]), (3, [])]
+    assert (said["model_calls"], said["routes"]) == (3, ["custom/first-model", "second/second-model"])
+    first, second = ((line["waits"][0][1] for line in lines[n:n + 2]) for n in (1, 3))
+    tries = sum((later - began) / 1e9 for began, later in (first, second))
+    assert tries - 0.1 <= lines[4]["model_s"] <= tries + 0.1         # without the pause between them
+    assert "PROVIDER TEXT" not in wrote

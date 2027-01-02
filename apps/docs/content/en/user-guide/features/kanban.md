@@ -1558,7 +1558,7 @@ not reached every host yet does not hold it up; when no host is free within a mi
 how many hosts had which version. It is ended 10 minutes after it got its host, does not count against `max_concurrent`, and
 survives a gateway restart. When there is no answer, the event goes to the chat as it is, under
 `no helper answer: <reason>`. `<HERMES_HOME>/logs/kanban-helpers.log` has one line at each
-start and end, with the host and the seconds per model call and per tool call. The end line of a child
+start and end, with the host and the seconds per model call (a failed one counts too) and per tool call. The end line of a child
 that was ended before it answered also says what it waited on then (`waited_on="tool terminal for 228.4 s"`); a `?`
 in place of a count means its host did not say. To go back, set
 the type to `studio`: children already running finish, and no new one starts on the pool.
