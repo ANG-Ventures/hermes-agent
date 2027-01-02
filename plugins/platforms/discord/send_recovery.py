@@ -29,6 +29,8 @@ class DiscordSendRecoveryMixin:
     _background_tasks: set
     _resend_task: Optional[asyncio.Task] = None
     _reply_waits = False
+    _post_refused = False  # the last post met an outage
+    gateway_runner: Any
 
     async def _send_with_retry(self, chat_id: str, content: str, reply_to: Optional[str] = None, metadata: Any = None,
                                *args: Any, **kwargs: Any) -> SendResult:
@@ -49,6 +51,14 @@ class DiscordSendRecoveryMixin:
         if (not result.success and result.error == "send_path_degraded"
                 and isinstance(delivery_adapter, DiscordSendRecoveryMixin) and delivery_adapter._running):
             delivery_adapter._resend_when_discord_answers()
+
+    def _note_posted(self) -> None:
+        """Discord can answer and still refuse posts. Then the resends fail too, and a reply's last try is kept until a
+        post of any kind shows that they are taken again."""
+        if self._post_refused:
+            self._post_refused = False
+            if self._running and self.gateway_runner is not None:
+                self._resend_when_discord_answers()
 
     def _resend_when_discord_answers(self) -> None:
         self._reply_waits = True  # also for a running task: its sweep may have read the ledger before this row

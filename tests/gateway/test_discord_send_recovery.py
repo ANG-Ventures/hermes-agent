@@ -156,3 +156,43 @@ async def test_a_reply_that_fails_while_the_waiting_ones_are_sent_is_sent_too(ri
     await rig.reply("first")
     rig.discord.up, rig.discord.fault = True, lambda _text: None
     await async_wait_until(lambda: sorted(rig.discord.replies()) == ["first", "second"], what="both replies")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_refused_while_the_api_answers_goes_when_discord_takes_a_post_again(rig):
+    """Only the posting was down: the resends failed too, and the last try then waited for a restart."""
+    from hermes_constants import get_hermes_home
+    rig.discord.up, rig.discord.fault = False, lambda _text: "refused"
+    await rig.reply("first")
+    with sqlite3.connect(get_hermes_home() / "state.db") as db:
+        db.execute("UPDATE delivery_obligations SET attempts = 1")  # the first resend failed as well
+    rig.discord.up = True
+    await async_wait_until(lambda: row() == ("failed", 2), what="the second resend to fail")
+    rig.discord.fault = lambda _text: None
+    await rig.reply("second")
+    await async_wait_until(lambda: sorted(rig.discord.replies()) == ["first", "second"], what="both replies")
+
+
+@pytest.mark.asyncio
+async def test_a_forum_part_that_was_passed_over_is_posted_under_its_own_nonce(rig, monkeypatch):
+    """It went out under the nonce of the part after it: Discord answered with that one, and the part was never shown."""
+    thread, metadata, refused = rig.discord, {"send_key": "one-reply"}, True
+
+    async def create_thread(name=None, content=None):
+        await thread.send(content)
+        return SimpleNamespace(id=777, thread=thread, message=SimpleNamespace(id=1))
+    forum = SimpleNamespace(id=556, create_thread=create_thread)
+    monkeypatch.setattr(rig.adapter, "_is_forum_parent", lambda channel: channel is forum)
+    send = thread.send
+
+    async def send_or_refuse(content=None, **kwargs):
+        if refused and "part-2" in content:
+            raise RuntimeError("400 Bad Request")
+        return await send(content, **kwargs)
+    thread.send = send_or_refuse
+    first = await rig.adapter._send_to_forum(forum, REPLY, metadata)
+    again = await rig.adapter._resume_partial_send("555", first, reply_to=None, metadata=metadata)
+    assert not again.success and [text[:6] for text in thread.shown] == ["part-1", "part-3"]
+    refused = False
+    done = await rig.adapter._resume_partial_send("555", again, reply_to=None, metadata=metadata)
+    assert done.success and [text[:6] for text in thread.shown] == ["part-1", "part-3", "part-2"]

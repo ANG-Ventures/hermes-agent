@@ -1246,6 +1246,29 @@ async def test_a_refusal_before_the_request_spends_one_attempt(rig):
     await attempts_are(1, "X1")
 
 
+@pytest.mark.asyncio
+async def test_the_rest_of_a_reply_waits_for_the_send_path_with_its_last_attempt(rig, monkeypatch):
+    """``send()`` refuses on a path not proven yet, and the attempt is given back. The rest of a cut reply was asked of
+    the platform all the same, and the attempt was gone when the path was proven."""
+    wire, asked = telling(rig), []
+    monkeypatch.setattr(Telling, "send_path_degraded", True, raising=False)
+
+    async def resume(_chat_id, result, *, reply_to, metadata):
+        asked.extend(result.raw_response["undelivered_chunks"])
+        return SendResult(success=not wire.send_path_degraded, error="flood_control:1")
+    monkeypatch.setattr(wire, "_resume_partial_send", resume)
+    failed("X1", "X")
+    set_attempts("X1", 2)
+    rig.runner.__dict__["_failed_sends"] = {"X1": {"undelivered_chunks": ("the rest",)}}
+    await rig.sweep()
+    await rig.state("X1", "failed")
+    assert (asked, attempts("X1")) == ([], 2)
+    monkeypatch.setattr(Telling, "send_path_degraded", False)
+    await rig.sweep()
+    await rig.state("X1", "delivered")
+    assert asked == ["the rest"]
+
+
 @pytest.mark.parametrize("module", ["gateway.platforms", "gateway.obligation_resend"])
 def test_importing_the_resends_leaves_the_adapters_shared_helpers_alone(module):
     """The platforms package imports the resends while it is still being imported itself. When they ask it for

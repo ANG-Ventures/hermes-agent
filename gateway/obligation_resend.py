@@ -75,13 +75,16 @@ def keep_failed(runner: Any, obligation_id: str, result: Any) -> None:
 async def send_again(adapter: Any, row: dict, marker: str, metadata: Optional[dict], failed: dict) -> Any:
     """Send the parts of a reply that its last try (``keep_failed``) did not get confirmed. Where the platform posts a
     ``send_key`` once, a part that had arrived is not shown again, so until ``once_until`` no marker is needed."""
-    from gateway.platforms._shared import request_starts
+    from gateway.platforms._shared import note_send, request_starts
     from gateway.platforms.base import SendResult
     key = {name: failed[name] for name in ("send_key", "once_until") if name in failed}
     if key:
         metadata = {**(metadata or {}), "send_key": key["send_key"]}
     result = None
     if failed.get("undelivered_chunks"):
+        if adapter.send_path_degraded:  # as its ``send()`` does: nothing is asked, so no attempt is spent
+            note_send(waiting=True)
+            return SendResult(success=False, error="send_path_degraded", retryable=True)
         await request_starts()
         result = await adapter._resume_partial_send(
             row["chat_id"], SendResult(success=False, raw_response=failed), reply_to=None, metadata=metadata)
