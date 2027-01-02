@@ -150,6 +150,7 @@ async def test_crash_left_reply_ledger_loads_the_index_off_the_lock(tmp_path, ra
     judged = []
     runner = SimpleNamespace(session_store=store, async_session_store=AsyncSessionStore(store),
                              _crash_left_reply=lambda *a, active_token, **k: judged.append(active_token))
+    runner._ledger_crash_left_reply = GatewayRunner._ledger_crash_left_reply.__get__(runner)
     assert await GatewayRunner._ledger_crash_left_replies(runner, 3600) == 0
     assert judged == [token]
 
