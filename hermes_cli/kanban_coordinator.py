@@ -345,6 +345,9 @@ def fed(path: Path) -> Path:
     return path
 
 
+_named: dict[str, Path] = {}        # a board's resolved path -> the path this process opened it by, where a link lies between
+
+
 def refuse_if_away(db_path: Path) -> None:
     """Called by ``kanban_db_connect.connect`` before a writable open. The kanban home is read off the database's own
     path (``<root>/kanban.db``, ``<root>/kanban/boards/[_archived/]<slug>/kanban.db``), so a pinned or explicit path
@@ -352,7 +355,11 @@ def refuse_if_away(db_path: Path) -> None:
     if _own_move.get():
         return
     # The path as named (board storage may be a symlink out of the home) and as resolved (a link or a relative path in).
-    for parents in (Path(os.path.abspath(db_path)).parents, Path(db_path).resolve().parents):
+    # A claim asks by the file of an open connection, which SQLite knows by its resolved path only.
+    named, resolved = Path(os.path.abspath(db_path)), Path(db_path).resolve()
+    if named != resolved:
+        _named[str(resolved)] = named
+    for parents in (_named.get(str(resolved), named).parents, resolved.parents):
         for depth in (0, 3, 4):
             if depth < len(parents) and (pointer_path(parents[depth]).is_file()
                                          or (parents[depth] / "kanban" / STAGING / RECORD).is_file()):
@@ -599,6 +606,8 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
             if final:
                 prints[str(rel)] = steps.prints(out / rel)
             witnessed[str(rel)] = db.resolve().stat().st_ino
+        if final:       # attached since `fit` looked: the board was in use until now
+            fitness.refuse_not_carried(socket.gethostname(), steps.not_carried(out, [out / rel for rel in dbs], known))
     except BaseException:
         if final and _record(root).get("token") == token:       # else this home opened again and may be in another move
             _write_record(root, {**record, "reopens_at": None})
@@ -619,13 +628,13 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
     return manifest
 
 
-def _reanchor(conn: sqlite3.Connection, old_root: str, new_root: str, known: Sequence = ()) -> tuple[int, int]:
+def _reanchor(conn: sqlite3.Connection, new_root: str, known: Sequence) -> tuple[int, int]:
     """Attachment rows and scratch workspaces under the old home's root now name the same path under this one:
     (attachment rows moved, left alone). A scratch directory is made again on the next start; its files stay on the
     old home, and its path is that home's again after a move back. A ``dir`` or ``worktree`` path names a directory
     that exists only there, so it is left as it is; the operator moves it or parks the card. ``known``: the old
-    home's own :func:`kanban_move_steps.spellings`; without them only paths as ``old_root`` is written are its."""
-    new, known = new_root.rstrip("/"), known or [[old_root, ""]]
+    home's own :func:`kanban_move_steps.spellings`."""
+    new = new_root.rstrip("/")
 
     def here(path: Optional[str]) -> Optional[str]:
         rel = steps.below(path or "", known)
@@ -662,12 +671,12 @@ def _opens(stored: str, size: int) -> str:
         return str(exc.strerror)
 
 
-def _sample(staged: Path, root: Path, rel: Path, known: Sequence = ()) -> list[int]:
+def _sample(staged: Path, root: Path, rel: Path, known: Sequence) -> list[int]:
     """The newest and a random ``SAMPLE`` of the attachments that open on the old home. A live board has rows whose file
     is long gone; those say nothing about the copy."""
     from hermes_cli.sqlite_safe_read import connect_tracked
     with contextlib.closing(connect_tracked(staged)) as conn:
-        _reanchor(conn, str(root), str(root), known)        # as the home is named; the copy is not changed
+        _reanchor(conn, str(root), known)        # as the home is named; the copy is not changed
         if _archived_files(rel):
             _find_archived_files(conn, str(root), _archived_files(rel))
         rows = conn.execute("SELECT id, stored_path, size FROM task_attachments ORDER BY id DESC").fetchall()
@@ -783,7 +792,7 @@ def _check_copies(root: Path, inbox: Path, manifest: dict) -> dict:
     for rel, counts in manifest["dbs"].items():
         staged = inbox / rel
         with contextlib.closing(connect_tracked(staged)) as conn:
-            moved, outside = _reanchor(conn, manifest["root"], str(root), manifest.get("known", ()))
+            moved, outside = _reanchor(conn, str(root), manifest["known"])
             if _archived_files(Path(rel)):
                 _find_archived_files(conn, str(root), _archived_files(Path(rel)))
             conn.commit()
@@ -822,19 +831,26 @@ def _brought(src: Path, dst: Path, name: str) -> Iterator[tuple]:
 def _publish(root: Path, inbox: Path, databases: tuple, keep: str = "") -> Path:
     """The checked copies into place. What this home held of the board before goes to ``coordinator-move/replaced``,
     so a board deleted since is not found here again. ``keep``: to that directory beside it instead, which no move
-    deletes, and what is in ``replaced`` stays: this home was written after its last copy (:func:`late_writes`)."""
+    deletes, and what is in ``replaced`` stays: this home was written after its last copy (:func:`late_writes`). That
+    directory is there whole before the first file here goes, and a second try after a crash leaves it as it is: what
+    lies here then can be the copies the first one brought."""
     replaced = root / "kanban" / STAGING / (keep or "replaced")
-    if not keep:
-        _discard(root, replaced.name)
     boards = root / "kanban" / "boards"
     old = [db.with_name(n + side) for db in board_dbs(root) for n in ("kanban.db", *SIBLING_DBS) for side in ("", "-wal", "-shm")]
     old += [db.with_name(n) for db in board_dbs(root) for n in SIDECARS]
     old += [*boards.glob("*/board.json"), *boards.glob("_archived/*/board.json")]
+    old = [f for f in old if f.is_file()]
+    if keep:
+        steps.keep_whole({f: _below(f, root) for f in old}, replaced)
+    else:
+        _discard(root, replaced.name)
     (root / "kanban" / "operator-token").unlink(missing_ok=True)       # the old home may have removed its own
     new = [pair for name in ("boards", "attachments") for pair in _brought(inbox.parent, root / "kanban", name)]
     new += [(inbox / rel, root / rel) for rel in databases]
     new += [(t, root / "kanban" / "operator-token") for t in (inbox / "operator-token",) if t.is_file()]
-    for source, target in [(f, replaced / _below(f, root)) for f in old if f.is_file()] + new:
+    for kept in reversed(old) if keep else ():     # a database after its -wal: a crash between leaves no -wal for the next one
+        kept.unlink()
+    for source, target in [(f, replaced / _below(f, root)) for f in old if not keep] + new:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(source, target)
     return replaced

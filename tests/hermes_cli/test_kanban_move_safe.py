@@ -12,6 +12,7 @@ import socket
 import sqlite3
 import stat
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,21 @@ def test_a_claim_on_a_connection_from_before_the_close_is_refused(hosts):
     assert _status(a / "kanban.db", task) == "ready" and kco.late_writes(a) == []
 
 
+def test_a_claim_on_a_board_behind_a_link_is_refused_too(hosts, tmp_path):
+    """SQLite names the file of a connection by its resolved path, which lies in no kanban home."""
+    a = hosts("a")
+    kb.create_board("team", name="Team")
+    place = a / "kanban" / "boards" / "team"
+    shutil.move(place, tmp_path / "big-disk")
+    place.symlink_to(tmp_path / "big-disk")
+    task = _card_with_file(board="team")
+    with kbc.connect_closing(board="team") as conn:
+        kco.pack(a, final=True, token="tok")
+        with pytest.raises(kco.KanbanBoardAway):
+            kb.claim_task(conn, task, claimer="here:1")
+    assert _status(place / "kanban.db", task) == "ready"
+
+
 def test_a_tick_that_does_not_end_costs_the_move_and_not_the_board(hosts, monkeypatch):
     a = hosts("a")
     task = _card_with_file()
@@ -125,6 +141,20 @@ def test_a_row_whose_file_the_move_would_not_bring_refuses_it_with_the_number(ho
     assert kco.read_pointer(a).state == kco.HERE
 
 
+def test_a_file_attached_elsewhere_during_the_first_copy_ends_the_move_and_the_board_stays(hosts, tmp_path, monkeypatch):
+    a = hosts("a")
+    kb.create_board("team", name="Team")
+    _card_with_file()
+    kco.pack(a, final=False, token="tok")
+    with monkeypatch.context() as elsewhere:
+        elsewhere.setattr(kb, "attachments_root", lambda board=None: tmp_path / "outside")
+        late = _card_with_file(board="team")
+    with pytest.raises(kco.MoveRefused, match=rf"1 attachment row\(s\).*kanban/boards/team/kanban.db: {late} attachment 1: .*--board"):
+        kco.pack(a, final=True, token="tok")
+    with kbc.connect_closing() as conn:
+        assert kco.read_pointer(a).state == kco.HERE and kb.add_comment(conn, _card_with_file(), "op", "still open")
+
+
 # -- F3: a backup of the new home, and a copy of the old file that looks healthy -----------------------------------
 
 @_MOVES
@@ -141,6 +171,16 @@ def test_a_new_home_without_a_working_backup_is_refused(hosts):
     (a / "config.yaml").write_text("")                          # the home that gives the board away needs none
     (b / "config.yaml").write_text("kanban:\n  home_backup_check: test -d kanban\n")        # run in that home
     fitness.refuse_unfit(fitness.fit(a), kco.End("b", REMOTE_CMD).call("fit", "--token", "tok"))
+
+
+def test_the_backup_check_is_the_board_homes_own_and_not_the_active_profiles(hosts, monkeypatch):
+    a = hosts("a")
+    (a / "config.yaml").write_text("kanban:\n  home_backup_check: 'false'\n")
+    profile = a / "profiles" / "other"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(_moves.BACKED_UP)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    assert "says no (rc 1)" in fitness.fit(a)["backup_fault"]
 
 
 def test_a_page_copy_of_the_old_file_is_named_and_stops_the_way_back(hosts, tmp_path, monkeypatch):
@@ -202,6 +242,49 @@ def test_an_edit_in_place_after_the_last_copy_is_named_and_keeps_the_old_home_wh
         assert conn.execute("SELECT title FROM tasks WHERE id = ?", (task,)).fetchone() == ("edited after the copy",)
 
 
+def test_a_second_try_after_a_crash_keeps_the_late_writes_of_the_first(hosts, monkeypatch):
+    """The first try put the incoming database in place and died. What lies there is no late write, and must not go
+    over the one copy of them."""
+    a = hosts("a")
+    task = _card_with_file()
+    b = hosts("b")
+    _given(a, b, "out", hosts)
+    kco.point(a, state=kco.AWAY, home=socket.gethostname(), ssh="b", remote_cmd=REMOTE_CMD, epoch=1, token="out")
+    _late_edit(a, task)
+    hosts("b")
+    kco.pack(b, final=True, token="back", to_home=socket.gethostname())
+    hosts("a")
+    inbox = a / "kanban" / kco.STAGING / "in-back" / "db"
+    shutil.copytree(b / "kanban" / kco.STAGING / "out", inbox)
+
+    def died(*_args):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as crash, pytest.raises(KeyboardInterrupt):
+        crash.setattr(kco.guard, "arrive_paused", died)
+        kco.unpack(a, "back")
+    shutil.copytree(b / "kanban" / kco.STAGING / "out", inbox, dirs_exist_ok=True)
+    kept = Path(kco.unpack(a, "back")["late_writes_kept_in"])
+    titles = []
+    for db in (kept / "kanban.db", a / "kanban.db"):
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            titles.append(conn.execute("SELECT title FROM tasks WHERE id = ?", (task,)).fetchone()[0])
+    assert titles == ["edited after the copy", "move me"]
+
+
+def test_an_edit_of_the_newest_row_of_a_big_table_is_named(hosts, monkeypatch):
+    monkeypatch.setattr(steps, "HASHED_ROWS", 1)
+    a = hosts("a")
+    task = _card_with_file()
+    with kbc.connect_closing() as conn:
+        for text in ("one", "two", "three"):
+            kb.add_comment(conn, task, "op", text)
+    kco.pack(a, final=True, token="tok")
+    with contextlib.closing(sqlite3.connect(a / "kanban.db")) as held:
+        held.execute("UPDATE task_comments SET body = 'edited' WHERE id = (SELECT MAX(id) FROM task_comments)")
+        held.commit()
+    assert [late.rpartition(": ")[2] for late in kco.late_writes(a)] == ["task_comments"]
+
+
 def test_the_copy_tools_own_tables_are_no_late_write(hosts):
     a = hosts("a")
     _card_with_file()
@@ -236,6 +319,19 @@ def test_the_new_home_arrives_paused_and_a_refused_move_leaves_no_pause(hosts, m
     assert kco.settle(b, "died")["taken"] is False and not pause.is_paused()
 
 
+def test_the_standalone_dispatcher_starts_nothing_on_a_home_that_arrived_paused(hosts):
+    a = hosts("a")
+    _card_with_file()
+    kco.guard.arrive_paused(a, "tok", "a-host")
+    stop, ticks = threading.Event(), []
+
+    def on_tick(result):
+        ticks.append(result)
+        stop.set()
+    kbd.run_daemon(interval=0.01, stop_event=stop, on_tick=on_tick)
+    assert "paused" in ticks[0].spawn_paused and not ticks[0].spawned
+
+
 def test_the_holds_of_the_first_home_travel_and_are_lifted_with_it(hosts):
     from hermes_cli import kanban_pause_hold as kph
     now = khf.time.time()
@@ -261,10 +357,19 @@ def test_the_holds_of_the_first_home_travel_and_are_lifted_with_it(hosts):
     (fwa.parent / own.name).write_text(json.dumps({**hold, "id": "another"}))
     again = khf.bundle(hosts("a"), khf.read_stamp(b)["units"])
     hosts("b")
-    assert "made on this computer" in khf.check(b, again)[f"state/fwa/holds/ace-ai/{own.name}"]
+    assert "on this computer" in khf.check(b, again)[f"state/fwa/holds/ace-ai/{own.name}"]
     khf.take(b, again)
     assert json.loads(own.read_text())["id"] == "made-here"
-    assert not (b / "state/fwa/holds/ace-ai/h1.json").exists() and (b / "state/fleet-pause/msa2-1/manifest.json").exists()
+    received = b / "state/fleet-pause/msa2-1/manifest.json"
+    assert not (b / "state/fwa/holds/ace-ai/h1.json").exists() and received.exists()
+
+    received.write_text(json.dumps({"id": "m1", "host": "msa2-1", "phase": "paused", "by": "changed here"}))
+    unit = str(received.relative_to(b))
+    assert unit not in khf.take(b, khf.bundle(a, khf.read_stamp(b)["units"]))["want"]      # nothing new was sent for it
+    for have in (None, khf.read_stamp(b)["units"]):             # all of it again, as a move sends it; then a change there
+        assert "changed on this computer" in khf.take(b, khf.bundle(a, have))["want"][unit]
+        manifest.write_text(json.dumps({"id": "m2", "host": "msa2-1", "phase": "draining"}))
+    assert json.loads(received.read_text())["by"] == "changed here"
 
 
 def test_a_sent_hold_names_no_path_outside_the_hold_directories(hosts):

@@ -26,6 +26,7 @@ import json
 import math
 import os
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -156,6 +157,25 @@ def drop_on_disk(path: Path) -> None:
         _to_disk(path.parent)
 
 
+def keep_whole(files: dict, kept: Path) -> None:
+    """``{file: its place below kept}`` into the directory ``kept``, which is there with all of them or not at all. One
+    that is there already is left alone. The files stay where they are too (a hard link, or a copy from another disk)."""
+    if kept.is_dir():
+        return
+    part = kept.with_name(f"{kept.name}.part")
+    for source, place in files.items():
+        (part / place).parent.mkdir(parents=True, exist_ok=True)
+        (part / place).unlink(missing_ok=True)      # of a try that died here: nothing had left its place yet
+        try:
+            os.link(source, part / place)
+        except OSError:
+            shutil.copy2(source, part / place)
+            _to_disk(part / place)
+    part.mkdir(parents=True, exist_ok=True)
+    os.rename(part, kept)
+    _to_disk(kept.parent)
+
+
 # What a board's rows say about the computer they were written on, and whether the board changed after its last copy.
 
 CARRIED = ("kanban/attachments/", "kanban/boards/")      # below a home: the attachment files a move copies
@@ -184,15 +204,16 @@ def spellings(root: Path) -> list:
     return known
 
 
-def not_carried(root: Path, dbs: Sequence[Path]) -> dict:
+def not_carried(root: Path, dbs: Sequence[Path], known: Sequence = ()) -> dict:
     """``{"rows", "such_as"}`` of the attachment rows whose file a move does not copy: outside this home, or below it
-    where no board keeps files. On the new home they would open nothing."""
+    where no board keeps files. On the new home they would open nothing. ``known``: the home's :func:`spellings`, when
+    ``root`` holds copies of its databases. Each row is named with its board: the numbers of two boards are alike."""
     from hermes_cli.sqlite_safe_read import connect_tracked
-    known, found = spellings(root), []
+    known, found = known or spellings(root), []
     for db in dbs:
         with contextlib.closing(connect_tracked(db)) as conn:
             conn.execute("PRAGMA query_only = ON")
-            found += [f"{task} attachment {row}: {path}"
+            found += [f"{db.relative_to(root)}: {task} attachment {row}: {path}"
                       for row, task, path in conn.execute("SELECT id, task_id, stored_path FROM task_attachments")
                       if not (below(path or "", known) or "").startswith(CARRIED)]
     return {"rows": len(found), "such_as": found[:3]}
@@ -200,8 +221,8 @@ def not_carried(root: Path, dbs: Sequence[Path]) -> dict:
 
 def prints(db: Path) -> dict:
     """``{table: text}`` that an edit in place changes too, for every table with rows but SQLite's and Litestream's own
-    (its copy of this file writes there): the row count, the newest rowid and, for the cards and every table up to
-    :data:`HASHED_ROWS`, a hash of the content."""
+    (its copy of this file writes there): the row count, the newest rowid and a hash of the content; of a table with more
+    than :data:`HASHED_ROWS` rows that is not the cards', a hash of its newest row."""
     from hermes_cli.sqlite_safe_read import connect_tracked
     out = {}
     with contextlib.closing(connect_tracked(db)) as conn:
@@ -216,8 +237,9 @@ def prints(db: Path) -> dict:
             with contextlib.suppress(sqlite3.OperationalError):     # a table WITHOUT ROWID has none
                 newest = conn.execute(f"SELECT MAX(rowid) FROM {table}").fetchone()[0]
             digest = hashlib.blake2b(digest_size=8)
-            if name == "tasks" or rows <= HASHED_ROWS:
-                for row in conn.execute(f"SELECT * FROM {table}"):
+            whole = name == "tasks" or rows <= HASHED_ROWS
+            if whole or newest != "":
+                for row in conn.execute(f"SELECT * FROM {table}" + ("" if whole else f" WHERE rowid = {newest}")):
                     digest.update(repr(row).encode("utf-8", "surrogatepass"))
             if rows:
                 out[name] = f"{rows}/{newest}/{digest.hexdigest()}"

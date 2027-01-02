@@ -185,9 +185,8 @@ def stuck(root: Path, pointer: Pointer) -> str:
             "was typed: it asks the new home and opens the board where it is.")
 
 
-def said_stuck(root: Path) -> None:
-    from hermes_cli.kanban_coordinator import _record
-    steps.write_on_disk(_paged(root), str(_record(root).get("token") or "") + "\n")
+def said_stuck(root: Path, token: str) -> None:
+    steps.write_on_disk(_paged(root), token + "\n")
 
 
 def take_token_from(sent: dict) -> None:

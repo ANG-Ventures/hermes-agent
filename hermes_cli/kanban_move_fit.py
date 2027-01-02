@@ -27,11 +27,16 @@ BACKUP_ASK_S = 120
 COPIERS = ("litestream", "sqlite3_rsync")       # programs that copy a database page by page while it is in use
 
 
-def _backup_fault(root: Path, kanban_cfg: dict) -> str:
+def _backup_fault(root: Path) -> str:
     """Why this home's backup of its board databases does not count as working, or "". The proof is the command the
-    operator named for it, run now: what a working backup is differs by tool, so nothing here guesses."""
+    operator named for it, run now: what a working backup is differs by tool, so nothing here guesses. Read from the
+    board home's own config.yaml: the active profile's says nothing about these databases."""
     from hermes_cli import kanban_coordinator as kco
-    check = kanban_cfg.get(BACKUP_CHECK)
+    from hermes_cli import kanban_db as kb
+    try:
+        check = kb._board_home_kanban_cfg().get(BACKUP_CHECK)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return f"kanban.{BACKUP_CHECK} cannot be read from {root / 'config.yaml'} ({type(exc).__name__}: {exc})"
     if not isinstance(check, str) or not check.strip():
         return (f"nothing proves that its board databases are backed up: kanban.{BACKUP_CHECK} is not set in {root / 'config.yaml'}. "
                 "Name a shell command there that exits 0 only when that home's newest backup is fresh and a restore of it opens")
@@ -160,13 +165,21 @@ def fit(root: Path, token: str = "") -> dict:
     elif len(answered) < POOL_SHARE * len(active):
         short = (f"{len(answered)} of {len(active)} active pool hosts answer the worker key from there, fewer than "
                  f"{POOL_SHARE:.0%} (no answer: {', '.join(silent)})")
-    return {"backup_fault": _backup_fault(root, kanban_cfg), "page_copies": page_copies(root) if token else [],
+    return {"backup_fault": _backup_fault(root), "page_copies": page_copies(root) if token else [],
             "not_carried": {} if token else not_carried(root, kco.board_dbs(root)),
             "host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
             "commit": runtime_commit(), "pool_hosts": len(others), "pool_hosts_active": len(active),
             "pool_hosts_answered": len(answered), "pool_hosts_silent": silent, "pool_short": short,
             "pool_off": pool_off, "problems": problems, "unified": unified_admit() and admission_mode() == "utilization",
             "guest_off": kanban_home_files._books_in_allocd() or kanban_home_files._inventory_elsewhere(root)}
+
+
+def refuse_not_carried(host: str, left: dict) -> None:
+    if left.get("rows"):
+        raise MoveRefused(f"{left['rows']} attachment row(s) on {host} name a file that is not among the boards' own "
+                          f"files, so the move would not bring it; nothing was changed. Such as {'; '.join(left['such_as'])}. "
+                          "Attach the file again or remove the row, on the board it is on: each board counts its own numbers "
+                          "(`hermes kanban --board <name> attach-rm <number>`)")
 
 
 def refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
@@ -203,10 +216,6 @@ def refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     if new.get("page_copies"):
         problems.append("the move puts new database files there, and what copies the present ones would go on copying those "
                         f"({'; '.join(new['page_copies'])}): stop it, and start it again with a fresh copy after the move")
-    left = old.get("not_carried") or {}
-    if left.get("rows"):
-        raise MoveRefused(f"{left['rows']} attachment row(s) on {old['host']} name a file that is not among the boards' own "
-                          f"files, so the move would not bring it; nothing was changed. Such as {'; '.join(left['such_as'])}. "
-                          "Attach the file again or remove the row (`hermes kanban attach-rm <number>`)")
+    refuse_not_carried(old["host"], old.get("not_carried") or {})
     if problems:
         raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))

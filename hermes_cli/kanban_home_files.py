@@ -390,12 +390,14 @@ def _roles_state_lock(root: Path) -> Iterator[None]:
         os.close(fd)                    # releases it
 
 
-def _own_hold(root: Path, unit: str, digest: Optional[str]) -> str:
-    """Why the hold ``unit`` is not written over, or "": a file is there that no send wrote, so it was made here."""
+def _own_hold(root: Path, unit: str, sent: dict) -> str:
+    """Why the hold ``unit`` is not written over, or "": the file there is not what the last send wrote, so it was made or
+    changed here."""
     path = root / unit
-    if not _HOLD.fullmatch(unit) or not path.is_file() or unit in (read_stamp(root).get("units") or {}) or _sha(path.read_bytes()) == digest:
+    if not _HOLD.fullmatch(unit) or unit not in sent["content"] or not path.is_file() \
+            or _sha(path.read_bytes()) in (sent["digests"][unit], (read_stamp(root).get("units") or {}).get(unit)):
         return ""
-    return f"{path} is a hold made on this computer; it is not written over. Lift it here, or move the file away"
+    return f"{path} is a hold made or changed on this computer; it is not written over. Lift it here, or move the file away"
 
 
 def _lift_holds(root: Path, held: dict, now: dict) -> None:
@@ -411,7 +413,7 @@ def _take_file(root: Path, unit: str, sent: dict, held: dict) -> str:
     written under its lock, so a drain made meanwhile is either seen here or written after this."""
     path, digest, content = root / unit, sent["digests"][unit], sent["content"].get(unit)
     with _roles_state_lock(root) if unit == ROLES_STATE else contextlib.nullcontext():
-        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else _own_hold(root, unit, digest)
+        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else _own_hold(root, unit, sent)
         if kept:
             return kept
         if digest is None:
@@ -430,7 +432,7 @@ def check(root: Path, sent: dict) -> dict:
     """What :func:`take` would not write of ``sent`` on this home, with why; nothing is written."""
     files = {unit: f"{root / unit} is a directory where the first home has a file" for unit in sent["digests"]
              if (unit in FILES or _HOLD.fullmatch(unit)) and (root / unit).is_dir()}
-    holds = {unit: _own_hold(root, unit, digest) for unit, digest in sent["digests"].items()}
+    holds = {unit: _own_hold(root, unit, sent) for unit in sent["digests"]}
     profiles = {unit: _take_profile(root, unit[len(_PROFILE):], content, "", dry=True)
                 for unit, content in sent["content"].items() if unit.startswith(_PROFILE)}
     return {unit: why for unit, why in {**holds, ROLES_STATE: _drops_a_drain(root, sent), **profiles, **files}.items() if why}

@@ -125,7 +125,7 @@ def test_a_macos_root_is_rewritten_and_a_row_outside_it_is_left(tmp_path):
             ("/Users/alexgierczyk/.hermes/kanban/attachments/t_1/a%b_.txt",),
             ("/Users/alexgierczyk/.hermes-other/kanban/attachments/t_2/b.txt",),
             ("/tmp/elsewhere/c.txt",)])
-        assert kco._reanchor(conn, "/Users/alexgierczyk/.hermes", "/home/ace/.hermes") == (1, 2)
+        assert kco._reanchor(conn, "/home/ace/.hermes", [["/Users/alexgierczyk/.hermes", ""]]) == (1, 2)
         assert [r[0] for r in conn.execute("SELECT stored_path FROM task_attachments ORDER BY id")] == [
             "/home/ace/.hermes/kanban/attachments/t_1/a%b_.txt",
             "/Users/alexgierczyk/.hermes-other/kanban/attachments/t_2/b.txt", "/tmp/elsewhere/c.txt"]

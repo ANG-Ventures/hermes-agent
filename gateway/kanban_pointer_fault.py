@@ -97,8 +97,9 @@ def _note_stuck(pointer: Any) -> None:
     (``kanban_move_guard.stuck``). An undelivered one is tried again after :data:`RETRY_S`."""
     global _stuck_at
     from hermes_cli import kanban_move_guard
-    from hermes_cli.kanban_coordinator import _home
+    from hermes_cli.kanban_coordinator import _home, _record
     root = _home()
+    token = str(_record(root).get("token") or "")       # the page is for this move, also when another begins while it is sent
     why = kanban_move_guard.stuck(root, pointer)
     with _lock:
         if not why or time.monotonic() - _stuck_at < RETRY_S:
@@ -108,7 +109,7 @@ def _note_stuck(pointer: Any) -> None:
 
     def page() -> None:
         if _send("🛑 **Kanban board** · a move stopped half way\n" + why, "the stopped board move"):
-            kanban_move_guard.said_stuck(root)
+            kanban_move_guard.said_stuck(root, token)
     from agent.memory_provider import spawn_context_thread
     spawn_context_thread(page, name="kanban-stuck-move-page").start()
 
