@@ -91,6 +91,12 @@ def checkout(tmp_path_factory):
     return tree, _git(tree, "rev-parse", "main")
 
 
+@pytest.fixture(autouse=True)
+def _only_this_tests_processes(monkeypatch):
+    """A test host runs other suites, and one of their processes that cannot be read would keep every folder here."""
+    monkeypatch.setattr(psutil, "process_iter", lambda *_: [psutil.Process(), *psutil.Process().children(recursive=True)])
+
+
 @pytest.fixture
 def install(checkout, tmp_path, monkeypatch):
     """The checkout on commit A, this process as its gateway, and the switch on."""
@@ -168,7 +174,7 @@ def test_a_child_that_runs_when_the_checkout_moves_loads_its_own_commit(install,
     assert (late, data) == ("A", "A")
     release = str(tree.parent / "venv.rel-a")
     assert prefix == release and package.startswith(release), "packages come from the venv by its real path"
-    folder = home / "runtime" / "hermes-agent-commits" / f"gen-{commit[:12]}" / "checkout"
+    folder = home.resolve() / "runtime" / "hermes-agent-commits" / f"gen-{commit[:12]}" / "checkout"
     assert env["PYTHONPATH"] == str(folder) and not (folder / "tests").exists()
 
 
@@ -200,6 +206,15 @@ def test_switched_off_nothing_is_built(install):
     before = list(argv), dict(env)
     assert cf.enter(argv, env) is False
     assert (argv, env) == before and not cf.folders_root().exists()
+
+
+def test_with_a_relative_home_the_childs_import_path_does_not_depend_on_where_it_starts(install, monkeypatch):
+    _, commit, home = install
+    monkeypatch.chdir(home.parent)
+    monkeypatch.setenv("HERMES_HOME", home.name)
+    argv, env = _child(STUB)
+    assert cf.enter(argv, env)
+    assert env["PYTHONPATH"] == str(home.resolve() / "runtime" / "hermes-agent-commits" / f"gen-{commit[:12]}" / "checkout")
 
 
 def _falls_back(caplog, why):

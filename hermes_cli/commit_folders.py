@@ -69,9 +69,10 @@ def enabled() -> bool:
 
 
 def folders_root() -> Path:
+    """Absolute, for a relative ``HERMES_HOME`` too: a child that starts in its task's workspace must not look there."""
     from hermes_constants import get_default_hermes_root
 
-    return get_default_hermes_root() / "runtime" / "hermes-agent-commits"
+    return get_default_hermes_root().resolve() / "runtime" / "hermes-agent-commits"
 
 
 def enter(argv: list[str], env: dict[str, str]) -> bool:
