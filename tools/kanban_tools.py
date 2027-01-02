@@ -1541,10 +1541,12 @@ def _handle_comment(args: dict, **kw) -> str:
     run_id, session_ref = safe_comment_provenance(str(tid))
     with _board(args.get("board"), verb="comment", card_ids=(tid,)) as (kb, conn):
         store = kb.SqliteRecordStore(conn)
+        notes: list[str] = []
         cid = store.add_comment(
-            tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref)
+            tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref, hold_notes=notes)
     held = "" if run_id else _krstate.land_held_note(tid, cid, author, str(body)).strip()
-    return _ok(task_id=tid, comment_id=cid, **({"held_still": held} if held else {}))
+    return _ok(task_id=tid, comment_id=cid, **({"held_still": held} if held else {}),
+               **({"hold_note": "\n".join(notes)} if notes else {}))
 
 
 def _store_attachment(board, tid, filename, data, content_type, **extra: Any) -> str:
