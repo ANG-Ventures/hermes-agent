@@ -4620,7 +4620,7 @@ def _guard_shadow_cwd() -> None:
         cwd = os.getcwd()
     except OSError:
         cwd = ""
-    candidates = [("sys.path[0]", (sys.path[0] if sys.path else "") or cwd), ("cwd", cwd)]
+    candidates = [("sys.path[0]", _startup_fast.START_SYS_PATH0 or cwd), ("cwd", cwd)]  # as it was before plugins
     refused = False
     for label, candidate in candidates:
         if not candidate:
