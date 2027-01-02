@@ -1219,7 +1219,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 _default_priority = live_band_default(conn, _priority_author)
                 if _default_priority is None:
                     _default_priority = create_default_priority(args.created_by)
-            overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+            overrides: dict[str, Any] = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
             _event_mark = kb.SqliteRecordStore(conn).max_event_id()
             task_id = kb.SqliteRecordStore(conn).create_task(
                 title=args.title,
@@ -4158,7 +4158,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 retired = None
             elif not retired_ok:
                 return _err(f"kanban edit: {retired}", 2)
-        overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+        overrides: dict[str, Any] = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
         def edit_fields():
             return kb.SqliteRecordStore(conn).edit_task(
                 args.task_id, title=title, body=body, typed_attrs=typed_attrs,

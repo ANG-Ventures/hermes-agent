@@ -874,7 +874,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         if _review_exit_refused(task.status, payload.status) or _claimed_review_exit_refused(conn, task_id, payload.status):
             raise _conflict(_REVIEW_EXIT_REFUSAL)
         with _value_error_400():    # before any other field of this patch is written
-            kanban_studio_browser_pin.check_body(payload.body, conn, task)
+            kanban_studio_browser_pin.check_body(payload.body, task.body)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None

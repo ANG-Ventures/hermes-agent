@@ -152,13 +152,10 @@ def edit_preflight(body, override, read_old, read_view) -> tuple[Optional[str], 
     return reason, False
 
 
-def check_body(body: Optional[str], conn=None, card=None) -> None:
-    """Raise ``ValueError`` with the refusal for a body a door with no override is about to store: a new card's, or with
-    ``card`` an edit of it."""
-    from hermes_cli.kanban_records import placement_edit_view
-    why = refusal(body) if card is None else edit_preflight(
-        body, None, lambda: card, lambda: placement_edit_view(conn, card.id))[0]
-    if why:
+def check_body(body: Optional[str], old_body: Optional[str] = None) -> None:
+    """Raise ``ValueError`` with the refusal for the text a door with no override is about to store in place of
+    ``old_body`` (None: a new card)."""
+    if why := edit_refusal(None, body, old_body):
         raise ValueError(why)
 
 
