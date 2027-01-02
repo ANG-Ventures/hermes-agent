@@ -289,6 +289,18 @@ def refused_fire_owed(job: dict[str, Any], execution_id: str) -> bool:
     return refused_since(job["id"], execution_id)
 
 
+def drop_spent_request(job_id: str) -> None:
+    """The run that is owed (``refused_fire_owed``) must not repeat the one-use prompt of the lost run-now."""
+    from cron.jobs import _under_fire_fence, _with_job, save_jobs
+
+    def apply(jobs, _i, job):
+        if job.get("manual_run_at") and not queued(job):
+            drop_markers(job)
+            save_jobs(jobs)
+
+    _under_fire_fence(job_id, lambda: _with_job(job_id, apply, None))
+
+
 def _past_grace(job: dict[str, Any], now: datetime) -> bool:
     """Nobody started the queued run-now in its grace, and no store outage or dispatch hold explains that."""
     from cron import store_health
@@ -320,6 +332,21 @@ def keep_request(job: dict[str, Any], success: bool, error: Optional[str], statu
     _record_run_outcome(job, success, error, None, status, _hermes_now().isoformat())
     job.update(request)
     _free_dispatch(job)
+
+
+def advance_under_request(job: dict[str, Any], now: str) -> None:
+    """Count the lost run of a recurring job and leave its next slot under the run-now queued during it. A lost run
+    that was the job's last repetition is not counted: the run-now has no slot under it, and its own end retires
+    the job."""
+    from cron.jobs import _advance_after_run
+
+    request, repeat = held_markers(job), job.get("repeat") or {}
+    times = repeat.get("times") or 0
+    if 0 < times <= int(repeat.get("completed") or 0) + 1:
+        job[RESTORE_KEY] = None
+        return
+    _advance_after_run(job, now)
+    job.update({**request, RESTORE_KEY: job["next_run_at"], "next_run_at": request["manual_run_at"]})
 
 
 def keep_slot(job: dict[str, Any], attempt: dict[str, Any]) -> None:

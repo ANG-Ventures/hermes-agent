@@ -6905,6 +6905,7 @@ def mark_job_run(
     failed_slot: Optional[str] = None,
     defer_to_live_fire_claim: bool = False,
     silent: bool = False,
+    lost_attempt: Optional[dict[str, Any]] = None,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
     and retire the record as a terminal completion when the repeat limit is reached. A manual run
@@ -6931,6 +6932,9 @@ def mark_job_run(
     ``defer_to_live_fire_claim``: an unclaimed caller (``cron run --wait``) records nothing while
     another owner holds a live fire_claim; the terminal write would clear that run's claim and
     the scheduler would kill it as "lost its durable fire claim ownership" (x-feed-brief 10-27).
+
+    ``lost_attempt``: the executions row of this run, which died with its scheduler. A recurring job keeps
+    a run-now queued during it.
     """
     def apply(jobs, _i, job):
         if execution_id is not None and execution_id in job.get("canonical_completions", []):
@@ -6951,7 +6955,8 @@ def mark_job_run(
             _note_occurrence(job_id, unclaimed=extra_fire.slot_used(job, _hermes_now(), True))
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
-        held = extra_fire.held_markers(job) if extra else {}
+        behind_lost = bool(lost_attempt) and not extra and is_recurring(job) and extra_fire.asked_since(job, lost_attempt)
+        held = extra_fire.held_markers(job) if extra or behind_lost else {}
         _record_run_outcome(job, success, error, delivery_error, status, now, silent=silent)
         job.update(held)  # a run-now queued mid-run is its own fire, not this one
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
@@ -6959,6 +6964,8 @@ def mark_job_run(
             job["canonical_completions"] = [*live(job_id, job.get("canonical_completions")), execution_id]
         if extra:  # a manual run: repeat budget and pending occurrence untouched
             extra_fire.settle(job, now)
+        elif behind_lost:
+            extra_fire.advance_under_request(job, now)
         else:
             _advance_after_run(job, now, ladder_rung=ladder_rung)
         from cron.unreachable_retry import clear_state, plan_retry
