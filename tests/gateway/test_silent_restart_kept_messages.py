@@ -374,30 +374,40 @@ async def test_a_stored_command_runs_at_most_once(home, command):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("notices", [True, False])
-async def test_a_command_whose_file_cannot_be_deleted_waits_and_runs_once_it_can(home, monkeypatch, caplog, notices):
-    """It was handed over all the same, and each later start ran it again (t_72469414)."""
+async def test_a_command_whose_file_cannot_be_deleted_is_dropped_and_told(home, monkeypatch, caplog, notices):
+    """Held until the delete worked, a stored /undo took back a turn that was newer than it (t_72469414)."""
     rf.spool_followup("k", "/undo", _source().to_dict(), kept=True)
-    life, ran, tries, unlink, stuck = _Life(home, notices), [], [], Path.unlink, [True]
+    life, ran, unlink, stuck = _Life(home, notices), [], Path.unlink, [True]
+    handle = life.runner._handle_message
 
     def _unlink(self, *args, **kw):
         if stuck[0] and self.parent == rf.spool_dir():
-            tries.append(self)
             raise PermissionError(13, "read-only")
         return unlink(self, *args, **kw)
 
-    async def _run(event):
-        ran.append((event.text, len(_spooled())))
+    async def _handle(event):
+        ran.append(event.text)
+        return await handle(event)
 
     monkeypatch.setattr(Path, "unlink", _unlink)
-    life.adapter.handle_message = _run
+    life.adapter.set_message_handler(_handle)
+    monkeypatch.setattr(life.adapter, "set_message_handler", lambda handler: None)
     await life.start()
-    await async_wait_until(lambda: ran or len(tries) >= 2, what="the second try")
-    assert ran == [] and [e.text for e in life.runner._startup_restore_queue] == ["/undo"] and len(_spooled()) == 1
-    assert "stored command not run" in caplog.text
+    await life.write("newer")
+    await life.answered("newer")
+    assert len(_spooled()) == 1
     stuck[0] = False
-    await async_wait_until(lambda: ran, what="the command")
-    assert ran == [("/undo", 0)]
+    await _emptied()
+    await async_wait_until(lambda: len(life.sent) >= 2, what="the notice, or the reply of the command")
+    assert ran == ["newer"] and not life.runner._startup_restore_queue
+    await async_wait_until(lambda: not kept(life.runner).queued, what="the end of the retries")
+    assert sorted(life.sent) == ["I did not run /undo after the restart, please send it again", "answer to newer"]
+    assert "PHASE=restart_command_dropped" in caplog.text
     await life.stop()
+    after = await _started(home, notices)
+    await _settled(after)
+    assert after.taken == [] and after.sent == []
+    await after.stop()
 
 
 # ---- a turn that ends before the model saw its message ----

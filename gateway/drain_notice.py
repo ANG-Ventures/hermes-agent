@@ -91,6 +91,8 @@ class _Kept:
 
 
 MISSED = "I missed your message while restarting, please send it again"
+NOT_RUN = "I did not run /{command} after the restart, please send it again"
+DELETE_RETRY_S = 0.1  # the first wait before a failed delete is tried again; it doubles, up to a minute
 
 
 def kept(runner: Any) -> _Kept:
@@ -416,12 +418,43 @@ async def drop_unwanted_notices(runner: Any, queue: list) -> None:
         await asyncio.to_thread(set_aside, event._followup_files[0], ".stale")
 
 
-async def _delete_before_it_runs(path: str) -> None:
-    """Raises when a command's file is still there: the startup queue keeps the command, logs why and tries again."""
+async def _delete_before_it_runs(runner: Any, adapter: Any, event: Any, path: str) -> bool:
+    """False when a command's file is still there. The command is then dropped, not held: run later, a stored /undo
+    would take back a newer turn."""
     try:
         await asyncio.to_thread(Path(path).unlink, missing_ok=True)
-    except OSError as exc:
-        raise OSError(f"stored command not run, each start would run it again: cannot delete {path}") from exc
+    except OSError:
+        logger.warning("PHASE=restart_command_dropped: /%s is not run, its file %s cannot be deleted",
+                       event.get_command(), path, exc_info=True)
+        runner._retain_background_task(asyncio.create_task(_drop_command(runner, adapter, event, path)))
+        return False
+    return True
+
+
+async def _drop_command(runner: Any, adapter: Any, event: Any, path: str) -> None:
+    """Tell the chat, then try the delete until it works, or the next start would replay the command. ``queued`` has
+    the file until then: no load of this process takes it up again."""
+    source = event.source
+    note_inbound_settled(adapter, event)
+    try:
+        result = await adapter._send_with_retry(
+            chat_id=source.chat_id, content=NOT_RUN.format(command=event.get_command()),
+            metadata=runner._thread_metadata_for_source(source))
+        error = None if result.success else (result.error or "refused")
+    except Exception as exc:  # health: allow BLE001 -- any adapter's send failure means the same: not told
+        error = type(exc).__name__
+    if error is not None:
+        logger.warning("The notice of a command that was not run could not be delivered (%s)", error)
+    delay = DELETE_RETRY_S
+    while True:
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 60.0)
+        try:
+            await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+        except OSError:
+            continue
+        kept(runner).queued.discard(path)
+        return
 
 
 async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
@@ -432,8 +465,10 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
         await asyncio.wait({storing})  # its file must be known, or it would be left behind and answered again
     if not stays_until_answered(runner, event):
         if event.get_command() and (path := getattr(event, "_hermes_restart_followup_path", None)):
-            await _delete_before_it_runs(path)
-            event._hermes_restart_followup_path = None
+            gone = await _delete_before_it_runs(runner, adapter, event, path)
+            event._hermes_restart_followup_path = None  # the caller has nothing left to delete
+            if not gone:
+                return
         event._followup_files = ()  # the caller deletes the file once the adapter has the message
         return await adapter.handle_message(event)
     if getattr(event, "_hermes_missed", False):
@@ -441,7 +476,8 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
     state = kept(runner)
     if event.get_command():
         for path in event._followup_files:
-            await _delete_before_it_runs(path)
+            if not await _delete_before_it_runs(runner, adapter, event, path):
+                return
         state.queued.difference_update(event._followup_files)
         event._followup_files = ()
     elif event._followup_files and runner._external_drain_active and not event.internal:
