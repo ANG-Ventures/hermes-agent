@@ -13304,10 +13304,8 @@ def complete_task(
         pending_prs: list = []
         _head_of = functools.partial(_krp.head_found, conn, source="completion", task_id=task_id)
         still_open = _open_pr.open_pr_refs(
-            result, summary, metadata=metadata, survivor_pr=survivor_pr,
-            query_fn=_pr_query, task_id=task_id, unowned=unowned_prs,
-            owned=branch_owned_prs, pending=pending_prs, owner_of=_head_of,
-        )
+            result, summary, metadata=metadata, survivor_pr=survivor_pr, query_fn=_pr_query, task_id=task_id,
+            unowned=unowned_prs, owned=branch_owned_prs, pending=pending_prs, owner_of=_head_of)
         if pending_prs and task_id:
             # Prism 3fe1617ce03d: a declared PR drops an undeclared prose ref whose lookup failed. One head-branch
             # read decides: it routes (and is OWN) only when still open on a branch naming this card.

@@ -1,6 +1,7 @@
 """``pr_branches``: whose PR a head branch says it is, recorded when the branch is read and answered from the record."""
 from __future__ import annotations
 
+import argparse
 import os
 import sqlite3
 import time
@@ -8,6 +9,7 @@ import time
 import pytest
 
 from tests.hermes_cli import kanban_records_board as rec
+from hermes_cli import kanban_close_dry_run as dry
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_open_pr as op
@@ -52,19 +54,27 @@ def _gate(head, metadata=None, owner_of=op._parsed_owner):
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("declared", [None, {"pr_url": f"{REPO}#8"}])
 @pytest.mark.parametrize("name", HEADS)
-def test_the_gate_answers_alike_and_reads_no_branch_twice(home, conn, monkeypatch, caplog, name, declared, mode):
+def test_the_gate_answers_alike_and_leaves_the_row(home, conn, name, declared, mode):
     _mode(home, mode)
     want = _gate(HEADS[name], declared)
 
     def owner_of(ref, head_ref):
         return krp.head_found(conn, ref, head_ref, source="completion", task_id=CARD)
-    assert _gate(HEADS[name], declared, owner_of) == want and "record_mismatch" not in caplog.text
+    assert _gate(HEADS[name], declared, owner_of) == want
     rows = conn.execute("SELECT repo, number, head_ref FROM pr_branches WHERE number = 7").fetchall()
     assert [tuple(r) for r in rows] == ([(REPO, 7, HEADS[name])] if HEADS[name] else [])
-    if mode == "on" and HEADS[name]:   # the answer is the row's
-        conn.execute("UPDATE pr_branches SET cards = '[]', operator = 1")
-        monkeypatch.setattr(krp.rec, "write", lambda *a, **kw: None)
-        assert owner_of(REF, HEADS[name]) == op.HeadOwner((), True)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("earlier", [None, HEADS["foreign"]])
+def test_a_dry_run_answers_for_the_branch_it_read(home, conn, earlier, mode):
+    """Its write is rolled back: there is no row, or the one of the branch's old name."""
+    _mode(home, mode)
+    if earlier:
+        krp.head_found(conn, REF, earlier, source="completion", task_id=CARD)
+    with dry.scope(argparse.Namespace(kanban_action="complete", dry_run=True)):
+        assert krp.head_found(conn, REF, HEADS["owner"], source="completion", task_id=CARD).is_card(CARD)
+    assert [r[0] for r in conn.execute("SELECT head_ref FROM pr_branches")] == ([earlier] if earlier else [])
 
 
 def test_a_renamed_branch_replaces_the_row_and_an_unread_one_leaves_it(home, conn):

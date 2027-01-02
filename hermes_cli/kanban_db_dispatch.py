@@ -1624,10 +1624,8 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
                         return answer
                 if len(pulls) < 100:
                     break
-        except _krec.RecordsUnreadable:
-            raise
         except Exception as exc:
-            if _krec.is_refusal(exc):
+            if isinstance(exc, _krec.RecordsUnreadable) or _krec.is_refusal(exc):
                 raise
             _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
         return None
@@ -1884,18 +1882,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         handback = None
         if (handback_fn is not None and _kdb.work_policy(row).retry
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
-            try:
-                with _krec.one_card(conn, tid, "pushed hand-back") as looked:
-                    handback = handback_fn(conn, tid, int(row["active_started_at"]))
-                if looked.refused:   # to end the run now would lose its PR
-                    continue
-            except _krec.RecordsUnreadable as exc:
-                # Finish accounting for all killed workers before surfacing the failed read.
-                read_error = exc
-                error = f"{error}; handback records unreadable: {exc}"
-            except Exception as exc:
-                _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
-                handback = None
+            handback, unread, refused = _kb._krp.look_for_pushed(conn, tid, handback_fn, int(row["active_started_at"]))
+            if refused:   # to end the run now would lose its PR
+                continue
+            if unread:   # finish accounting for all killed workers before surfacing the failed read
+                read_error, error = unread, f"{error}; handback records unreadable: {unread}"
         with _krec.one_card(conn, tid, "runtime limit") as step, _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
@@ -1929,8 +1920,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     error=error,
                     metadata=payload,
                 )
-                if handback:
-                    _kb._krp.record_timeout(conn, tid, handback["pr"], run_id)
+                _kb._krp.record_timeout(conn, tid, handback, run_id)
                 _kb._append_event(
                     conn, tid, "timed_out", payload, run_id=run_id,
                 )
