@@ -518,12 +518,17 @@ def _below(path: Path, root: Path) -> Path:
 
 def _stamp(db: Path) -> list:
     """What any write to the database ``db`` changes: inode, size and times of the file and of its WAL. Empty when
-    the last write is under two seconds old: a next one could leave the same times."""
-    path = os.path.realpath(db)
-    files = [os.stat(f) for f in (path, f"{path}-wal") if os.path.exists(f) and os.path.getsize(f)]
-    if any(time.time() - st.st_mtime < 2 for st in files):
+    the last write is under two seconds old: a next one could leave the same times. Empty too when the database changed
+    while its WAL was read: a last connection that closes then folds the WAL in and removes it, and neither shows."""
+    path, files = os.path.realpath(db), []
+    for name in (path, f"{path}-wal", path):
+        with contextlib.suppress(FileNotFoundError):        # the WAL: none, or removed just now
+            st = os.stat(name)
+            if st.st_size:
+                files.append([st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+    if not files or files[0] != files[-1] or any(time.time() - mtime / 1e9 < 2 for _ino, _size, mtime, _ctime in files):
         return []
-    return [[st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] for st in files]
+    return files[:-1]
 
 
 def pack(root: Path, *, final: bool, release_running: bool = False, to_home: str = "", token: str = "",

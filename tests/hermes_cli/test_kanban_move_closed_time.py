@@ -85,6 +85,32 @@ def test_a_last_pack_keeps_no_copy_of_another_move_or_of_a_write_too_fresh_to_te
     assert kco.pack(a, final=True, token="three")["kept"] == []     # the copies there are of another move
 
 
+def test_an_archive_whose_wal_is_folded_in_while_it_is_looked_at_is_copied_again(hosts, monkeypatch):
+    a = hosts("a")
+    _card_with_file()
+    archive = a / ARCHIVES[0]
+    conn = sqlite3.connect(archive)
+    conn.execute("PRAGMA journal_mode=wal")
+    conn.execute("CREATE TABLE history (note TEXT)")
+    conn.close()
+    os.utime(archive, (1_700_000_000, 1_700_000_000))
+    kco.pack(a, final=False, token="one")
+    late = sqlite3.connect(archive)
+    late.execute("INSERT INTO history VALUES ('late')")
+    late.commit()
+    look, wal = os.stat, f"{os.path.realpath(archive)}-wal"
+
+    def closes_first(path, *args, **kw):
+        if str(path) == wal:
+            late.close()                # the last connection: SQLite checkpoints and removes the WAL
+            os.utime(archive, (1_700_000_100, 1_700_000_100))       # not refused for being fresh
+        return look(path, *args, **kw)
+    monkeypatch.setattr(os, "stat", closes_first)
+    last = kco.pack(a, final=True, token="one")
+    assert not os.path.exists(wal)
+    assert last["kept"] == [] and _notes(a / "kanban" / kco.STAGING / "out" / ARCHIVES[0]) == ["late"]
+
+
 def _pool(root: Path, key: Path, states: dict) -> None:
     (root / "fleet").mkdir()
     (root / "fleet" / "fleet-roles.json").write_text(json.dumps({"schema": 1, "hosts": {
@@ -124,6 +150,20 @@ def test_a_new_home_must_reach_three_in_four_of_the_active_pool_hosts(tmp_path, 
         judged("gpu")
 
 
+def test_a_pool_with_every_host_draining_is_no_pool_for_a_home_that_starts_no_card_itself(tmp_path, monkeypatch):
+    key = tmp_path / "worker-key"
+    key.write_text("k")
+    _pool(tmp_path, key, {"h1": "draining", "h2": "draining"})
+    monkeypatch.setattr(kco, "_run", lambda *_a, **_kw: SimpleNamespace(returncode=255))
+    fit = {**fitness.fit(tmp_path), "host": "gpu", "commit": "c", "guest_off": ""}
+    for placed in (2, 0):               # whether or not the old home places cards on a pool
+        old = {"host": "the-studio", "commit": "c", "pool_hosts": placed}
+        for origin in ("", "the-studio"):
+            with pytest.raises(kco.MoveRefused, match=r"would start no card.*none of its 2 pool host\(s\) is active"):
+                fitness.refuse_unfit(old, fit, origin)
+        fitness.refuse_unfit(old, fit, "gpu")                   # home again: it starts its own cards
+
+
 @_MOVES
 @_moves.needs_rsync
 def test_a_take_on_this_computer_that_stalls_on_its_disk_does_not_hold_the_move(hosts, monkeypatch):
@@ -161,7 +201,8 @@ def test_the_written_way_to_open_the_old_home_when_the_new_one_is_lost(hosts):
     page = _moves.REPO / "apps/docs/content/en/user-guide/features/kanban.md"
     commands = re.search(r'```bash title="open the old home by hand"\n(.*?)```', page.read_text(encoding="utf-8"), re.DOTALL)
     assert commands
-    by_hand = lambda: subprocess.run(["/bin/sh", "-c", commands[1]], cwd=a, capture_output=True, text=True, check=False)
+    by_hand = lambda **env: subprocess.run(["/bin/sh", "-c", commands[1]], cwd=a, env={**os.environ, **env},
+                                           capture_output=True, text=True, check=False)
     a = hosts("a")
     task = _card_with_file()
     assert by_hand().returncode                                # no move stopped here: it changes nothing
@@ -170,6 +211,10 @@ def test_the_written_way_to_open_the_old_home_when_the_new_one_is_lost(hosts):
     kco.asking(a, "gone")
     with pytest.raises(kco.KanbanBoardAway), kbc.connect_closing():
         pass
+    asked = kco._record(a)
+    kco._write_record(a, {**asked, "taken": True})             # the new home had the board: never opened by hand
+    assert by_hand(PYTHONOPTIMIZE="1").returncode and kco._pointer_file(a).state == kco.MOVING
+    kco._write_record(a, asked)
     done = by_hand()
     assert done.returncode == 0, done.stderr
     told = kco.status(a)

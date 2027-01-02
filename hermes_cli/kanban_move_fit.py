@@ -132,11 +132,15 @@ def fit(root: Path, token: str = "") -> dict:
 def refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     """``origin``: the computer the board first lived on (the old home's pointer; empty before a first move). Any
     other new home starts no card on itself (:func:`kanban_coordinator.guest_home`), so without
-    a pool its dispatcher starts none. A return to the first computer is never refused for its count of pool hosts, nor
+    an active pool host its dispatcher starts none. A return to the first computer is never refused for its count of pool hosts, nor
     for the share of them that answers: it starts its own cards."""
     from hermes_cli.kanban_coordinator import same_host
     problems = list(new["problems"])
     home_again = bool(origin) and same_host(new["host"], origin)
+    places_none = new.get("pool_off") or (
+        "fleet/kanban-pool.json and fleet/fleet-roles.json name none there" if not new["pool_hosts"]
+        else "" if new.get("pool_hosts_active", 1)      # absent: an older commit, refused below
+        else f"none of its {new['pool_hosts']} pool host(s) is active")
     if new.get("guest_off") and not same_host(new["host"], origin or old["host"]):
         problems.append(f"its dispatcher would place no card once the board is there: {new['guest_off']}")
     if new.get("pool_short") and not home_again:
@@ -151,9 +155,8 @@ def refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     elif old["pool_hosts"] and not new["pool_hosts"] and not home_again:
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
                         "fleet/fleet-roles.json name none there")
-    elif not same_host(new["host"], origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
+    elif not same_host(new["host"], origin or old["host"]) and places_none:
         problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
-                        "places none on a pool host ("
-                        + (new.get("pool_off") or "fleet/kanban-pool.json and fleet/fleet-roles.json name none there") + ")")
+                        f"places none on a pool host ({places_none})")
     if problems:
         raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))
