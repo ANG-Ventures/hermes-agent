@@ -265,8 +265,10 @@ def test_a_refused_row_of_one_card_does_not_stop_the_pass(conn, monkeypatch, cap
         if name == "lost pool host":   # how often the host did not answer is counted before, on its own
             del before["task_runs"], after["task_runs"]
             monkeypatch.setattr(time, "time", lambda now=time.time() + 60: now)   # it asks a host once in 45 s
+        if name == "runtime limit":   # so that the sweep for dead workers leaves the run to the next runtime pass
+            assert after["task_events"].pop()[3] == "timeout_pending"
         assert after == before
-        assert not [e for e in list(journal.read_entries(None))[lines:] if e.get("task_id") == bad]
+        assert not [e for e in list(journal.read_entries(None))[lines:] if e.get("task_id") == bad and e["kind"] != "timeout_pending"]
         run(conn, [bad, good])   # the next tick, with the record repaired
         assert kb.get_task(conn, bad).status == then
 
