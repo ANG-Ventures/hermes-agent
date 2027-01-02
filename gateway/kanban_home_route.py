@@ -150,7 +150,7 @@ def chat_row(chat) -> dict:
 
 
 # On the board's home, for a forwarded call: the session it names, as its caller's session store has it
-# (``kanban_coordinator._named_homes``): ``{session: {"row": row or None, "chat": the ids of its conversation} |
+# (``kanban_coordinator._named_homes``): ``{session: {"row": row or None, "chat": the id of its conversation or None} |
 # {"error": why}}``. ``row`` None: the caller's computer does not have the session, so it is looked for here.
 forwarded_rows: dict[str, dict] = {}
 

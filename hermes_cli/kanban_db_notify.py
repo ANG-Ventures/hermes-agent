@@ -1700,12 +1700,12 @@ def _conversation_of(session_id: str, *, create: bool, calling: bool) -> Optiona
     from session_keys import profile_from_session_key
     from hermes_cli import conversations, record_switch
 
-    if sent := forwarded_rows.get(session_id, {}).get("chat"):      # a session of the computer the call came from
-        return sent[0]
     lost: Optional[Exception] = None
     try:
         if calling and (chat := caller_chat(session_id)):
             return chat[0]
+        if sent := forwarded_rows.get(session_id, {}).get("chat"):      # a session of the computer the call came from
+            return sent
         if found := conversations.of_session(session_id):
             return found
     except conversations.ConversationConflict as exc:   # two chats have run it: its row names the one that has it now

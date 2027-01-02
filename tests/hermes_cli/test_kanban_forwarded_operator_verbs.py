@@ -118,12 +118,47 @@ def test_a_chat_of_the_callers_computer_keeps_its_cards_over_a_new_session(away,
     assert conversations.upsert(chat, profile="default", session_key=key, session_id="sess-a2") == cid
     closeout = _cli("session-closeout", "sess-a2", "--no-network", "--json")
     assert closeout.returncode == 0 and json.loads(closeout.stdout)["cards_listed"] == [card], closeout
+    # a session that no chat has run does not hide the cards of one that did
+    from hermes_cli.kanban_session_closeout import board_rows
+    (cards, unreadable), (_by, total, _per) = board_rows(a, ["sess-a2", "sess-of-no-chat"])
+    assert ([c["id"] for c in cards], unreadable, total) == ([card], [], 1)
 
 
-@pytest.mark.parametrize("verb", ["rehome", "edit"])
-def test_a_session_only_the_boards_home_has_is_found_there(away, hosts, verb):
+def test_a_rehome_typed_in_one_chat_names_another(away, hosts, monkeypatch):
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from hermes_cli import conversations
     a, b, card = away
-    _session_on_a(a, "sess-other")
+    (b / "config.yaml").write_text("records:\n  card_homes: 'on'\n")
+    cids = {}
+    for name in ("red", "blue"):
+        _session_on_a(a, f"sess-{name}")
+        cids[name] = conversations.upsert(
+            SessionSource(platform=Platform.DISCORD, chat_id=f"chat-{name}", chat_type="group", user_id="u1"),
+            profile="default", session_key=f"agent:main:discord:group:chat-{name}", session_id=f"sess-{name}")
+    assert _cli("rehome", card, "--session", "sess-red").returncode == 0      # its own chat hands it on
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-red")
+    monkeypatch.setenv("HERMES_SESSION_KEY", "agent:main:discord:group:chat-red")
+    said = kco.run_slash(f"rehome {card} --session sess-blue")
+    assert "Re-homed" in said, said
+    assert _on(hosts, "b", lambda conn: conn.execute(
+        "SELECT home_conversation_id FROM tasks WHERE id=?", (card,)).fetchone()[0]) == cids["blue"]
+
+
+def test_the_chat_that_calls_goes_before_the_chat_that_was_sent(monkeypatch):
+    from gateway import kanban_home_route
+    monkeypatch.setattr(kanban_home_route, "forwarded_rows", {"sess-a": {"row": None, "chat": "chat-sent"}})
+    monkeypatch.setattr(kbn, "forwarded_chats", {"sess-a": ("chat-calling",)})
+    assert kbn._conversation_of("sess-a", create=False, calling=True) == "chat-calling"
+    assert kbn._conversation_of("sess-a", create=False, calling=False) == "chat-sent"
+
+
+@pytest.mark.parametrize("here", ["other sessions", "no session store"])
+@pytest.mark.parametrize("verb", ["rehome", "edit"])
+def test_a_session_only_the_boards_home_has_is_found_there(away, hosts, verb, here):
+    a, b, card = away
+    if here == "other sessions":
+        _session_on_a(a, "sess-other")
     _session_on_a(b, "sess-b")
     done = _cli(verb, card, "--session", "sess-b")
     assert done.returncode == 0, done.stderr

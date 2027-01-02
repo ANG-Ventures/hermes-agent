@@ -223,7 +223,8 @@ def board_rows(root: Path, sids: list[str]) -> tuple[tuple[list[dict], list[str]
         return load_cards(root, sids), header_counts(root, sids)
     if refusal := kco._not_forwarded(pointer, reads=True):
         raise kco.KanbanBoardAway(refusal)
-    known = {sid: ids for s in sids for sid, ids in kco._caller_chats(s).items()}
+    # A session of no chat is sent as such: the home has no store to ask, and would then know none of the others either.
+    known = {s: kco._caller_chats(s).get(s, ()) for s in sids}
     operator = any(kanban_db.session_owner_profile(s) in kanban_db.OPERATOR_PROFILES for s in sids)
     found = kco.at_home("closeout-rows", pointer, sids=sids, known=known, operator=operator)
     cards, unreadable = found["cards"]

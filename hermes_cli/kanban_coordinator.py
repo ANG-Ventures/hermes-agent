@@ -1318,16 +1318,21 @@ def _named_homes(args: argparse.Namespace) -> dict:
     """``{session: what names its chat}`` for the session ``--session`` names (``rehome``, ``edit``, ``create``): the
     gateway here writes the session store, and the board's home has none of it. ``error``: it could not be read."""
     from gateway.kanban_home_route import SessionLookupError, read_session_row
-    from hermes_cli import kanban_db as kb
+    from persistence_assembly import profile_scope
+    from hermes_cli import conversations, kanban_db as kb
     sid = str(getattr(args, "session", None) or "").strip()
     if not sid or kb.is_operator_home(sid) or sid.lower() == "none":
         return {}
-    try:
-        row = read_session_row(sid)
+    try:    # a computer where no session was ever made does not have this one either
+        row = read_session_row(sid) if (profile_scope().profile_dir / "state.db").exists() else None
     except SessionLookupError as exc:
         return {sid: {"error": str(exc)}}
+    try:    # the chat it names, whichever chat the call is typed in
+        chat = conversations.of_session(sid)
+    except (conversations.ConversationConflict, conversations.ConversationStoreUnavailable):
+        chat = None
     return {sid: {"row": row and {k: row.get(k) for k in ("id", "session_key", "origin_json", "ended_at", "archived")},
-                  "chat": list(_caller_chats(sid).get(sid, ()))}}
+                  "chat": chat}}
 
 
 def _caller(session: Optional[str] = None) -> dict:
