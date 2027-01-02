@@ -23,7 +23,7 @@ from __future__ import annotations
 import contextlib
 import secrets
 import sqlite3
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from typing import Any, Iterator, Literal, Optional, get_args
 
@@ -511,11 +511,13 @@ def _last_run_key(conn, jid):
 def _adopt(conn, job, jid):
     """The fields decided until now: bring the rows of *job* in step with them. Returns where open rows were not
     (a write made while they could not be read), as ``jobs._occurrence_mismatches`` does."""
-    from cron.jobs import _follow_slots, _occurrence_mismatches, _slots_of
-    from cron.quota_hold import park_edited_slot
+    from cron.jobs import _follow_slots, _occurrence_mismatches, _slot_of_an_edited_expr, _slots_of
+    from cron.quota_hold import UNKNOWN_EXPR, park_edited_slot
     slots = _slots_of(job)
     rows = open_for(conn, jid)
     behind = _occurrence_mismatches(conn, jid, slots, job) if rows else []
+    if _slot_of_an_edited_expr(job, slots):
+        slots = replace(slots, key=UNKNOWN_EXPR)  # the scan then re-anchors it, as it does for a stamped edit
     # A release that did not reach the rows can leave a hold on the right instant.
     for row in rows:
         if row.state in ('due', 'held') and row.due_at == slots.next_at:

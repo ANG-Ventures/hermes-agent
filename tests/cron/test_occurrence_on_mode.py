@@ -1,6 +1,7 @@
 """What a store whose occurrence rows decide owes its jobs (t_48a95c4a)."""
 import contextlib
 import errno
+import json
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -306,6 +307,46 @@ def test_a_kept_connection_does_not_keep_the_wait_of_its_last_user(home, clock):
         scan, edit, again = wait(busy_timeout_s=2.0), wait(), wait(busy_timeout_s=2.0)
     assert (scan[1], edit[1], again[1]) == (2000, rs.BUSY_TIMEOUT_S * 1000, 2000)
     assert scan[0] == edit[0] == again[0]  # one connection
+
+
+# --- the first load of a store that never had rows ---
+
+
+def _legacy(home, next_run_at, **more):
+    """A 2-hourly job in the file of a build that kept no rows, loaded and not yet scanned."""
+    expr = "40 */2 * * *"
+    (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{
+        "id": "legacy000001", "name": "legacy", "prompt": "x", "enabled": True, "state": "scheduled",
+        "schedule": {"kind": "cron", "expr": expr}, "schedule_display": expr, "deliver": "local",
+        "repeat": {"times": None, "completed": 0}, "created_at": "2026-12-01T00:00:00+00:00",
+        "next_run_at": next_run_at, **more}]}), encoding="utf-8")
+    jobs.load_jobs()
+    assert _sql(home, "SELECT count(*) FROM occurrences") == [(0,)]
+    return "legacy000001"
+
+
+def test_a_schedule_edited_before_the_first_load_misses_no_run(home, clock):
+    clock["now"] = datetime.fromisoformat("2026-12-03T19:16:00+00:00")
+    jid = _legacy(home, "2026-12-04T07:10:00+00:00")  # a slot of "10 7 */3 * *"; nothing on the job says so
+    fired = []
+    while clock["now"] <= datetime.fromisoformat("2026-12-04T07:16:00+00:00"):
+        if _dispatch():
+            assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+            fired.append(clock["now"].strftime("%d %H:%M"))
+        clock["now"] += timedelta(minutes=2)
+    assert fired == ["03 20:40", "03 22:40", "04 00:40", "04 02:40", "04 04:40", "04 06:40"]
+
+
+@pytest.mark.parametrize("now, slot, stamp, want", [
+    ("2026-12-03T19:16", "2026-12-04T07:10", {"next_run_expr": "10 7 */3 * *"}, "2026-12-03T20:40"),
+    ("2026-12-04T07:11", "2026-12-04T07:10", {}, "2026-12-04T08:40"),  # due, and not run for the old expression
+    ("2026-12-03T19:16", "2026-12-03T22:40", {}, "2026-12-03T22:40"),  # a slot of the present one is kept
+], ids=["stamped edit", "due slot of the old expression", "slot of the present expression"])
+def test_the_first_load_settles_which_slot_a_job_waits_for(home, clock, now, slot, stamp, want):
+    clock["now"] = datetime.fromisoformat(now + ":00+00:00")
+    jid = _legacy(home, slot + ":00+00:00", **stamp)
+    assert jobs.get_due_jobs() == []
+    assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) == datetime.fromisoformat(want + ":00+00:00")
 
 
 # --- rows that were lost or fell behind ---

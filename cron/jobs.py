@@ -3867,6 +3867,16 @@ def _slots_of(job: Optional[dict[str, Any]]) -> _Slots:
         key_stamped=schedule.get("kind") == "cron" and bool(job.get(NEXT_RUN_EXPR_KEY)))
 
 
+def _slot_of_an_edited_expr(job: dict[str, Any], slots: _Slots) -> bool:
+    """No stamp says which expression ``next_run_at`` came from, and it is no slot of the present one."""
+    if slots.key_stamped or slots.cause != "schedule" or not slots.next_at or job.get("quota_hold_until") \
+            or (job.get("schedule") or {}).get("kind") != "cron":
+        return False
+    raw = datetime.fromisoformat(job["next_run_at"])
+    return _classify_stale_cron_next_run(
+        job["schedule"], raw, _ensure_aware(raw, jobs_time.zone_for_job(job))) == STALE_CRON_EXPR_EDIT
+
+
 def _note_occurrence(job_id: Any, **said: Any) -> None:
     """For the next save in this jobs-lock section: ``ended`` (state of a slot the job gives up), ``claimed`` (the
     ``next_run_at``-style value and cause a fire claim takes), ``finished`` (a run ended; its success), ``unclaimed`` (the slot
