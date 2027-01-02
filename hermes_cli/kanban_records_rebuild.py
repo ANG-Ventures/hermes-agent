@@ -74,7 +74,7 @@ def setup_parser(sub):
     parser.add_argument('--apply', action='store_true', help='Commit the records (default: preview only)')
     parser.add_argument('--undo', action='store_true',
                         help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay. '
-                             'Refused while records.reviews is on')
+                             'Refused while records.reviews or records.decisions is on')
     parser.add_argument('--check', action='store_true',
                         help='Only count what a rebuild would still write, without asking GitHub. Exit 1 while a row of '
                              f"{', '.join(_MANDATORY_TABLES)} is missing, or a card's review, ruling or PR would be lost: until it "
@@ -185,8 +185,9 @@ def _undo(c, links):
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
-    for table in ('pr_authors', 'review_steps'):
-        yield from _delete(c, table, "source='rebuilt'")
+    yield from _delete(c, 'pr_authors', "source='rebuilt'")
+    # A step whose event is pruned is the last copy: no rebuild could write it again.
+    yield from _delete(c, 'review_steps', "source='rebuilt' AND EXISTS (SELECT 1 FROM task_events e WHERE e.id=event_id)")
     yield from _delete(c, f'{links}.pr_links', f"proof IN {state.REBUILT} AND id {noted('pr_links')[:-1]} AND was IS NULL)")
     for row_id, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_links' "
                                         'AND was IS NOT NULL').fetchall():
@@ -1134,11 +1135,8 @@ def _lost(c, said):
         def cited(row):
             ref = c.execute('SELECT session_ref FROM task_comments WHERE id=?', (row.comment_id,)).fetchone()
             return int(row.source_msg) if ref and ref[0] in refs else 0
-        events = [kb._json_dict(r[0]) for r in c.execute(   # the reader takes these with the switch on, too
-            "SELECT payload FROM task_events WHERE task_id=? AND kind='operator_override'", (tid,))]
-        return cited(said) > max((*(cited(row) for row in kb._trusted_decisions(c, tid, 'ruling', 'home')),
-                                  *(kb.ruling_msg_id(str(e.get('reason') or '')) or 0 for e in events
-                                    if sids & set(e.get('by_sessions') or ()))), default=0)
+        return cited(said) > max((decisions.newest_override(c, tid, sids) or 0,
+                                  *(cited(row) for row in kb._trusted_decisions(c, tid, 'ruling', 'home'))))
     if not decisions.opens_its_comment(c, said):
         return False
     if said.kind == 'model_route':
@@ -1223,10 +1221,11 @@ def _command(args):
             board = kanban_board_select.resolve(args)
             path = kb.kanban_db_path(board=board).resolve(strict=True)
             if args.undo:
-                rec._switch_boards(args, 'reviews')   # refuses a pinned board of another home: its switch is not read here
-                if record_switch.mode('reviews', fresh=True) == 'on':
-                    raise ValueError("records.reviews is on and reads the steps and cycles that --undo deletes: "
-                                     "set it to 'off' first; nothing written")
+                for name, rows in (('reviews', 'steps and cycles'), ('decisions', 'rulings')):
+                    rec._switch_boards(args, name)   # refuses a pinned board of another home: its switch is not read here
+                    if record_switch.mode(name, fresh=True) == 'on':
+                        raise ValueError(f"records.{name} is on and reads the {rows} that --undo deletes: "
+                                         "set it to 'off' first; nothing written")
         default = None if copy or board == kb.DEFAULT_BOARD else kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD)
         if default:
             try:

@@ -9,8 +9,9 @@ from dataclasses import dataclass, replace
 from hermes_cli import kanban_records as rec
 
 
-# Every value of decisions.proof. Live writers give the first five; a rebuild and an archive import give the others.
-DECISION_PROOFS = frozenset({"operator", "grant", "worker_run", "machine", "unverified", "rebuilt", "imported"})
+# Every value of decisions.proof. Live writers give the first six (``session``: an override, :func:`record_override`);
+# a rebuild and an archive import give the others.
+DECISION_PROOFS = frozenset({"operator", "grant", "worker_run", "machine", "unverified", "session", "rebuilt", "imported"})
 
 
 @dataclass(frozen=True)
@@ -91,15 +92,38 @@ def override_citation(payload: str | None) -> tuple[int | None, set]:
 
 def record_override(conn: sqlite3.Connection, task_id: str, payload: str | None, now: int, *,
                     by_actor: str | None = None, proof: str = "session") -> None:
-    """What makes it the home's ruling is the session it came from, so ``subject`` is the session. Safe to repeat."""
+    """What makes it the home's ruling is the session it came from, so ``subject`` is the session. Safe to repeat.
+    A live override that cites what a rebuild wrote takes the row over: an undo of the rebuild must leave it."""
     def rows() -> None:
         cited, by = override_citation(payload)
         for session in sorted(by) if cited is not None else ():
+            if proof != "rebuilt":
+                conn.execute("UPDATE decisions SET by_actor = ?, proof = ?, created_at = ? WHERE task_id = ? AND "
+                             "kind = 'override' AND subject = ? AND source_msg = ? AND proof = 'rebuilt'",
+                             (by_actor or "unknown", proof, now, task_id, session, str(cited)))
             conn.execute("INSERT INTO decisions (task_id, kind, subject, value, by_actor, proof, source_msg, created_at) "
                          "SELECT ?, 'override', ?, 'cited', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM decisions WHERE "
                          "task_id = ? AND kind = 'override' AND subject = ? AND source_msg = ?)",
                          (task_id, session, by_actor or "unknown", proof, str(cited), now, task_id, session, str(cited)))
     rec.write(conn, "decisions", rows)
+
+
+def restore_override(conn: sqlite3.Connection, task_id: str, payload: str | None, at: int) -> bool:
+    """The row of an override that a journal replay restored, as the live write made it: only that one writes such a line.
+    False when it failed: a derived row must never cost a recovery the event."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decisions'").fetchone():
+        return True   # a snapshot from before the records
+    conn.execute("SAVEPOINT override_record")
+    try:
+        with rec.replay_as("session", copy=True):   # in this transaction, whatever the switches say
+            record_override(conn, task_id, payload, at)
+    except Exception as exc:  # health: allow BLE001 -- logged, and the caller counts it
+        conn.execute("ROLLBACK TO override_record")
+        rec.failed("decisions", exc, "journal replay")
+        return False
+    finally:
+        conn.execute("RELEASE override_record")
+    return True
 
 
 def newest_override(conn: sqlite3.Connection, task_id: str, sessions: set) -> int | None:

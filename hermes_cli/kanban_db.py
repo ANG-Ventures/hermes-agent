@@ -9989,6 +9989,9 @@ def _append_event(
 ) -> None:
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped).
     ``_status_after`` is board-internal: the status a writer that appends BEFORE its UPDATE lands in. ``seq``: the line's."""
+    if kind == "operator_override" and not conn.in_transaction:   # the event and its decision row, or neither
+        with write_txn(conn, journals=True):
+            return _append_event(conn, task_id, kind, payload, run_id=run_id, _status_after=_status_after, seq=seq)
     if kind in _RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS or kind in _RESPAWN_GUARD_CONTINUATION_KINDS or (
         kind == "dependency_wait" and (payload or {}).get("kind") == "dependency"
     ) or (kind == "reclaimed" and (payload or {}).get("manual") is True):

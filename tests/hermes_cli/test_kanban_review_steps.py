@@ -403,3 +403,16 @@ def test_the_steps_can_be_dropped_for_a_rollback_and_come_back(home, conn):
         assert again.execute("SELECT count(*) FROM review_steps").fetchone()[0] == 0
         _event(again, tid, "blocked", {})
         assert [r[0] for r in again.execute("SELECT kind FROM review_steps")] == ["blocked"]
+
+
+def test_undo_keeps_a_step_whose_event_is_pruned(home, conn):
+    """Nothing could write it again. The steps that their events still tell go, as before."""
+    tid = _handed_and_swapped(conn)
+    conn.execute("DELETE FROM review_steps")
+    base = ("--board", "default", "records", "rebuild")
+    assert _cli(*base, "--apply") == 0
+    first, *rest = [r[0] for r in conn.execute("SELECT event_id FROM review_steps WHERE source = 'rebuilt' ORDER BY event_id")]
+    assert rest
+    conn.execute("DELETE FROM task_events WHERE id = ?", (first,))
+    assert _cli(*base, "--undo", "--apply") == 0
+    assert [r[0] for r in conn.execute("SELECT event_id FROM review_steps WHERE task_id = ?", (tid,))] == [first]
