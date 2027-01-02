@@ -1520,10 +1520,7 @@ class GatewaySlashCommandsMixin(
                 return EphemeralReply(t("gateway.yolo.shared_refused"))
         # Off the loop: the persist is a routing-store write (thread-safe, like AsyncSessionStore's calls).
         outcome = await asyncio.to_thread(switch_gateway_yolo, session_key, enable, store)
-        if outcome == "refused":
-            return EphemeralReply(t("gateway.yolo.enable_refused"))
-        said = "gateway.yolo.enabled" if enable else "gateway.yolo.disabled"
-        return EphemeralReply(t(said if outcome == "saved" else f"{said}_unsaved"))
+        return EphemeralReply(t(f"gateway.yolo.{outcome}"))
 
     async def _handle_verbose_command(self, event: MessageEvent) -> str:
         """Handle /verbose — cycle tool progress display mode (off → new → all → verbose → log) per

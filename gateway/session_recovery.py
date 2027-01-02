@@ -544,7 +544,7 @@ class SessionRecoveryMixin(SessionStoreHost):
                 if stored := self._stored_origin(entry, slack_route=True):
                     entry.origin = stored
                     raw = json.dumps({**json.loads(raw), "origin": stored.to_dict()})
-            elif origin is not None and origin.platform == Platform.SLACK and not origin.scope_id:
+            elif entry and origin is not None and origin.platform == Platform.SLACK and not origin.scope_id:
                 if workspace := self._session_workspace(key, entry.session_id):
                     data = json.loads(raw)
                     raw = json.dumps({**data, "origin": {**data["origin"], "scope_id": workspace}})

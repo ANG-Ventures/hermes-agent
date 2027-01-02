@@ -1647,11 +1647,9 @@ class SessionPersistenceMixin(SessionStoreHost):
             db_failed = db_due and not db_saved
             mirrored: dict[str, int] = {}
             mirror_written = False
-            # With mirroring off, an existing legacy file is still rewritten once when aliases retire, or
-            # the next start imports them again.
-            retires_mirror = bool(retired_keys) and (self.sessions_dir / "sessions.json").exists()
+            replaces_mirror = state.replaces_file(retired_keys, self.sessions_dir / "sessions.json")
             while True:
-                write_mirror = getattr(self, "_write_sessions_json", False) or not db_saved or retires_mirror or state.file_unread
+                write_mirror = getattr(self, "_write_sessions_json", False) or not db_saved or replaces_mirror
                 # A route published while the replace or the mirror write ran is newer than both:
                 # write it back over them, as ``_save_entry`` does after its UPSERT.
                 late = {key: fence for key, fence in list(state.key_persistence_fences.items())
@@ -1678,9 +1676,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                     self._write_routing_mirror(data, db_saved, retired_keys=retired_keys)
                     mirror_written = True
             if db_due:
-                state.mark_db_sync(failed=db_failed)
-            if db_failed:  # the retry is refused for two spellings of one chat unless it retires the old one too
-                state.db_retirements.update(retired_keys - data.keys())
+                state.mark_db_sync(failed=db_failed, retired_keys=retired_keys - data.keys())
             self._finish_routing_file(db_saved)
             state.persisted_routing_generation = generation
             self._valid_routing_keys = set(data)

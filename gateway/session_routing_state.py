@@ -617,12 +617,20 @@ class RoutingIndexState:
     def key_write_lock(self, session_key: str) -> threading.Lock:
         return self.entry_write_stripes[hash(session_key) % len(self.entry_write_stripes)]
 
-    def mark_db_sync(self, *, failed: bool) -> None:
+    def mark_db_sync(self, *, failed: bool, retired_keys: Collection[str] = ()) -> None:
+        """*retired_keys*: those of a failed save. Its retry is refused for two spellings of one chat unless it retires
+        the old one too."""
         self.routing_db_sync_pending = failed
         if failed:
+            self.db_retirements.update(retired_keys)
             self.routing_db_retry_at = time.monotonic() + ROUTING_DB_RETRY_INTERVAL_S
         else:
             self.file_unread = False  # the save that state.db took has replaced the file too
+
+    def replaces_file(self, retired_keys: Collection[str], path: Path) -> bool:
+        """Whether a save that state.db took rewrites an existing sessions.json also with mirroring off: once when
+        aliases retire, or the next start imports them again, and one that could not be read."""
+        return self.file_unread or (bool(retired_keys) and path.exists())
 
     def say_unread(self, exc: Exception) -> None:
         """The index could not be read again. Every look-up tries, so this is said once, then every 5 minutes. The
@@ -758,6 +766,8 @@ class SessionStoreHost:
         def _slack_source_of_key(self, source: SessionSource, key: str) -> Optional[SessionSource]: ...
         def _give_back_claimed_sessions(self) -> None: ...
         def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]: ...
+        @staticmethod
+        def _routing_entry_from_json(key: str, entry_json: str) -> Optional[SessionEntry]: ...
         def _stored_origin(self, entry: SessionEntry, *, slack_route: bool = False) -> Optional[SessionSource]: ...
         def _name_file_workspaces(self, in_file: dict[str, Any], *, db_read: bool) -> None: ...
         def _follow_file_moves(self, entries: dict[str, Any], held: dict[str, Any], in_file: dict[str, Any]) -> None: ...

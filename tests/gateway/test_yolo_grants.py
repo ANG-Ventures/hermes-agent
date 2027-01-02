@@ -13,9 +13,10 @@ from gateway.platforms.event import MessageEvent
 from gateway.session_busy_controls import busy_config
 from persistence.conversation.sessions import NewSession
 from persistence.core.errors import AuthorityRefusal
-from tests.gateway.test_routing_single_store import (  # noqa: F401
-    _discord, _file, _refuse_saves, _routes, _row, _seed_rows, _source, open_store)
+from tests.gateway import test_routing_single_store as routing
+from tests.gateway.test_routing_single_store import _discord, _file, _refuse_saves, _routes, _row, _seed_rows, _source
 
+open_store = routing.open_store  # the fixture
 KEY = "agent:main:telegram:dm:1"
 
 

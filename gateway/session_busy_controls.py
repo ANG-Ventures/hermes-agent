@@ -191,10 +191,10 @@ async def yolo_config(connection, ref, params, write):
         enabled = not enabled if value is None else _YOLO_WORDS[str(value).strip().lower()]
         # Off the loop: the persist is a routing-store write (thread-safe), as in the messaging /yolo.
         outcome = await asyncio.to_thread(switch_gateway_yolo, live.route, enabled, store)
-        if enabled and outcome != 'saved':
+        if enabled and outcome != 'enabled':
             await asyncio.to_thread(switch_gateway_yolo, live.route, False, store)
             raise AuthorityRefusal('storage_unavailable', field='yolo', detail='/yolo is still off: an ON could not be stored')
-        if outcome != 'saved':
+        if outcome == 'disabled_unsaved':
             raise AuthorityRefusal('storage_unavailable', field='yolo',
                                    detail='/yolo is off, but only until the next gateway restart: this could not be stored')
     return {'key': 'yolo', 'value': '1' if enabled else '0', 'scope': 'session'}

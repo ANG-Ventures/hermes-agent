@@ -1446,7 +1446,7 @@ class SessionStore(
             create_kwargs = self._route_create(
                 decision, session_key, source, now, force_new, observed
             )
-        if observed is not None and observed.yolo_grant and not decision.entry.yolo:
+        if observed is not None and observed.yolo_grant and not getattr(decision.entry, "yolo", None):
             self._yolo_grants.revoke(session_key, observed.yolo_grant)  # a reset chat starts without it
         try:
             if decision.needs_save:

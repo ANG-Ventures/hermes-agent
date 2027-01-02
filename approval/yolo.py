@@ -46,18 +46,19 @@ def toggle_session_yolo(session_key: str, enabled: Optional[bool] = None, *, per
 
 def switch_gateway_yolo(session_key: str, enabled: bool, store: Any) -> str:
     """Set the bypass of a route of the gateway's session *store* (None: there is none). Returns what to tell the
-    owner: ``saved``; ``unsaved``: as asked, but only until the next restart; ``refused``: still off, because nothing
-    took the ON. As in ``toggle_session_yolo`` the write runs before the live flip."""
-    outcome = "saved"
+    owner, a ``gateway.yolo`` message: ``enabled``, ``disabled``; with ``_unsaved``: only until the next restart;
+    ``enable_refused``: still off, because nothing took the ON. As in ``toggle_session_yolo`` the write runs before
+    the live flip."""
+    outcome = "enabled" if enabled else "disabled"
     if store is not None:
         try:
             routed = store.set_session_yolo(session_key, enabled)
             if enabled and not (routed and store.yolo_on_is_stored()):
-                outcome = "unsaved"
+                outcome = "enabled_unsaved"
         except Exception:
             logger.warning("failed to persist session yolo=%s for %s", enabled, session_key, exc_info=True)
-            outcome = "refused" if enabled else "unsaved"
-    (approval.enable_session_yolo if enabled and outcome != "refused" else approval.disable_session_yolo)(session_key)
+            outcome = "enable_refused" if enabled else "disabled_unsaved"
+    (approval.enable_session_yolo if outcome.startswith("enabled") else approval.disable_session_yolo)(session_key)
     return outcome
 
 
