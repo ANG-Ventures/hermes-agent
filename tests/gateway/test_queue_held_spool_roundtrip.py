@@ -321,37 +321,65 @@ async def test_an_edited_prompt_stays_behind_an_untouched_one_over_a_restart(tmp
     assert (await _next_process())[1:] == ([], ["one", "two again", "three"])
 
 
+def _begins_during_the_write(monkeypatch, adapter):
+    """The turn on the waiting prompt begins while its file is written. Returns what the turn's row says it holds."""
+    row, write = [], queue_mgmt.spool_followup
+
+    def begins_meanwhile(**call):
+        row.extend(drain_notice.followup_metadata(adapter._pending_messages.pop(KEY)).get(drain_notice.FOLLOWUPS_KEY, ()))
+        return write(**call)
+
+    monkeypatch.setattr(queue_mgmt, "spool_followup", begins_meanwhile)
+    return row
+
+
+async def _runs_once_answered(row):
+    """What the next start runs when the turn with that row was answered before the kill."""
+    runner, _ = _runner()
+    rows = [{"role": "user", "content": "-", "display_metadata": {drain_notice.FOLLOWUPS_KEY: row}},
+            {"role": "assistant", "content": "done"}]
+    runner.session_store = SimpleNamespace(
+        lookup_by_session_key=lambda key: SimpleNamespace(session_id="s"), load_transcript_rows=lambda session_id: rows)
+    await runner._load_restart_followups()
+    return [e.text for e in runner._restore_queue]
+
+
 @pytest.mark.asyncio
-async def test_a_turn_that_begins_while_its_joined_file_is_written_keeps_its_files(tmp_path, monkeypatch):
-    """Every file was deleted, so a kill before the turn was in the transcript lost the prompts. The files it had
-    stay, not the new one: the turn's row may name them already."""
+@pytest.mark.parametrize("prompt", ["first edit", "joined, both held", "joined, one typed later"])
+async def test_a_turn_that_begins_while_its_prompt_is_written_keeps_the_file(tmp_path, monkeypatch, prompt):
+    """The new file was deleted, as the turn's row could not name it: a kill before the turn was in the transcript lost
+    what no older file held, an edit or a prompt that had joined a held one (t_d320d083)."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     before, adapter = _runner()
     before._queue_release_mode = "merged"
     before._session_key_for_source = lambda source: KEY
     before._is_session_running = lambda key: True
     adapter._pending_messages[KEY] = _ev("one")
-    before._enqueue_fifo(KEY, _ev("two"), adapter)
-    queue_mgmt.hold_user_items(before, KEY, adapter)
-    await queue_mgmt.save_queue(before, KEY, adapter)
-    row = []
-    write = queue_mgmt.spool_followup
+    if prompt == "joined, both held":
+        before._enqueue_fifo(KEY, _ev("two"), adapter)
+    if prompt != "first edit":
+        queue_mgmt.hold_user_items(before, KEY, adapter)
+        await queue_mgmt.save_queue(before, KEY, adapter)
+    if prompt == "joined, one typed later":
+        adapter._pending_messages[KEY] = _ev("two")
 
-    def begins_meanwhile(**call):
-        row.extend(drain_notice.followup_metadata(adapter._pending_messages.pop(KEY))[drain_notice.FOLLOWUPS_KEY])
-        return write(**call)
-
-    monkeypatch.setattr(queue_mgmt, "spool_followup", begins_meanwhile)
-    assert queue_mgmt.restage_held(before, KEY, adapter) == 2
-    await async_wait_until(lambda: row and not drain_notice.kept(before).queue_lock.locked(), what="written")
-    assert sorted(map(drain_notice.followup_id, rf.spool_dir().glob("*.json"))) == sorted(row)
-    assert (await _next_process())[1:] == ([], ["one", "two"])
+    row = _begins_during_the_write(monkeypatch, adapter)
+    if prompt == "first edit":
+        queue_mgmt._retype(adapter._pending_messages[KEY], "one\n\ntwo", None)
+        await queue_mgmt.save_queue(before, KEY, adapter)
+    else:
+        assert queue_mgmt.restage_held(before, KEY, adapter) == 2
+    await async_wait_until(lambda: list(rf.spool_dir().glob("*.work-*.json")), what="stored, in work")
+    await async_wait_until(lambda: not drain_notice.kept(before).queue_lock.locked(), what="written")
+    [left] = rf.spool_dir().glob("*.json")
+    assert drain_notice.followup_id(left) in row
+    assert (await _next_process())[1:] == ([], ["one\n\ntwo"]), "killed before the turn is in the transcript"
+    assert await _runs_once_answered(row) == [], "killed after its answer"
 
 
 @pytest.mark.asyncio
-async def test_a_turn_that_begins_while_its_edit_is_written_keeps_its_update(tmp_path, monkeypatch):
-    """A Telegram prompt is on disk as its update. The edit deleted that and then its own file, so a kill before the
-    turn was in the transcript lost the prompt."""
+async def test_a_turn_that_begins_while_its_edit_is_written_runs_as_edited(tmp_path, monkeypatch):
+    """A Telegram prompt is on disk as its update, with the words as first typed: the edit's file takes over from it."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     before, adapter = _runner()
     before._startup_restore_in_progress = False
@@ -364,22 +392,31 @@ async def test_a_turn_that_begins_while_its_edit_is_written_keeps_its_update(tmp
     updates.attach(event, 1)
     async with updates.handing_over(event):
         adapter._pending_messages[KEY] = event
-    row, write = [], queue_mgmt.spool_followup
-
-    def begins_meanwhile(**call):
-        row.extend(drain_notice.followup_metadata(adapter._pending_messages.pop(KEY))[drain_notice.FOLLOWUPS_KEY])
-        return write(**call)
-
-    monkeypatch.setattr(queue_mgmt, "spool_followup", begins_meanwhile)
+    row = _begins_during_the_write(monkeypatch, adapter)
     queue_mgmt._retype(event, "one again", None)
     await queue_mgmt.save_queue(before, KEY, adapter)
-    assert list(rf.spool_dir().glob("*.json")) == [], "not both: it would run twice"
-    [left] = updates.directory.glob("*.json")
-    assert row == [drain_notice.followup_id(left)], "the turn's row answers for it"
 
+    assert (await _next_process())[1:] == ([], ["one again"])
+    assert await _runs_once_answered(row) == []
     after, _ = _runner()
-    found = await UpdateFiles(after, adapter, tmp_path / "updates", 7, lambda: (set(), False)).leftovers()
-    assert [update["text"] for _work, update, _late in found] == ["one"]
+    assert await UpdateFiles(after, adapter, tmp_path / "updates", 7, lambda: (set(), False)).leftovers() == [], "not both"
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_dropped_while_it_is_written_leaves_no_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    adapter._pending_messages[KEY] = event = _ev("one")
+    write = queue_mgmt.spool_followup
+
+    def dropped_meanwhile(**call):
+        queue_mgmt.drop_items(before, "rm", KEY, [adapter._pending_messages.pop(KEY)])
+        return write(**call)
+
+    monkeypatch.setattr(queue_mgmt, "spool_followup", dropped_meanwhile)
+    queue_mgmt._retype(event, "one again", None)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    assert list(rf.spool_dir().glob("*")) == []
 
 
 @pytest.mark.asyncio

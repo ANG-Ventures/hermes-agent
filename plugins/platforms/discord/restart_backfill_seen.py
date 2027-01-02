@@ -278,6 +278,8 @@ class SeenChatsState:
         while len(self._taken) > self._MAX_TAKEN:
             self._taken.popitem(last=False)
         self._joined.pop(mid, None)  # it runs by itself now
+        if swept:  # its row will not hold what was joined to it
+            self._joined = {other: turn for other, turn in self._joined.items() if turn != mid}
         rec = self._seen.get(cid)
         if rec is not None:
             rec["o"].discard(mid)
