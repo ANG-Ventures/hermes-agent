@@ -7,8 +7,8 @@ from typing import Any, Mapping, Sequence
 from session_rules import origin
 from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS
 from session_rules.turns import (
-    ABSORBED_MESSAGE_UIDS, _without_replay_frame, message_uid_or_none, opened_turn, restates_inflight_request, uid_list,
-    user_originated_turn_view,
+    ABSORBED_MESSAGE_UIDS, _opens_with_replay_frame, _without_replay_frame, message_uid_or_none, opened_turn,
+    restates_inflight_request, uid_list, user_originated_turn_view,
 )
 
 Row = dict[str, Any]
@@ -25,8 +25,12 @@ def as_opener(row: Row) -> Row:
 
 def without_replay_frame(content: Any, row: Row) -> Any:
     """*content*, which a client's /retry sends of the stored *row*, without the compressor's words to the model in front
-    of a restated request. As stored unless ``records.message_origin`` is on."""
-    return _without_replay_frame(content) if origin.switched_on() and restates_inflight_request(row) else content
+    of a restated request: a request stored as parts (one with an image) gets them again at each restatement. As stored
+    unless ``records.message_origin`` is on."""
+    if origin.switched_on() and restates_inflight_request(row):
+        while _opens_with_replay_frame(content):
+            content = _without_replay_frame(content)
+    return content
 
 
 def _is_notice(row: Mapping[str, Any]) -> bool:

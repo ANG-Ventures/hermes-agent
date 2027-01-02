@@ -188,6 +188,30 @@ async def test_a_retry_leaves_out_the_compressors_words_in_front_of_a_restated_r
         assert target == 'absent' and sent == frame + asked['content']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('times', [1, 2, 3])
+async def test_a_retry_leaves_out_every_line_the_compressor_put_before_a_request_with_an_image(
+        tmp_path, monkeypatch, mode, times):
+    """Restated by the compressor's own step, which puts its line before the parts again each time."""
+    from agent.context_compressor import ContextCompressor
+    from session_rules import turns
+    asked = [{'type': 'text', 'text': 'what is this?'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]
+    compressor = ContextCompressor(model='fake-model', config_context_length=100_000, quiet_mode=True)
+    summary = {'role': 'user', 'content': f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}',
+               turns.COMPRESSED_SUMMARY_METADATA_KEY: True}
+    row = {'role': 'user', 'content': asked, 'origin': 'human'}
+    for _ in range(times):
+        row = compressor._reappend_inflight_user_task([dict(summary), ANSWER], row)[-1]
+    frame = {'type': 'text', 'text': turns._INFLIGHT_TASK_REPLAY_HEADER + '\n'}
+    assert row['content'] == [frame] * times + asked
+    target, sent, _kept = await _retried(tmp_path, monkeypatch, mode, row, ANSWER)
+    if mode == 'on':
+        assert target == sent == asked
+    else:
+        assert target == 'absent' and sent == row['content']
+
+
 @pytest.mark.parametrize('later', [
     {'content': 'a note no turn ran for', 'display_kind': 'internal_notification'},
     {'content': 'handed to the running turn', 'origin': 'wake', 'display_kind': 'gateway_notice'}])
