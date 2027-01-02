@@ -249,9 +249,9 @@ def test_a_worker_card_is_not_pinned_for_what_ssh_serves(board, capsys, tmp_path
     assert _body(tid) == before and _events(tid, ksbp.OVERRIDE_EVENT) == []
 
 
-def test_a_card_no_worker_runs_keeps_the_plain_override(board):
-    args = _parse("create", "flash", "--body", PINNED, "--unhomed", "--assignee", "human:apollo",
-                  "--studio-pin-ok", "the board is on the Studio's USB port")
-    assert kc._cmd_create(args) == 0
+def test_only_a_card_no_worker_runs_takes_a_plain_override(board):
+    flags = ("--body", PINNED, "--unhomed", "--studio-pin-ok", "the board is on the Studio's USB port")
+    assert kc._cmd_create(_parse("create", "flash", *flags, "--assignee", "peer")) == 2
+    assert kc._cmd_create(_parse("create", "flash", *flags, "--assignee", "human:apollo")) == 0
     [tid] = _ids()
     assert len(_events(tid, ksbp.OVERRIDE_EVENT)) == 1
