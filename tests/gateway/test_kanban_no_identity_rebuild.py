@@ -386,6 +386,39 @@ def test_a_resumed_import_lists_a_board_whose_open_claim_only_its_rows_have(requ
         assert still["key"] in fresh.claims() and set(fresh.handbacks()) == {"report"}
 
 
+def test_a_report_settled_in_the_files_stays_settled_when_the_import_mark_is_lost(request):
+    """The file without the rows' mark was written with the switch off: it, not the older rows, says what is owed.
+    The report of a deleted card, which only its board has (``lab``), is kept."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        for event, did in ((1, "settled"), (2, "owed")):
+            claim = _claim_on(board, slug, tid, event)
+            assert state.claim(claim["key"], claim)
+            report = dict(claim_key=claim["key"], parts=["turn"], turn="text")
+            state.update_claim(claim["key"], state="terminal", outcome="approve", handback=(f"{slug}-{did}", report))
+    closed = _claim_on(board, "lab", _named_board("lab"))
+    assert state.claim(closed["key"], closed)
+    state.update_claim(closed["key"], state="terminal", outcome="approve")
+    with db.connect_closing(board="lab") as conn:
+        gone = kb.create_task(conn, title="gone", assignee="worker")
+    _retire_report(board, "lab", gone)
+    switch(board.home, owed_wakes="off")
+    files = bw.BoomerangWakeState()
+    assert set(files.handbacks()) == {"default-settled", "default-owed", "ops-settled", "ops-owed", "kept"}
+    files.drop_handback("kept")
+    for slug in ("default", "ops"):
+        files.drop_handback(f"{slug}-settled")
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert set(fresh.handbacks()) == {"default-owed", "ops-owed"} and set(fresh.dead_letters()) == {"kept"}
+
+
 def test_a_failed_claim_on_a_named_board_spends_no_retry(request):
     """An older counter of the card is on ``default``: what a claim spends is still written with the claim."""
     import pytest
