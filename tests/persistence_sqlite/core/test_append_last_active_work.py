@@ -1,7 +1,8 @@
 """An append keeps the session's list recency with work that does not grow with the batch (t_bf71cab6).
 
-Every statement gives up the GIL. In a process with dozens of busy agents the writer then waits to get it back, with
-the state.db writer mutex held: on 2027-01-01 appends held it 2 to 5 s on 5 ms of CPU.
+Every statement gives up the GIL, and the writer then waits for the process's other busy threads to get it back, with
+the state.db writer mutex held. At normal priority beside 6 busy threads (macOS, the gateway's case) one append held it
+296 ms on average with this work done per message, 218 ms with it done once.
 """
 
 import sys
