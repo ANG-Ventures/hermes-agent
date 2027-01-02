@@ -18,6 +18,7 @@ from agent.lane_facts import WITHOUT_A_TABLE, ever_pools, lane_of, pool_words, p
 from agent.relay_lanes import SEAT_PIN_RE, _LANE_RE
 from hermes_constants import hermes_home_key
 
+logger = logging.getLogger(__name__)
 
 # t_7a8dead1: CLIProxyAPI answers a model call with ``X-Cpa-Trace-Id: <UTC time>-<login index>-<request id>``;
 # the request id (a UUID) is the primary key of the proxy's own usage row (``external_calls.request_id``).
@@ -1505,7 +1506,6 @@ def note_fork_first_response(agent, headers, usage) -> None:
     read, write, fresh = usage.cache_read_tokens, usage.cache_write_tokens, usage.input_tokens
     total = read + write + fresh
     share = f"{read / total:.4f}" if total else "n/a"
-    import logging
 
     # t_c503c92a: a direct lane with no prompt cache has nothing to miss; the line says so instead of a cold read.
     note = ' lane_cache=none ("no cache on this lane")' if getattr(agent, "_fork_lane_cache", None) == "none" else ""

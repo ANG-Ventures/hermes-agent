@@ -132,6 +132,15 @@ def test_an_endpoint_that_did_not_ask_gets_no_id(gate, turn, entry):
     assert rh.CALL_ID_HEADER not in gate.posts[0][1]
 
 
+def test_an_unreadable_config_sends_the_request_without_an_id(gate, turn, monkeypatch):
+    def unreadable(_base_url):
+        raise OSError("config.yaml")
+
+    monkeypatch.setattr("hermes_cli.config_providers.custom_provider_wants_call_id", unreadable)
+    assert turn(send_call_id=True) == [None]
+    assert rh.CALL_ID_HEADER not in gate.posts[0][1]
+
+
 def test_the_glm_gate_needs_no_setting_and_keeps_its_session_header(gate, turn):
     recorded = turn(name="spark-glm53")
     headers = gate.posts[0][1]
