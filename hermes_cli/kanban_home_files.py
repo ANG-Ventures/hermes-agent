@@ -433,7 +433,7 @@ def check(root: Path, sent: dict) -> dict:
     holds = {unit: _own_hold(root, unit, digest) for unit, digest in sent["digests"].items()}
     profiles = {unit: _take_profile(root, unit[len(_PROFILE):], content, "", dry=True)
                 for unit, content in sent["content"].items() if unit.startswith(_PROFILE)}
-    return {unit: why for unit, why in {ROLES_STATE: _drops_a_drain(root, sent), **holds, **profiles, **files}.items() if why}
+    return {unit: why for unit, why in {**holds, ROLES_STATE: _drops_a_drain(root, sent), **profiles, **files}.items() if why}
 
 
 def staged_path(root: Path, token: str) -> Path:

@@ -135,7 +135,7 @@ def test_a_new_home_must_reach_three_in_four_of_the_active_pool_hosts(tmp_path, 
     old = {"host": "the-studio", "commit": "c", "pool_hosts": 5}
 
     def judged(origin=""):
-        fit = {**fitness.fit(tmp_path), "host": "gpu", "commit": "c", "guest_off": ""}
+        fit = {**fitness.fit(tmp_path), "host": "gpu", "commit": "c", "guest_off": "", "backup_fault": ""}
         fitness.refuse_unfit(old, fit, origin)
         return fit["pool_hosts_active"], fit["pool_hosts_answered"], fit["pool_hosts_silent"]
     assert judged() == (4, 4, [])
@@ -155,7 +155,7 @@ def test_a_pool_with_every_host_draining_is_no_pool_for_a_home_that_starts_no_ca
     key.write_text("k")
     _pool(tmp_path, key, {"h1": "draining", "h2": "draining"})
     monkeypatch.setattr(kco, "_run", lambda *_a, **_kw: SimpleNamespace(returncode=255))
-    fit = {**fitness.fit(tmp_path), "host": "gpu", "commit": "c", "guest_off": ""}
+    fit = {**fitness.fit(tmp_path), "host": "gpu", "commit": "c", "guest_off": "", "backup_fault": ""}
     for placed in (2, 0):               # whether or not the old home places cards on a pool
         old = {"host": "the-studio", "commit": "c", "pool_hosts": placed}
         for origin in ("", "the-studio"):

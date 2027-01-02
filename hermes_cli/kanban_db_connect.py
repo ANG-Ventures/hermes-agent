@@ -417,7 +417,7 @@ class TickLockWindow:
         _stamp_tick_lock(self._state.handle, self._state.who)
         self._held_since = now = self._clock()
         self._unlocked_s, self._released_since = self._unlocked_s + now - self._released_since, None
-        refuse_if_away(self._db_path)
+        refuse_if_away(self._db_path)  # ty: ignore[invalid-argument-type]  (a lock held here has a path)
         return True
 
     def held_s(self) -> float:
