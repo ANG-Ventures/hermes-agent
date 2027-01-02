@@ -1326,7 +1326,8 @@ def _named_homes(args: argparse.Namespace) -> dict:
         row = read_session_row(sid)
     except SessionLookupError as exc:
         return {sid: {"error": str(exc)}}
-    return {sid: {"row": row and {k: row.get(k) for k in ("id", "session_key", "origin_json", "ended_at", "archived")}}}
+    return {sid: {"row": row and {k: row.get(k) for k in ("id", "session_key", "origin_json", "ended_at", "archived")},
+                  "chat": list(_caller_chats(sid).get(sid, ()))}}
 
 
 def _caller(session: Optional[str] = None) -> dict:

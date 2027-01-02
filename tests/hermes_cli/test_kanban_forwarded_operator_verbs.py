@@ -99,6 +99,38 @@ def test_rehome_knows_the_chat_of_a_session_of_the_callers_computer(away, hosts,
     assert unknown.returncode == 1 and "has no chat to route to (unknown-session)" in unknown.stderr
 
 
+def test_a_chat_of_the_callers_computer_keeps_its_cards_over_a_new_session(away, hosts):
+    """Its conversation goes along with a rehome, and closeout matches cards by the setting of the board's home."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from hermes_cli import conversations
+    a, b, card = away
+    (b / "config.yaml").write_text("records:\n  card_homes: 'on'\n")       # the old home has no such switch
+    chat = SessionSource(platform=Platform.DISCORD, chat_id="chat-a", chat_type="group", user_id="u1")
+    key = "agent:main:discord:group:chat-a"
+    _session_on_a(a, "sess-a")
+    cid = conversations.upsert(chat, profile="default", session_key=key, session_id="sess-a")
+    done = _cli("rehome", card, "--session", "sess-a")
+    assert done.returncode == 0, done.stderr
+    assert _on(hosts, "b", lambda conn: tuple(conn.execute(
+        "SELECT session_id, home_conversation_id FROM tasks WHERE id=?", (card,)).fetchone())) == ("sess-a", cid)
+    _session_on_a(a, "sess-a2")
+    assert conversations.upsert(chat, profile="default", session_key=key, session_id="sess-a2") == cid
+    closeout = _cli("session-closeout", "sess-a2", "--no-network", "--json")
+    assert closeout.returncode == 0 and json.loads(closeout.stdout)["cards_listed"] == [card], closeout
+
+
+@pytest.mark.parametrize("verb", ["rehome", "edit"])
+def test_a_session_only_the_boards_home_has_is_found_there(away, hosts, verb):
+    a, b, card = away
+    _session_on_a(a, "sess-other")
+    _session_on_a(b, "sess-b")
+    done = _cli(verb, card, "--session", "sess-b")
+    assert done.returncode == 0, done.stderr
+    assert _on(hosts, "b", lambda conn: (kb.get_task(conn, card).session_id, [
+        s["chat_id"] for s in kbn.list_notify_subs(conn, card)])) == ("sess-b", ["chat-a"])
+
+
 def test_rehome_says_when_the_callers_sessions_cannot_be_read(away, hosts):
     a, _b, card = away
     (a / "state.db").write_bytes(b"not a database, and long enough to be read as one" * 40)

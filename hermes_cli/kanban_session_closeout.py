@@ -201,10 +201,15 @@ def header_counts(root: Path, sids: list[str], where: Optional[tuple] = None) ->
     return dict(by), total, per
 
 
-def home_rows(sids: list[str], where: list) -> dict:
-    """On the board's home (``kanban_coordinator.READERS``): what :func:`board_rows` reads from the boards. ``where`` is
-    the caller's ``kanban_db.home_filter``: which cards are a chat's is known where its sessions are."""
+def home_rows(sids: list[str], known: dict, operator: bool) -> dict:
+    """On the board's home (``kanban_coordinator.READERS``): what :func:`board_rows` reads from the boards. ``known``
+    (session: the ids of its chat) and ``operator`` come from where the sessions are; how cards are matched with them is
+    this board's setting."""
+    from hermes_cli import kanban_db_notify as kbn
+
     root = kanban_db.kanban_home()
+    kbn.forwarded_chats.update({sid: tuple(ids) for sid, ids in known.items()})
+    where = kanban_db.home_filter(sids, operator=operator)
     return {"cards": load_cards(root, sids, where), "counts": header_counts(root, sids, where)}
 
 
@@ -218,7 +223,9 @@ def board_rows(root: Path, sids: list[str]) -> tuple[tuple[list[dict], list[str]
         return load_cards(root, sids), header_counts(root, sids)
     if refusal := kco._not_forwarded(pointer, reads=True):
         raise kco.KanbanBoardAway(refusal)
-    found = kco.at_home("closeout-rows", pointer, sids=sids, where=kanban_db.home_filter(sids))
+    known = {sid: ids for s in sids for sid, ids in kco._caller_chats(s).items()}
+    operator = any(kanban_db.session_owner_profile(s) in kanban_db.OPERATOR_PROFILES for s in sids)
+    found = kco.at_home("closeout-rows", pointer, sids=sids, known=known, operator=operator)
     cards, unreadable = found["cards"]
     for card in cards:
         card["_pr_refs"] = [tuple(ref) for ref in card["_pr_refs"]]
