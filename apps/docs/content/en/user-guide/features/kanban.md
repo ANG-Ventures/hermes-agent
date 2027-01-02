@@ -1540,11 +1540,11 @@ hosts only) without the host's logins and without a network. Its one way out is 
 be a relay door on the pool host's own loopback. It has no web tools, no `gh` and no fallback route. It may use 4 GiB of
 memory, its files included, and needs a systemd user manager on the host for that limit. Of the profile it is
 sent the numbers and switches of the config, the model route and the model provider plugins. No child starts when one of
-those files holds a known credential of the profile, or when one of the profile's credential files cannot be read. No such
+those files holds a known credential of the profile, or when one of the profile's credential files cannot be read whole (a line of `.env` that gives no value counts). No such
 type can say `pool` yet.
 
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
-`kanban_attachments` and `kanban_attachment_read`, each for the event's own card only, and its answer
+`kanban_attachments` and `kanban_attachment_read`, each for the event's own card only and without its parents' results or its assignee's other work, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
 A gateway that still runs code from before the grant gets no answer, and the reason says to restart it.
 The gateway has a one-use grant minted for each event (`boomerang_helper_grant` on the card: a digest, the event and an

@@ -7,7 +7,7 @@ filter that looks for credentials misses the ones in a command, a prompt or a UR
   gate and :data:`TEXTS`. No MCP server, no plugin, no prompt, no command.
 - Of the files: the model providers' plugins, for the route's address. No enabled plugin, no ``SOUL.md``.
 - :func:`check` then looks for the profile's known credentials in all of it and in the helper's task, and one found
-  there starts no helper. A credential file that is there and could not be read starts none either.
+  there starts no helper. A credential file that is there and could not be read whole starts none either.
 
 What that look does not find: a credential in another form than its file has it (base64, hex, percent-encoded, packed, cut
 in two, without a slash the file has at its end), one of fewer than 8 characters, a word or a host name under a
