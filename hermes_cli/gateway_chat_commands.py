@@ -49,9 +49,11 @@ def _user_turns(snapshot, requests=False):
     row a wake or a continuation opened a turn with."""
     from session_rules.turns import user_originated_turn_view
     from session_rules.origin import reader_batch
+    from session_rules.display_kinds import AUTO_CONTINUE_DISPLAY_KIND
+    kinds = (None, "", "steer", *((AUTO_CONTINUE_DISPLAY_KIND,) if requests else ()))
     with reader_batch():
         return [row for row in snapshot.get("messages", [])
-                if type(row.get("row_id")) is int and row.get("display_kind") in (None, "", "steer")
+                if type(row.get("row_id")) is int and row.get("display_kind") in kinds
                 and not row.get("archived") and user_originated_turn_view(row, requests) is not None]
 
 

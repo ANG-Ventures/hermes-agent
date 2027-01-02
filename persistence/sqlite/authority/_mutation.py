@@ -226,7 +226,7 @@ def _rewind(holder, conn, session_id, payload):
                                 detail='target user message is no longer in session history')
     # A composite compaction carrier (summary + the next ask in one row) keeps its handoff, as
     # main's rewind does; the receipt reports the live ask, so /retry resubmits it, not the summary.
-    live = _carrier_live_view(holder, conn, physical, payload['target_message_id'])
+    handoff, live = _request_view(holder, conn, physical, payload['target_message_id'])
     if half_turn:
         from persistence.core.errors import RewindWouldOrphanError
         from ..conversation._store.fork_undo import _raise_if_rewind_would_orphan_tool
@@ -234,17 +234,16 @@ def _rewind(holder, conn, session_id, payload):
             _raise_if_rewind_would_orphan_tool(holder, physical, payload['target_message_id'], conn=conn)
         except RewindWouldOrphanError as exc:  # retryable, as the chat /undo reports it
             raise AuthorityRefusal('session_busy') from exc
+    carrier = handoff is not None and live is not None
     target, ids, head, replacement = rewind_in_transaction(holder, conn, physical, payload['target_message_id'],
-        preserve_compaction_handoff=live is not None or payload.get('preserve_compaction_handoff', False),
+        preserve_compaction_handoff=carrier or payload.get('preserve_compaction_handoff', False),
         require_user_role=not half_turn)
     # Receipts are JSON: publish the same public message shape get_messages() returns (decoded
     # content/tool_calls, no internal display_identity BLOB / display_order).
     target = _row_to_message_dict(holder, target, warn_context='rewind receipt', summary_flag=True)
+    # /retry, /undo: the typed ask, not the placeholder nor a task list joined to it
     stored = target.copy()
-    if live is not None:
-        target['content'] = live.get('content')
-    target['content'] = typed_prompt_content(target.get('content'), target)  # /retry, /undo: the typed ask, not the placeholder
-    target['content'] = without_replay_frame(target['content'], stored)
+    target['content'] = without_replay_frame(typed_prompt_content((live or target).get('content'), target), stored)
     conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
     return {session_id, physical}, {'rewound_count': len(ids), 'rewound_ids': ids, 'target_message': target,
         'new_head_id': head, 'replacement_message_id': replacement}
@@ -307,14 +306,14 @@ def _summarized_by_compaction(conn, physical, message_id):
     return row['session_id'] in lineage
 
 
-def _carrier_live_view(holder, conn, session_id, message_id):
+def _request_view(holder, conn, session_id, message_id):
+    """``(handoff, live)`` of the target row: the ask the client validated, which is what its /retry sends."""
     from session_rules.turns import split_user_originated_turn
     from ..conversation._store.messages import _row_to_message_dict
     row = conn.execute('SELECT * FROM messages WHERE id=? AND session_id=? AND active=1',
                        (message_id, session_id)).fetchone()
     message = row and _row_to_message_dict(holder, row, warn_context='rewind target', summary_flag=True)
-    handoff, live = split_user_originated_turn(as_opener(message), requests=True) if message else (None, None)
-    return live if handoff is not None else None
+    return split_user_originated_turn(as_opener(message), requests=True) if message else (None, None)
 
 
 def _import(holder, conn, session_id, payload, *, owner, memberships):

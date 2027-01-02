@@ -189,27 +189,51 @@ async def test_a_retry_leaves_out_the_compressors_words_in_front_of_a_restated_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
-@pytest.mark.parametrize('times', [1, 2, 3])
+@pytest.mark.parametrize('mode,times,quoted,replayed', [
+    *((mode, times, 0, False) for mode in ('off', 'shadow', 'on') for times in (1, 2, 3)),
+    ('off', 1, 1, False), ('shadow', 1, 1, False), ('on', 1, 1, False), ('on', 3, 2, True)])
 async def test_a_retry_leaves_out_every_line_the_compressor_put_before_a_request_with_an_image(
-        tmp_path, monkeypatch, mode, times):
-    """Restated by the compressor's own step, which puts its line before the parts again each time."""
+        tmp_path, monkeypatch, mode, times, quoted, replayed):
+    """Restated by the compressor's own step, which puts its line before the parts again each time. The same line sent
+    by the person stays, also when a restart reads the row back between two compactions (*replayed*)."""
+    from agent.message_metadata import replay_metadata_fields
     from agent.context_compressor import ContextCompressor
     from session_rules import turns
-    asked = [{'type': 'text', 'text': 'what is this?'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]
+    frame = {'type': 'text', 'text': turns._INFLIGHT_TASK_REPLAY_HEADER + '\n'}
+    asked = [*[frame] * quoted, {'type': 'text', 'text': 'what is this?'},
+             {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]
     compressor = ContextCompressor(model='fake-model', config_context_length=100_000, quiet_mode=True)
     summary = {'role': 'user', 'content': f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}',
                turns.COMPRESSED_SUMMARY_METADATA_KEY: True}
     row = {'role': 'user', 'content': asked, 'origin': 'human'}
     for _ in range(times):
         row = compressor._reappend_inflight_user_task([dict(summary), ANSWER], row)[-1]
-    frame = {'type': 'text', 'text': turns._INFLIGHT_TASK_REPLAY_HEADER + '\n'}
+        if replayed:
+            row = {'role': 'user', 'content': row['content'], 'origin': 'human', **replay_metadata_fields(row)}
     assert row['content'] == [frame] * times + asked
     target, sent, _kept = await _retried(tmp_path, monkeypatch, mode, row, ANSWER)
     if mode == 'on':
         assert target == sent == asked
     else:
         assert target == 'absent' and sent == row['content']
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_request_restated_before_its_lines_were_counted_leaves_out_all_of_them(tmp_path, monkeypatch):
+    """Nothing in such a row tells the person's line from the compressor's, and a further compaction does not guess."""
+    from agent.context_compressor import ContextCompressor
+    from session_rules import retry, turns
+    frame = {'type': 'text', 'text': turns._INFLIGHT_TASK_REPLAY_HEADER + '\n'}
+    asked = [{'type': 'text', 'text': 'what is this?'}]
+    row = {'role': 'user', 'content': [frame, frame, *asked], 'origin': 'human',
+           'display_metadata': {turns.INFLIGHT_TASK_RESTATEMENT: True}}
+    summary = {'role': 'user', 'content': f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}',
+               turns.COMPRESSED_SUMMARY_METADATA_KEY: True}
+    compressor = ContextCompressor(model='fake-model', config_context_length=100_000, quiet_mode=True)
+    again = compressor._reappend_inflight_user_task([summary, ANSWER], row)[-1]
+    assert again['content'] == [frame, *row['content']] and retry.RESTATEMENT_FRAMES not in again['display_metadata']
+    target, sent, _kept = await _retried(tmp_path, monkeypatch, 'on', again, ANSWER)
+    assert target == sent == asked
 
 
 @pytest.mark.parametrize('later', [

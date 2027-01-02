@@ -1,4 +1,5 @@
-"""With ``records.message_origin`` off or in shadow, keeping the row that opened a turn changes no answer.
+"""With ``records.message_origin`` off or in shadow, keeping the row that opened a turn changes no answer,
+but for a crash recovery's row.
 
 ``_base_*`` are the two functions as they were before that change (6a693e9b64f). Each is compared with today's, row for
 row, over the kinds of row a transcript stores. Both go when the switch does."""
@@ -37,10 +38,14 @@ CONTENTS = {
     "image": [{"type": "text", "text": WAKE}, IMAGE],
     "summary and image": [{"type": "text", "text": f"{HEAD}\n\n{WAKE}"}, IMAGE],
 }
+# The ones that ask something when a crash recovery's row holds them.
+RESUMED_REQUESTS = {"plain", "goal", "system note", "steer", "image", "summary and request", "request and summary",
+                    "summary and image"}
 EXTRAS = {
     "": {}, "summary flag": {turns.COMPRESSED_SUMMARY_METADATA_KEY: True},
     "notice": {"display_kind": "internal_notification"}, "gateway notice": {"display_kind": "gateway_notice"},
-    "resume": {"display_kind": "auto_continue"}, "hidden": {"display_kind": "hidden"},
+    "resume": {"display_kind": "auto_continue"},
+    "stored resume": {"display_kind": "auto_continue", "api_content": "as sent", "timestamp": 5.0, "_row_id": 7}, "hidden": {"display_kind": "hidden"},
     "steer": {"display_kind": turns.STEER_DISPLAY_KIND},
     "nudge flag": {"_pre_verify_synthetic": True}, "sidecar": {"api_content": "as sent", "timestamp": 5.0},
     "joined": {turns.MERGED_TURN_PREFIX: "first"}, "broken layout": {"display_metadata": {"origin_spans": [["wake", None, 1]]}},
@@ -151,8 +156,21 @@ def mode(request, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow"], indirect=True)
-def test_no_answer_changes(mode):
-    assert _split_differences() == []
+def test_only_a_crash_recoverys_row_changes(mode):
+    """It opened a turn with its request in it, and /retry passed over it in every mode (Prism 033c013211c2). To a reader
+    of requests it is the same row without its kind; to a reader of authors, and for any other row, nothing changes."""
+    changed = set()
+    for row in rows():
+        before, _row = split_answer(_base_split_user_originated_turn, row)
+        assert split_answer(turns.split_user_originated_turn, row) == (before, row)
+        resumed = row.get("display_kind") == "auto_continue"
+        plain = {key: value for key, value in row.items() if not (resumed and key == "display_kind")}
+        expected, _row = split_answer(_base_split_user_originated_turn, plain)
+        assert split_answer(lambda m: turns.split_user_originated_turn(m, requests=True), row) == (expected, row)
+        if expected != before:
+            assert resumed
+            changed.add(next(name for name, content in CONTENTS.items() if content == row["content"]))
+    assert changed == RESUMED_REQUESTS
     assert _compaction_differences() == []
 
 

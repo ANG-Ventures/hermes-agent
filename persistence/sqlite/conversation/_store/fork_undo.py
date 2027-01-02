@@ -6,6 +6,7 @@ import json
 
 from persistence.core.errors import RewindWouldOrphanError
 from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.mutation_transcript import turn_follows
 
 
 def _active_duplicate_tool_result_ids(conn, session_id: str) -> dict:
@@ -88,6 +89,9 @@ def restore_ids(holder: StoreHolder, session_id: str, ids: list[int]) -> int:
     Idempotent: rows that are already active, from another session, or
     absent are skipped. ``redo_count`` is intentionally not bumped here;
     the shared undo/redo core owns that single command-level counter.
+
+    0 when a newer turn follows the first of them (``turn_follows``): an agent writes its turn's rows
+    itself, so the chat's in-memory undo stack is not told of it. The handoff a rewind left behind is no turn.
     """
     bounded_ids = [int(i) for i in ids]
     if not bounded_ids:
@@ -95,12 +99,11 @@ def restore_ids(holder: StoreHolder, session_id: str, ids: list[int]) -> int:
 
     def _do(conn):
         placeholders = ",".join("?" for _ in bounded_ids)
-        cursor = conn.execute(
-            f"UPDATE messages SET active = 1 "
-            f"WHERE session_id = ? AND id IN ({placeholders}) AND active = 0",
-            (session_id, *bounded_ids),
-        )
-        return cursor.rowcount
+        match = f"session_id = ? AND id IN ({placeholders}) AND active = 0"
+        first = conn.execute(f"SELECT MIN(id) FROM messages WHERE {match}", (session_id, *bounded_ids)).fetchone()[0]
+        if first is None or turn_follows(holder, conn, session_id, first, handoffs=False):
+            return 0
+        return conn.execute(f"UPDATE messages SET active = 1 WHERE {match}", (session_id, *bounded_ids)).rowcount
 
     return holder._execute_write(_do)
 

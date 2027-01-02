@@ -16,7 +16,7 @@ from typing import Any, Optional
 from uuid import uuid4
 
 from persistence.conversation.messages import CONTENT_JSON_PREFIX, CONTENT_REFUSED_DISPLAY_KIND
-from session_rules.display_kinds import GATEWAY_NOTICE_DISPLAY_KIND
+from session_rules.display_kinds import AUTO_CONTINUE_DISPLAY_KIND, GATEWAY_NOTICE_DISPLAY_KIND
 from session_rules.recovery import (
     PROVISIONAL_FINISH_REASONS, is_projected_orphan, project_partial_batches, project_store_read_batches,
 )
@@ -373,7 +373,9 @@ def withheld_prompt_text(message: Any) -> Optional[str]:
 def typed_prompt_content(content: Any, message: Any) -> Any:
     """*content* (a rewind's live view of *message*) with the withheld placeholder swapped back for what
     the user typed: ``/retry`` re-submits the real ask so the hook decides again, and ``/undo`` restores it
-    to the composer. Never the placeholder as a new prompt."""
+    to the composer. Never the placeholder as a new prompt, nor with the task list a compaction joined to it."""
+    from session_rules import origin
+    content = origin.without_notes(content, message)
     typed = withheld_prompt_text(message)
     if typed is None:
         return content
@@ -893,8 +895,11 @@ def _strip_context_summary_handoff_message(message):
 
 
 def split_user_originated_turn(message, requests: bool = False):
-    """``_split_turn`` by who wrote the row. *requests*: a row a wake or a continuation opened a turn with counts too."""
+    """``_split_turn`` by who wrote the row. *requests*: a row a wake or a continuation opened a turn with counts too,
+    and in every mode the one a crash recovery opened it with: its kind says nobody typed it, not that it asks nothing."""
     from session_rules import origin
+    if requests and isinstance(message, dict) and message.get("display_kind") == AUTO_CONTINUE_DISPLAY_KIND:
+        message = {key: value for key, value in message.items() if key != "display_kind"}
     facts = origin.reader(message)
     if not facts:
         return _split_turn(message)

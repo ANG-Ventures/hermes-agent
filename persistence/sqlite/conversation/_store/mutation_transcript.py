@@ -62,23 +62,43 @@ def rewind_in_transaction(holder, conn, session_id, target_message_id, *,
     return target_row, ids, head_id, replacement_message_id
 
 
+def turn_follows(holder, conn, session_id, row_id, *, handoffs=True):
+    """Whether a newer turn now follows the cut at *row_id*: rows taken back there would land in front of it.
+
+    A user row that asks something is one, and a compaction handoff unless *handoffs* is false. A turn nobody typed is
+    one once it was answered: a notice's own row can also be a delivery no turn ran for, so the answer tells. So can a
+    cron or webhook report copied into the chat."""
+    from session_rules.origin import is_copied_report
+    from session_rules.turns import is_compaction_summary_message, user_originated_turn_view
+    opened = False
+    for row in conn.execute("SELECT * FROM messages WHERE session_id = ? AND active = 1 AND role IN ('user', 'assistant') "
+                            "AND id > ? ORDER BY id", (session_id, row_id)).fetchall():
+        if row["role"] == "assistant":
+            if opened:
+                return True
+            continue
+        message = _row_to_message_dict(holder, row, warn_context='restore check', summary_flag=True)
+        handoff = is_compaction_summary_message(message)
+        if (handoff and handoffs) or (
+                not is_copied_report(message) and user_originated_turn_view(message, requests=True) is not None):
+            return True
+        opened = opened or not handoff
+    return False
+
+
 def restore_in_transaction(holder, conn, session_id, message_ids):
     """Reactivate exactly *message_ids*, all or none; returns how many rows came back.
 
-    0 when the transcript moved on since the rewind: a row is gone, already live or was compacted, or a
-    newer user turn (or a rewind's replacement handoff) now follows the cut, where the old rows would land
-    out of order. Any viewer can add that turn, so the undoing client's own redo stack cannot tell.
+    0 when the transcript moved on since the rewind: a row is gone, already live or was compacted, or a newer turn
+    (or a rewind's replacement handoff) now follows the cut (``turn_follows``). Any viewer can add that turn, so the
+    undoing client's own redo stack cannot tell.
     """
-    from session_rules.turns import is_compaction_summary_message, user_originated_turn_view
     ids = sorted(set(message_ids))
     match = f"session_id = ? AND active = 0 AND compacted = 0 AND id IN ({_placeholders(ids)})"
     if conn.execute(f"SELECT COUNT(*) FROM messages WHERE {match}", (session_id, *ids)).fetchone()[0] != len(ids):
         return 0
-    for row in conn.execute("SELECT * FROM messages WHERE session_id = ? AND active = 1 AND role = 'user' AND id > ?",
-                            (session_id, ids[0])).fetchall():
-        message = _row_to_message_dict(holder, row, warn_context='restore check', summary_flag=True)
-        if is_compaction_summary_message(message) or user_originated_turn_view(message, requests=True) is not None:
-            return 0
+    if turn_follows(holder, conn, session_id, ids[0]):
+        return 0
     conn.execute(f"UPDATE messages SET active = 1 WHERE {match}", (session_id, *ids))
     message_count, tool_call_count = _active_transcript_counts(conn, session_id)
     conn.execute(f"{_SET_COUNTERS_SQL}, redo_count = COALESCE(redo_count, 0) + 1 WHERE id = ?",

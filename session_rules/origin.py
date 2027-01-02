@@ -92,6 +92,9 @@ _LEGACY_OPENINGS = (
     ("[Goal check-in", "continuation"),
 )
 
+# How a copied report opens (``cron.scheduler_delivery._cron_mirror_message``, the webhook adapter's ``_mirror_delivery``).
+_REPORT_OPENINGS = ("[Cron delivery: ", "[Webhook delivery: ")
+
 
 def known_origin(value: Any) -> Optional[str]:
     """*value* when it is an origin this release knows, else ``None``: how a stored or restored value is read. A value
@@ -135,6 +138,14 @@ def legacy_origin(msg: Any) -> Optional[str]:
     if text in _LEGACY_TEXTS:
         return "continuation"
     return next((origin for opening, origin in _LEGACY_OPENINGS if text.startswith(opening)), None)
+
+
+def is_copied_report(row: Mapping[str, Any]) -> bool:
+    """Whether a stored user *row* is a cron or webhook report ``gateway.mirror`` copied into a chat. It stores no origin,
+    so its opening tells; a row with one, or one the host joined others into, is not only that."""
+    return (row.get("role") == "user" and known_origin(row.get(ORIGIN)) is None and not row.get("absorbed_message_uids")
+            and ORIGIN_SPANS not in (row.get("display_metadata") or {})
+            and turns._content_text_for_contains(row.get("content")).startswith(_REPORT_OPENINGS))
 
 
 class Part(NamedTuple):
@@ -239,6 +250,21 @@ def request_parts(parts: list[Part]) -> tuple[Part, ...]:
     unknown origin can be what the host wrote around that request, so it never replaces it."""
     known = any(part.origin in _A_PERSONS for part in parts)
     return _picked(parts, lambda part: part.origin in _MAY_BE_A_PERSONS or (not known and part.origin in REQUESTS))
+
+
+def without_notes(content: Any, row: Any) -> Any:
+    """*content* without the task list a compaction joined to the request, when it is the whole text of the joined *row*.
+    Cut where the layout says, never by wording: a list or a label the person quoted stays.
+
+    A row that also holds somebody else's words keeps every note, and so does one whose notes are the labels of a batch
+    (``written.claimed`` puts one right above each message): without them a notice reads as typed by the person."""
+    parts = parts_of(row)
+    if not parts or content != row["content"]:
+        return content
+    asked = _picked(parts, lambda part: part.origin != "context_note")
+    persons = {part.origin in _MAY_BE_A_PERSONS for part in asked}
+    labels = any(part.origin == "context_note" and below.gap < JOIN for part, below in zip(parts, parts[1:]))
+    return join_parts(asked) if len(persons) == 1 and not labels else content
 
 
 def _carrier_parts(row: Any) -> Optional[list[Part]]:

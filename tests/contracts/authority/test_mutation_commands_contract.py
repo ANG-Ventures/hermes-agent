@@ -230,6 +230,19 @@ def test_a_restore_is_all_or_none_and_refuses_a_transcript_that_moved_on(backend
     assert _contents(store) == ["q1", "a1", "q3"]
 
 
+def test_a_restore_refuses_once_a_turn_nobody_typed_was_answered(backend, scope_a):
+    # CONTRACT (fork, /redo): a notice alone can be a delivery no turn ran for; its answer shows that one did.
+    store, ids, run = _half_turn_store(backend, scope_a)
+    undone = tuple(run(rt.Rewind(ids[2]))["rewound_ids"])
+    store.messages.append("s-half", NewMessage(role="user", content="card done", display_kind="internal_notification"))
+    assert run(rt.Restore(undone))["restored_count"] == 2
+    undone = tuple(run(rt.Rewind(ids[2]))["rewound_ids"])
+    for role, text in (("user", "card done"), ("assistant", "read it")):
+        store.messages.append("s-half", NewMessage(role=role, content=text, display_kind="internal_notification" if role == "user" else None))
+    assert run(rt.Restore(undone))["restored_count"] == 0
+    assert _contents(store) == ["q1", "a1", "card done", "read it"]
+
+
 def test_a_half_turn_cut_that_would_orphan_a_tool_result_is_retryable(backend, scope_a):
     store, _ids, run = _half_turn_store(backend, scope_a)
     store.messages.append("s-half", NewMessage(role="tool", content="early result", tool_call_id="c1"))

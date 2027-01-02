@@ -4832,7 +4832,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # The replay is a replacement for the in-flight row, not an additional occurrence of it. When the original
         # survived in the protected head, retaining it gives the durable transcript two active rows with the same
         # message_uid and renders the request twice after reload.
-        mark_inflight_restatement(replay)  # only the standalone row: the merged layout is already a summary
+        mark_inflight_restatement(replay, inflight)  # only the standalone row: the merged layout is already a summary
 
         if replay_uid := message_uid_or_none(replay):
             before = len(compressed)

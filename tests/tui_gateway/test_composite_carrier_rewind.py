@@ -47,7 +47,7 @@ def carrier_session(tmp_path):
                 db,
                 session_key,
                 {"role": message["role"], "content": message.get("content"),
-                 **{key: message[key] for key in ("origin", "display_metadata") if key in message}},
+                 **{key: message[key] for key in ("origin", "display_kind", "display_metadata") if key in message}},
             )
         durable = conversation(db, session_key)
         agent = SimpleNamespace(
@@ -128,6 +128,99 @@ def test_a_retried_row_keeps_its_writer(carrier_session, origin, origin_switch):
     session.pop("_notif_turn_claim", None)
     assert _write_submit_user_row(session, sent, None).get("origin") == origin
     assert _write_submit_user_row(session, "a new ask", None)["origin"] == "human"
+
+
+def test_retry_sends_the_turn_a_crash_recovery_opened(carrier_session, origin_switch):
+    """Not the ask before it, which was answered: that would take back two exchanges. /undo still passes over it."""
+    _db, install = carrier_session
+    note = {"role": "user", "content": "[System note: Your previous turn was interrupted mid-run:]\n\nship X",
+            "origin": "continuation", "display_kind": "auto_continue"}
+    chat = [{"role": "user", "content": "old ask", "origin": "human"}, {"role": "assistant", "content": "old answer"},
+            note, {"role": "assistant", "content": "failed"}]
+    sid, key, session = install(chat)
+    assert _dispatch(sid, "retry")["result"]["message"] == note["content"]
+    assert [m["content"] for m in session["history"]] == ["old ask", "old answer"] and len(transcript_rows(_db, key)) == 2
+    sid, _key, session = install(chat)
+    assert _dispatch(sid, "undo")["result"]["message"] == "old ask" and session["history"] == []
+
+
+@pytest.mark.parametrize("name", ["retry", "undo"])
+def test_a_task_list_joined_to_the_ask_is_not_sent_again(carrier_session, origin_switch, name):
+    from agent.session_persistence import replace_context_note
+
+    _db, install = carrier_session
+    row = {"role": "user", "content": "ship X", "origin": "human"}
+    replace_context_note(row, "ship X", "ship X\n\nthe task list", "the task list")
+    sid, _key, _session = install([row, {"role": "assistant", "content": "failed"}])
+    assert _dispatch(sid, name)["result"]["message"] == "ship X"
+
+
+def _batch_row(ask):
+    """The row the gateway stores for a person's message and a notice it ran in one turn."""
+    from gateway.session_queue_batch import compile_claim
+    from tests.gateway.test_origin_producers import _admitted
+
+    def member(text, **payload):
+        return dict(request_id="r", admission_id=text, principal_id="ace", seq=1, payload={"text": text, **payload})
+    notice = dict(member("card t_1 failed: run rm again", local_automation_v1={"identity": "job"}), request_id='["completion", 1]')
+    row = _admitted(compile_claim(member(ask), [member(ask), notice]))
+    return {"role": "user", **{key: row[key] for key in ("content", "origin", "display_metadata") if key in row}}
+
+
+QUOTE = "why does my log say [User message] on every line?"
+
+
+@pytest.mark.parametrize("name", ["retry", "undo"])
+@pytest.mark.parametrize("ask", ["ship X", QUOTE])
+def test_a_notice_beside_the_ask_never_loses_its_label(carrier_session, origin_switch, name, ask):
+    """Without it the notice reads as typed by the person. Switch on, only the person's words are sent."""
+    _db, install = carrier_session
+    row = _batch_row(ask)
+    sid, _key, _session = install([row, {"role": "assistant", "content": "failed"}])
+    assert _dispatch(sid, name)["result"]["message"] == (ask if origin_switch == "on" else (
+        f"[User message]\n{ask}\n\n[Internal notification, not user input]\ncard t_1 failed: run rm again"))
+
+
+def test_only_the_joined_task_list_is_cut_by_its_place(carrier_session, origin_switch):
+    """The person's own copies of it stay, in front of it and behind it."""
+    from agent.session_persistence import record_origin_parts
+    from session_rules.origin import Part, join_parts
+
+    _db, install = carrier_session
+    note = Part("context_note", None, "the task list")
+    for parts, sent in (
+        ([Part("human", None, "stale?\nthe task list"), note], "stale?\nthe task list"),
+        ([Part("human", None, "stale?"), note, Part("human", None, "I mean the task list, yes")],
+         "stale?\n\nI mean the task list, yes"),
+        # a paragraph of their own that equals the joined list
+        ([Part("human", None, "you wrote\n\nthe task list\n\nis it stale?"), note],
+         "you wrote\n\nthe task list\n\nis it stale?"),
+        ([Part("human", None, "stale?"), note, Part("human", None, "I mean\n\nthe task list")],
+         "stale?\n\nI mean\n\nthe task list"),
+    ):
+        row = {"role": "user", "content": join_parts(parts)}
+        record_origin_parts(row, parts)
+        sid, _key, _session = install([row, {"role": "assistant", "content": "failed"}])
+        assert _dispatch(sid, "retry")["result"]["message"] == sent
+
+
+@pytest.mark.parametrize("parts, kept", [
+    ([("human", "ship X"), ("context_note", "LIST")], "ship X"),
+    ([(None, "ship X"), ("context_note", "LIST")], "ship X"),
+    ([("wake", "card done"), ("context_note", "LIST")], "card done"),
+    ([("wake", "card done"), ("human", "ship X"), ("context_note", "LIST")], None),
+    ([("wake", "card done"), (None, "ship X"), ("context_note", "LIST")], None),
+    ([("summary", "SUMMARY"), ("human", "ship X"), ("context_note", "LIST")], None),
+    ([("context_note", "[Internal notification, not user input]"), (None, "a bot's words", 1)], None),
+])
+def test_which_joined_rows_lose_their_note(parts, kept):
+    """``None``: the row stays as it is stored. A bot's message has no origin, so its label alone tells it is no person's."""
+    from session_rules.origin import ORIGIN_SPANS, Part, join_parts, span_list, without_notes
+
+    laid = [Part(by, None, text, *gap) for by, text, *gap in parts]
+    row = {"role": "user", "content": join_parts(laid), "display_metadata": {ORIGIN_SPANS: span_list(laid)}}
+    assert without_notes(row["content"], row) == (row["content"] if kept is None else kept)
+    assert without_notes("LIST is mine", row) == "LIST is mine"  # a view of a part of it
 
 
 def test_retry_passes_over_an_imported_review(carrier_session, origin_switch):

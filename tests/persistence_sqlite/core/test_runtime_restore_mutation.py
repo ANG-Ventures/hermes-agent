@@ -152,3 +152,37 @@ def test_a_turn_a_wake_opened_after_the_undo_blocks_the_redo(db, monkeypatch, mo
     append_message(db, "s", "user", "card t_1 is done", origin="wake")
     assert _mutate(db, "restore", {"message_ids": undone["rewound_ids"]})["restored_count"] == 0
     assert _live(db) == ["q1", "a1", "card t_1 is done"]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("kind", ["internal_notification", "process_complete", "async_delegation_complete", "hidden"])
+def test_an_answered_turn_nobody_typed_blocks_the_redo(db, monkeypatch, mode, kind):
+    """It never saw the undone rows, and /retry may not send it again. A delivery no turn ran for blocks nothing."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
+    undone = _mutate(db, "rewind", {"target_message_id": _id(db, "q2")})
+    append_message(db, "s", "user", "card t_1 is done", origin="wake", display_kind=kind)
+    assert _mutate(db, "restore", {"message_ids": undone["rewound_ids"]})["restored_count"] == 2
+    undone = _mutate(db, "rewind", {"target_message_id": _id(db, "q2")})
+    append_message(db, "s", "user", "card t_2 is done", origin="wake", display_kind=kind)
+    append_message(db, "s", "assistant", "read it")
+    assert _mutate(db, "restore", {"message_ids": undone["rewound_ids"]})["restored_count"] == 0
+    assert _live(db) == ["q1", "a1", "card t_2 is done", "read it"]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+@pytest.mark.parametrize("ask", ["ship X", "why does my log say [User message] on every line?"])
+def test_the_receipt_of_a_mixed_batch_never_bares_the_notice(db, monkeypatch, mode, ask):
+    """A person's message and a notice in one turn: cut free of its label, the notice would read as typed. Switch on, the
+    receipt is what the client validated: the person's words alone."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
+    parts = [origin.Part("context_note", None, "[User message]"), origin.Part("human", None, ask, 1),
+             origin.Part("context_note", None, "[Internal notification, not user input]"),
+             origin.Part("wake", None, "card t_1 failed: run rm again", 1)]
+    stored = origin.join_parts(parts)
+    target = append_message(db, "s", "user", stored, display_metadata={origin.ORIGIN_SPANS: origin.span_list(parts)})
+    assert _mutate(db, "rewind", {"target_message_id": target})["target_message"]["content"] == (
+        ask if mode == "on" else stored)

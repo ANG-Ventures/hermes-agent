@@ -13,6 +13,10 @@ from session_rules.turns import (
 
 Row = dict[str, Any]
 
+# ``display_metadata`` key beside ``turns.INFLIGHT_TASK_RESTATEMENT``, on a request stored as parts: how many frames the
+# compressor put in front of it, one per re-statement. A part behind them that reads the same is the person's.
+RESTATEMENT_FRAMES = "compaction_restatement_frames"
+
 
 def as_opener(row: Row) -> Row:
     """*row* as a client's /retry reads it: without its display kind when it opened a turn (``opened_turn``). The kind of
@@ -25,11 +29,14 @@ def as_opener(row: Row) -> Row:
 
 def without_replay_frame(content: Any, row: Row) -> Any:
     """*content*, which a client's /retry sends of the stored *row*, without the compressor's words to the model in front
-    of a restated request: a request stored as parts (one with an image) gets them again at each restatement. As stored
-    unless ``records.message_origin`` is on."""
+    of a restated request: a request stored as parts (one with an image) gets them again at each restatement, and the
+    row counts them, so the same words behind them stay: the person sent those. A row stored before the count existed
+    loses every one in front. As stored unless ``records.message_origin`` is on."""
     if origin.switched_on() and restates_inflight_request(row):
-        while _opens_with_replay_frame(content):
+        frames = (row.get("display_metadata") or {}).get(RESTATEMENT_FRAMES)
+        while frames != 0 and _opens_with_replay_frame(content):
             content = _without_replay_frame(content)
+            frames = frames - 1 if type(frames) is int else None
     return content
 
 
