@@ -2023,7 +2023,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "error": result.get("error"),
             # e.g. "safeguard_refusal": the transcript-skip log names the real class (t_438a9c74).
             "error_code": result.get("error_code"),
-            **{key: result[key] for key in ("silence_turn_id", "input_joined_at") if key in result},
+            **{key: result[key] for key in ("silence_turn_id", "input_joined_at", "refused_turn_boundary_row_id") if key in result},
             **{key: result[key] for key in _FAILURE_DESCRIPTOR_KEYS if key in result},
             "compression_exhausted": result.get("compression_exhausted", False),
             "compression_deferred": result.get("compression_deferred", False),
