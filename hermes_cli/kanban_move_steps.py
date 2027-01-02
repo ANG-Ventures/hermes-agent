@@ -8,7 +8,8 @@ keep it closed. Three things bound that:
   gives up and the old home writes again. An old home that cannot be told so opens itself at that time
   (``kanban_move_guard.reopen``): until it was told :func:`kanban_coordinator.asking`, no other home can have the board;
 - the new home has :data:`TAKE_S` to answer that it took the board, and is then asked for :data:`ASK_S` over fresh
-  connections whether it did. Its yes leaves it the home, its no opens the old one;
+  connections whether it did. Its yes leaves it the home, its no opens the old one. When the new home is this computer
+  there is no connection and a disk may stall instead: the same limits hold (:func:`_waited`), and it is asked once;
 - an old home that was told :func:`kanban_coordinator.asking` does not open itself any more, so it is told that the move
   is over for :data:`ASK_S` too, over fresh connections (:func:`_reopen`).
 
@@ -20,15 +21,17 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import json
 import math
 import os
 import shlex
 import subprocess
+import threading
 import time
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 LINK = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
         "-o", "ControlMaster=no", "-o", "ControlPath=none")       # a shared connection that hung would serve every later step
@@ -41,6 +44,7 @@ ASK_ONCE_S = 60            # one of those questions
 ASK_PAUSE_S = 5            # between two of them
 TELL_S = 120               # telling one computer where the board is now
 OPERATOR_TOKEN = "KANBAN_OPERATOR_TOKEN"
+WAITED = frozenset({"unpack", "settle"})      # steps of the new home that are waited for so long and no longer, also on this computer
 GATED = frozenset({"consent", "files-out", "pack"})      # asked of the home that gives the board: sent with the operator's token
 
 _until: ContextVar[float] = ContextVar("kanban_move_until", default=math.inf)
@@ -85,6 +89,31 @@ def _step(argv: list, what: str, limit: float, stdin: Optional[str] = None) -> s
                               errors="replace", check=False)
     except subprocess.TimeoutExpired:
         raise NoAnswer(f"{what} gave no answer within {wait:.0f} s") from None
+
+
+def _waited(run: Callable[[], dict], what: str, limit: float) -> dict:
+    """``run()`` on this computer, waited for like a step on another one: a thread stuck in a disk call cannot be ended,
+    so past the limit it is left behind and its answer is unknown. Only for steps that hold the new home's lock
+    (``kanban_coordinator._taking``): the question that follows waits for the one left behind, and a process that ends
+    under it is the kill they are made for."""
+    wait, answer, failed = left(limit), [], []
+    if not wait:
+        raise MoveRefused(f"{what} was not started: the steps before it used up the time")
+    context = contextvars.copy_context()
+
+    def work() -> None:
+        try:
+            answer.append(context.run(run))
+        except BaseException as exc:        # raised again below, in the thread that waits
+            failed.append(exc)
+    worker = threading.Thread(target=work, name=f"kanban-move {what}", daemon=True)
+    worker.start()
+    worker.join(wait)
+    if failed:
+        raise failed[0]
+    if not answer:
+        raise NoAnswer(f"{what} gave no answer within {wait:.0f} s")
+    return answer[0]
 
 
 # What a home must still know after a power cut: where the board is, and what it told or answered the other home.
@@ -135,7 +164,8 @@ class End:
         """``sent``: what the verb reads from its stdin (``files-in``)."""
         if not self.ssh:
             from hermes_cli.kanban_coordinator import _answer
-            return _answer(argparse.Namespace(coordinator_action=argv[0], sent=sent, **_flags(argv[1:])))
+            here = argparse.Namespace(coordinator_action=argv[0], sent=sent, **_flags(argv[1:]))
+            return _waited(lambda: _answer(here), f"here: {argv[0]}", STEP_S) if argv[0] in WAITED else _answer(here)
         # on stdin: an argument is read by every user there. Never to a computer that only follows or takes the board
         if argv[0] in GATED and "--giver" not in argv and os.environ.get(OPERATOR_TOKEN):
             argv, sent = (*argv, "--operator-token-on-stdin"), {"operator_token": os.environ[OPERATOR_TOKEN]}
@@ -180,10 +210,10 @@ def _rsync(src: End, dst: End, src_dir: str, dst_dir: str, *, rules: tuple = (),
         raise MoveRefused(f"rsync of {src_dir} failed (rc {done.returncode}): {done.stderr.strip()[-600:]}")
 
 
-def _copy(src: End, dst: End, src_root: str, dst_root: str, token: str) -> None:
+def _copy(src: End, dst: End, src_root: str, dst_root: str, token: str, kept: Sequence[str] = ()) -> None:
     """Everything waits in the move's staging directory for :func:`unpack`, so a move that is refused leaves nothing
     on the new home and writes over nothing there. An attachment the new home already has (it had the board before)
-    is not sent again."""
+    is not sent again, nor are the archives the last pack ``kept`` from the first one."""
     from hermes_cli.kanban_coordinator import BOARD_ATTACHMENTS, BOARD_FILES, STAGING, _inbox
     inbox = str(_inbox(Path(dst_root), token))
     _rsync(src, dst, f"{src_root}/kanban/attachments", f"{inbox}/attachments",
@@ -191,7 +221,8 @@ def _copy(src: End, dst: End, src_root: str, dst_root: str, token: str) -> None:
     _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards",
            rules=(f"--compare-dest={dst_root}/kanban/boards", *BOARD_ATTACHMENTS))
     _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards", rules=BOARD_FILES, staged=True)
-    _rsync(src, dst, f"{src_root}/kanban/{STAGING}/out", f"{inbox}/db", staged=True)
+    _rsync(src, dst, f"{src_root}/kanban/{STAGING}/out", f"{inbox}/db", staged=True,
+           rules=tuple(f"--exclude=/{name}" for name in kept))      # an excluded file is not deleted there either
 
 
 def _tell(end: End, *pointer: str) -> dict:

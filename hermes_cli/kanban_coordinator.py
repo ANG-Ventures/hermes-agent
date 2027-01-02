@@ -19,12 +19,13 @@ The move, run on a computer that is one of its two ends (the other is reached by
 0. a new home (or an ``--also`` computer) that has cards of its own is refused before anything is copied: only a home
    without cards, or one the board has left, is written over. So is a new home that is not fit (``kanban_move_fit``): a
    SQLite with the WAL-reset bug or one that opens a new board outside WAL, another runtime commit, a pool host's
-   worker key missing, no pool host that answers it, or no pool at all on a computer that is not the board's first;
+   worker key missing, too few pool hosts that answer it, or no pool at all on a computer that is not the board's first;
 1. copy while everything runs: an online backup of every ``kanban.db`` under the kanban home (the default board's and
    every named board's), then rsync of those copies, the attachment trees and the boards' own files. The first copy
    reserves the old home for this move (``coordinator-move/reserved``), so a second move is refused;
 2. stop: the old home's pointer goes to ``moving``, running cards are refused (or reclaimed with
-   ``--release-running``), the databases are backed up again and rsync sends what changed since step 1;
+   ``--release-running``), the databases are backed up again and rsync sends what changed since step 1. An archive
+   nobody wrote since step 1 is neither backed up nor sent again (:func:`_stamp`);
 3. the new home rewrites each attachment row from the old root to its own, opens a sample of them, and only then puts
    the databases in place and writes ``state: here``. What it held before goes to ``coordinator-move/replaced``. A
    sample that does not open ends the move and the old home goes back to ``here``. When the answer is lost, the new
@@ -515,6 +516,16 @@ def _below(path: Path, root: Path) -> Path:
     return path.relative_to(root)
 
 
+def _stamp(db: Path) -> list:
+    """What any write to the database ``db`` changes: inode, size and times of the file and of its WAL. Empty when
+    the last write is under two seconds old: a next one could leave the same times."""
+    path = os.path.realpath(db)
+    files = [os.stat(f) for f in (path, f"{path}-wal") if os.path.exists(f) and os.path.getsize(f)]
+    if any(time.time() - st.st_mtime < 2 for st in files):
+        return []
+    return [[st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns] for st in files]
+
+
 def pack(root: Path, *, final: bool, release_running: bool = False, to_home: str = "", token: str = "",
          route: Optional[dict] = None) -> dict:
     """:func:`_pack`, one at a time: a pack whose move gave up may still run here."""
@@ -539,6 +550,8 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
     _write_record(root, record)
     out = root / "kanban" / STAGING / "out"
     out.mkdir(parents=True, exist_ok=True)
+    first = _read_json(out / "manifest.json") if final else {}
+    sent = first.get("archives", {}) if first.get("token") == token and not first.get("final") else {}
     released: list[str] = []
     own = _own_move.set(True)
     try:
@@ -550,13 +563,19 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
             for db in board_dbs(root):
                 guard.still_closed(root, token)
                 released += _release_running(db, release_running)
-        dbs, beside, samples, witnessed = {}, [], {}, {}
+        dbs, beside, samples, witnessed, archives, kept = {}, [], {}, {}, {}, []
         for db in board_dbs(root):
             rel = _below(db, root)
             (out / rel).parent.mkdir(parents=True, exist_ok=True)
             siblings = [s for s in (db.with_name(n) for n in SIBLING_DBS) if s.is_file() and s.stat().st_size]
             for source in (db, *siblings):
                 staged = out / _below(source, root)
+                if source is not db:
+                    name = str(_below(source, root))
+                    archives[name] = _stamp(source)         # before the copy: a write during it shows in the next pack
+                    if archives[name] and archives[name] == sent.get(name) and staged.is_file():
+                        kept.append(name)                   # this move's first copy, on both homes already
+                        continue
                 staged.unlink(missing_ok=True)
                 _snapshot_db(source, staged)
             for side in (s for s in (db.with_name(n) for n in SIDECARS) if s.is_file()):
@@ -578,6 +597,7 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
     if secret.is_file():
         shutil.copy2(secret, out / "operator-token")
     manifest = {"root": str(root), "host": socket.gethostname(), "epoch": pointer.epoch + 1, "final": final, "dbs": dbs,
+                "token": token, "archives": archives, "kept": kept,
                 "origin": pointer.origin or socket.gethostname(),
                 "beside": beside, "released": released, "samples": samples, "witnessed": witnessed}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -735,7 +755,7 @@ def _discard(root: Path, name: str) -> None:
 
 
 def _check_copies(root: Path, inbox: Path, manifest: dict) -> dict:
-    report, problems = {}, []
+    report, problems = {}, [f"{rel}: not among the copies" for rel in manifest.get("beside", ()) if not (inbox / rel).is_file()]
     from hermes_cli.sqlite_safe_read import connect_tracked
     for rel, counts in manifest["dbs"].items():
         staged = inbox / rel
@@ -1023,7 +1043,7 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
             with steps.within(steps.CLOSED_S):
                 packed = src.call("pack", "--final", "--token", token, *route,
                                   *(["--release-running"] if plan.release_running else []))
-                _copy(src, dst, old["root"], new["root"], token)
+                _copy(src, dst, old["root"], new["root"], token, packed["kept"])
                 asked = True
                 _asking(src, token)
         except BaseException as exc:       # the new home was never asked to take the board

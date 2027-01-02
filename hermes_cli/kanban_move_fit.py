@@ -1,7 +1,6 @@
 """Whether a computer can be the kanban board's home, asked of both ends before a move stops the old one.
 
-Split out of ``kanban_coordinator`` unchanged (t_d96f1551): :func:`fit` is what one computer says about itself,
-:func:`refuse_unfit` is the move's judgement of the two answers.
+:func:`fit` is what one computer says about itself, :func:`refuse_unfit` is the move's judgement of the two answers.
 """
 from __future__ import annotations
 
@@ -10,12 +9,18 @@ import contextlib
 import os
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterator
 
 from hermes_cli.kanban_move_steps import MoveRefused
+
+# Of the active pool hosts must answer the new home: a laptop that is away stops no move, a home that reaches half does.
+POOL_SHARE = 0.75
+POOL_ASK_S = 60         # one of them; they are asked at the same time
 
 
 @contextlib.contextmanager
@@ -57,9 +62,10 @@ def fit(root: Path, token: str = "") -> dict:
     """What the board's home needs, as this computer has it (``token``: with the files that move staged here, as
     they will be once it takes the board). Both ends answer before a move stops the old home:
     a SQLite without the WAL-reset bug that opens a new board in WAL (the board's copy to the NAS reads the WAL),
-    the runtime commit, for a home with pool hosts other than itself each one's worker key and one that answers it, and why its
-    dispatcher would place nothing on the pool (``pool_off``: the operator's switch, or a refused pool; ``guest_off``:
-    what stops it only on a home the board moved to, which this computer is not yet when it is asked)."""
+    the runtime commit, for a home with pool hosts other than itself each one's worker key and how many of the active
+    ones answer it (``pool_short``: under :data:`POOL_SHARE` of them do), and why its dispatcher would place nothing
+    on the pool (``pool_off``: the operator's switch, or a refused pool; ``guest_off``: what stops it only on a home the
+    board moved to, which this computer is not yet when it is asked)."""
     from hermes_cli import kanban_coordinator as kco
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_home_files
@@ -94,24 +100,41 @@ def fit(root: Path, token: str = "") -> dict:
     keyed = [h for h in others if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
     problems += [f"pool host {h.name}: its worker key {h.ssh_identity} is not readable here"
                  for h in others if h not in keyed]
-    answered = next((h.name for h in keyed if not kco._run(kwp._ssh_argv(h, "true"), timeout=60).returncode), "")
-    if keyed and not answered:
-        problems.append(f"no pool host answers the worker key from here (asked {', '.join(h.name for h in keyed)})")
+    active = [h for h in others if h.state == "active"]     # a draining host takes no card from any home
+
+    def answers(host: kwp.PoolHost) -> bool:
+        try:
+            return not kco._run(kwp._ssh_argv(host, "true"), timeout=POOL_ASK_S).returncode
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    asked = [h for h in active if h in keyed]
+    with ThreadPoolExecutor(max_workers=len(asked) or 1) as pool_asks:
+        answered = [h.name for h, yes in zip(asked, pool_asks.map(answers, asked)) if yes]
+    silent, short = [h.name for h in active if h.name not in answered], ""
+    if asked and not answered:
+        problems.append(f"no pool host answers the worker key from here (asked {', '.join(h.name for h in asked)})")
+    elif len(answered) < POOL_SHARE * len(active):
+        short = (f"{len(answered)} of {len(active)} active pool hosts answer the worker key from there, fewer than "
+                 f"{POOL_SHARE:.0%} (no answer: {', '.join(silent)})")
     return {"host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
-            "commit": runtime_commit(), "pool_hosts": len(others), "pool_host_that_answered": answered,
+            "commit": runtime_commit(), "pool_hosts": len(others), "pool_hosts_active": len(active),
+            "pool_hosts_answered": len(answered), "pool_hosts_silent": silent, "pool_short": short,
             "pool_off": pool_off, "problems": problems, "unified": unified_admit() and admission_mode() == "utilization",
             "guest_off": kanban_home_files._books_in_allocd() or kanban_home_files._inventory_elsewhere(root)}
 
 
 def refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     """``origin``: the computer the board first lived on (the old home's pointer; empty before a first move). Any
-    other new home starts no card on itself (:func:`kanban_coordinator.guest_home`), so without a pool its dispatcher starts none. A
-    return to the first computer is never refused for its count of pool hosts: it starts its own cards."""
+    other new home starts no card on itself (:func:`kanban_coordinator.guest_home`), so without
+    a pool its dispatcher starts none. A return to the first computer is never refused for its count of pool hosts, nor
+    for the share of them that answers: it starts its own cards."""
     from hermes_cli.kanban_coordinator import same_host
     problems = list(new["problems"])
     home_again = bool(origin) and same_host(new["host"], origin)
     if new.get("guest_off") and not same_host(new["host"], origin or old["host"]):
         problems.append(f"its dispatcher would place no card once the board is there: {new['guest_off']}")
+    if new.get("pool_short") and not home_again:
+        problems.append(new["pool_short"])
     if new["commit"] != old["commit"]:
         problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
     if old.get("unified") and not new.get("unified") and new["pool_hosts"]:       # a pin there would be booked unjudged

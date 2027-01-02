@@ -1854,7 +1854,7 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
     (Path(os.environ["FAKE_SSH_HOSTS"]) / "ace@h1").write_text(str(a))
     monkeypatch.setenv("FLEET_WORKER_SESSION", "1")         # what the worker key's forced command sets on a pool host
     fit = fitness.fit(a)
-    assert fit["problems"] == [] and fit["pool_host_that_answered"] == "h1"
+    assert fit["problems"] == [] and (fit["pool_hosts_active"], fit["pool_hosts_answered"], fit["pool_short"]) == (1, 1, "")
     # a home whose dispatcher has the pool switched off, or refuses it, would take the board and start nothing
     old = {"host": "a-host", "commit": fit["commit"], "pool_hosts": 1}
     for setting, said in (("worker_pool: {enabled: false}", "kanban.worker_pool.enabled is false"),
