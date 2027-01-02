@@ -239,9 +239,13 @@ def is_timed(wait: Optional[dict[str, Any]], answer: Optional[ProbeAnswer]) -> b
 
 def rest_again(state: Any, wait: dict[str, Any], now: float, probe: Optional[PreTurnProbe]) -> None:
     """After a silent turn: the wait its wake took off goes back, or the next entry of the quiet schedule for a
-    scheduled turn (nothing when the probe no longer acts). A wait taken off ``early``, by a recheck, keeps its deadline."""
-    if not wait.get("scheduled"):
-        wait_again(state, wait, wait["waiting_since"] if wait.get("early") else now)
+    scheduled turn (nothing when the probe no longer acts). A wait taken off ``early``, by a recheck, goes back as it
+    was: same deadline, and still the probe's own if it was."""
+    if wait.get("early"):
+        wait_again(state, wait, wait["waiting_since"])
+        state.probe = replace(state.probe, parked=bool(wait.get("scheduled")))
+    elif not wait.get("scheduled"):
+        wait_again(state, wait, now)
     elif probe is not None and probe.mode == "on":
         quiet_park(state, now, now + probe.wait_s(state.probe.step), wait["waiting_reason"] or "nothing new at the last check")
 
@@ -256,6 +260,14 @@ def ask_after_turn(state: Any, session_id: str, probe: PreTurnProbe) -> ProbeAns
         now = time.time()
         quiet_park(state, now, now + probe.wait_s(state.probe.step), nothing_reason(answer))
     return answer
+
+
+def ends_wait(state: Any, probe: Optional[PreTurnProbe]) -> bool:
+    """Whether the goal's wait is the probe's to look at and to end, also with the idle check-ins off: its own park,
+    or while it acts any wait but one on the owner."""
+    waits = state.waiting_until or state.waiting_on_pid is not None or state.waiting_on_session is not None
+    return state.probe.parked or bool(
+        waits and state.waiting_on_owner is None and probe is not None and probe.mode == "on")
 
 
 def recheck_due(state: Any, now: float, probe: PreTurnProbe) -> bool:
@@ -279,6 +291,8 @@ def gate_wake(
         return Gate(None, ask=True)
     if own or state.waiting_on_events:  # a maximum wait ran out: this turn starts whatever the probe says
         news = answer is not None and answer.verdict == "work" and found_work(state, answer)
+        if answer is not None and answer.verdict == "nothing":
+            forget_work(state)
         if own and not news:
             next_step(state)
         text = answer.prompt_lines() if answer is not None else ""

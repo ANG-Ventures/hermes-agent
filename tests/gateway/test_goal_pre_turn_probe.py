@@ -61,6 +61,8 @@ class Rig:
         runner._restored_source = lambda e: e.origin
         runner._delivery_adapter_for = lambda s: self.adapter
         runner._run_in_executor_with_context = asyncio.to_thread
+        self.allowed = True
+        runner._is_user_authorized_for_source = lambda source: self.allowed
 
         async def _nothing(*a, **k):
             return None
@@ -82,6 +84,10 @@ class Rig:
     async def _handle(self, event):
         self.received.append(event)
         event._goal_execution_started = True
+
+    def in_dm(self):
+        self.source.chat_type = "dm"
+        self.key = self.entry.session_key = build_session_key(self.source)
 
     def configure(self, goals_block=None, **probe):
         block = {"mode": "on", "command": f"{sys.executable} {self.stub}", **probe}
@@ -107,8 +113,8 @@ class Rig:
         """Every clock of the goal moves ``minutes`` into the past."""
         mgr = goals.GoalManager(SID)
         for name in ("created_at", "last_turn_at", "last_idle_wake_at", "waiting_since", "waiting_until",
-                     "last_report_at", "last_status_at"):
-            if getattr(mgr.state, name):
+                     "last_report_at", "last_status_at", "wake_held_at"):
+            if getattr(mgr.state, name, 0):
                 setattr(mgr.state, name, getattr(mgr.state, name) - minutes * MIN)
         mgr._save()
         asked = self.runner.__dict__.get("_goal_probe_asked", {})
@@ -712,3 +718,164 @@ async def test_the_probe_runs_off_the_event_loop_and_a_goal_command_does_not_wai
     (rig.home / "go").touch()
     await rig.settle()
     assert rig.goal.status == "paused" and rig.received == []
+
+
+# ── Findings left open when the probe landed (t_28e72aa9) ─────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("park", ["probe", "events"])
+async def test_work_that_left_and_came_back_after_a_deadline_is_news(rig, park):
+    if park == "probe":
+        assert await rig.turn_ends() == []
+    else:
+        goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 1800)
+    rig.says("work", ["card A"])
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    await rig.turn_ends("", event=event, effect="none")
+    rig.says("nothing")
+    (event,) = await _next_scheduled(rig)  # the deadline turn: card A is gone
+    await rig.turn_ends("", event=event, effect="none")
+    rig.says("work", ["card A"])
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    assert "card A" in event.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off_for", ["everyone", "this goal"])
+async def test_a_wait_is_rechecked_and_ends_with_the_check_ins_off(rig, off_for):
+    def checkins_off(**probe):
+        rig.configure({"checkin_minutes": 0} if off_for == "everyone" else None, **probe)
+
+    checkins_off()
+    if off_for == "this goal":
+        goals.GoalManager(SID).set_checkin_minutes(0)
+    goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 1800)
+    rig.says("work", ITEMS)
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    assert ITEMS[0] in event.text
+    await rig.turn_ends("", event=event, effect="none")
+    rig.says("nothing")
+    (event,) = await _next_scheduled(rig)  # the maximum wait
+    await rig.turn_ends("", event=event, effect="none")
+    checkins_off(mode="off")
+    assert await _next_scheduled(rig) == []  # without the probe the check-in switch decides, as before
+
+
+@pytest.mark.asyncio
+async def test_with_the_check_ins_off_only_the_probe_wakes_a_process_wait(rig, monkeypatch):
+    monkeypatch.setattr(goals, "_pid_alive", lambda pid: True)
+    rig.configure({"checkin_minutes": 0})
+    goals.GoalManager(SID).wait_on(4242, reason="the build")
+    rig.pass_time(200)
+    assert await rig.scan() == [] and len(rig.asked) == 1  # no check-in on the process
+    rig.says("work", ITEMS)
+    rig.pass_time(11)
+    assert len(await rig.scan()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer", ["replaced", "paused"])
+async def test_probe_settings_from_a_stale_manager_do_not_undo_a_newer_goal(rig, newer):
+    stale, other = goals.GoalManager(SID), goals.GoalManager(SID)
+    if newer == "replaced":
+        other.set("another goal")
+    else:
+        other.pause()
+    with pytest.raises(RuntimeError, match="Goal changed"):
+        stale.set_pre_turn_probe(mode="off")
+    assert (rig.goal.goal, rig.goal.status) == (
+        ("another goal", "active") if newer == "replaced" else ("ship the feature", "paused"))
+    assert rig.goal.probe.settings == {}
+
+
+@pytest.mark.asyncio
+async def test_a_silent_recheck_turn_leaves_the_quiet_schedule_where_it_was(rig):
+    assert await rig.turn_ends() == []
+    assert rig.wait_left() == 30
+    rig.says("work", ["t_3 merged"])
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    await rig.turn_ends("", event=event, effect="none")
+    assert rig.wait_left() == 19 and rig.goal.probe.parked
+    rig.says("nothing")
+    (event,) = await _next_scheduled(rig)  # still a turn of the schedule: silent, it goes on to the next entry
+    await rig.turn_ends("", event=event, effect="none")
+    assert rig.wait_left() == 30 and rig.goal.probe.step == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_by", ["pause", "revoked sender"])
+@pytest.mark.parametrize("since", ["before the probe", "during the probe"])
+async def test_a_held_wake_starts_no_turn_and_stays_due(rig, held_by, since):
+    """The wake is an internal event, which the inbound emergency stop and allowlist let through."""
+    from agent import estop
+
+    def hold():
+        if held_by == "pause":
+            estop.engage()
+        else:
+            rig.allowed = False
+
+    rig.in_dm()
+    rig.configure({"checkin_minutes": 0})
+    goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 1800)
+    rig.pass_time(31)
+    if since == "before the probe":
+        hold()
+        assert await rig.scan() == [] and rig.asked == []
+    else:
+        rig.runs(f"while not (home / 'go').exists(): time.sleep(0.01)\nprint({json.dumps({'verdict': 'nothing'})!r})")
+        await rig.runner._goal_idle_wake_scan()
+        hold()
+        (rig.home / "go").touch()
+        await rig.settle()
+        assert rig.received == []
+    estop.disengage()
+    rig.allowed = True
+    assert len(await rig.scan()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("let_in_by", ["a role", "the channel"])
+async def test_a_sender_the_saved_session_cannot_vouch_for_keeps_its_wakes(rig, monkeypatch, let_in_by):
+    """A role grant is not saved with the session, and a shared channel's session can have no sender at all."""
+    if let_in_by == "a role":
+        rig.in_dm()
+        monkeypatch.setenv("DISCORD_ALLOWED_ROLES", "42")
+    rig.allowed = False
+    _park(30)
+    rig.pass_time(31)
+    assert len(await rig.scan()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("due", ["a wait", "a check-in", "a status"])
+async def test_a_pause_longer_than_the_idle_horizon_drops_no_wake(rig, due):
+    from agent import estop
+    rig.configure(mode="off")
+    if due == "a wait":
+        _park(30)
+    elif due == "a status":
+        goals.GoalManager(SID).set_report_minutes(60)
+    estop.engage()
+    for _ in range(20):
+        rig.pass_time(30)
+        assert await rig.scan() == []
+    estop.disengage()
+    (event,) = await rig.scan()
+    assert ("status due" in event.text) == (due == "a status")
+
+
+@pytest.mark.asyncio
+async def test_a_pause_does_not_revive_a_goal_that_was_stale_before_it(rig):
+    from agent import estop
+    _park(30)
+    rig.pass_time(30 + 6 * 60 + 1)
+    estop.engage()
+    assert await rig.scan() == []
+    estop.disengage()
+    assert await rig.scan() == [] and rig.asked == []
