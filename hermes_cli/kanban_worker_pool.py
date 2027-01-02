@@ -16,7 +16,8 @@ Hosts come from two files under the fleet root (``<kanban_home>/fleet``):
   key's private-key path, same default/override). kanbanw is retired (Ace msg 1573287525165043742,
   t_aad02bc5): a host whose row resolves to no owner login plus key is not placed (one warning).
   Written
-  only by hermes-home ``scripts/fleet-host``.
+  only by hermes-home ``scripts/fleet-host``, whose changes may be in
+  ``<kanban_home>/state/kanban-pool-runtime.json`` (``roles_runtime.overlay_pool``, t_dbee58ca).
 
 Drift (PRD §5.1 table): a structural error refuses the whole pool; a per-host
 disagreement drops that host with a warning. ``kanban.worker_hosts`` is
@@ -439,6 +440,8 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
         if isinstance(roles_doc, dict) and isinstance(roles_doc.get("hosts"), dict):
             roles_doc = roles_runtime.overlay(roles_path, roles_doc)
         sidecar = _read_json(fleet_dir / SIDECAR_FILE)
+        if sidecar is not None:                     # with what fleet-host changed; its damaged state file refuses the pool
+            sidecar = roles_runtime.overlay_pool(fleet_dir / SIDECAR_FILE, sidecar)
     except (OSError, ValueError) as exc:
         return PoolConfig(warnings=(f"kanban pool: unreadable pool file: {exc}",),
                           refused="unreadable")
