@@ -1,4 +1,6 @@
 """Wake delivery must not depend on the existence of the old file mirror."""
+import pytest
+
 from gateway import kanban_boomerang_wake as bw, kanban_wake_queue as queue
 from tests.gateway.test_kanban_boomerang_rows import entry
 from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
@@ -309,7 +311,6 @@ def _control_to(board, user_id):
 
 def test_control_refuses_another_members_chat_in_the_same_group(request):
     """It lists the asked member's session and took in a third member's conversation, never the asked member's."""
-    import pytest
     from gateway.config import Platform
     from gateway.routing_identity import StoredRouteGone
     from hermes_cli import conversations
@@ -331,28 +332,29 @@ def test_control_follows_the_member_to_their_new_key(request):
     assert board.adapter.handled[0].source.user_id_alt == "asked-alt"
 
 
-def test_control_refuses_another_account_that_holds_the_members_number(request):
-    """A Signal number moved to another account: the number matches, the account ids (user_id_alt) do not."""
-    import pytest
+@pytest.mark.parametrize("platform, chat_id, shared, account", [
+    ("signal", "group:G", "+15550100", "uuid-"), ("google_chat", "spaces/X", "a@x.test", "users/")])
+def test_control_refuses_another_account_that_holds_the_members_shared_id(request, platform, chat_id, shared, account):
+    """A phone number or a mail address moved to another account: it matches, the account ids (user_id_alt) do not."""
     from dataclasses import replace
     from gateway.config import Platform
     from gateway.routing_identity import StoredRouteGone
     from hermes_cli import conversations
 
-    board = request.getfixturevalue("rig")
-    asked, other = (board.store.get_or_create_session(replace(board.entry.origin, user_id="number", user_id_alt=alt))
-                    for alt in ("account-a", "account-b"))
+    board, plat = request.getfixturevalue("rig"), Platform(platform)
+    origin = replace(board.entry.origin, platform=plat, chat_id=chat_id, user_id=shared)
+    asked, other = (board.store.get_or_create_session(replace(origin, user_id_alt=account + who)) for who in "ab")
+    assert asked.session_key != other.session_key
     cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
                                session_id=asked.session_id)
     assert conversations.of_session(asked.session_id, profile="default") == cid
-    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="number", user_id_alt="account-a", scope_id="")
+    sub = dict(chat_id=chat_id, chat_type="group", thread_id="", user_id=shared, user_id_alt=account + "a", scope_id="")
     with pytest.raises(StoredRouteGone):
-        board.runner()._control_source(Platform.TELEGRAM, board.adapter, sub, None)
+        board.runner()._control_source(plat, board.adapter, sub, None)
 
 
 def test_control_refuses_the_same_ids_when_the_slack_workspace_is_unknown(request):
     """Two Slack workspaces can share a channel id and a user id: matching ids do not show whose conversation it is."""
-    import pytest
     from dataclasses import replace
     from gateway.config import Platform
     from gateway.routing_identity import StoredRouteGone
