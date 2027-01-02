@@ -10,8 +10,10 @@ import pytest
 
 from gateway import kanban_boomerang_wake as wake
 from tests.hermes_cli import kanban_records_board as rec
+from tests.hermes_cli.test_kanban_db_init import _make_legacy_db, _setup_home
 from tests.hermes_cli.test_kanban_records_prs import _cli
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_records_reviews as krv
 from hermes_cli import kanban_records_schema as krs
 from hermes_cli import record_switch
@@ -139,6 +141,16 @@ def test_a_raw_shell_and_an_older_build_leave_their_steps_too(home, conn):
         _event(raw, tid, "review_requested", {"reviewer": "argus"})
     raw.close()
     assert [tuple(r) for r in conn.execute("SELECT kind, phase, source FROM review_steps")] == [("review_requested", "in", "event")]
+
+
+def test_a_board_with_text_ids_has_its_triggers_back_after_the_migration(tmp_path, monkeypatch):
+    """The migration drops the old ``task_events``, and the triggers of a table go with it."""
+    path = _setup_home(tmp_path, monkeypatch)
+    _make_legacy_db(path)
+    with kbc.connect_closing(path) as conn:
+        event = _event(conn, "task-1", "review_requested", {})
+        conn.execute("UPDATE task_events SET payload = '{\"review_exit_id\": 7}' WHERE id = ?", (event,))
+        assert [tuple(r) for r in conn.execute("SELECT event_id, phase, exit_id FROM review_steps")] == [(event, "in", 7)]
 
 
 def test_a_rebuild_fills_what_is_missing_and_undo_takes_only_that(conn):

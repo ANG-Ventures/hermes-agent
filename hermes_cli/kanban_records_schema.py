@@ -60,7 +60,21 @@ def _step_sql(e: str, resumed: str, source: str) -> str:
 
 _WOKE = "kind IN ('unblocked', 'promoted', 'reopened')"
 
-D1_SQL = f"""
+# Triggers of ``task_events``: a migration that drops that table runs them again (``kanban_db_connect._REBUILD_SPECS``).
+# The second: ``_append_event`` turns the hand-off that a raw move made up into the verb's own.
+STEP_TRIGGERS = (f"""
+CREATE TRIGGER IF NOT EXISTS trg_events_review_step AFTER INSERT ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
+BEGIN
+    INSERT OR IGNORE INTO review_steps {_step_sql("NEW", "0", "event")};
+    UPDATE review_steps SET resumed = 1 WHERE NEW.{_WOKE} AND kind = 'review_requested' AND event_id = (
+        SELECT max(id) FROM task_events WHERE task_id = NEW.task_id AND id < NEW.id AND kind <> 'commented');
+END;""", f"""
+CREATE TRIGGER IF NOT EXISTS trg_events_review_step_edit AFTER UPDATE OF payload ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
+BEGIN
+    INSERT OR REPLACE INTO review_steps {_step_sql("NEW", "COALESCE((SELECT resumed FROM review_steps WHERE event_id = NEW.id), 0)", "event")};
+END;""")
+
+D1_SQL = """
 -- What each event did to the card's review, written by the file itself (so by a process of any version). It outlives the
 -- event, which is pruned.
 CREATE TABLE IF NOT EXISTS review_steps (
@@ -75,18 +89,7 @@ CREATE TABLE IF NOT EXISTS review_steps (
     source      TEXT NOT NULL       -- event | rebuilt | imported
 );
 CREATE INDEX IF NOT EXISTS idx_review_steps_task ON review_steps(task_id, event_id);
-CREATE TRIGGER IF NOT EXISTS trg_events_review_step AFTER INSERT ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
-BEGIN
-    INSERT OR IGNORE INTO review_steps {_step_sql("NEW", "0", "event")};
-    UPDATE review_steps SET resumed = 1 WHERE NEW.{_WOKE} AND kind = 'review_requested' AND event_id = (
-        SELECT max(id) FROM task_events WHERE task_id = NEW.task_id AND id < NEW.id AND kind <> 'commented');
-END;
--- ``_append_event`` turns the hand-off that a raw move made up into the verb's own.
-CREATE TRIGGER IF NOT EXISTS trg_events_review_step_edit AFTER UPDATE OF payload ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
-BEGIN
-    INSERT OR REPLACE INTO review_steps {_step_sql("NEW", "COALESCE((SELECT resumed FROM review_steps WHERE event_id = NEW.id), 0)", "event")};
-END;
-""" + """
+""" + "".join(STEP_TRIGGERS) + """
 -- Ontology D1. On the card's board.
 CREATE TABLE IF NOT EXISTS card_prs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
