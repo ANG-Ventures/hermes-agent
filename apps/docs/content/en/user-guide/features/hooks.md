@@ -1243,7 +1243,7 @@ def my_callback(model: str, provider: str, routed: bool, parent_model: str,
                 parent_provider: str, review_memory: bool, session_id: str, platform: str, **kwargs):
 ```
 
-`model`/`provider` are the model the review will actually run on: `auxiliary.background_review.{provider,model}` when that route resolves, otherwise the main model (`routed` is then `False`). The fork has no fallback chain, so it never calls another model. No base URL, API key or conversation content is passed.
+`model`/`provider` are the model the review will actually run on: `auxiliary.background_review.{provider,model}` when that route resolves, otherwise the main model (`routed` is then `False`). It calls no other model, unless `model_by_main` gives it a list of routes: the hook then sees the route the review starts on, and a skip also holds on the later ones. No base URL, API key or conversation content is passed.
 
 **Return:** `{"action": "skip_skills"}` to drop skill work; anything else (including `None`) changes nothing.
 

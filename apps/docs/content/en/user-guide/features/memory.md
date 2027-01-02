@@ -440,9 +440,32 @@ The review keeps the session's own provider, endpoint and credentials, so the mo
 accepts. A matching entry wins over `provider`/`model`; a session that matches no key is reviewed as before. As with any
 different-model review, the fork replays the digest described above, not the full transcript.
 
+A provider can have no capacity for the review model for a while (Claude Duet answers 503 `NO_SEAT_FOR_MODEL`). Give a
+list to name further routes, tried in order:
+
+```yaml
+auxiliary:
+  background_review:
+    model_by_main:
+      fable-t: [opus-t, opus-a]   # Opus on the session's provider, then the lane the opus-a alias names
+```
+
+Each item is one of:
+
+- a model on the session's own provider (`opus-t`). A plain model name stays one even when `model.aliases` has a row of
+  the same name (`opus: claude-alr/opus`);
+- an alias whose name is not its model's name (`opus-a: claude-alr/opus`): the lane and model it names;
+- `provider/model` (`claude-alr/opus`). In a session on an aggregator such as OpenRouter this is one of the
+  aggregator's model ids, unless the provider is listed under `providers:`.
+
+The review starts on the first usable item. The later ones are its [fallback chain](./fallback-providers.md): it moves on
+for the same errors, and after the same retries, as `fallback_providers` does, with one `Fallback activated` line in the
+log per move. An item whose provider cannot be resolved is left out with a warning; when none can be used, the review
+runs on the main model. A single value has no second route.
+
 One exception: a one-seat Claude lane whose seat is reserved for Fable refuses every other model. When
 `model_by_main` names another model for a session on such a seat, the review runs on the lane `model.aliases` names for
-that model (`opus: claude-alr/opus`). With no such lane it is skipped, with one `Background review skipped` line in the
+that model (`opus: claude-alr/opus`). With no such lane, and no other usable item in a list, it is skipped, with one `Background review skipped` line in the
 log; a `/refine` also reports that in the chat.
 
 ### Same-model review reasoning
