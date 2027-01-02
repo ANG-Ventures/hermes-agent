@@ -5,6 +5,7 @@ when it comes back and sends it again (with the next message, or alone when the 
 pool computer had run it: its tools ran twice. ``tests/fabric/kill_rig.py`` shows it with real processes and a
 real kill; these are the two halves on the real ``SessionHost`` and the real turn path."""
 import asyncio
+import sqlite3
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -211,6 +212,7 @@ def test_messages_grouped_otherwise_after_a_move_run_only_where_they_were_sent(
             assert "had been sent to host-b before" in refused["final_response"] and refused["already_ran"] is True
             assert not [m for m in rig.conns["host-c"].sent if m["op"] == "turn"]
             await persisted(store, key, session_id, refused)
+            assert users(store.load_transcript(session_id, repair_alternation=False)) == ["\n\n".join(before)]
         else:
             out = await sent_to(rig, following, host="host-c")
             assert [delivery["message"] for delivery in out["deliveries"]] == sent
@@ -224,17 +226,60 @@ def test_messages_grouped_otherwise_after_a_move_run_only_where_they_were_sent(
     chat(tmp_path, monkeypatch, steps)
 
 
-def test_a_message_that_waits_is_sent_though_the_one_that_came_again_is_not(tmp_path, monkeypatch):
+@pytest.mark.parametrize("before", [["a ticket"], ["a ticket", "a bun"]], ids=["sent alone", "sent with another"])
+def test_a_message_that_waits_is_sent_though_the_one_that_came_again_is_not(tmp_path, monkeypatch, before):
+    """Prism f3ba4dcd4537: the one that came again was a second row where its first row tells of another one too."""
     async def steps(rig, store, key, session_id, turn):
-        await ran_on_host_b(rig, store, key, session_id, joined(turn, "a ticket"))
+        await ran_on_host_b(rig, store, key, session_id, joined(turn, *before))
         fabric_turn.hold(tmp_path, session_id, fabric_turn._entry(session_id, "a coffee", "m2", None))
         following = joined(turn, "a ticket")
         sent = await sent_to(rig, following, host="host-c")
         assert [delivery["message"] for delivery in sent["deliveries"]] == ["a coffee"]
         await async_wait_until(lambda: len(owed(tmp_path, session_id)) == 1 and "a coffee" in users(
             store.load_transcript(session_id, repair_alternation=False)))
-        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["a ticket", "a coffee"]
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["\n\n".join(before), "a coffee"]
         following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def moved(rig, store, key, host="host-c"):
+    """The chat goes on on *host*, and the grant of the computer it was on has run out."""
+    rig.computer(host)
+    host_pin.set_session_pin(store, key, host)
+    rig.now[0] += 1000
+
+
+def test_a_message_left_out_before_is_left_out_again_when_its_turn_is_sent_again(tmp_path, monkeypatch):
+    """Its waiting line says host-c, which was sent only the other message of the turn."""
+    async def steps(rig, store, key, session_id, turn):
+        await ran_on_host_b(rig, store, key, session_id, joined(turn, "a ticket"))
+        following = joined(turn, "a ticket", "a coffee")
+        await sent_to(rig, following, host="host-c")
+        await async_wait_until(lambda: len(users(store.load_transcript(session_id, repair_alternation=False))) == 2)
+        following.cancel()
+        await asyncio.gather(following, return_exceptions=True)
+        rig.conns["host-c"].sent.clear()
+        resumed = turn("", store.load_transcript(session_id), message_id=None)
+        sent = await sent_to(rig, resumed, host="host-c")
+        assert [delivery["message"] for delivery in sent["deliveries"]] == ["a coffee"]
+        resumed.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_row_that_waits_for_the_database_is_written_once_when_its_message_comes_again_after_a_move(tmp_path, monkeypatch):
+    """Prism fff77ddb7a29: the look found no row, and the second one was written whatever the first became."""
+    async def steps(rig, store, key, session_id, turn):
+        with monkeypatch.context() as patched:
+            patched.setattr(type(store.persistence.messages), "append_unless_input_owner",
+                            MagicMock(side_effect=sqlite3.OperationalError("database is locked")))
+            first = turn("a ticket", [])
+            await sent_to(rig, first)
+            await async_wait_until(lambda: any(store._dirty_transcripts.values()), what="the row to wait")
+            first.cancel()
+            await asyncio.gather(first, return_exceptions=True)
+        moved(rig, store, key)
+        assert (await turn("a ticket", []))["already_ran"] is True
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["a ticket"]
     chat(tmp_path, monkeypatch, steps)
 
 
@@ -286,6 +331,76 @@ def test_a_send_its_waiting_line_could_not_say_is_known_after_a_move(tmp_path, m
         sent = await sent_to(rig, following, host="host-c")
         assert [delivery["message"] for delivery in sent["deliveries"]] == ["and a coffee"]
         await async_wait_until(lambda: owed(tmp_path, session_id) == [(waited["owner"], stub.DROPPED + "host-b")])
+        following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("then", ["it can be sent", "it cannot", "the gateway has it"])
+def test_a_file_that_was_not_sent_with_a_message_that_still_waits_is_no_sent_one(tmp_path, monkeypatch, then):
+    """Prism c8186d5c0891: the waiting line named the computer, and all of its message counted as sent there."""
+    note = tmp_path / "order.txt"
+    note.write_text("one ticket")
+    path, at_most = str(note), fabric_turn.MEDIA_MAX_BYTES
+
+    def with_file(turn):
+        return turn(f"read {path}", [], persist={"sent": (Sent("m1", words="read it", files=(path,)),)})
+
+    async def steps(rig, store, key, session_id, turn):
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", 1)
+        first = with_file(turn)
+        await sent_to(rig, first)
+        await async_wait_until(lambda: users(store.load_transcript(session_id)))
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        assert [entry["to"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["host-b"]
+        if then != "it cannot":
+            monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", at_most)
+        moved(rig, store, key)
+        if then == "the gateway has it":
+            leaves(rig, store, key)
+            assert await with_file(turn) is None, "the turn runs here"
+        elif then == "it cannot":
+            assert (await with_file(turn))["already_ran"] is True
+        else:
+            following = with_file(turn)
+            [delivery] = (await sent_to(rig, following, host="host-c"))["deliveries"]
+            assert len(delivery["media"]) == 1 and "Do not do again what it asks" in delivery["message"]
+            following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def leaves(rig, store, key, word="left"):
+    """`/host clear`; the computer the chat is on answers *word* when it is asked to leave."""
+    host_pin.clear(store, key)
+
+    async def leave(*_where):
+        return word
+    rig.hosts._leave = leave
+
+
+@pytest.mark.parametrize("word", ["left", "silent"], ids=["the computer confirmed it", "it is forced"])
+def test_a_message_that_came_again_and_did_not_run_here_is_no_turn_of_the_gateway(tmp_path, monkeypatch, word):
+    """Prism 0956dafaeae7: the chat was noted as one that ran here, and each later turn on a pool computer was refused.
+    What waits beside the message is not let go either: no turn has it."""
+    async def steps(rig, store, key, session_id, turn):
+        def again():
+            return joined(turn, "a ticket")
+        await ran_on_host_b(rig, store, key, session_id, again())
+        fabric_turn.hold(tmp_path, session_id, fabric_turn._entry(session_id, "a coffee", "m2", None))
+        leaves(rig, store, key, word)
+        if word == "silent":
+            refused = await again()
+            assert "has not confirmed that it stopped this chat" in refused["final_response"]
+            rig.hosts.force_local(key, session_id, tmp_path)
+        assert (await again())["already_ran"] is True
+        assert stub.was_placed(tmp_path)[session_id] == (stub.LEFT if word == "left" else "host-b")
+        assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["a coffee"]
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == ["a ticket"]
+
+        moved(rig, store, key)
+        following = turn("a tea", store.load_transcript(session_id), message_id="m3")
+        sent = await sent_to(rig, following, host="host-c")
+        assert [delivery["message"] for delivery in sent["deliveries"]] == ["a coffee", "a tea"]
         following.cancel()
     chat(tmp_path, monkeypatch, steps)
 

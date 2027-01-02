@@ -670,6 +670,11 @@
    "placement:LeaveUnheard"
   ]
  },
+ "placed write: fabric/session/stub.py:SessionHosts._here -> note_placed(home, session_id, LEFT)": {
+  "actions": [
+   "placement:LeaveAnswer"
+  ]
+ },
  "placed write: fabric/session/stub.py:SessionHosts._leaves_for -> asyncio.to_thread(_owe, home, session_id, was[1])": {
   "actions": [
    "placement:LeaveAnswer",
@@ -728,7 +733,7 @@
    "placement:PlaceStopped"
   ]
  },
- "placed write: fabric/session/stub.py:SessionHosts.run -> self._here(session_key, session_id, home)": {
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._here(session_key, session_id, home, runs_here)": {
   "actions": [
    "placement:MessageHere",
    "placement:HereStarts",
