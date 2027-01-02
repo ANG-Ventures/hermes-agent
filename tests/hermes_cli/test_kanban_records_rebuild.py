@@ -964,6 +964,7 @@ def test_undo_keeps_what_live_work_did_to_a_row_it_changed(board, monkeypatch, l
         boards.switch(kb.kanban_home(), prs='on')
         prs.record_handback(c, tid, {'own_prs': [OLD]}, run_id=None, superseded=[PR])
         c.execute('DELETE FROM card_prs WHERE number=12')
+        boards.switch(kb.kanban_home(), prs='off')   # an undo is refused while it is on
     assert rebuild('--undo', '--apply') == 0
     assert links(c) == after
 
@@ -1744,6 +1745,7 @@ def test_undo_leaves_a_link_declared_after_the_rebuild(board, tmp_path):
     assert rebuild('--apply') == 0
     with kb.write_txn(c):   # a repeated delivery reads the old lines again: no new declaration
         state.link_declared(c, tid)
+    boards.switch(tmp_path / '.hermes', links='on', prs='off')   # an undo is refused while it is on
     assert rebuild('--undo', '--apply') == 0
     assert [tuple(r) for r in c.execute('SELECT * FROM pr_links')] == before
     assert rebuild('--apply') == 0

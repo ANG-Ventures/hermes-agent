@@ -97,6 +97,7 @@ def test_the_card_that_handed_a_pr_back_first_keeps_it_after_an_upgrade(home, co
         assert _roles(conn) == {first: "implements", later: "works_on"}
     _on(home, "prs")
     assert owner.pr_owner_card(conn, (REPO, NUMBER)) == first
+    mandatory._switch(home, {"prs": "off"})   # an undo is refused while it is on
     assert _rebuild("--undo", "--apply") == 0
     assert _table(conn, "card_prs") == before
 
@@ -461,9 +462,11 @@ def test_the_check_names_a_ruling_from_before_comments_were_stamped(home, conn, 
     assert _rebuild("--check") == 0
 
 
+@pytest.mark.parametrize("pruned", [False, True])
 @pytest.mark.parametrize("cited, rc", [("1585592084897988690", 0), ("1585592084897988670", 1)])
-def test_an_override_of_the_home_can_hold_the_citation(home, conn, cited, rc):
-    """90f59ee1a057. The reader takes the highest message of both, whatever the switch says."""
+def test_an_override_of_the_home_can_hold_the_citation(home, conn, cited, rc, pruned):
+    """90f59ee1a057. The reader takes the highest message of both, whatever the switch says. ``pruned``: with the switch
+    on it reads the override's row, which outlives the event, and so does the check."""
     with rec.older_writers():
         tid = kb.create_task(conn, title="t", assignee="worker", session_id="home")
         cid = kb.add_comment(conn, tid, "apollo", RULED, session_ref=kb.derive_session_ref("home"))
@@ -471,7 +474,10 @@ def test_an_override_of_the_home_can_hold_the_citation(home, conn, cited, rc):
     with kb.write_txn(conn):
         kb._append_event(conn, tid, "operator_override", {"by_sessions": ["home"], "reason": f"msg {cited}"})
     said = kb.home_ruling_msg_id(conn, tid, "home")
-    assert _rebuild("--apply") == 0 and _rebuild("--check") == rc
+    assert _rebuild("--apply") == 0
+    if pruned:
+        conn.execute("DELETE FROM task_events WHERE kind = 'operator_override'")
+    assert _rebuild("--check") == rc
     _on(home, "decisions")
     assert (kb.home_ruling_msg_id(conn, tid, "home") == said) is (rc == 0)
 

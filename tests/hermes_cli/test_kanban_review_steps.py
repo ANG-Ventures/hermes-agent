@@ -363,17 +363,18 @@ def test_an_archive_from_before_the_steps_gets_them_at_import(home, conn, tmp_pa
     assert "records_unfilled" not in caplog.text
 
 
+@pytest.mark.parametrize("name", ["prs", "reviews", "decisions"])
 @pytest.mark.parametrize("args", [("--undo",), ("--undo", "--apply")])
-def test_undo_is_refused_while_the_switch_is_on(home, conn, capsys, args):
+def test_undo_is_refused_while_a_switch_that_reads_its_rows_is_on(home, conn, capsys, args, name):
     tid = _handed_and_swapped(conn)
     conn.execute("DELETE FROM review_steps")
     krs.fill_review_steps(conn, tid)
-    _mode(home, "on")
+    rec.switch(home, **{name: "on"})
     steps = conn.execute("SELECT count(*) FROM review_steps").fetchone()[0]
     base = ("--board", "default", "records", "rebuild")
-    assert _cli(*base, *args) == 1 and "records.reviews is on" in capsys.readouterr().err
+    assert _cli(*base, *args) == 1 and f"records.{name} is on" in capsys.readouterr().err
     assert conn.execute("SELECT count(*) FROM review_steps WHERE source = 'rebuilt'").fetchone()[0] == steps > 0
-    _mode(home, "off")
+    rec.switch(home, **{name: "off"})
     assert _cli(*base, *args) == 0
 
 
@@ -403,3 +404,16 @@ def test_the_steps_can_be_dropped_for_a_rollback_and_come_back(home, conn):
         assert again.execute("SELECT count(*) FROM review_steps").fetchone()[0] == 0
         _event(again, tid, "blocked", {})
         assert [r[0] for r in again.execute("SELECT kind FROM review_steps")] == ["blocked"]
+
+
+def test_undo_keeps_a_step_whose_event_is_pruned(home, conn):
+    """Nothing could write it again. The steps that their events still tell go, as before."""
+    tid = _handed_and_swapped(conn)
+    conn.execute("DELETE FROM review_steps")
+    base = ("--board", "default", "records", "rebuild")
+    assert _cli(*base, "--apply") == 0
+    first, *rest = [r[0] for r in conn.execute("SELECT event_id FROM review_steps WHERE source = 'rebuilt' ORDER BY event_id")]
+    assert rest
+    conn.execute("DELETE FROM task_events WHERE id = ?", (first,))
+    assert _cli(*base, "--undo", "--apply") == 0
+    assert [r[0] for r in conn.execute("SELECT event_id FROM review_steps WHERE task_id = ?", (tid,))] == [first]

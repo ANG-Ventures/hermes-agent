@@ -19,7 +19,9 @@ What replay restores, and what it deliberately does not:
   keeps its id, which events and records refer to. When another comment has that id,
   it gets a new one, and so does its event.
 * **Status / lifecycle events** are replayed into ``task_events`` so the
-  audit trail is continuous across the restore seam.
+  audit trail is continuous across the restore seam. An ``operator_override`` also gets
+  back the decision row that its writer made: with ``records.decisions`` on, only the
+  row tells which message it cited.
 * **Close conditions** come back from ``close_condition`` records, each the whole
   row as committed. Nothing is read out of a comment. A settlement made under a
   grant that the snapshot lacks reads as unreadable, never as settled. For which
@@ -60,7 +62,7 @@ import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from hermes_cli import kanban_db, kanban_journal, kanban_records_close
+from hermes_cli import kanban_db, kanban_journal, kanban_records_close, kanban_records_decisions
 
 __all__ = ["replay_into", "ReplayResult"]
 
@@ -77,6 +79,7 @@ class ReplayResult:
         self.comments_already_present = 0
         self.links_not_restored: list = []
         self.events_restored = 0
+        self.override_record_failures = 0
         self.orphan_events = 0
         self.orphan_task_ids: set = set()
         self.grant_ids_dropped = 0
@@ -94,6 +97,7 @@ class ReplayResult:
             "comments_already_present": self.comments_already_present,
             "links_not_restored": self.links_not_restored,
             "events_restored": self.events_restored,
+            "override_record_failures": self.override_record_failures,
             "orphan_events": self.orphan_events,
             "orphan_task_ids": sorted(self.orphan_task_ids),
             "grant_ids_dropped": self.grant_ids_dropped,
@@ -111,6 +115,7 @@ class ReplayResult:
             + str(self.comments_already_present) + " already present), "
             + str(self.comment_record_failures) + " comment record failures, "
             + str(self.events_restored) + " events restored, "
+            + str(self.override_record_failures) + " override record failures, "
             + str(self.orphan_events) + " orphan events across "
             + str(len(self.orphan_task_ids)) + " unknown task(s), "
             + str(self.closes_restored) + " close conditions restored ("
@@ -375,6 +380,8 @@ def replay_into(
             )
             closes.keep_line(record, cur.lastrowid)
             result.events_restored += 1
+            if kind == "operator_override" and not kanban_records_decisions.restore_override(conn, task_id, pl, int(ts)):
+                result.override_record_failures += 1
 
         result.closes_restored, result.closes_dropped = closes.finish()
         conn.commit()
