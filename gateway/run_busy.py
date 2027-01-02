@@ -24,7 +24,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, kanban_wake_freshness, owner_inbox_note, owner_inbox_steer, wake_digest, written
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import carry_silently, drain_notice, park_during_start, queues_in_drain, replay_busy_mode, replied
+from gateway.drain_notice import carry_silently, drain_notice, parked_with_those_before, queues_in_drain, replay_busy_mode, replied
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -2566,15 +2566,7 @@ class GatewayBusySessionMixin:
                 event._watch_pristine = _watch_content(event)
             return False  # base adapter queues silently behind the active turn
 
-        if (getattr(self, "_startup_restore_in_progress", False) and not event.internal
-                and not getattr(event, "_hermes_startup_restore_replay", False)
-                and not self._is_session_running(session_key)):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-            # No turn runs: the chat is busy only while its message before this one is parked. In the adapter's slot a
-            # second command replaced the first, and a message queued behind a command waited until the chat's next
-            # turn: parking a command starts none. Who sent it is checked when it is stored and when it is replayed, as
-            # for a message that finds the chat idle: to wait for that here would let a later one overtake it.
-            park_during_start(self, event)
-            event._gateway_accepted = True
+        if parked_with_those_before(self, event, session_key):  # the gateway still starts
             return True
 
         # Same authorization gate as the cold path, else unauthorized users in shared threads
@@ -2608,13 +2600,9 @@ class GatewayBusySessionMixin:
             return False  # let default path handle it
         self.expand_busy_alias(event, builtin=False)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         _skill, _skill_reply = await self._busy_command_turn(event, session_key, adapter)
-        if _skill:
-            if _skill_reply:
-                await self._send_busy_reply(event, adapter, _skill_reply)
-            return True
-        if self._waits_for_idle(event):
-            if _kept := self._defer_quick_command(session_key, event):
-                await self._send_busy_reply(event, adapter, _kept)
+        if _skill or self._waits_for_idle(event):
+            if _reply := _skill_reply if _skill else self._defer_quick_command(session_key, event):
+                await self._send_busy_reply(event, adapter, _reply)
             return True
         # Internal synthetic events (delegation / background completions) must never interrupt or
         # steer; they surface as a NEW turn when idle. Plugin events carry untrusted payload text, so

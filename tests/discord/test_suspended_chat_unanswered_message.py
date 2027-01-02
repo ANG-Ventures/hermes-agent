@@ -286,7 +286,7 @@ async def test_a_gateway_that_was_down_for_hours_still_tells_the_chat(home, monk
 
 
 @pytest.mark.asyncio
-async def test_a_transcript_that_cannot_be_read_is_given_up_after_a_day(home, monkeypatch, caplog):  # noqa: F811
+async def test_a_transcript_that_cannot_be_read_is_given_up_after_a_day(home, monkeypatch, caplog):  # health: allow F811 -- pytest fixture
     """It was tried every hour until the process ended: whether the cut is a day old was asked after the read."""
     gateway = _Gateway(home, monkeypatch)
     await _cut_twice(gateway)
