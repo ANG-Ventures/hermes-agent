@@ -47,10 +47,12 @@ both outcomes, are in the `flakes` list of the JSON record, which CI prints in t
 run summary of each `fork canaries` job. An id that is a FLAKE in every run is a test
 to fix. Skipped, uncollected and crashed ids are never rerun, and neither is the
 Studio step below.
-Two shapes: `tests/fork_canaries` as one pytest process
+Two shapes: the files of `tests/fork_canaries` share a pytest process
 (`--group dir`: a canary that only passes or fails beside its neighbours shows up
-there), every other id one process per file (`--group files`, which CI splits with
-`--part K/N`).
+there), every other id one process per file (`--group files`). CI splits both with
+`--part K/N`, so there a canary meets the neighbours of its own part only; without
+`--part` the whole directory is one process. Both splits are balanced by
+`docs/sync/fork-canary-slow-files.txt`; each `dir` job prints its 25 slowest tests.
 Files that need a real python-telegram-bot run under `--ptb-python` (`--group ptb`
 when the current interpreter has it). The last lines are a JSON record and
 GREEN/RED; exit 1 on RED.
