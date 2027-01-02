@@ -310,7 +310,7 @@ def _carrier_live_view(holder, conn, session_id, message_id):
     row = conn.execute('SELECT * FROM messages WHERE id=? AND session_id=? AND active=1',
                        (message_id, session_id)).fetchone()
     message = row and _row_to_message_dict(holder, row, warn_context='rewind target', summary_flag=True)
-    handoff, live = split_user_originated_turn(message) if message else (None, None)
+    handoff, live = split_user_originated_turn(message, requests=True) if message else (None, None)
     return live if handoff is not None else None
 
 

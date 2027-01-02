@@ -241,6 +241,9 @@ async def _owned_mutation(authority, actor, ref, params):
             and not is_chat_pick(live, params['operation'])
             and not is_chat_compress(live, params['operation'])):
         authority._schedule(ref)
+    if params.get('operation') == 'rewind' and (shown := authority.sessions.get(ref.session_id)) is not None:
+        from gateway.written import note_rewound
+        note_rewound(shown.host_prompts, result)
     return result
 
 

@@ -15,13 +15,15 @@ import logging
 import time
 from typing import Any, Optional
 
+from session_rules.turns import ONE_SHOT_STILL_RUNNING_OPENING
+
 logger = logging.getLogger("agent.conversation_loop")
 
 # Waits per turn: a model that keeps starting jobs and ending its turn still ends the run.
 _MAX_ROUNDS = 8
 
 _STILL_RUNNING_NOTE = (
-    "[IMPORTANT: this is a one-shot run: it ends when you give your final answer, and these "
+    ONE_SHOT_STILL_RUNNING_OPENING + ": it ends when you give your final answer, and these "
     "background processes are still running after a {waited}s wait: {ids}. Their results will NOT "
     "reach you after that. Block on one with process_manage(action=\"wait\", session_id=..., "
     "timeout=...), kill the ones you no longer need, or give your final answer without them.]"

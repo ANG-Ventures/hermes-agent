@@ -37,7 +37,7 @@ def reference_handoff_would_drive_next_model_call(messages: Optional[list[dict[s
         role = message.get("role")
         if (
             role == "tool" or (role == "assistant" and message.get("tool_calls"))
-            or ContextCompressor._is_real_user_turn(message)
+            or ContextCompressor._is_request_turn(message)
             or (is_compaction_summary_message(message) and _handoff_carries_live_user_content(message))
         ):
             return False

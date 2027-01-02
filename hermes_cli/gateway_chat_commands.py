@@ -42,21 +42,22 @@ def refusal(name):
     return f"/{name} is not available on the shared gateway yet. Parity table: {PARITY_DOC}"
 
 
-def _user_turns(snapshot):
+def _user_turns(snapshot, requests=False):
     """Human-authored live user rows (``row_id`` = durable ``messages.id``), oldest first: no display-only
     kind other than a typed /steer, never a compaction handoff carrier, never a row a compression
-    archived (shown in the snapshot's history, not a turn to rewind to)."""
-    from agent.context_compressor import is_user_originated_turn
+    archived (shown in the snapshot's history, not a turn to rewind to). *requests* (/retry): also a
+    row a wake or a continuation opened a turn with."""
+    from session_rules.turns import user_originated_turn_view
     from session_rules.origin import reader_batch
     with reader_batch():
         return [row for row in snapshot.get("messages", [])
                 if type(row.get("row_id")) is int and row.get("display_kind") in (None, "", "steer")
-                and not row.get("archived") and is_user_originated_turn(row)]
+                and not row.get("archived") and user_originated_turn_view(row, requests) is not None]
 
 
 def _rewind_to(turns_back, *, retry=False):
     def payload(snapshot):
-        turns = _user_turns(snapshot)
+        turns = _user_turns(snapshot, requests=retry)
         if len(turns) < turns_back:
             return None
         target = turns[-turns_back]
@@ -65,7 +66,7 @@ def _rewind_to(turns_back, *, retry=False):
             # turn) is refused on the CAS snapshot, before session.mutate archives it.
             from session_rules.turns import retryable_user_text, user_originated_turn_view
             try:
-                retryable_user_text((user_originated_turn_view(target) or {}).get("content"))
+                retryable_user_text((user_originated_turn_view(target, requests=True) or {}).get("content"))
             except ValueError as exc:
                 raise GatewayClientError(f"/retry: {exc}") from exc
         return {"target_message_id": target["row_id"]}

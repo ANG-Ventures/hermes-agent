@@ -752,7 +752,7 @@ def _cmd_retry(rid, params, session, name, arg):
         history, user_indices, err = _rewind_prelude(rid, session, "retry", "no previous user message to retry")
         if err:
             return err
-        _prefix, live_view = cc.history_before_user_originated_turn(history, user_indices[-1])
+        _prefix, live_view = cc.history_before_user_originated_turn(history, user_indices[-1], requests=True)
         retried = history[user_indices[-1]]  # before the rewind, which may cut this list
         try:
             content = cc.retryable_user_text(live_view.get("content"))

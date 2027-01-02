@@ -2090,7 +2090,7 @@ def _split_rewind_target(holder: StoreHolder, target_row: dict[str, Any], expect
         raise ValueError("rewind target is not active")
     handoff, live_view = split_user_originated_turn({
         **target_row, "content": _decode_content(target_row.get("content")),
-        "display_metadata": _decode_display_metadata(target_row.get("display_metadata"))})
+        "display_metadata": _decode_display_metadata(target_row.get("display_metadata"))}, requests=True)
     if live_view is None:
         raise ValueError("rewind target is not a user-originated turn")
     live_content = live_view.get("content")
