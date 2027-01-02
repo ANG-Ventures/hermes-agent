@@ -93,7 +93,7 @@ BRIDGE_LOG_PARTS = frozenset(
 # The one name pattern for the file ``hermes import`` stages beside a database it is about to put in:
 # ``.<database name>.<the 8 characters tempfile adds>.dbimport``, and the ``-wal``/``-shm``/``-journal`` SQLite makes
 # beside it. A killed import leaves it holding a full copy of the database: no backup, snapshot or export carries
-# a file of that name, and the next import removes it (``backup_restore.sweep_import_staging``).
+# a file of that name, and the next import removes it (``backup_leased_staging.sweep_import_staging``).
 IMPORT_STAGING_SUFFIX = ".dbimport"
 _IMPORT_STAGING_NAME = re.compile(r"\..+\.[a-z0-9_]{8}\.dbimport(?:-wal|-shm|-journal)?")
 
@@ -101,6 +101,15 @@ _IMPORT_STAGING_NAME = re.compile(r"\..+\.[a-z0-9_]{8}\.dbimport(?:-wal|-shm|-jo
 def is_import_staging(name: str) -> bool:
     """Whether *name* is the name of a file an import stages a database under."""
     return bool(_IMPORT_STAGING_NAME.fullmatch(name))
+
+
+_IMPORT_STAGING_FOLDER = re.compile(r"\..+\.db\.[a-z0-9_]{8}")
+
+
+def is_import_staging_folder(name: str) -> bool:
+    """Whether *name* is the name of a folder an import stages a database in that the home does not have yet:
+    ``.<database name>.<the 8 characters tempfile adds>``. A killed import leaves it, and no code removes it."""
+    return bool(_IMPORT_STAGING_FOLDER.fullmatch(name))
 
 
 def profile_root_entry(parts: tuple[str, ...]) -> str | None:

@@ -8,6 +8,8 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import zipfile
 from argparse import Namespace
 from pathlib import Path
@@ -251,3 +253,151 @@ def test_a_board_in_a_folder_that_may_not_be_entered_is_named_too(home, capsys):
     finally:
         (home / BOARD).parent.chmod(0o700)
     assert exc.value.code == 1 and capsys.readouterr().err.endswith(f"database(s): {BOARD}\n")
+
+
+_OTHER_WRITER = """
+import sqlite3, sys
+try:
+    sqlite3.connect(sys.argv[1], isolation_level=None, timeout=0).execute("BEGIN IMMEDIATE")
+    print("acquired")
+except sqlite3.OperationalError as exc:
+    print(exc)
+"""
+
+
+def _second_process_begins(db: Path) -> str:
+    return subprocess.run([sys.executable, "-c", _OTHER_WRITER, str(db)], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _export(home: Path, monkeypatch, out: Path) -> None:
+    from hermes_cli import profiles
+
+    monkeypatch.setattr(profiles, "_get_profiles_root", lambda: home.parent)
+    monkeypatch.setattr(profiles, "get_profile_dir", lambda name: home)
+    monkeypatch.setattr(profiles, "validate_profile_name", lambda name: None)
+    profiles.export_profile("coder", str(out))
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("rel", ["state.db", "memory_store.db", "kanban/boards/work/history.sqlite"],
+                         ids=["the store admin's copy", "the plain copy", "known by its header"])
+@pytest.mark.parametrize("way", ["quick", "full", "export"])
+def test_a_copy_keeps_the_write_lock_this_process_holds(home, tmp_path, monkeypatch, way, rel):
+    """Prism 02368a17e0c1: the copy read the journal mode through a descriptor of its own, and closing that one drops
+    this process's POSIX locks: another process began a write inside the open transaction. So did the read of the header
+    that tells a database under another name."""
+    (home / rel).parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(home / rel, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO t VALUES (1)")
+        assert _second_process_begins(home / rel) == "database is locked"
+        if way == "quick":
+            backup.create_quick_snapshot(hermes_home=home)
+        elif way == "full":
+            backup.run_backup(Namespace(output=str(tmp_path / "out.zip")))
+        else:
+            with contextlib.suppress(ValueError):  # refused or written, the lock stays
+                _export(home, monkeypatch, tmp_path / "out.tar.gz")
+        assert _second_process_begins(home / rel) == "database is locked"
+
+
+def test_a_file_this_process_holds_open_is_a_database_only_if_sqlite_says_so(tmp_path):
+    from hermes_cli.sqlite_safe_read import is_database_file
+
+    (tmp_path / "log").write_bytes(b"x" * 4096)
+    with open(tmp_path / "log", "rb"):
+        assert not is_database_file(tmp_path / "log")
+    with contextlib.closing(sqlite3.connect(tmp_path / "history", isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        assert is_database_file(tmp_path / "history")
+        conn.execute("BEGIN EXCLUSIVE")
+        assert is_database_file(tmp_path / "history")
+
+
+def _damage_schema(path: Path) -> None:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        conn.execute("INSERT INTO t VALUES (7)")
+        conn.execute("PRAGMA writable_schema=ON")
+        conn.execute("UPDATE sqlite_master SET sql = 'CREATE TABLE t (' WHERE name = 't'")
+        conn.commit()
+
+
+def _cut_short(path: Path) -> None:
+    _live(path).close()
+    with open(path, "r+b") as handle:
+        handle.truncate(path.stat().st_size // 2 // 4096 * 4096)
+
+
+@pytest.mark.parametrize(("damage", "copied"), [(_damage_schema, True), (_cut_short, False)])
+def test_asking_the_journal_mode_changes_nothing_about_which_damaged_database_is_copied(tmp_path, damage, copied):
+    from hermes_cli.backup_sqlite import _safe_copy_db
+
+    damage(tmp_path / "a.db")
+    assert _safe_copy_db(tmp_path / "a.db", tmp_path / "copy.db") is copied
+    assert (tmp_path / "copy.db").exists() is copied
+
+
+@pytest.mark.parametrize("mode", ["delete", "wal"])
+def test_a_source_locked_for_a_moment_is_waited_for(tmp_path, mode):
+    """The question about the journal mode needs a lock the read of the header did not."""
+    from hermes_cli import backup_sqlite
+
+    with contextlib.closing(sqlite3.connect(tmp_path / "a.db", isolation_level=None)) as conn:
+        conn.execute(f"PRAGMA journal_mode={mode}")
+        conn.execute("CREATE TABLE t (v)")
+        asked = []
+        if mode == "delete":
+            conn.execute("BEGIN EXCLUSIVE")
+
+        def busy(*args):
+            asked.append(args)
+            conn.execute("ROLLBACK")
+
+        with contextlib.closing(sqlite3.connect(f"{(tmp_path / 'a.db').as_uri()}?mode=ro", uri=True, timeout=0)) as reader:
+            assert backup_sqlite._uses_wal(reader, busy) is (mode == "wal")
+        assert len(asked) == (mode == "delete")
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root lists any folder")
+@pytest.mark.parametrize(("locked", "named"), [
+    ("kanban/boards/work", "kanban/boards/work"), ("kanban/boards", "kanban/boards"), ("kanban", "kanban/boards")])
+def test_a_folder_that_cannot_be_listed_is_named_and_the_quick_backup_exits_1(home, capsys, locked, named):
+    _live(home / BOARD).close()
+    (home / locked).chmod(0)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            backup.cmd_backup(Namespace(quick=True, label=None))
+    finally:
+        (home / locked).chmod(0o700)
+    assert exc.value.code == 1 and capsys.readouterr().err.endswith(f"database(s): {named}\n")
+    manifest = next((home / "state-snapshots").glob("*/manifest.json"))
+    assert json.loads(manifest.read_text())["failed_dbs"] == [named]
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root lists any folder")
+def test_a_scratch_folder_that_cannot_be_listed_is_no_fault(home):
+    _live(home / BOARD).close()
+    scratch = home / "kanban/boards/work/workspaces/t_1"
+    scratch.mkdir(parents=True)
+    scratch.chmod(0)
+    try:
+        _, manifest = _snapshot(home)
+    finally:
+        scratch.chmod(0o700)
+    assert manifest["failed_dbs"] == [] and BOARD in manifest["files"]
+
+
+def test_judging_a_snapshot_leaves_no_file_beside_its_copies(home):
+    """The page check opened a WAL-mode copy read-only, which makes a ``-shm`` and a ``-wal`` and leaves both."""
+    from hermes_cli.backup_restore import snapshot_faults
+
+    _live(home / "kanban/boards/work/history.sqlite").close()
+    _live(home / BOARD).close()
+    snap, manifest = _snapshot(home)
+    before = sorted(path.name for path in snap.rglob("*"))
+    assert snapshot_faults(snap, manifest["files"]) == []
+    assert sorted(path.name for path in snap.rglob("*")) == before

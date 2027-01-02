@@ -43,6 +43,14 @@ def _fake_copy_clock(monkeypatch, monotonic) -> None:
         monotonic=monotonic, sleep=time.sleep, time=time.time))
 
 
+class _ScriptedSource:
+    """What a scripted source connection answers to the copy's question about the journal mode."""
+    journal_mode = "delete"
+
+    def execute(self, _sql):
+        return SimpleNamespace(fetchall=lambda: [(self.journal_mode,)])
+
+
 def _advance_backup_clock(seconds: float = 1.1) -> None:
     """Skew hermes_cli.backup's datetime forward instead of sleeping.
 
@@ -2095,7 +2103,7 @@ class TestSafeCopyDb:
 
         clock = iter((100.0, 100.5, 101.1))
 
-        class FakeSourceConnection:
+        class FakeSourceConnection(_ScriptedSource):
             def backup(self, _destination, *, pages, progress, sleep):
                 assert pages > 0
                 assert sleep > 0
@@ -2146,7 +2154,7 @@ class TestSafeCopyDb:
         dst = tmp_path / "copy.db"
         # 3 GB, the real state.db size — sparse so the test stays cheap.
         with open(src, "wb") as fh:
-            fh.write(b"SQLite format 3\0" + b"\x10\x00\x02\x02")  # a WAL header: the one-step copy
+            fh.write(b"SQLite format 3\0")
             fh.truncate(3 * 1024 ** 3)
 
         budget = backup_mod._safe_copy_budget_s(src)
@@ -2160,7 +2168,9 @@ class TestSafeCopyDb:
         assert per_step * steps > old_flat_cap
         clock = iter([0.0] + [per_step * (i + 1) for i in range(steps + 2)])
 
-        class FakeSourceConnection:
+        class FakeSourceConnection(_ScriptedSource):
+            journal_mode = "wal"  # the one-step copy
+
             def backup(self, _destination, *, pages, progress, sleep):
                 remaining = steps
                 for _ in range(steps):
@@ -2227,7 +2237,7 @@ class TestSafeCopyDb:
         clock = iter([0.0] + [stall * (i + 1) for i in range(calls + 2)])
         steps_taken = []
 
-        class FakeSourceConnection:
+        class FakeSourceConnection(_ScriptedSource):
             def backup(self, _destination, *, pages, progress, sleep):
                 # Locked source: not one page ever copies.
                 for _ in range(calls):
@@ -2282,7 +2292,7 @@ class TestSafeCopyDb:
 
         steps_taken = []
 
-        class FakeSourceConnection:
+        class FakeSourceConnection(_ScriptedSource):
             def backup(self, _destination, *, pages, progress, sleep):
                 for remaining in cycle:
                     steps_taken.append(remaining)
@@ -2332,7 +2342,9 @@ class TestSafeCopyDb:
         clock = iter([step * i for i in range(len(remainings) + 1)])
         steps_taken = []
 
-        class FakeSourceConnection:
+        class FakeSourceConnection(_ScriptedSource):
+            journal_mode = "wal"  # the one-step copy
+
             def backup(self, _destination, *, pages, progress, sleep):
                 for remaining in remainings:
                     steps_taken.append(remaining)
@@ -2372,7 +2384,7 @@ class TestSafeCopyDb:
         src = tmp_path / "churning.db"
         dst = tmp_path / "copy.db"
         with open(src, "wb") as fh:
-            fh.write(b"SQLite format 3\0" + b"\x10\x00\x02\x02")  # a WAL header: the one-step copy
+            fh.write(b"SQLite format 3\0")
             fh.truncate(3 * 1024 ** 3)
 
         budget = backup_mod._safe_copy_budget_s(src)
@@ -2384,7 +2396,9 @@ class TestSafeCopyDb:
             [0.0] + [per_step * (i + 1) for i in range(len(remainings) + 2)]
         )
 
-        class FakeSourceConnection:
+        class FakeSourceConnection(_ScriptedSource):
+            journal_mode = "wal"  # the one-step copy
+
             def backup(self, _destination, *, pages, progress, sleep):
                 for remaining in remainings:
                     progress(sqlite3.SQLITE_OK, remaining, total)

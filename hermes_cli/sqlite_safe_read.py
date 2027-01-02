@@ -368,9 +368,26 @@ SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 def is_database_file(path: Path) -> bool:
     """Whether *path* is to be copied as a SQLite database: named ``*.db``, or a file with SQLite's header under any
     other name (``kanban.db.bak-<tag>``, ``history.sqlite``)."""
-    if path.suffix == ".db" or has_live_connection(path):
+    return path.suffix == ".db" or has_live_connection(path) or has_database_header(path)
+
+
+def has_database_header(path: Path) -> bool:
+    """Whether the file at *path* begins as a SQLite database does. Of one this process holds open SQLite is asked, on a
+    connection: a raw read would drop the locks of a plain ``sqlite3`` connection, which no registry here knows."""
+    try:
+        size = os.stat(path).st_size
+    except OSError:
+        return False
+    # A database is whole pages, of 512 bytes or a multiple: for any other file the descriptor table need not be read.
+    if not size or size % 512 or not process_holds_open_fd(path):
+        return (read_header_bytes_preopen(path, length=16) or b"") == _HEADER_MAGIC
+    try:
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+        with contextlib.closing(connect_tracked(uri, uri=True, timeout=0.0, tracking_path=path)) as conn:
+            conn.execute("PRAGMA schema_version").fetchall()
         return True
-    return (read_header_bytes_preopen(path, length=16) or b"") == b"SQLite format 3\0"
+    except sqlite3.Error as exc:  # locked, or damaged behind its header: a database all the same
+        return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_CORRUPT)
 
 
 def is_database_sidecar(path: Path) -> bool:
@@ -378,6 +395,18 @@ def is_database_sidecar(path: Path) -> bool:
     copy made with the backup API already holds what is in it, and SQLite replays one found beside a copy over it."""
     return any(path.name.endswith(side) and is_database_file(path.with_name(path.name.removesuffix(side)))
                for side in SQLITE_SIDECARS)
+
+
+@contextlib.contextmanager
+def no_new_sidecars(path: Path):
+    """Remove on exit the ``-wal`` and ``-shm`` that reading the copy at *path* made beside it: a read-only connection to
+    a WAL-mode file makes both and cannot remove them. One that was there before stays. For a copy nobody else opens."""
+    made = [side for side in ("-wal", "-shm") if not os.path.lexists(f"{path}{side}")]
+    try:
+        yield
+    finally:
+        for side in made:
+            path.with_name(path.name + side).unlink(missing_ok=True)
 
 
 @contextlib.contextmanager

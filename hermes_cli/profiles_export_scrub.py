@@ -5,15 +5,19 @@ Split out of :mod:`hermes_cli.profiles` (its facade over the clone/export paths)
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import stat
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from agent.redact_partial_keys import _PRIVATE_KEY_ARMOR_RE
-from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, has_live_connection, read_header_bytes_preopen
+from hermes_cli.sqlite_safe_read import SQLITE_SIDECARS, has_database_header, has_live_connection, read_header_bytes_preopen
+
+logger = logging.getLogger(__name__)
 
 # The machine's saved-gateways list and its OAuth sign-ins (``hermes_cli.gateway_connections``), with
 # their ``.lock`` dir and ``.corrupt-<ms>`` sidecars: machine-wide root state every profile reads at the
@@ -394,7 +398,7 @@ def _is_database(path: Path, store: bool) -> bool:
             return False
     except OSError:
         return False
-    return store or has_live_connection(path) or (read_header_bytes_preopen(path, length=16) or b"") == b"SQLite format 3\0"
+    return store or has_live_connection(path) or has_database_header(path)
 
 
 def _closed_wal_copy(source: Path, target: Path) -> bool:
@@ -449,6 +453,32 @@ def _snapshot_database(source: Path, target: Path) -> str | None:
         return None
     target.unlink(missing_ok=True)
     return f"{source}: its copy fails the integrity check ({check['message']})"
+
+
+# A clone waits this long for a database that stays locked (a live browser's, one after the other), not the copy's 10 s.
+_CLONE_LOCK_WAIT_SECONDS = 2.0
+
+
+def copy_cloned_file(source: str, target: str) -> str:
+    """``copytree``'s copy function for a profile clone: ``shutil.copy2``, but a SQLite database goes through the backup
+    API, which a write during the copy cannot tear, and its ``-wal``, ``-shm`` and ``-journal`` are not copied beside it.
+    One SQLite cannot copy (damaged, or locked for good by a running browser) is cloned as plain files with its
+    sidecars, as they lie, and the log names it: it must not keep the rest of the profile from being cloned."""
+    from hermes_cli.backup_sqlite import _safe_copy_db
+
+    path, copy = Path(source), Path(target)
+    if any(path.name.endswith(side) and _is_database(path.with_name(path.name.removesuffix(side)), False) for side in SQLITE_SIDECARS):
+        return target  # part of that database: taken with it
+    if not _is_database(path, False):
+        return shutil.copy2(source, target)
+    if _safe_copy_db(path, copy, timeout_seconds=_CLONE_LOCK_WAIT_SECONDS):
+        shutil.copystat(source, target)
+        return target
+    logger.warning("clone: %s was copied as plain files, without SQLite; if it was being written, the copy may be damaged", source)
+    for side in SQLITE_SIDECARS:
+        with suppress(FileNotFoundError):
+            shutil.copy2(f"{source}{side}", f"{target}{side}")
+    return shutil.copy2(source, target)
 
 
 def _snapshotting_databases(ignore, profile_dir: Path, staged: Path, refused: list[str], files):
