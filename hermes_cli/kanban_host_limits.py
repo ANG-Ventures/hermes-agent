@@ -47,10 +47,12 @@ def _no_need(body: Optional[str], pool: Any) -> Callable[[str], str]:
     return why
 
 
-def _no_capability(body: Optional[str], skills: Sequence[str], caps: Any, requirements: Any = None) -> Callable[[str], str]:
+def _no_capability(body: Optional[str], skills: Sequence[str], caps: Any,
+                   requirements: Any = None) -> Callable[[str], str]:
     def why(host: str) -> str:
         from hermes_cli import kanban_host_capabilities as khc
-        missing = [f"{r.cap} ({khc._source_text(r)})" for r in khc.evaluate(body, skills, caps, requirements=requirements).enforced
+        missing = [f"{r.cap} ({khc._source_text(r)})"
+                   for r in khc.evaluate(body, skills, caps, requirements=requirements).enforced
                    if r.cap not in khc._host_caps(caps, host)] if caps is not None else []
         return f"does not offer {', '.join(missing)}" if missing else "not in the card's worktree pin"
     return why
