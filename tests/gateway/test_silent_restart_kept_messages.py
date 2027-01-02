@@ -9,6 +9,7 @@ import os
 import stat
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -368,6 +369,34 @@ async def test_a_stored_command_runs_at_most_once(home, command):
     await life.start()
     await async_wait_until(lambda: left, what="the command")
     assert left == [(command, [])] and not kept(life.runner).in_work
+    await life.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notices", [True, False])
+async def test_a_command_whose_file_cannot_be_deleted_waits_and_runs_once_it_can(home, monkeypatch, caplog, notices):
+    """It was handed over all the same, and each later start ran it again (t_72469414)."""
+    rf.spool_followup("k", "/undo", _source().to_dict(), kept=True)
+    life, ran, tries, unlink, stuck = _Life(home, notices), [], [], Path.unlink, [True]
+
+    def _unlink(self, *args, **kw):
+        if stuck[0] and self.parent == rf.spool_dir():
+            tries.append(self)
+            raise PermissionError(13, "read-only")
+        return unlink(self, *args, **kw)
+
+    async def _run(event):
+        ran.append((event.text, len(_spooled())))
+
+    monkeypatch.setattr(Path, "unlink", _unlink)
+    life.adapter.handle_message = _run
+    await life.start()
+    await async_wait_until(lambda: ran or len(tries) >= 2, what="the second try")
+    assert ran == [] and [e.text for e in life.runner._startup_restore_queue] == ["/undo"] and len(_spooled()) == 1
+    assert "stored command not run" in caplog.text
+    stuck[0] = False
+    await async_wait_until(lambda: ran, what="the command")
+    assert ran == [("/undo", 0)]
     await life.stop()
 
 

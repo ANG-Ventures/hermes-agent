@@ -142,7 +142,7 @@ def _runs_a_shell_command(runner: Any, event: Any) -> bool:
         command, quick = runner._hm_quick_command(command)
         if quick is None or quick.get("type") != "alias":
             return quick is not None and quick.get("type") == "exec"
-        command = ((quick.get("target") or "").strip().lstrip("/").split() or [None])[0]
+        command = (str(quick.get("target") or "").strip().lstrip("/").split() or [None])[0]
     return False
 
 
@@ -416,6 +416,14 @@ async def drop_unwanted_notices(runner: Any, queue: list) -> None:
         await asyncio.to_thread(set_aside, event._followup_files[0], ".stale")
 
 
+async def _delete_before_it_runs(path: str) -> None:
+    """Raises when a command's file is still there: the startup queue keeps the command, logs why and tries again."""
+    try:
+        await asyncio.to_thread(Path(path).unlink, missing_ok=True)
+    except OSError as exc:
+        raise OSError(f"stored command not run, each start would run it again: cannot delete {path}") from exc
+
+
 async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
     """The startup queue's next event: a message becomes a turn, a missed one its notice. A stored message's
     file stays, marked as in work, until the message is answered (``_settle``). A command's file goes before it
@@ -423,21 +431,19 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
     if (storing := getattr(event, "_hermes_storing", None)) is not None:
         await asyncio.wait({storing})  # its file must be known, or it would be left behind and answered again
     if not stays_until_answered(runner, event):
-        event._followup_files = ()  # the caller deletes the file once the adapter has the message
         if event.get_command() and (path := getattr(event, "_hermes_restart_followup_path", None)):
-            from gateway.fork_ext.restart_followups import acknowledge_followup
+            await _delete_before_it_runs(path)
             event._hermes_restart_followup_path = None
-            await asyncio.to_thread(acknowledge_followup, path)
+        event._followup_files = ()  # the caller deletes the file once the adapter has the message
         return await adapter.handle_message(event)
     if getattr(event, "_hermes_missed", False):
         return await tell_missed(runner, adapter, event)
     state = kept(runner)
     if event.get_command():
-        from gateway.fork_ext.restart_followups import acknowledge_followup
-        files, event._followup_files = event._followup_files, ()
-        for path in files:
-            await asyncio.to_thread(acknowledge_followup, path)
-            state.queued.discard(path)
+        for path in event._followup_files:
+            await _delete_before_it_runs(path)
+        state.queued.difference_update(event._followup_files)
+        event._followup_files = ()
     elif event._followup_files and runner._external_drain_active and not event.internal:
         # An operator's drain refuses new turns: the message waits on disk until it lifts (``replay_carried``).
         state.queued.difference_update(event._followup_files)

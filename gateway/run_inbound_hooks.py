@@ -203,13 +203,39 @@ class GatewayInboundHooksMixin:
     @staticmethod
     def _hm_expand_alias_quick_command(event: MessageEvent, qcmd: dict) -> Optional[str]:
         """Rewrite ``event.text`` to an alias quick command's target; returns the new command name."""
-        target = (qcmd.get("target") or "").strip()
+        target = qcmd.get("target")
+        target = target.strip() if isinstance(target, str) else ""
         if not target:
             return None
         target = target if target.startswith("/") else f"/{target}"
         event.text = f"{target} {event.get_command_args().strip()}".strip()
         target_command = target.lstrip("/")
         return target_command.split()[0] if target_command else target_command
+
+    def expand_busy_alias(self, event: MessageEvent, *, builtin: bool = True, plugin: bool = True) -> None:
+        """A person's alias quick command that stands for a command which runs beside or ends a turn (``/halt`` for
+        ``/stop``) becomes that command, before either busy guard reads its name. An alias of anything else waits:
+        its target would be refused mid-turn, or is a turn of its own. *builtin*, *plugin*: the targets to look for.
+        The adapter's guard runs outside the routed profile, whose plugins only the busy handler sees."""
+        from hermes_cli.commands import ACTIVE_SESSION_BYPASS_COMMANDS, resolve_command, retired_command
+        from hermes_cli.plugins import plugin_command_runs_mid_turn, registered_plugin_command
+        typed = event.get_command() if event.allow_gateway_control and not event.internal else None
+        if not typed or resolve_command(typed) or retired_command(typed):
+            return
+        quick = self._hm_quick_command(typed)[1]
+        if not isinstance(quick, dict) or quick.get("type") != "alias":
+            return
+        as_typed = event.text
+        self._hm_expand_alias_quick_command(event, quick)
+        target = event.get_command() or ""
+        if (known := resolve_command(target)) is not None:
+            runs = (builtin and known.name in ACTIVE_SESSION_BYPASS_COMMANDS
+                    and not self._busy_refuses_words(known.name, event.get_command_args()))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        else:
+            runs = (plugin and self._hm_quick_command(target)[1] is None
+                    and plugin_command_runs_mid_turn(registered_plugin_command(target)))
+        if not runs:
+            event.text = as_typed
 
     async def _hm_command_hooks(
         self, event: MessageEvent, source: SessionSource, _quick_key: str, command: str, canonical: str
