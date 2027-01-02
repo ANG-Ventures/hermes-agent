@@ -1,4 +1,5 @@
 """Close records do not change card state or take a worker's word for a release."""
+import contextlib
 import json
 import sqlite3
 
@@ -1162,6 +1163,41 @@ def test_an_event_without_a_line_does_not_hide_what_came_after_it(conn, monkeypa
     _recover(conn, snapshot)
     assert [c.body for c in kb.list_comments(conn, tid)] == ["late"]
     assert close.close_condition(tid) == before and before.state == "waived"
+
+
+def _recovered_events(conn, snapshot):
+    _recover(conn, snapshot)
+    return [(r[0], json.loads(r[1] or "{}")) for r in conn.execute(
+        "SELECT kind, payload FROM task_events WHERE kind IN ('mechanical_wake', 'x', 'y') ORDER BY id")]
+
+
+@pytest.mark.parametrize("bad", ["{not json", "[1]", "[" * 100_000], ids=["torn", "a list", "deep"])
+def test_a_raw_payload_that_is_no_object_keeps_its_line_and_the_next_events(conn, tmp_path, bad):
+    """Prism c1c8d54a3441: the one event stopped the scan, and every raw event behind it was lost too."""
+    tid = kb.create_task(conn, title="live")
+    snapshot = _snapshot(conn, tmp_path)
+    with kb.write_txn(conn):
+        conn.execute("INSERT INTO task_events(task_id, kind, payload, created_at) VALUES(?, 'x', ?, 7)", (tid, bad))
+        _raw_event(conn, tid)
+    assert _recovered_events(conn, snapshot) == [("x", {"unreadable_payload": bad}), ("mechanical_wake", {})]
+
+
+@pytest.mark.parametrize("held", [lambda conn: contextlib.nullcontext(), records.journal_at_commit])
+@pytest.mark.parametrize("boot", ["a", ""])
+def test_raw_and_other_events_of_one_transaction_come_back_in_their_order(conn, monkeypatch, tmp_path, held, boot):
+    """Prism 85a2ff3f0547: the raw ones got their lines at the end, so they came back behind the others."""
+    monkeypatch.setattr(journal, "_boot", lambda: boot)
+    tid = kb.create_task(conn, title="live")
+    snapshot = _snapshot(conn, tmp_path)
+    with held(conn), kb.write_txn(conn):
+        _raw_event(conn, tid)
+        _raw_event(conn, tid)
+        kb._append_event(conn, tid, "x")
+        _raw_event(conn, tid)
+        kb._append_event(conn, tid, "y")
+        _raw_event(conn, tid)
+    wake = "mechanical_wake"
+    assert [k for k, _ in _recovered_events(conn, snapshot)] == [wake, wake, "x", wake, "y", wake]
 
 
 def _adopted_event(conn, tid):
