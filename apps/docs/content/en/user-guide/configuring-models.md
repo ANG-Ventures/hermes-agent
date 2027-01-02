@@ -219,6 +219,15 @@ providers:
     session_affinity_header: x-litellm-session-id
 ```
 
+**`send_call_id`** — set to `true` (default `false`) to send `x-hermes-call-id: <profile>:<16 hex>` on main-turn requests to that endpoint, with a fresh id for every HTTP attempt. Blackbox stores the same id on the attempt's `turn_api_calls` row, so an endpoint that logs the header can match its usage rows to Hermes' own. The header names the active profile; it is never part of the request body:
+
+```yaml
+providers:
+  my-gate:
+    api: http://10.0.0.7:8010/v1
+    send_call_id: true
+```
+
 **`reasoning_efforts`** — the reasoning-effort levels the endpoint accepts, on the entry or on one model under `models`. Hermes otherwise sends the session's effort as-is, and an upstream with a closed set answers 400 for any other level. With a declared set the effort is clamped to the nearest weaker level it lists; a Kimi K3 model (`kimi-k3*`) uses Moonshot's mapping instead (`medium` sends `high`, `xhigh` sends `max`). `/reasoning` shows what the route sends, e.g. `xhigh (sends high on this route)`. If such an endpoint still rejects a level ("does not offer reasoning effort ..."), the turn retries on the same provider without the effort instead of falling back to another provider:
 
 ```yaml

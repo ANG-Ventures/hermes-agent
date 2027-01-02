@@ -124,7 +124,7 @@ _KNOWN_PROVIDER_KEYS = {
     "api_mode", "transport", "model", "default_model", "models", "models_discovered",
     "context_length", "rate_limit_delay", "request_timeout_seconds", "stale_timeout_seconds",
     "discover_models", "extra_body", "extra_headers", "capabilities", "ssl_ca_cert", "ssl_verify",
-    "catalog_provider", "session_affinity_header", "reasoning_efforts",
+    "catalog_provider", "session_affinity_header", "send_call_id", "reasoning_efforts",
     # Read by agent/preserved_thinking.py from the raw block, not by this normalizer.
     "preserve_thinking", "preserve_thinking_window",
     "gemini_api"}  # read by the gemini provider plugin (which Gemini API a model's calls use)
@@ -282,6 +282,7 @@ def _normalize_custom_provider_entry(
     # Per-provider extra HTTP headers may carry credentials — never log them downstream.
     _put("extra_headers", normalize_extra_headers(entry.get("extra_headers")))
     _put("session_affinity_header", _stripped("session_affinity_header"))
+    _put("send_call_id", entry.get("send_call_id") is True)
     _put("ssl_ca_cert", _stripped("ssl_ca_cert"))
 
     ssl_verify = entry.get("ssl_verify")
@@ -304,7 +305,8 @@ def _custom_provider_entry_to_provider_config(
     for field in (
         "name", "api_key", "key_env", "key_cmd", "models", "models_discovered", "context_length",
         "rate_limit_delay", "discover_models", "extra_body", "extra_headers",
-        "session_affinity_header", "ssl_ca_cert", "ssl_verify", "catalog_provider", "reasoning_efforts"):
+        "session_affinity_header", "send_call_id", "ssl_ca_cert", "ssl_verify", "catalog_provider",
+        "reasoning_efforts"):
         if field in normalized:
             provider_entry[field] = normalized[field]
     if "model" in normalized:
@@ -565,6 +567,13 @@ def get_custom_provider_session_affinity_header(
         if isinstance(header, str) and header.strip():
             return header.strip()
     return ""
+
+
+def custom_provider_wants_call_id(base_url: str) -> bool:
+    """Whether an entry for this endpoint sets ``send_call_id: true`` (default off): it logs
+    ``x-hermes-call-id``, so its usage row joins the Blackbox ``turn_api_calls`` row by id."""
+    from hermes_cli.config import load_config_readonly
+    return any(entry.get("send_call_id") for entry in _entries_for_route(base_url, None, load_config_readonly()))
 
 
 def get_custom_provider_context_length(

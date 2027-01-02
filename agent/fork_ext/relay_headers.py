@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import re
 import secrets
@@ -528,6 +529,9 @@ def merge_pool_capability_headers(agent, api_kwargs):
 # gets the call id too, plus ``x-hermes-session``: the gate takes its admission
 # session from that header and joins its usage row to ``turn_api_calls`` by the
 # call id (GLM serve spec C3). Both end at our own gate on the LAN.
+#
+# Any other custom endpoint gets the call id alone, when its ``providers:`` entry
+# sets ``send_call_id: true`` (the DeepSeek gate, ``spark-ds41f``; t_50907f82).
 CALL_ID_HEADER = "x-hermes-call-id"
 SESSION_HEADER = "x-hermes-session"
 _SESSION_PROVIDER_RE = re.compile(r"^(?:custom:)?spark-glm53$")
@@ -564,8 +568,18 @@ def _call_id_profile() -> str:
     return name or "default"
 
 
+def _entry_wants_call_id(agent) -> bool:
+    try:
+        from hermes_cli.config_providers import custom_provider_wants_call_id
+        return custom_provider_wants_call_id(str(getattr(agent, "base_url", "") or ""))
+    except Exception:  # health: allow BLE001 -- a correlation id never stops a request
+        logger.debug("send_call_id lookup failed; no call id sent", exc_info=True)
+        return False
+
+
 def stamp_call_id(agent, api_kwargs):
-    """Stamp a FRESH call id into ``api_kwargs['extra_headers']`` for bridge lanes.
+    """Stamp a FRESH call id into ``api_kwargs['extra_headers']`` for bridge lanes
+    and custom endpoints that ask for it.
 
     Call once per HTTP attempt, before the request is sent; the ledger row for
     that attempt reads it back with :func:`call_id_of`. Returns the id, or None
@@ -591,7 +605,8 @@ def stamp_call_id(agent, api_kwargs):
     from agent.message_sanitization import provider_owns_transcript
 
     if not (_plain_box_face(provider, "b") or _SESSION_PROVIDER_RE.fullmatch(provider)
-            or provider_owns_transcript(provider, getattr(agent, "model", None))):
+            or provider_owns_transcript(provider, getattr(agent, "model", None))
+            or _entry_wants_call_id(agent)):
         if CALL_ID_HEADER in eh:
             eh.pop(CALL_ID_HEADER)
             changed = True
