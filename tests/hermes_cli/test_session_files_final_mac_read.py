@@ -255,7 +255,8 @@ def test_a_session_heated_between_the_verified_export_and_its_delete_is_not_dele
     monkeypatch.setattr(session_export_md, "verify_export_file", heated_meanwhile)
     code, said = _export(home, capsys, str(tmp_path / "out"), *EXPORTS["delete"])
     assert code == 1 and "was not deleted" in said
-    assert _texts(_place(home)) == ALL and _opened(home)[1].sessions_in_files() == ["one"]
+    # The delete folds the session first, and then finds more in it than was exported.
+    assert _texts(home / "state.db") == ALL and _opened(home)[1].sessions_in_files() == []
 
 
 def test_the_consoles_export_says_why_it_refuses(home):

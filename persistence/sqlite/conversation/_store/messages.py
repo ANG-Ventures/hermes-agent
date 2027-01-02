@@ -164,12 +164,10 @@ def _check_transcript_write_guards(holder: StoreHolder, conn, session_id: str, c
     its watermark cannot resurrect the removed turn.
 
     Shared by :meth:`append_message` and :meth:`append_messages_batch` so the two writers can never
-    diverge on these correctness invariants (this guard has already needed targeted fixes — see the
-    #74478 patience note below). User-initiated transcript mutations may opt in to rejecting an active
-    unowned turn lease in that same transaction.
+    diverge on these correctness invariants. User-initiated transcript mutations may opt in to rejecting
+    an active unowned turn lease in that same transaction.
     """
-    from persistence.sqlite._state.errors import SessionCompressionInProgressError
-    from persistence.sqlite._state.errors import CompressionSessionClosedError, SessionTurnLeaseLostError
+    from persistence.sqlite._state.errors import CompressionSessionClosedError, SessionCompressionInProgressError, SessionTurnLeaseLostError
     from persistence.sqlite.conversation._store.compression import _session_turn_lease_key_on_conn
     # NOTE (#75316 redesign): appends do NOT check compression_locks. The lock's job is to stop two
     # COMPRESSIONS colliding, not to fence ordinary transcript writes. Concurrent appends during a

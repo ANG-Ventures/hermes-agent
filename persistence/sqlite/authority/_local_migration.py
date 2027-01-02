@@ -7,7 +7,7 @@ import time
 from persistence.core.errors import AuthorityRefusal
 from session_rules.legacy_local import binding_names, client_history_row, validate_legacy_row
 
-from .._session_router import need_rows
+from .._session_router import need_lease, need_rows
 from ._runtime import _json
 
 
@@ -32,6 +32,7 @@ def bind_legacy_target(holder, conn, receipt, owner=None):
     from ..conversation._store.compression import _session_turn_lease_key_on_conn
     root = _session_turn_lease_key_on_conn(holder, conn, target)
     need_rows(holder, conn, target)
+    need_lease(holder, conn, target)
     if conn.execute('SELECT 1 FROM session_turn_leases WHERE conversation_id=? AND expires_at>?',
                     (root, time.time())).fetchone():
         raise AuthorityRefusal('runtime_coordination_required')

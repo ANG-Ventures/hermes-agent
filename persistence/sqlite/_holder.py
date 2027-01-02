@@ -60,7 +60,8 @@ from persistence.sqlite._state.lockowners import (
     write_caller_name,
 )
 from persistence.sqlite._state.write import (
-    WriterConnection, WriterMutexTimeout, describe_site, read_site, restore_setting, write_site, writer_mutex_until)
+    WriterConnection, WriterMutexTimeout, _transcript_write_patience_s, describe_site, read_site, restore_setting, write_site,
+    writer_mutex_until)
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -114,24 +115,6 @@ _READ_BUSY_TIMEOUT_S = 5.0
 # read raises StoreContention (transient) rather than pinning a request thread.
 _CHECKPOINT_LOCK_TIMEOUT_S = 1.0
 _READ_WRITER_LOCK_TIMEOUT_S = 5.0
-# A kanban worker's last transcript flush runs after its terminal board call, and the dispatcher reaps a
-# worker still alive TERMINAL_WORKER_REAP_GRACE_SECONDS after that call (t_5d2adfad: 180 s patience vs
-# a 120 s reap killed finished workers mid-flush). The worker's patience ends this much before the reap,
-# leaving room for the final assistant turn between the board call and the flush.
-_KANBAN_REAP_MARGIN_S = 30.0
-
-
-def _transcript_write_patience_s(default_s: float) -> float:
-    """*default_s*, or for a kanban worker the reaper's grace less _KANBAN_REAP_MARGIN_S when that is
-    shorter, so a slow final write is given up instead of being killed mid-flush."""
-    if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
-        return default_s
-    try:
-        from hermes_cli.kanban_db_dispatch import TERMINAL_WORKER_REAP_GRACE_SECONDS as grace_s
-    except Exception:  # health: allow BLE001 -- no dispatcher in this install: nothing reaps this worker
-        logger.debug("kanban reaper grace unavailable; transcript patience stays %.0fs", default_s, exc_info=True)
-        return default_s
-    return min(default_s, max(float(grace_s) - _KANBAN_REAP_MARGIN_S, float(grace_s) / 2))
 
 
 # Live-DB guard knobs live HERE (not in ``_state.guard``): the hermetic conftest monkeypatches

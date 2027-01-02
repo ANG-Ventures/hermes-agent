@@ -34,7 +34,7 @@ from persistence.authority.subagents import SubagentLimits, SubagentRecovery
 from process_identity import holder_process_is_dead
 
 from .._backend import SQLiteStore, register_repository, translated
-from .._session_router import lease_holder, rows_in_files, session_holder
+from .._session_router import lease_holder, need_lease, need_rows, rows_in_files, session_holder
 from ..conversation._store.after_turn import release_turn_lease_on_conn
 from ..conversation._store.compression import _session_turn_lease_key_on_conn, get_session_turn_lease_holder
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
@@ -262,13 +262,15 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         now = time.time()
         expires_at = now + ttl_seconds
         def _do(conn):
+            need_rows(store, conn, session_id)  # heated since the look: no guard trigger is on this table
             return _claim_lease_row(
                 conn, "compression_locks", "session_id", session_id, holder, now, expires_at,
                 lambda h, e: e < now or holder_process_is_dead(h))
 
         try:
             with translated():
-                acquired, reclaimed_holder = session_holder(self._store.holder(), session_id, own_row=True)._execute_write(_do)
+                store = session_holder(self._store.holder(), session_id, own_row=True)
+                acquired, reclaimed_holder = store._execute_write(_do)
         except StoreReplaced:
             raise
         except _LOCK_FAILURES as exc:
@@ -327,6 +329,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             # Sweep rows that expired long ago: a holder that died without releasing leaves its row behind, and
             # nothing else revisits a conversation nobody resumes. The grace keeps the recent expiries a live
             # owner can renew from a starved refresher.
+            need_lease(store, conn, session_id)  # heated since the look: no guard trigger is on this table
             conn.execute("DELETE FROM session_turn_leases WHERE expires_at < ?",
                          (now - TURN_LEASE_SWEEP_GRACE_SECONDS,))
             conversation_id = _session_turn_lease_key_on_conn(store, conn, session_id)
@@ -346,6 +349,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         expires_at = time.time() + max(0.1, float(ttl_seconds))
         store = lease_holder(self._store.holder(), session_id)
         def _do(conn):
+            need_lease(store, conn, session_id)
             conversation_id = _session_turn_lease_key_on_conn(store, conn, session_id)
             return conn.execute(
                 "UPDATE session_turn_leases SET expires_at = ? "

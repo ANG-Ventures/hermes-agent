@@ -17,6 +17,7 @@ from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal, CooldownRestoreRefused
 from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS, SIDECAR_KEYS, row_annotations
 
+from .._session_router import need_chain
 from ..authority._runtime import _text, _worker_assignment
 from ..authority._runtime_guards import _ENDED_ROW_SQL, _ended_by_compression
 from ..conversation._store.sql_common import _PUBLISHED_CONTINUATION_SQL
@@ -158,6 +159,7 @@ def worker_lineage_context(holder, conn, sid, payload):
     view = _ReceiptView(conn)
     target = payload['target']
     _authorize(view, sid, target)
+    need_chain(holder, conn, target)
     return {'session': _view_session(holder, conn, target)}
 
 
@@ -171,6 +173,7 @@ def worker_lineage(holder, conn, sid, payload):
     view = _ReceiptView(conn)
     target = payload['target']
     _authorize(view, sid, target)
+    need_chain(holder, conn, target)
     return {'readable_ids': _session_lineage_root_to_tip(view, sid) + get_compression_chain(view, sid),
             'lineage': get_compression_lineage(view, target),
             'root': get_conversation_root(view, target),
@@ -203,6 +206,7 @@ def worker_history(holder, conn, sid, payload):
     view = _ReceiptView(conn)
     target = payload['target']
     _authorize(view, sid, target)
+    need_chain(holder, conn, target)
     ids = _resume_lineage_ids(view, target) if payload['include_ancestors'] else [target]
     active = _active_clause(payload['include_inactive'], payload['include_compacted'])
     display = payload['include_compacted'] and not payload['include_inactive']
@@ -468,6 +472,7 @@ def worker_compression_cleanup(holder, conn, sid, payload):
     _authorize(_ReceiptView(conn), sid, target)
     if _session_turn_lease_key_on_conn(holder, conn, sid) != _session_turn_lease_key_on_conn(holder, conn, target):
         raise AuthorityRefusal('permission_denied')
+    need_chain(holder, conn, target)
     conn.execute('DELETE FROM compression_locks WHERE session_id=? AND holder=?', (target, lease_holder))
     return {'value': None}
 
@@ -498,6 +503,7 @@ def worker_turn_cleanup(holder, conn, sid, payload):
     key = _session_turn_lease_key_on_conn(holder, conn, sid)
     if key != _session_turn_lease_key_on_conn(holder, conn, target):
         raise AuthorityRefusal('permission_denied')
+    need_chain(holder, conn, target)
     release_turn_lease_on_conn(holder, conn, target, lease_holder)
     return {'released': True}
 

@@ -7,7 +7,7 @@ import time
 from persistence.core.errors import AuthorityRefusal
 
 from .._schema_ddl import _non_continuation_child_sql
-from .._session_router import rows_of
+from .._session_router import live_segment, rows_of
 
 
 _ENDED_ROW_SQL = "SELECT ended_at, end_reason FROM sessions WHERE id = ?"
@@ -99,7 +99,7 @@ def has_active_branch_turn(holder, conn, session_ids) -> bool:
     for sid in session_ids:
         if _ended_by_compression(conn.execute(_ENDED_ROW_SQL, (sid,)).fetchone()):
             continue
-        with rows_of(holder, conn, sid) as rows:
+        with rows_of(holder, conn, live_segment(conn, sid)) as rows:
             lease = rows.execute(_TURN_LEASE_ROW_SQL, (_session_turn_lease_key_on_conn(holder, conn, sid),)).fetchone()
         if lease is not None and not _stale_holder(lease, now):
             return True

@@ -29,8 +29,9 @@ import threading
 import time
 from contextlib import closing, contextmanager, suppress
 from functools import lru_cache
-from typing import Any, Callable, Generator, Iterable, Optional, TypeVar, Union, cast
+from typing import Any, Callable, Generator, Iterable, Optional, TypeVar, cast
 
+from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import SessionFileDamaged, SessionFileMissing, SessionFileRefused, StoreContention
 from storage_errors import is_sqlite_lock_error
 
@@ -46,9 +47,6 @@ T = TypeVar("T")
 MISROUTED: list[tuple[str, str]] = []
 _MISROUTED_KEPT = 1000
 _RETRY_S, _READ_PATIENCE_S = 0.02, 5.0
-_CHAIN_MAX = 100
-#: The tables of a session's file that a chain's private copy needs, and the column that names the session.
-_TURN_TABLES = {"messages": "session_id", "session_model_usage": "session_id"}
 _INDEXED_BY = re.compile(r"\s+INDEXED\s+BY\s+\w+", re.IGNORECASE)
 _WRITTEN = re.compile(r"\b(UPDATE(?:\s+OR\s+\w+)?|INTO|DELETE\s+FROM)\s+sessions\b", re.IGNORECASE)
 
@@ -85,7 +83,8 @@ def _columns(conn: Any, table: str) -> dict[str, str]:
 def live_segment(conn: Any, session_id: str) -> str:
     """The segment of the conversation of ``session_id`` that has its turn lease: of the sessions with one lease key
     (``_session_turn_lease_key_on_conn``) the one a turn runs on. It goes by the key and not by
-    ``get_compression_tip``, which does not step to the continuation of a delegated session."""
+    ``get_compression_tip``, which does not step to the continuation of a delegated session. Of two that continue one
+    parent an end that is not a compression changes nothing: the lease would be left where nobody looks."""
     from .conversation._store.compression import _session_turn_lease_key_on_conn
     from .conversation._store.messages import _is_explicit_fork_child_row
 
@@ -94,7 +93,7 @@ def live_segment(conn: Any, session_id: str) -> str:
     while (row := conn.execute("SELECT end_reason FROM sessions WHERE id = ?", (current,)).fetchone()) and row[0] == "compression":
         nearest = next((child["id"] for child in conn.execute(
             "SELECT id, parent_session_id, source, model_config FROM sessions WHERE parent_session_id = ? ORDER BY "
-            "end_reason IS NOT 'compression', ended_at IS NOT NULL, started_at DESC, id", (current,)).fetchall()
+            "end_reason IS NOT 'compression', started_at DESC, id", (current,)).fetchall()
             if child["id"] not in seen
             and not _is_explicit_fork_child_row(cast(StoreHolder, None), dict(child), include_reset=True)), None)
         if nearest is None:
@@ -122,8 +121,8 @@ class _Registry:
         self.chain: list[str] = []  # the named sessions and the compression ancestors of each
         for session_id in session_ids:
             current: Optional[str] = session_id
-            for _ in range(_CHAIN_MAX):
-                row = None if current is None or current in self.chain else self._row(conn, rows, current)
+            while current is not None:  # no cap: the lease key is the root's id, however far that is
+                row = None if current in self.chain else self._row(conn, rows, current)
                 if row is None:
                     break
                 if row["id"] == session_id or row["end_reason"] == "compression":
@@ -137,12 +136,14 @@ class _Registry:
             for row in conn.execute("SELECT * FROM sessions WHERE parent_session_id = ?", (sid,)).fetchall():
                 if row["id"] not in rows:
                     rows[row["id"]] = row
-                    if row["end_reason"] == "compression" and len(due) < _CHAIN_MAX:
+                    if row["end_reason"] == "compression":
                         due.append(row["id"])
         self.rows = rows
         self.names = _columns(conn, "sessions")
         self.in_files = {sid: generation for sid in self.chain
                          if rows[sid]["file_state"] is not None and (generation := _registered(conn, sid)) is not None}
+        self.heats = {sid: conn.execute("SELECT heat FROM session_file_positions WHERE session_id = ?", (sid,)).fetchone()[0]
+                      for sid in self.in_files}
         # Two sessions that continue one parent have one lease, and only one of them has it in its file.
         self.live = live_segment(conn, self.chain[0]) if len(self.chain) > 1 and self.in_files else None
 
@@ -152,6 +153,15 @@ class _Registry:
         if row is not None:
             rows[session_id] = row
         return row
+
+    def check_heat(self, conn: sqlite3.Connection, session_id: str) -> None:
+        """Refuse the file of another heat that was given the same block: a ``state.db`` that was put back hands a
+        block out again. ``differs`` and not ``state``: looking again does not help."""
+        from .admin.session_file import heat_of
+
+        if heat_of(conn) != self.heats[session_id]:
+            raise SessionFileRefused("differs", f"the file of session {session_id!r} is of another heat than the one "
+                                                "state.db names; it was neither read nor written")
 
     def put(self, conn: sqlite3.Connection, session_id: str) -> None:
         """Make the view ``sessions`` of a connection to the file of ``session_id``."""
@@ -257,6 +267,7 @@ class SessionFiles:
                         raise _OfAnotherSegment(registry.live)
                     if self.home._db_file_was_replaced():
                         raise StateDbReplacedError(_STATE_DB_REPLACED_MSG)  # the registry of a file nobody else reads
+                    registry.check_heat(conn, session_id)
                     registry.put(conn, session_id)
                     done = fn(FileConnection(conn, session_id))
                 return done
@@ -265,15 +276,17 @@ class SessionFiles:
                     raise
             time.sleep(_RETRY_S)
 
-    def check_in(self, session_ids: Iterable[str], *, patience_s: Optional[float] = None) -> None:
-        """Fold every one of ``session_ids`` that is in a file of its own, and the compression ancestors of each."""
+    def check_in(self, session_ids: Iterable[str], *, patience_s: Optional[float] = None, give_up: bool = False) -> None:
+        """Fold every one of ``session_ids`` that is in a file of its own, and the compression ancestors of each. A file
+        that is damaged stays the session's and the verb fails, but with ``give_up`` (a delete): to go on with what
+        ``state.db`` holds would drop the turns since the heat without a word."""
         if self.home.read_only:
             return
         registry = self.registry([sid for sid in session_ids if sid])
         for session_id in registry.in_files if registry is not None else ():
-            self._fold(session_id, self.home._TRANSCRIPT_WRITE_PATIENCE_S if patience_s is None else patience_s)
+            self._fold(session_id, self.home._TRANSCRIPT_WRITE_PATIENCE_S if patience_s is None else patience_s, give_up)
 
-    def _fold(self, session_id: str, patience_s: float) -> None:
+    def _fold(self, session_id: str, patience_s: float, give_up: bool) -> None:
         from .admin._base import AdminFile
         from .admin.session_move import fold
 
@@ -281,7 +294,7 @@ class SessionFiles:
         admin = AdminFile(self.home.db_path, read_only=False)
         while self.generation(session_id) is not None:
             try:
-                if fold(admin, session_id).status != "busy":
+                if fold(admin, session_id, give_up=give_up).status != "busy":
                     logger.info("session %s was folded into state.db for a verb that runs there", session_id)
                     return
             except SessionFileRefused:
@@ -312,6 +325,7 @@ class SessionFiles:
         with closing(open_reader(path_for(self.folder, session_id), session_id)) as conn:
             if block_of(conn) != registry.in_files[session_id]:
                 raise SessionFileRefused("state", f"the file of session {session_id!r} is another heat's now")
+            registry.check_heat(conn, session_id)
             registry.put(conn, session_id)
             yield FileConnection(conn, session_id)
 
@@ -388,8 +402,8 @@ def _insert(conn: sqlite3.Connection, table: str, rows: list[sqlite3.Row]) -> No
 
 
 def _copy_rows(source: Any, target: sqlite3.Connection, session_id: str, session: sqlite3.Row) -> None:
-    for table, column in _TURN_TABLES.items():
-        _insert(target, table, source.execute(f"SELECT * FROM {table} WHERE {column} = ? ORDER BY rowid", (session_id,)).fetchall())
+    for table in ("messages", "session_model_usage"):
+        _insert(target, table, source.execute(f"SELECT * FROM {table} WHERE session_id = ? ORDER BY rowid", (session_id,)).fetchall())
     _insert(target, "tool_attempts", source.execute(
         "SELECT * FROM tool_attempts WHERE request_row IN (SELECT id FROM messages WHERE session_id = ?)", (session_id,)).fetchall())
     _insert(target, "system_prompts", source.execute(
@@ -490,7 +504,7 @@ class SessionHolder:
         return self._read_retrying_ioerr(lambda conn: conn.execute(sql, params).fetchall())
 
     @contextmanager
-    def transcript_read_snapshot(self) -> Generator[Callable[[], bool], None, None]:
+    def transcript_read_snapshot(self) -> Generator[ReadCheck, None, None]:
         """One state for every read of the block: the reads of it go through one connection in one transaction."""
         if self.files.registry(self.session_ids) is None:
             with self.home.transcript_read_snapshot() as consistent:
@@ -500,7 +514,7 @@ class SessionHolder:
             conn.execute("BEGIN")
             self._read_ctx = lambda **_kwargs: _lent(conn)  # type: ignore[method-assign]
             try:
-                yield lambda: True
+                yield ReadCheck(lambda: True, pinned=True)
             finally:
                 del self._read_ctx
                 if conn.in_transaction:
@@ -512,9 +526,6 @@ def _lent(conn: Any) -> Generator[Any, None, None]:
     yield conn
 
 
-Holder = Union[StoreHolder, SessionHolder]
-
-
 def session_holder(home: StoreHolder, *session_ids: str, own_row: bool = False) -> StoreHolder:
     """The holder of a verb that names ``session_ids``: ``home`` itself on a store without session files. Typed as
     the holder the store functions declare."""
@@ -522,10 +533,10 @@ def session_holder(home: StoreHolder, *session_ids: str, own_row: bool = False) 
     return home if files is None else cast(StoreHolder, SessionHolder(files, session_ids, own_row=own_row))
 
 
-def folded(home: StoreHolder, *session_ids: Optional[str]) -> StoreHolder:
+def folded(home: StoreHolder, *session_ids: Optional[str], give_up: bool = False) -> StoreHolder:
     """``home``, after each of ``session_ids`` that was in a file of its own was folded into it."""
     if home.session_files is not None:
-        home.session_files.check_in([sid for sid in session_ids if sid])
+        home.session_files.check_in([sid for sid in session_ids if sid], give_up=give_up)
     return home
 
 
@@ -549,7 +560,7 @@ def lease_holder(home: StoreHolder, session_id: str) -> StoreHolder:
 
 
 @contextmanager
-def read_snapshot(home: StoreHolder) -> Generator[Callable[[], bool], None, None]:
+def read_snapshot(home: StoreHolder) -> Generator[ReadCheck, None, None]:
     """``transcript_read_snapshot`` of the store, its session files in it."""
     with home.transcript_read_snapshot() as consistent:
         if home.session_files is None:
@@ -557,10 +568,6 @@ def read_snapshot(home: StoreHolder) -> Generator[Callable[[], bool], None, None
             return
         with home.session_files.one_state({}):
             yield consistent
-
-
-def session_home(home: StoreHolder, *_session_ids: str) -> StoreHolder:
-    return home
 
 
 def folded_conversation(home: StoreHolder, session_id: str) -> StoreHolder:
@@ -600,7 +607,7 @@ def with_key(home: StoreHolder, session_ids: Iterable[str], session_key: str, si
 def given_up_or_folded(home: StoreHolder, *session_ids: str) -> StoreHolder:
     """``folded`` for a delete: a file that cannot be folded does not keep the owner from deleting its session."""
     try:
-        return folded(home, *session_ids)
+        return folded(home, *session_ids, give_up=True)
     except (SessionFileRefused, SessionFileMissing, SessionFileDamaged) as exc:
         logger.warning("sessions %s are deleted without their file folded first: %s", ", ".join(session_ids), exc)
         return home
@@ -667,7 +674,7 @@ def rows_of(holder: StoreHolder, conn: Any, session_id: str) -> Generator[Any, N
         yield source
 
 
-def each_file(holder: StoreHolder, conn: Any, *, but: Iterable[str] = ()) -> Generator[tuple[str, Any], None, None]:
+def each_file(holder: Any, conn: Any, *, but: Iterable[str] = ()) -> Generator[tuple[str, Any], None, None]:
     """``(session id, connection to its file)`` of every session in a file of its own but ``but``, for a question to
     the whole store whose stale answer does harm (a file is deleted, a message is run twice): what such a session wrote
     since it was heated is only there."""
@@ -678,6 +685,12 @@ def each_file(holder: StoreHolder, conn: Any, *, but: Iterable[str] = ()) -> Gen
         if session_id not in but:
             with rows_of(holder, conn, session_id) as rows:
                 yield session_id, rows
+
+
+def has_files(holder: Any) -> bool:
+    """Whether a session of the store can be in a file of its own; only then has ``sessions`` a ``file_state``."""
+    files = home_of(holder).session_files
+    return files is not None and files.prepared()
 
 
 def home_of(holder: StoreHolder) -> StoreHolder:

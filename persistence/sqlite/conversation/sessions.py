@@ -30,7 +30,7 @@ from session_rules.legacy_local import same_owner
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
 from .._schema import TITLE_SOURCE_USER
-from .._session_router import activity_holder, folded_conversation, folded_if_compressed, given_up_or_folded, session_holder, session_home
+from .._session_router import activity_holder, folded_conversation, folded_if_compressed, given_up_or_folded, session_holder
 from .._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from .._state.common import _shape_preview
 from ._store import stored_reads
@@ -44,6 +44,7 @@ from ._store.portability import (
     cron_run_identity, distinct_session_cwds, get_session_rich_row, list_cron_job_runs, list_skill_scaffolded_sessions,
 )
 from ._store.prompt_refresh import count_sessions_with_stored_prompt, prompt_refresh_epoch, request_prompt_refresh
+from ._store.queued_rows import retire_undrained_queue_rows
 from ._store.retirement import FILE_STORES
 from ._store.search import search_sessions_by_id
 from ._store.sql_common import _sql_session_last_active
@@ -54,7 +55,7 @@ from ._store.sessions import (
     delete_session, delete_session_if_empty, delete_sessions, discard_unadmitted_session, end_session, get_session,
     get_session_delete_targets, get_session_list_row, get_session_model_config_value, list_recent_sessions_bounded,
     list_sessions_rich, patch_session_model_config, promote_to_session_reset, publish_session_git_metadata,
-    reopen_session, resolve_session_id, retire_undrained_queue_rows, search_sessions, session_count,
+    reopen_session, resolve_session_id, search_sessions, session_count,
     session_count_by_source, session_count_ge, session_lifecycle_statuses, session_unread, set_session_archived,
     set_session_hidden, set_session_pinned, set_session_read, set_session_yolo, touch_session_activity,
     unarchive_recoverable_session, update_session_cwd, update_session_meta, update_session_model,
@@ -417,7 +418,9 @@ class SQLiteSessionRepository:
 
     def end(self, session_id: SessionId, reason: str) -> None:
         # Ended for a compression, the conversation goes on in another segment, and its lease with it.
-        holder = (folded_conversation if reason == "compression" else session_home)(self._store.holder(), session_id)
+        holder = self._store.holder()
+        if reason == "compression":
+            folded_conversation(holder, session_id)
         with refusals(holder, session_id):
             end_session(holder, session_id, reason)
 
