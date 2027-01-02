@@ -68,8 +68,10 @@ def leaves_out(body: Optional[str], host: Optional[str]) -> bool:
 def leaves_port_host(conn: Any, row: Any) -> bool:
     """The line names the host the card's ported clone is on: whether that clone can be handed over is asked before an
     enforced continuation sends the card back there (Prism ee2b68994c4a)."""
+    from hermes_cli.kanban_db import _row_get
     from hermes_cli.kanban_worktree_port import ported_host
-    return bool(row["origin_host"]) and leaves_out(own_body(row), row["origin_host"]) \
+    origin = _row_get(row, "origin_host")       # not every caller's SELECT has the column
+    return bool(origin) and leaves_out(own_body(row), origin) \
         and ported_host(conn, row["id"], row["workspace_path"]) is not None
 
 
