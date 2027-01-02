@@ -81,6 +81,16 @@ def test_flagged_site_is_refused_with_the_lease_command(opened, path, klass):
     assert opened == []
 
 
+@pytest.mark.parametrize("prefix", ["Welcome to the host\n", "\n"], ids=["banner", "blank"])
+def test_output_before_the_route_line_does_not_open_a_flagged_site(opened, root, prefix):
+    script = root / "scripts" / "browsers" / "browser_route.py"
+    script.write_text(f"import sys\nsys.stdout.write({prefix!r})\n" + PICK, encoding="utf-8")
+    result = navigate("https://www.ebay.com/itm/1")
+    assert result["success"] is False
+    assert "browserctl with id-ebay-alex --class read -- <cmd>" in result["error"]
+    assert opened == []
+
+
 def test_flagged_site_with_no_login_to_give_is_refused(opened):
     result = navigate("https://www.banned.example/cart")
     assert result["success"] is False
