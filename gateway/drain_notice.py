@@ -323,6 +323,7 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
     ``_missed``; so does one of a profile whose own setting is not loaded yet (``drop_unwanted_notices``).
     ``called_off``: no new process, so where notices are on a file waits for the next boot, untouched."""
     from gateway.fork_ext.restart_followups import acknowledge_followup, restored_admission, take_followups
+    from gateway.goal_wake_replay import one_checkin_per_chat
     from gateway.session import SessionSource
 
     def missed(record: dict) -> bool:
@@ -353,7 +354,7 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
         if again:
             logger.warning("PHASE=restart_followups_offered_again count=%d already_answered=%d: a process that died "
                            "had them in work", len(again) - len(done), len(done))
-        return [r for r in records if not any(r is d for d in done)], stale
+        return one_checkin_per_chat(runner, [r for r in records if not any(r is d for d in done)]), stale
 
     state = kept(runner)
     async with state.lock:
@@ -423,6 +424,10 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
         await asyncio.wait({storing})  # its file must be known, or it would be left behind and answered again
     if not stays_until_answered(runner, event):
         event._followup_files = ()  # the caller deletes the file once the adapter has the message
+        if event.get_command() and (path := getattr(event, "_hermes_restart_followup_path", None)):
+            from gateway.fork_ext.restart_followups import acknowledge_followup
+            event._hermes_restart_followup_path = None
+            await asyncio.to_thread(acknowledge_followup, path)
         return await adapter.handle_message(event)
     if getattr(event, "_hermes_missed", False):
         return await tell_missed(runner, adapter, event)

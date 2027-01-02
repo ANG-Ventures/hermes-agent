@@ -922,8 +922,8 @@ select = ["PLW1514", "ASYNC210", "ASYNC220", "ASYNC221", "ASYNC251", "TID251"]
 # applies to them with full force; only PLW1514 stays relaxed.
 "plugins/**" = ["PLW1514"]
 # Byte copies of hermes-home scripts/lib, sha256-pinned by VENDORED.json (t_29403e19): never edited here.
-# Their only bare-encoding opens are a lock file and an ASCII json.dumps journal append.
-"hermes_cli/fleet_placement/{admission,admission_demand,placement,work_estimate}.py" = ["PLW1514"]
+# Their only bare-encoding opens are a lock file, os.devnull and an ASCII json.dumps journal append.
+"hermes_cli/fleet_placement/{admission,admission_demand,placement,roles_runtime,work_estimate}.py" = ["PLW1514"]
 # Byte copy of the P6 router-core lint helper, sha256-pinned by .github/router-core/PIN.json: never edited here.
 ".github/router-core/lib/lint_scope.py" = ["PLW1514"]
 # ---------------------------------------------------------------------------

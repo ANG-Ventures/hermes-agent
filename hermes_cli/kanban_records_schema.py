@@ -512,6 +512,15 @@ def ensure_identity(conn: sqlite3.Connection, slug: Optional[str]) -> None:
 
 
 def delete_card_rows(conn: sqlite3.Connection, task_id: str) -> None:
+    # The operator still owns an undelivered report after the card stops existing.
+    # Keep only its payload, never a dispatchable claim or lease.
+    reports = conn.execute("SELECT id, detail FROM owed_wakes WHERE task_id=? AND holder='boomerang' "
+                           "AND (EXISTS (SELECT 1 FROM json_each(detail, '$.handbacks')) OR "
+                           "EXISTS (SELECT 1 FROM json_each(detail, '$.dead_letters')))", (task_id,)).fetchall()
+    if reports:
+        conn.execute("CREATE TABLE IF NOT EXISTS retired_reports (id TEXT PRIMARY KEY, detail TEXT)")
+        conn.executemany("INSERT INTO retired_reports VALUES (?, json_set(json_remove(?, '$.claim'), "
+                         "'$.removed_at', CAST(strftime('%s','now') AS INTEGER)))", reports)
     for table in CARD_TABLES:
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
     conn.execute("DELETE FROM task_link_releases WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
@@ -522,7 +531,9 @@ def scrub_local(conn: sqlite3.Connection) -> None:
     """Board export and import: drop what names this machine, its chats or its sessions. An exported board may
     predate the tables."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    for table in ("run_workers", "workspaces", "owed_wakes", "pr_changes", "pr_links"):
+    conn.execute("PRAGMA secure_delete=ON")  # remove payload bytes from freed pages of the archive too
+    for table in ("run_workers", "workspaces", "owed_wakes", "pr_changes", "pr_links", "boomerang_shadow",
+                  "boomerang_imports", "wake_checkpoints", "retired_reports"):
         if table in tables:   # the pr_* rows belong to a default board; an import never lands as one
             conn.execute(f"DELETE FROM {table}")
     if "pr_holds" in tables:   # a card's hold stays with its card

@@ -17,6 +17,8 @@ from hermes_constants import get_default_hermes_root
 OFF_SWITCH = "state/goal-adaptive-wakes.off"
 MAX_REPORT_MINUTES = 480
 SAME_READ_S = 600  # two status reads closer than this are one
+IDLE_WAKE_HORIZON_S = 6 * 3600
+HOLD_NOTE_S = 3600  # how often a held wake is noted on the goal; well inside the horizon
 
 GOAL_CHECKIN_PREFIX = "[Goal check-in"
 GOAL_CHECKIN_PROMPT_TEMPLATE = (
@@ -109,6 +111,24 @@ def owner_status_line(state: Any) -> str:
     return GOAL_OWNER_STATUS_LINE.format(items=state.waiting_on_owner)
 
 
+def within_idle_horizon(at: float, since: float) -> bool:
+    """The idle scan's stale gate: a goal quiet since ``since`` may still be woken at ``at``. One
+    predicate for ``idle_wake_prompt`` (the gate) and ``_idle_checkin_can_follow`` (the prediction)."""
+    return at - since <= IDLE_WAKE_HORIZON_S
+
+
+def hold_wake(state: Any, now: float) -> bool:
+    """Note that the emergency stop holds this goal's wakes, so that the time held does not make it stale. True when
+    the note is new. A goal that was stale before the hold stays stale."""
+    since = max(state.last_turn_at, state.last_idle_wake_at, state.waiting_since, state.waiting_until,
+                state.last_report_at, state.last_status_at, state.created_at, state.wake_held_at)
+    if (state.status != "active" or now - state.wake_held_at < HOLD_NOTE_S
+            or not within_idle_horizon(now, since + extra_report_s(state))):
+        return False
+    state.wake_held_at = now
+    return True
+
+
 def extra_report_s(state: Any) -> float:
     """How much longer than ``report_minutes`` this goal's interval is after status reads that found no change."""
     if not state.report_unchanged or not adaptive():
@@ -162,8 +182,9 @@ _WAIT_FIELDS = ("waiting_on_pid", "waiting_on_session", "waiting_until", "waitin
 
 
 def wait_of(state: Any) -> dict[str, Any]:
-    """The wait barrier a wake is about to take off the goal, for ``wait_again``."""
-    return {name: getattr(state, name) for name in _WAIT_FIELDS}
+    """The wait barrier a wake is about to take off the goal, for ``wait_again``. ``scheduled``: it was the pre-turn
+    probe's park, whose next length comes from the quiet schedule instead."""
+    return {**{name: getattr(state, name) for name in _WAIT_FIELDS}, "scheduled": state.probe.parked}
 
 
 def wait_again(state: Any, wait: dict[str, Any], now: float) -> None:

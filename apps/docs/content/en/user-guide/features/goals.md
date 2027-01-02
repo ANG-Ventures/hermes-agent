@@ -195,7 +195,37 @@ Process exits and returned subagent results deliver their own turns, which resum
 - **Background work still running after the check-in interval** (a pid/session park): a check-in that names what the goal is waiting on and asks the agent to read its output, keep waiting if healthy, or fix/stop it if stuck (Claude Code's background-work check-in). Counted against the check-in cap below.
 - **A quiet active goal** (not parked, no continuation queued, e.g. after a judge error or a lost queue entry). The gateway sends a check-in after `goals.checkin_minutes` (30), then after 2x and 4x that interval, at most `goals.max_idle_checkins` (3) times between real events. A real event is any turn the goal loop did not start: a message from you, or a worker/process result. This mirrors Claude Code's `/goal` check-ins (30 min, doubling to 2 h, 3 idle check-ins).
 
-A goal can carry its own interval (`GoalManager.set_checkin_minutes(n)`; `0` = off for that goal), which overrides `goals.checkin_minutes`. Goals idle for more than 6 hours are never woken; a timed park counts from its deadline, so a longer one still wakes. Set `goals.checkin_minutes: 0` to turn idle wakes off; a due goal status and the dated step of a `wait_on_owner` still wake. The classic CLI has its own idle hook for parked goals.
+A goal can carry its own interval (`GoalManager.set_checkin_minutes(n)`; `0` = off for that goal), which overrides `goals.checkin_minutes`. Goals idle for more than 6 hours are never woken; a timed park counts from its deadline, so a longer one still wakes. Set `goals.checkin_minutes: 0` to turn idle wakes off; a due goal status, the dated step of a `wait_on_owner` and, with the pre-turn probe below on, a parked goal still wake. While Hermes is paused (`hermes pause`) no goal is woken; a wake that came due starts after `hermes resume`, however long the pause. A goal in a direct message is not woken while its sender is no longer on the allowlist (not checked when access is given by role). The classic CLI has its own idle hook for parked goals.
+
+### Look before a turn: the pre-turn probe (gateway)
+
+A goal that only waits (workers running, a build in progress) still gets turns: a continuation after an event, the continuation of an expired park, a check-in. Each reads the whole conversation again to find nothing. `goals.pre_turn_probe` lets the gateway run a script of yours first and start the turn only when there is something to do. It is off by default (`goals.pre_turn_probe.mode: off`), and never asked for a Desktop or TUI chat, where the gateway's idle scan starts no goal turns.
+
+The gateway runs `goals.pre_turn_probe.command` with the session id as its last argument, under the session's profile. The script prints one JSON line (the last line of its output counts) and exits 0:
+
+```json
+{"verdict": "nothing", "items": [], "out": ["t_1234", "nightly build"]}
+```
+
+| Verdict | What happens |
+|---|---|
+| `work` | The turn starts as usual, with `items` listed in its prompt. |
+| `nothing` | No turn starts. The goal parks; `out` names what it waits for. |
+| `unknown`, a non-zero exit, no answer within `goals.pre_turn_probe.timeout_s` (60), or output that is not the JSON line | The turn starts as if there were no probe. |
+
+It is asked in three places: before a continuation is queued after a turn (after the judge and the holds below), when a timed park runs out, and when an idle check-in is due. Goal status turns, blocker checks, quality-gate retries, failed-turn retries and anything a person or an event starts are never held back.
+
+**The quiet schedule.** While the answer is `nothing`, the goal's next turn is the next entry of `goals.pre_turn_probe.quiet_schedule_minutes`: 30, 30, 58 and 58 minutes. After those it gets one turn every `goals.pre_turn_probe.max_wait_minutes` (120), which also caps each entry. These turns start whatever the probe says (it is still asked, so `work` items are in the prompt), and a silent one counts against `max_turns`, also when it parked the goal again. An empty list leaves only the maximum wait. A park you or the agent set that runs out with nothing to do waits for the same next turn; one that names its events (`wait_on_events`) ends at its own maximum wait, which always starts the turn. Real work starts the schedule over: an event whose turn replied, a `work` answer with new items, or a turn that changed something and replied, also when it parked the goal again. The entries are 58 and not 60 because providers keep a prompt cache for one hour.
+
+**Waking up.** A message, a worker result or a finished job ends the probe's park: its own turn runs, and the goal is judged again. A waiting goal is also probed every `goals.pre_turn_probe.recheck_minutes` (10), and new `work` starts a turn. Items the agent already had a turn for don't wake it again until the next scheduled turn, in whatever order the probe lists them and whatever age they show (`2.0 h`, `80 min`). If that turn says nothing, the wait goes on to its old deadline. The rechecks and the end of a wait do not depend on the idle check-ins: they also run with `goals.checkin_minutes: 0`.
+
+**Trying it out.** `mode: shadow` runs the probe in the three places and only logs the answer; nothing else changes. Each answer is one line in `gateway.log`, where `place` is 1 (after a turn), 2 (expired park), 3 (check-in) or `recheck`:
+
+```
+goal probe <session id> place=1 verdict=nothing items=0 ms=840 acted=no
+```
+
+`goals.pre_turn_probe.sessions` limits it to the listed session ids (empty = every goal). Changes apply at the next use, without a restart. After a switch to `off`, a goal the probe had parked still wakes at its next scheduled turn or event. One goal can carry its own `mode`, `max_wait_minutes` and `recheck_minutes` (`GoalManager.set_pre_turn_probe(...)`; no arguments = back to the config) and its own schedule (`GoalManager.set_quiet_schedule([45, 58])`; with `repeats=True` the last entry recurs instead of the maximum wait), but it cannot turn on what the config has off.
 
 ### Goal status floor
 
@@ -310,6 +340,15 @@ goals:
   # Gateway: true = post the routine "↻ Continuing toward goal" line in chat.
   # Default false: chat sees pauses, parks and completions.
   announce_continuations: false
+  # Gateway: run a script before the loop starts a turn of its own; see "Look before a turn".
+  pre_turn_probe:
+    mode: off            # off | shadow (log only) | on
+    sessions: []         # only these session ids; empty = every goal
+    command: ""          # run with the session id appended, e.g. "python3 ~/bin/goal-probe.py"
+    timeout_s: 60
+    max_wait_minutes: 120
+    recheck_minutes: 10
+    quiet_schedule_minutes: [30, 30, 58, 58]
 ```
 
 ### Choosing the judge model

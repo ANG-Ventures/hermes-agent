@@ -13,6 +13,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
+from agent.fallback_notice import lane_name
 from agent.i18n import t
 from gateway.channel_pin import ignores_pick
 from gateway.config import Platform
@@ -137,7 +138,7 @@ def _route_usage_row(usage) -> dict:
 
 
 def _status_model_route(
-    status_agent, active_override: dict, persisted_route: dict, session_row: dict, session_entry
+    status_agent, agent_lane: str, active_override: dict, persisted_route: dict, session_row: dict, session_entry
 ):
     """``(model, provider, context_used, context_total, route)`` for /status.
 
@@ -145,15 +146,17 @@ def _status_model_route(
     SessionDB row -> gateway config (only loaded when something is still missing). ``route`` carries
     the ``provider`` / ``base_url`` / ``api_key`` of the winning source only, so a later context-window
     lookup queries the endpoint that serves the displayed model (never a losing route's endpoint);
-    a winner without a ``base_url`` leaves the lookup on the default runtime route.
+    a winner without a ``base_url`` leaves the lookup on the default runtime route. ``agent_lane`` is
+    the agent's displayed provider; its ``route`` keeps the dispatch provider.
     """
     from gateway.run import _AGENT_PENDING_SENTINEL, _load_gateway_config, _resolve_gateway_model
     context_used = context_total = 0
     routes: list[tuple[str, str, dict]] = []
     if status_agent is not None and status_agent is not _AGENT_PENDING_SENTINEL:
+        dispatched = _clean_str(getattr(status_agent, "provider", ""))
         routes.append((_clean_str(getattr(status_agent, "model", "")),
-                       _clean_str(getattr(status_agent, "provider", "")),
-                       {"base_url": _clean_str(getattr(status_agent, "base_url", "")),
+                       agent_lane or dispatched,
+                       {"provider": dispatched, "base_url": _clean_str(getattr(status_agent, "base_url", "")),
                         "api_key": _clean_str(getattr(status_agent, "api_key", ""))}))
         ctx = getattr(status_agent, "context_compressor", None)
         if ctx is not None:
@@ -368,8 +371,9 @@ class GatewayStatusCommandsMixin:
             # SessionDB route recorded under an older default is history, not the current model.
             default_route = await asyncio.to_thread(self._status_next_turn_route, source, session_key)
             persisted_route, session_row = _routes_for_default(default_route, persisted_route, session_row)
+        agent_lane = await _quiet(lambda: asyncio.to_thread(self._status_agent_lane, source, status_agent), "")
         model_name, provider_name, context_used, context_total, route = _status_model_route(
-            status_agent, active_override, persisted_route, session_row, session_entry
+            status_agent, agent_lane, active_override, persisted_route, session_row, session_entry
         )
         # -1 on the compressor after a compaction means "post-compaction estimate": prefer that
         # reading over the stored pre-compaction figure _status_model_route fell back to (t_64728f32).
@@ -514,6 +518,11 @@ class GatewayStatusCommandsMixin:
         with self._profile_scope_for_source(source):
             return format_status_text()
 
+    def _status_agent_lane(self, source, agent) -> str:
+        """The footer's name for *agent*'s provider, read from the config of the profile that serves *source*."""
+        with self._profile_scope_for_source(source):
+            return _clean_str(lane_name(agent))
+
     def _status_next_turn_route(self, source, session_key) -> tuple[str, str]:
         """``(model, provider)`` the next turn resolves for this session, from the turn's own resolver
         (``_resolve_session_agent_runtime``: a LOCAL session's frozen launch policy, channel_overrides
@@ -525,11 +534,12 @@ class GatewayStatusCommandsMixin:
                 # record_notice=False: the runner's fallback notice is another turn's one-shot slot.
                 model, runtime = self._resolve_session_agent_runtime(
                     source=source, session_key=session_key, fallback=False, record_notice=False)
+                name = lane_name(runtime)
         except Exception:  # health: allow BLE001 -- /status is fail-open; the turn reports the error
             logger.debug("/status could not resolve the next turn's route", exc_info=True)
             return "", ""
-        # The agent records its runtime provider as the usage row's billing_provider.
-        return _clean_str(model), _clean_str(runtime.get("provider"))
+        # The usage row's billing_provider: the runtime provider, or a ``providers:`` entry's own name.
+        return _clean_str(model), _clean_str(name)
 
     async def _status_session_db_facts(self, session_id: str):
         """``(title, session_row, db_total_tokens, persisted_route)`` for /status; each fail-open.

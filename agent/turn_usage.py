@@ -75,10 +75,16 @@ def cache_clock_column(event: Any) -> dict[str, str]:
     return {"prompt_cache_clock": event_to_json(event)}
 
 
-def billing_name_column(recorded: Optional[str], dispatched: Optional[str]) -> dict[str, str]:
-    """``billing_name`` kwarg for the token batch: only when usage is recorded under another name than the
-    dispatch provider (a named custom endpoint). ``billing_provider`` stays the route a resume reads."""
-    return {"billing_name": recorded} if recorded and recorded != dispatched else {}
+def billing_columns(recorded: Optional[str], dispatched: Optional[str]) -> dict[str, Optional[str]]:
+    """``billing_provider`` (and ``billing_name``) kwargs for the token batch. Every ``providers:`` entry
+    dispatches as ``custom``, so a call on a named one is stored under the entry's name; a resume reads it
+    through ``resumable_billing_provider``. Any other dispatch provider stays the route, and a different
+    recorded name goes beside it in ``billing_name``."""
+    if not recorded or recorded == dispatched:
+        return {"billing_provider": dispatched or None}
+    if dispatched == "custom":
+        return {"billing_provider": recorded}
+    return {"billing_provider": dispatched or None, "billing_name": recorded}
 
 
 def queue_usage(agent: Any, session_id: Any = None, source: Optional[str] = None, **counts: Any) -> None:
@@ -929,8 +935,7 @@ def record_response_usage(
                 estimated_cost_usd=commit.cost_delta,
                 cost_status=commit.cost_status,
                 cost_source=cost_result.source,
-                billing_provider=_route["provider"] or None,
-                **billing_name_column(_cost_provider, _route["provider"]),
+                **billing_columns(_cost_provider, _route["provider"]),
                 billing_base_url=_route["base_url"] or None,
                 billing_mode="subscription_included"
                 if cost_result.status == "included" else None,

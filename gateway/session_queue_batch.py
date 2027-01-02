@@ -9,6 +9,7 @@ from copy import deepcopy
 
 from gateway import session_queue_hold
 from gateway.config import Platform
+from gateway.inbound_record import KEY
 from gateway.session_completion_notes import _NOTED_PRODUCERS, _producer
 from gateway.session_operator import check_local_input, is_viewer_input
 from persistence.authority.admissions import claim_order, overtaken
@@ -43,7 +44,7 @@ def _native_key(live, row):
     from types import SimpleNamespace
     from gateway.platforms.base import _reply_anchor_for_event
     anchor = _reply_anchor_for_event(SimpleNamespace(source=live.source, **native['event']))
-    context = {k: v for k, v in native.items() if k not in ('timestamp', 'event', 'written', 'one_message', 'delivery_id', 'sent')}
+    context = {k: v for k, v in native.items() if k not in ('timestamp', 'event', 'written', 'one_message', 'delivery_id', 'sent', KEY)}
     event = {k: v for k, v in native['event'].items() if k not in ('message_id', 'platform_update_id')}
     return row['principal_id'], anchor, context, event
 
@@ -159,6 +160,8 @@ def compile_claim(claim, batch):
         if native := payload.get('native_text_v1'):
             native.pop('one_message', None)  # the turn holds every row's message
             native['sent'] = [one for r in prompts for one in _sent(r['payload'])]
+            if KEY in native and len(prompts) > 1:   # as ``inbound_record.mark_merged``
+                native[KEY]['merged'] = True
         attachments = [r['payload']['attachments_v1'] for r in prompts if 'attachments_v1' in r['payload']]
         if attachments:
             payload['attachments_v1'] = {key: [part for item in attachments for part in item[key]]

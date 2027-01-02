@@ -106,7 +106,7 @@ def test_checkins_off_and_stale_goals_never_wake(hermes_home):
     mgr = _goal("off")
     now = time.time()
     assert mgr.idle_wake_prompt(now + 3600, checkin_minutes=0) is None
-    mgr.state.created_at = mgr.state.last_turn_at = now - goals._IDLE_WAKE_HORIZON_S - 60
+    mgr.state.created_at = mgr.state.last_turn_at = now - goals.status_due.IDLE_WAKE_HORIZON_S - 60
     mgr._save()
     assert mgr.idle_wake_prompt(now) is None
 

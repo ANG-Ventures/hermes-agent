@@ -46,7 +46,7 @@ from .temporal_parse import created_at_in_window, local_now, parse_temporal_wind
 from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall, gbrain_tools
-from .turn_search import EXCHANGE, MarksSent, _TurnSearch, host_load, mark_received
+from .turn_search import EXCHANGE, MarksSent, _TurnSearch, connect, deadline_passed, host_load, mark_received, stop_with_turn
 from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, source_message, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -235,7 +235,7 @@ class _RequestDeadline:
         class _Watched(MarksSent, base):  # type: ignore[misc, valid-type]
             def connect(self):
                 def _create(*a, **k):
-                    sock = socket.create_connection(*a, **k)
+                    sock = connect(*a, **k)
                     watch.add(sock)
                     return sock
                 self._create_connection = _create
@@ -266,7 +266,7 @@ def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=N
                       extra_handlers: tuple = (), timeout: float = 30) -> bytes:
     """Open ``req`` and read its whole body, or raise TimeoutError at ``deadline`` (monotonic).
     HTTPError/URLError propagate as from urlopen."""
-    watch = _RequestDeadline(deadline)
+    watch = stop_with_turn(_RequestDeadline(deadline))
     try:
         timeout = min(timeout, max(0.05, deadline - time.monotonic()))
         opener = urllib.request.build_opener(
@@ -281,14 +281,14 @@ def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=N
             except Exception:
                 body = b""
             if watch.fired:
-                raise TimeoutError("request deadline passed") from e
+                raise deadline_passed() from e
             raise urllib.error.HTTPError(e.url, e.code, e.msg, e.hdrs, io.BytesIO(body)) from None
         except Exception as e:
             if watch.fired:
-                raise TimeoutError("request deadline passed") from e
+                raise deadline_passed() from e
             raise
         if watch.fired:  # a shut socket can end a body early without an error
-            raise TimeoutError("request deadline passed")
+            raise deadline_passed()
         mark_received()
         return raw
     finally:

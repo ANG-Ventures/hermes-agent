@@ -71,10 +71,10 @@ def _make_job(home: Path, rc: int, **extra):
     return get_job(job["id"]), started, release
 
 
-def _gateway_dies_mid_run(home: Path, job_id: str, started: Path) -> subprocess.Popen:
+def _gateway_dies_mid_run(home: Path, job_id: str, started: Path, code: str = GATEWAY) -> subprocess.Popen:
     """Run the job in a separate process, then SIGKILL that process while the script runs."""
     child_env = dict(os.environ, HERMES_HOME=str(home), PYTHONPATH=str(REPO))
-    gw = subprocess.Popen([sys.executable, "-c", GATEWAY, job_id], cwd=REPO, env=child_env,
+    gw = subprocess.Popen([sys.executable, "-c", code, job_id], cwd=REPO, env=child_env,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     try:
         _wait(started.exists, what="the script to start in the gateway process")
@@ -231,6 +231,68 @@ def test_a_script_that_ends_before_recovery_leaves_the_slot_free(env, boot):
     assert final["repeat"]["completed"] == 0
     assert _records(env) == []
     assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
+
+
+def test_a_killed_hand_run_leaves_the_queued_run_now(env):
+    """Settling a run by hand changes nothing on the one-shot: not its queued run-now, its prompt or its slot."""
+    from datetime import timedelta
+
+    from cron.executions import is_hand_run, latest_execution
+    from cron.jobs import get_job, trigger_job, update_job
+    from hermes_time import now
+
+    job, started, release = _make_job(env, 0)
+    update_job(job["id"], {"schedule": (now() + timedelta(hours=1)).isoformat()})
+    trigger_job(job["id"], "The queued one.")
+    queued = get_job(job["id"])
+    _gateway_dies_mid_run(env, job["id"], started, "import sys, cron.scheduler as s; s.run_job_now(sys.argv[1])")
+    assert is_hand_run(latest_execution(job["id"]))
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    _reap_tick()
+
+    assert get_job(job["id"]) == queued
+    assert _records(env) == []
+    assert len(list((env / "cron" / "output" / job["id"]).glob("*.md"))) == 1
+
+
+@pytest.mark.parametrize("rc, status", [(0, "ok"), (3, "error")])
+@pytest.mark.parametrize("settled_by", ["the-next-boot", "a-reap-tick", "a-reap-tick-after-the-boot"])
+def test_a_fresh_run_now_outlives_the_settled_run_of_the_slot(env, settled_by, rc, status):
+    """The script ran for the one-shot's own slot and outlived its gateway: its outcome is recorded once, and the run-now
+    asked for since still runs, once, with its own prompt. The spent slot does not come back."""
+    from datetime import timedelta
+
+    from cron.executions import finish_execution, latest_execution
+    from cron.jobs import claim_dispatch, get_due_jobs, get_job, mark_job_run, trigger_job, update_job
+    from cron.scheduler_provider import InProcessCronScheduler
+    from hermes_time import now
+
+    job, started, release = _make_job(env, rc)
+    update_job(job["id"], {"schedule": (now() + timedelta(seconds=1)).isoformat()})
+    slot = get_job(job["id"])["next_run_at"]
+    _wait(lambda: now().isoformat() > slot, what="the slot")
+    _gateway_dies_mid_run(env, job["id"], started, "import cron.scheduler as s; s.tick(verbose=False)")
+    assert latest_execution(job["id"])["scheduled_instant"] == slot
+    trigger_job(job["id"], "Follow up.")
+    if settled_by == "a-reap-tick-after-the-boot":
+        _restarted_gateway_recovers()
+        assert get_job(job["id"])["last_status"] == "unknown"
+    release.touch()
+    _wait(lambda: any(n.endswith(".rc") for n in _records(env)), what="exit status")
+    if settled_by == "the-next-boot":
+        _restarted_gateway_recovers()
+    else:
+        _reap_tick()
+
+    assert (get_job(job["id"])["last_status"], get_job(job["id"])["failure_streak"]) == (status, int(rc != 0))
+    assert _records(env) == []
+    assert [j["id"] for j in get_due_jobs()] == [job["id"]]
+    again = InProcessCronScheduler().claim_fire(job["id"])
+    assert again and again["manual_run_prompt"] == "Follow up."
+    assert claim_dispatch(job["id"]) and mark_job_run(job["id"], True, expected_fire_owner=again["fire_claim"]["by"])
+    finish_execution(again["execution_id"], success=True)
+    assert (get_job(job["id"])["state"], get_due_jobs()) == ("completed", [])
 
 
 def test_normal_run_leaves_no_record_and_keeps_output(env):
