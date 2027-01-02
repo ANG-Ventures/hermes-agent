@@ -1,5 +1,5 @@
-"""With overrides ``only``, the prompt, name and schedule of a job in a git-tracked jobs.json change by pull request;
-everything the scheduler and an operator change live still does (t_6a4359ba)."""
+"""With overrides ``only``, the definition of a job in a git-tracked jobs.json changes by pull request; everything the
+scheduler and an operator change live still does (t_6a4359ba, t_5ff37716)."""
 import json
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -14,7 +14,16 @@ from tests.cron.test_override_records import _definition
 from tools.cronjob_tools import cronjob
 
 FILE, LOCAL, ONCE = "ffffffffffff", "llllllllllll", "oooooooooooo"
-EDITS = {"prompt": "do something else", "name": "renamed", "schedule": "every 10m"}
+EDITS = {
+    "prompt": "do something else", "name": "renamed", "schedule": "every 10m", "script": "other.sh", "skills": ["b"],
+    "skill": "b", "workdir": "/", "timezone": "Asia/Tokyo", "repeat": 7, "no_agent": True, "timeout_s": 60,
+    "failure_deliver": "origin", "findings_rc": 3, "enabled_toolsets": [], "interpreter": "/usr/bin/python3",
+    "env": {"A": "1"}, "wrap_response": False}
+NOT_IN_THE_TOOL = {"timeout_s", "findings_rc", "env"}
+
+
+def _edit(field):
+    return {field: EDITS[field], **({"skills": None} if field == "skill" else {})}
 
 
 def _git(home, *args):
@@ -35,9 +44,9 @@ def untracked(tmp_path, monkeypatch):
     path.parent.mkdir()
     once = _definition(ONCE, schedule={"kind": "once", "run_at": "2026-10-01T00:00:00+00:00"}, repeat={"times": 1},
                        enabled=False, state="completed")
-    path.write_text(json.dumps({"jobs": [_definition(FILE), once]}))
+    path.write_text(json.dumps({"jobs": [_definition(FILE, script="job.sh"), once]}))
     with rs.transaction(path.parent) as conn:
-        rs.keep_definitions(conn, {LOCAL: _definition(LOCAL)}, "test")
+        rs.keep_definitions(conn, {LOCAL: _definition(LOCAL, script="job.sh")}, "test")
         rs.upsert_rows(conn, {LOCAL: {}})
     return path
 
@@ -55,14 +64,17 @@ def test_a_direct_edit_is_refused_and_names_the_way(tracked, field):
     before = tracked.read_bytes()
     job = cj.get_job(FILE)
     with pytest.raises(tracked_definitions.TrackedEditRefused) as refused:
-        cj.update_job(FILE, {field: EDITS[field]})
+        cj.update_job(FILE, _edit(field))
     message = str(refused.value)
     assert field in message and FILE in message and "cron/jobs.json" in message and "pull request" in message
     assert tracked.read_bytes() == before and cj.get_job(FILE) == job
 
 
-@pytest.mark.parametrize("field", EDITS)
+@pytest.mark.parametrize("field", sorted(set(EDITS) - NOT_IN_THE_TOOL))
 def test_the_cron_tool_reports_the_refusal(tracked, field):
+    for name in ("job.sh", "other.sh"):
+        (tracked.parent.parent / "scripts").mkdir(exist_ok=True)
+        (tracked.parent.parent / "scripts" / name).write_text("echo\n")
     answer = json.loads(cronjob("update", job_id=FILE, **{field: EDITS[field]}))
     assert not answer["success"] and "pull request" in answer["error"]
 
@@ -73,13 +85,19 @@ def test_a_refused_edit_takes_the_pause_in_the_same_save_with_it(tracked):
     assert cj.get_job(FILE)["enabled"] is True
 
 
-def test_pause_resume_and_what_else_has_a_record_stay_live(tracked):
+def test_pause_resume_and_what_else_has_a_record_stay_live(tracked, monkeypatch):
     before = tracked.read_bytes()
     assert cj.pause_job(FILE, reason="hold")
     assert (cj.get_job(FILE)["enabled"], cj.get_job(FILE)["paused_reason"]) == (False, "hold")
     assert cj.resume_job(FILE)
     assert cj.get_job(FILE)["enabled"] is True
     assert cj.update_job(FILE, {"deliver": "origin"})["deliver"] == "origin"
+    with monkeypatch.context() as patch:
+        patch.setattr(cj, "_require_known_job_route", lambda *_, **__: None)
+        chain = [{"model": "model-c", "provider": "prov-c"}]
+        cj.update_job(FILE, {"model": "model-b", "provider": "prov-b", "fallback": chain})
+    job = cj.get_job(FILE)
+    assert (job["model"], job["provider"], job["fallback"]) == ("model-b", "prov-b", chain)
     assert tracked.read_bytes() == before
 
 
@@ -279,8 +297,12 @@ def test_the_due_scan_still_repairs_a_schedule_that_is_no_object(tracked):
 @pytest.mark.parametrize("field", EDITS)
 def test_a_job_made_through_the_tool_is_edited_live(tracked, field):
     before = tracked.read_bytes()
-    assert cj.update_job(LOCAL, {field: EDITS[field]})
-    assert cj.get_job(LOCAL)[field] != _definition(LOCAL)[field]
+    was = cj.get_job(LOCAL)
+    assert cj.update_job(LOCAL, _edit(field))
+    job = cj.get_job(LOCAL)
+    assert job[field] != was.get(field)
+    if field not in ("schedule", "repeat"):
+        assert job[field] == EDITS[field]
     assert tracked.read_bytes() == before
 
 
@@ -288,16 +310,126 @@ def test_a_job_made_through_the_tool_is_edited_live(tracked, field):
 def test_a_store_git_does_not_track_takes_every_edit(untracked, repository):
     if repository:
         _git(untracked.parent.parent, "init", "-q")
-    for field, value in EDITS.items():
-        assert cj.update_job(FILE, {field: value})
-    assert cj.get_job(FILE)["prompt"] == EDITS["prompt"]
+    for field in EDITS:
+        assert cj.update_job(FILE, _edit(field))
+    job = _stored(untracked)
+    assert {f: job[f] for f in EDITS if f not in ("schedule", "repeat")} == {
+        f: v for f, v in EDITS.items() if f not in ("schedule", "repeat")}
+    assert (job["schedule"]["minutes"], job["repeat"]["times"]) == (10, 7)
+
+
+@pytest.mark.parametrize("field", EDITS)
+@pytest.mark.parametrize("mode", [None, "0", "both"])
+def test_the_other_modes_edit_as_before(tracked, monkeypatch, mode, field):
+    monkeypatch.delenv("HERMES_CRON_OVERRIDES") if mode is None else _mode(monkeypatch, mode)
+    before = _stored(tracked)
+    assert cj.update_job(FILE, _edit(field))
+    assert _stored(tracked)[field] != before.get(field)
+
+
+# What a form sends for a field nobody touched, and how a tracked row may spell the same.
+UNSET = {"skills": [], "skill": None, "workdir": None, "timezone": "", "repeat": None, "no_agent": False, "env": {},
+         "failure_deliver": "", "interpreter": "", "enabled_toolsets": None, "wrap_response": None}
+
+
+@pytest.mark.parametrize("row", [dict.fromkeys(UNSET), {}], ids=["null", "absent"])
+def test_a_form_that_sends_every_unset_field_along_keeps_its_live_change(tracked, row):
+    bare = {k: v for k, v in _definition(FILE).items() if k not in UNSET}
+    tracked.write_text(json.dumps({"jobs": [{**bare, **row}]}))
+    due = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+    cj.update_job(FILE, {"next_run_at": due})
+    before = tracked.read_bytes()
+    saved = cj.update_job(FILE, {**UNSET, "deliver": "origin"})
+    assert (saved["deliver"], saved["next_run_at"]) == ("origin", due)  # an unchanged timezone moves no slot
+    assert tracked.read_bytes() == before
+
+
+@pytest.mark.parametrize("stored, sent, same", [
+    ({"skills": None, "skill": "a"}, {"skills": ["a"]}, True), ({"skills": ["a", "b"]}, {"skills": ["b", "a"]}, False),
+    ({"repeat": {"times": 3}}, {"repeat": {"times": 3, "completed": 0}}, True), ({"repeat": {"times": 3}}, {"repeat": "3"}, True),
+    ({"repeat": {"times": 3}}, {"repeat": None}, False), ({"repeat": None}, {"repeat": 1}, False),
+    ({"workdir": "~"}, {"workdir": "~/"}, True), ({"enabled_toolsets": []}, {"enabled_toolsets": None}, False),
+    ({"wrap_response": None}, {"wrap_response": False}, False)])
+def test_an_edit_is_judged_by_what_it_means(tracked, stored, sent, same):
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, **stored)]}))
+    before = tracked.read_bytes()
+    if same:
+        assert cj.update_job(FILE, sent)
+    else:
+        with pytest.raises(tracked_definitions.TrackedEditRefused):
+            cj.update_job(FILE, sent)
+    assert tracked.read_bytes() == before
+
+
+def test_a_run_count_is_runtime(tracked):
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, repeat={"times": 3})]}))
+    before = tracked.read_bytes()
+    assert cj.update_job(FILE, {"repeat": {"times": 3, "completed": 2}})
+    assert cj.get_job(FILE)["repeat"] == {"times": 3, "completed": 2} and tracked.read_bytes() == before
+
+
+def test_a_finished_one_shot_without_a_run_limit_resumes(tracked):
+    once = {"kind": "once", "run_at": "2026-10-01T00:00:00+00:00"}
+    tracked.write_text(json.dumps({"jobs": [
+        _definition(ONCE, schedule=once, repeat=None, enabled=False, state="completed")]}))
+    assert cj.rearm_oneshot(ONCE, "2099-01-01T00:00:00+00:00")["enabled"] is True
+
+
+def _skills(*job_ids):
+    return [cj.get_job(jid)["skills"] for jid in job_ids]
+
+
+def _both_use(tracked, skill):
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=[skill], skill=skill)]}))
+    cj.update_job(LOCAL, {"skills": [skill]})
+
+
+def test_a_skill_rename_changes_the_local_jobs_and_names_the_tracked_ones(tracked, caplog):
+    _both_use(tracked, "old")
+    before = tracked.read_bytes()
+    report = cj.rewrite_skill_refs(consolidated={"old": "new"})
+    assert _skills(FILE, LOCAL) == [["old"], ["new"]] and tracked.read_bytes() == before
+    assert [e["job_id"] for e in report["rewrites"]] == [LOCAL] and report["jobs_updated"] == 1
+    assert [(e["job_id"], e["after"]) for e in report["needs_pull_request"]] == [(FILE, ["new"])]
+    assert any(r.levelname == "WARNING" and FILE in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("mode", ["0", "both"])
-def test_the_other_modes_edit_as_before(tracked, monkeypatch, mode):
+def test_a_skill_rename_in_the_other_modes_changes_the_file(tracked, monkeypatch, mode):
     _mode(monkeypatch, mode)
-    assert cj.update_job(FILE, {"prompt": EDITS["prompt"]})
-    assert json.loads(tracked.read_text())["jobs"][0]["prompt"] == EDITS["prompt"]
+    tracked.write_text(json.dumps({"jobs": [_definition(FILE, skills=["old"], skill="old")]}))
+    report = cj.rewrite_skill_refs(consolidated={"old": "new"})
+    assert _stored(tracked)["skills"] == ["new"] and not report.get("needs_pull_request")
+
+
+def test_the_curator_says_which_jobs_need_a_pull_request(tracked, monkeypatch):
+    from agent import curator
+
+    _both_use(tracked, "old")
+    monkeypatch.setattr(curator, "_reports_root", lambda: tracked.parent.parent)
+    call = {"name": "skill_manage", "arguments": json.dumps(
+        {"action": "write_file", "name": "new", "file_path": "references/old.md", "file_content": "from old"})}
+    run_dir = curator._write_run_report(
+        started_at=datetime.now(timezone.utc), elapsed_seconds=1.0, auto_counts={}, auto_summary="",
+        before_report=[{"name": "old", "state": "active"}], before_names={"old"},
+        after_report=[{"name": "new", "state": "active"}], llm_meta={"final": "", "tool_calls": [call]})
+    section = (run_dir / "REPORT.md").read_text().split("### Cron jobs that need a pull request (1)")[1]
+    assert "`name-f`: `old` → `new`" in section
+    assert "1 cron job(s)" in curator._cron_follow_up(run_dir) and "name-f" in curator._cron_follow_up(run_dir)
+
+
+def test_a_rollback_restores_the_local_jobs_and_names_the_tracked_ones(tracked, tmp_path):
+    from agent import curator_backup
+
+    _both_use(tracked, "new")
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    (snapshot / curator_backup.CRON_JOBS_FILENAME).write_text(json.dumps(
+        [{"id": jid, "name": jid, "skills": ["old"], "skill": "old"} for jid in (FILE, LOCAL)]))
+    report = curator_backup._restore_cron_skill_links(snapshot)
+    assert report["error"] is None and _skills(FILE, LOCAL) == [["new"], ["old"]]
+    assert [e["job_id"] for e in report["needs_pull_request"]] == [FILE]
+    assert "1 job(s) need a pull request" in curator_backup._cron_summary(report)
 
 
 def test_an_edit_is_refused_when_git_cannot_answer(tracked, monkeypatch):

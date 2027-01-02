@@ -52,7 +52,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron.tracked_definitions import drop_unchanged_schedule, refuse_tracked_edits
+from cron.tracked_definitions import drop_unchanged_fields, pull_request_ids, refuse_tracked_edits
 from cron import extra_fire, jobs_error_text, jobs_lock_holder, occurrence_store, quota_hold, run_outcome, script_outcome_records, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
@@ -6149,7 +6149,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         raise ValueError(f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}")
 
     def apply(jobs, i, job):
-        drop_unchanged_schedule(job, updates)
+        drop_unchanged_fields(job, updates)
         _rederive_repeat_for_schedule_change(job, updates)
         _normalize_job_updates(job, updates)
         if updates.get("reasoning_effort") is not None and "fallback" not in updates:
@@ -8536,17 +8536,18 @@ def rewrite_skill_refs(
     consolidated/pruned skill would otherwise run without it). Consolidated names map to their
     umbrella target without duplication, pruned names are dropped, ordering is preserved, and the
     legacy ``skill`` field is realigned. Returns ``{"rewrites": [{job_id, job_name, before,
-    after, mapped, dropped}, ...], "jobs_updated": N, "jobs_scanned": M}``. Load/save exceptions
-    propagate."""
+    after, mapped, dropped}, ...], "needs_pull_request": [...], "jobs_updated": N, "jobs_scanned": M}``;
+    ``needs_pull_request`` has the same entries for the jobs left alone because their skills change only by pull
+    request (``cron/tracked_definitions.py``). Load/save exceptions propagate."""
     consolidated = dict(consolidated or {})
     # A skill listed in both wins as "consolidated" — it has a target, the more useful outcome.
     pruned_set = set(pruned or []) - set(consolidated.keys())
     if not consolidated and not pruned_set:
-        return {"rewrites": [], "jobs_updated": 0, "jobs_scanned": 0}
+        return {"rewrites": [], "needs_pull_request": [], "jobs_updated": 0, "jobs_scanned": 0}
 
     with _jobs_lock():
         jobs = load_jobs()
-        rewrites: list[dict[str, Any]] = []
+        found: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for job in jobs:
             skills_before = _normalize_skill_list(job.get("skill"), job.get("skills"))
             if not skills_before:
@@ -8566,17 +8567,29 @@ def rewrite_skill_refs(
                     new_skills.append(name)
             if not mapped and not dropped:
                 continue
-            job["skills"] = new_skills
-            job["skill"] = new_skills[0] if new_skills else None
-            rewrites.append({
+            found.append((job, {
                 "job_id": job.get("id"),
                 "job_name": job.get("name") or job.get("id"),
                 "before": list(skills_before),
                 "after": list(new_skills),
                 "mapped": mapped,
                 "dropped": dropped,
-            })
+            }))
+        by_pull_request = pull_request_ids() if found else set()
+        rewrites: list[dict[str, Any]] = []
+        refused: list[dict[str, Any]] = []
+        for job, entry in found:
+            if str(job.get("id")) in by_pull_request:
+                refused.append(entry)
+                continue
+            job["skills"] = list(entry["after"])
+            job["skill"] = entry["after"][0] if entry["after"] else None
+            rewrites.append(entry)
+        if refused:
+            logger.warning("Curator left the skills of %d cron job(s) alone; git tracks them, so they need a pull "
+                           "request: %s", len(refused), ", ".join(str(e["job_id"]) for e in refused))
         if rewrites:
             save_jobs(jobs)
             logger.info("Curator rewrote skill references in %d cron job(s)", len(rewrites))
-        return {"rewrites": rewrites, "jobs_updated": len(rewrites), "jobs_scanned": len(jobs)}
+        return {"rewrites": rewrites, "needs_pull_request": refused, "jobs_updated": len(rewrites),
+                "jobs_scanned": len(jobs)}
