@@ -289,11 +289,12 @@ def _kept_media(event):
 
 
 def _native_notes(event):
-    """Whether the input is one message, what its adapter names the delivery by, the messages it is made of
-    where its text does not say so, each with the places of its files among the input's, and the inbound record of a
-    relay delivery: unlike an adapter's own message, every one of those runs from its row."""
+    """Whether the input is as its one message, or each message of ``sent``, said it, what its adapter names the
+    delivery by, the messages it is made of where its text does not say so, each with the places of its files among
+    the input's, and the inbound record of a relay delivery: unlike an adapter's own message, every one of those runs
+    from its row."""
     places = {path: place for place, path in enumerate(event.media_urls)}
-    notes = {'one_message': bool(inbound_record.one_message(event)), 'delivery_id': event.delivery_id,
+    notes = {'one_message': bool(inbound_record.row_tells(event)), 'delivery_id': event.delivery_id,
              'sent': [[*one[:-1], [places[path] for path in one.files if path in places]] for one in (inbound_record.sent(event) if event._made_of else ())]}
     if event.source.delivered_via_upstream_relay:
         notes[inbound_record.KEY] = (event.metadata or {}).get(inbound_record.KEY)
