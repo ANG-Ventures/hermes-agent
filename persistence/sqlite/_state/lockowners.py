@@ -789,12 +789,12 @@ def log_write_lock_waiter(db_path, waited_s: float, *, lock: str) -> str:
         return ""
 
 
-def log_write_lock_holders(db_path, patience_s: float, *, log_refusal: bool = True) -> str:
-    """One WARNING naming the write-lock holders at the moment a writer gave up waiting; returns the detail.
+def log_write_lock_holders(db_path, patience_s: float, *, write: str, log_refusal: bool = True) -> str:
+    """One WARNING naming *write* and the write-lock holders at the moment it gave up waiting; returns the detail.
     ``log_refusal=False``: the detail only (``writer_mutex_until``)."""
     detail = describe_write_lock_holders(db_path, patience_s + 5.0)
     if log_refusal:
         with contextlib.suppress(Exception):
-            logger.warning("state.db write lock unavailable for %.0fs (%s, %s): %s",
-                           patience_s, Path(db_path).name, describe_this_process(), detail)
+            logger.warning("state.db write lock unavailable for %.0fs for %s (%s, %s): %s",
+                           patience_s, write, Path(db_path).name, describe_this_process(), detail)
     return detail

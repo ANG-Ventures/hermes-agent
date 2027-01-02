@@ -59,7 +59,7 @@ from persistence.sqlite._state.lockowners import (
     write_caller_name,
 )
 from persistence.sqlite._state.write import (
-    WriterConnection, WriterMutexTimeout, read_site, restore_setting, write_site, writer_mutex_until)
+    WriterConnection, WriterMutexTimeout, describe_site, read_site, restore_setting, write_site, writer_mutex_until)
 from persistence.sqlite._state.dbfile import (
     _chmod_pinned_inode, _connect_tracked_db, _fd_is_truly_unlinked, _is_operator_store_link, _prepare_connection_retirement,
     _read_sqlite_application_id, _stat_sqlite_sidecar_identity,
@@ -714,7 +714,7 @@ class StoreHolder:
                 self._close_connection_quietly(self._conn)
                 now = time.monotonic()
                 if now >= deadline:
-                    log_write_lock_holders(self.db_path, self._WRITE_PATIENCE_S)
+                    log_write_lock_holders(self.db_path, self._WRITE_PATIENCE_S, write="_holder:StoreHolder._connect_and_init")
                     raise
                 jitter = random.uniform(self._WRITE_RETRY_SLOW_MIN_S, self._WRITE_RETRY_SLOW_MAX_S)
                 time.sleep(min(jitter, max(deadline - now, 0.001)))
@@ -1233,7 +1233,7 @@ class StoreHolder:
                         # Say what actually happened, not disk/permission damage. The holder goes to
                         # the log, not the message: classify_persistence_error() buckets by phrase and
                         # a holder's argv (a worktree named fix-corrupt-db) would flip the bucket.
-                        holder = log_write_lock_holders(self.db_path, patience_s, log_refusal=log_refusal)
+                        holder = log_write_lock_holders(self.db_path, patience_s, write=describe_site(write_site(fn)), log_refusal=log_refusal)
                         refused = sqlite3.OperationalError(
                             f"database is locked (another Hermes process held the "
                             f"state.db write lock for over {patience_s:.0f}s — "
