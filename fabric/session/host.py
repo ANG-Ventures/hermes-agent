@@ -519,14 +519,23 @@ class SessionHost:
 
     def _began(self, session_id: str, names: list[str], turn: str) -> None:
         """The messages *names* of the turn begin: noted here, then told the gateway, which keeps them no more. The turn
-        does not wait for that: one that is not heard is sent again, and left out."""
-        note_ran(self.home, session_id, names)
+        does not wait for that: one that is not heard is sent again, and left out. The thread that tells waits for the
+        note: a process killed between the note and the model call leaves a message that never runs, and the start of a
+        thread there takes up to 10 ms on a loaded computer."""
+        over, noted = threading.Event(), []
 
         def tell() -> None:
-            with contextlib.suppress(LinkClosed):
-                self.link.request("began", turn=turn)
+            over.wait()
+            if noted:
+                with contextlib.suppress(LinkClosed):
+                    self.link.request("began", turn=turn)
         # health: allow HX012 -- this process serves one profile home for its whole life
         threading.Thread(target=tell, name="fabric-began", daemon=True).start()
+        try:
+            note_ran(self.home, session_id, names)
+            noted.append(True)
+        finally:
+            over.set()
 
     def turn(self, message: dict) -> None:
         session_id, grant, result = message["session_id"], message["grant"], {"failed": True}
