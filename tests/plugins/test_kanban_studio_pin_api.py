@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -14,7 +15,8 @@ from tests.plugins.test_kanban_edit_event_fields import _load_plugin_router, kan
 PINNED = "Fix the tablet page.\nrequires: studio-host\n"
 
 
-def test_create_and_body_edit_refuse_the_pin_and_write_nothing(kanban_home):  # noqa: F811
+@pytest.mark.usefixtures("kanban_home")
+def test_create_and_body_edit_refuse_the_pin_and_write_nothing():
     app = FastAPI()
     app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
     client = naming_board(TestClient(app))

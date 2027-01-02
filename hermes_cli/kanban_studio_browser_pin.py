@@ -126,7 +126,7 @@ def accepted_override(reason: Optional[str], card) -> str:
     reason = (reason or "").strip()
     assignee = getattr(card, "assignee", None) or ""
     if (getattr(card, "no_worker", False) or assignee in kb.OPERATOR_PROFILES
-            or assignee == "human" or assignee.startswith("human:")):
+            or kb.is_human_reviewer(assignee)):
         return reason
     prefix, why = reason[:len(OVERRIDE_PREFIX)], reason[len(OVERRIDE_PREFIX):]
     return reason if prefix.lower() == OVERRIDE_PREFIX and len(why.split()) >= 3 else ""
@@ -150,6 +150,16 @@ def edit_preflight(body, override, read_old, read_view) -> tuple[Optional[str], 
     if reason and override:
         return None, True
     return reason, False
+
+
+def check_body(body: Optional[str], conn=None, card=None) -> None:
+    """Raise ``ValueError`` with the refusal for a body a door with no override is about to store: a new card's, or with
+    ``card`` an edit of it."""
+    from hermes_cli.kanban_records import placement_edit_view
+    why = refusal(body) if card is None else edit_preflight(
+        body, None, lambda: card, lambda: placement_edit_view(conn, card.id))[0]
+    if why:
+        raise ValueError(why)
 
 
 def edit_refusal(rows, body, old_body, by_hand=frozenset()):
