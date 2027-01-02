@@ -28,6 +28,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_identity
+from hermes_cli import kanban_move_fit as fitness
 
 from tests.waiting import wait_until
 
@@ -1843,16 +1844,16 @@ def _pool_of_one(root: Path, key: Path) -> None:
 def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_stops(hosts, tmp_path, monkeypatch):
     a = hosts("a")
     task = _card_with_file()
-    fit = kco.fit(a)
+    fit = fitness.fit(a)
     assert fit["problems"] == [] and fit["journal_mode"] == "wal" and fit["pool_hosts"] == 0
     key = tmp_path / "worker-key"
     _pool_of_one(a, key)
-    assert "is not readable here" in kco.fit(a)["problems"][0]
+    assert "is not readable here" in fitness.fit(a)["problems"][0]
     key.write_text("key")
-    assert "no pool host answers" in kco.fit(a)["problems"][0]
+    assert "no pool host answers" in fitness.fit(a)["problems"][0]
     (Path(os.environ["FAKE_SSH_HOSTS"]) / "ace@h1").write_text(str(a))
     monkeypatch.setenv("FLEET_WORKER_SESSION", "1")         # what the worker key's forced command sets on a pool host
-    fit = kco.fit(a)
+    fit = fitness.fit(a)
     assert fit["problems"] == [] and fit["pool_host_that_answered"] == "h1"
     # a home whose dispatcher has the pool switched off, or refuses it, would take the board and start nothing
     old = {"host": "a-host", "commit": fit["commit"], "pool_hosts": 1}
@@ -1860,9 +1861,9 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
                           ("worker_hosts: [h9]", "kanban.worker_hosts is set")):
         (a / "config.yaml").write_text(f"kanban:\n  {setting}\n")
         with pytest.raises(kco.MoveRefused, match=f"nothing was changed.*{said}"):
-            kco._refuse_unfit(old, kco.fit(a))
+            fitness.refuse_unfit(old, fitness.fit(a))
     (a / "config.yaml").unlink()
-    kco._refuse_unfit(old, {**kco.fit(a), "guest_off": ""})     # where its placements are booked: test_kanban_home_files
+    fitness.refuse_unfit(old, {**fitness.fit(a), "guest_off": ""})     # where its placements are booked: test_kanban_home_files
     # the move asks both ends: b has no pool file, so the cards a places on h1 would wait there for ever
     with pytest.raises(kco.MoveRefused, match="not fit to be the board's home; nothing was changed.*name none there"):
         kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD, stop_cmd="false"))     # refused before the stop command
@@ -1872,8 +1873,8 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
         kb.add_comment(conn, task, "op", "still written here")
     old = {"host": "a-host", "commit": "1" * 40, "pool_hosts": 0}
     with pytest.raises(kco.MoveRefused, match="WAL-reset; it runs commit 2222"):
-        kco._refuse_unfit(old, {"host": "b-host", "commit": "2" * 40, "pool_hosts": 0, "problems": ["WAL-reset"]})
-    kco._refuse_unfit(old, {**old, "problems": []})
+        fitness.refuse_unfit(old, {"host": "b-host", "commit": "2" * 40, "pool_hosts": 0, "problems": ["WAL-reset"]})
+    fitness.refuse_unfit(old, {**old, "problems": []})
 
 
 @needs_rsync
