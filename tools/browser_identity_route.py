@@ -21,7 +21,8 @@ from hermes_constants import get_default_hermes_root
 logger = logging.getLogger(__name__)
 
 _PICK_TIMEOUT_S = 5.0  # measured 0.2 s on the Studio; past this the lookup counts as failed
-_REFUSED_ROUTE = re.compile(r"\A(?:R2 (id-[a-z0-9-]+) (read|act)\n)?refuse-builtin$", re.MULTILINE)
+# The R2 pair counts on any line (a banner may come first); the marker alone only as the first line.
+_REFUSED_ROUTE = re.compile(r"^R2 (id-[a-z0-9-]+) (read|act)\nrefuse-builtin$|\Arefuse-builtin$", re.MULTILINE)
 
 
 def identity_route_error(url: str) -> Optional[str]:
