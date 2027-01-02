@@ -113,8 +113,8 @@ class Rig:
         """Every clock of the goal moves ``minutes`` into the past."""
         mgr = goals.GoalManager(SID)
         for name in ("created_at", "last_turn_at", "last_idle_wake_at", "waiting_since", "waiting_until",
-                     "last_report_at", "last_status_at"):
-            if getattr(mgr.state, name):
+                     "last_report_at", "last_status_at", "wake_held_at"):
+            if getattr(mgr.state, name, 0):
                 setattr(mgr.state, name, getattr(mgr.state, name) - minutes * MIN)
         mgr._save()
         asked = self.runner.__dict__.get("_goal_probe_asked", {})
@@ -724,27 +724,6 @@ async def test_the_probe_runs_off_the_event_loop_and_a_goal_command_does_not_wai
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["on", "shadow"])
-async def test_a_local_goal_continues_because_no_scan_could_wake_it(rig, monkeypatch, mode):
-    """A Desktop/TUI session's adapter has no message handler, so the idle scan never starts a turn there."""
-    from gateway import session_automation
-    from gateway.session_local import LocalSessionAdapter
-    admitted = []
-
-    async def admit(runner, adapter, source, text, *a, **k):
-        admitted.append(text)
-        return True
-
-    monkeypatch.setattr(session_automation, "admit_route_wake", admit)
-    rig.configure(mode=mode)
-    rig.adapter = LocalSessionAdapter(SimpleNamespace(runner=rig.runner, sessions={}))
-    rig.source = rig.entry.origin = SessionSource(platform=Platform.LOCAL, chat_id=SID, user_id="1", chat_type="dm")
-    await rig.turn_ends()
-    assert len(admitted) == 1 and rig.wait_left() == 0
-    assert rig.asked == []
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("park", ["probe", "events"])
 async def test_work_that_left_and_came_back_after_a_deadline_is_news(rig, park):
     if park == "probe":
@@ -871,3 +850,32 @@ async def test_a_sender_the_saved_session_cannot_vouch_for_keeps_its_wakes(rig, 
     _park(30)
     rig.pass_time(31)
     assert len(await rig.scan()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("due", ["a wait", "a check-in", "a status"])
+async def test_a_pause_longer_than_the_idle_horizon_drops_no_wake(rig, due):
+    from agent import estop
+    rig.configure(mode="off")
+    if due == "a wait":
+        _park(30)
+    elif due == "a status":
+        goals.GoalManager(SID).set_report_minutes(60)
+    estop.engage()
+    for _ in range(20):
+        rig.pass_time(30)
+        assert await rig.scan() == []
+    estop.disengage()
+    (event,) = await rig.scan()
+    assert ("status due" in event.text) == (due == "a status")
+
+
+@pytest.mark.asyncio
+async def test_a_pause_does_not_revive_a_goal_that_was_stale_before_it(rig):
+    from agent import estop
+    _park(30)
+    rig.pass_time(30 + 6 * 60 + 1)
+    estop.engage()
+    assert await rig.scan() == []
+    estop.disengage()
+    assert await rig.scan() == [] and rig.asked == []

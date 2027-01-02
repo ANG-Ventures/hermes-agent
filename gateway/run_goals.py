@@ -1505,6 +1505,12 @@ class GatewayGoalsMixin:
             # The wake is an internal event: it skips the inbound emergency stop and allowlist, so both are checked
             # here, before the probe runs or the wake is claimed. Nothing claimed = still due later.
             if check_paused("goal", logger):
+                def _hold():
+                    from hermes_cli.goals import GoalManager
+                    GoalManager(session_id=session_id, default_max_turns=max_turns).hold_wake()
+
+                async with self._goal_session_lock(session_id):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    await self._run_in_executor_with_context(_hold)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 return
             if source.chat_type == "dm" and not await self._authorize_source_prepared(  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
                     source, lambda: self._goal_dm_allowed(source, session_id)):

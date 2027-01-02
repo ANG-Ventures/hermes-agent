@@ -71,20 +71,13 @@ _GATE_OUTPUT_TAIL_CHARS = 3000
 # until an unrelated message arrives. Quiet check-ins back off: first after ``checkin_minutes``, then
 # 2x, then 4x (capped); at most ``max_idle_checkins`` idle wakes between real events (a user message,
 # a worker/process result, any turn the goal loop did not start itself). ``checkin_minutes: 0`` turns
-# idle wakes off. Goals idle longer than ``_IDLE_WAKE_HORIZON_S`` are never woken (stale/abandoned).
+# idle wakes off. Goals idle longer than ``status_due.IDLE_WAKE_HORIZON_S`` are never woken (stale/abandoned).
 DEFAULT_CHECKIN_MINUTES = 30
 DEFAULT_MAX_IDLE_CHECKINS = 3
 _CHECKIN_BACKOFF_CAP = 4
-_IDLE_WAKE_HORIZON_S = 6 * 3600
 # The gateway idle scan polls every 15 s (gateway/run_goals.py _goal_idle_wake_watcher): a check-in
 # due later than the horizon minus this slack may meet no poll before the stale gate drops the goal.
 _IDLE_WAKE_POLL_SLACK_S = 60
-
-
-def _within_idle_horizon(at: float, since: float) -> bool:
-    """The idle scan's stale gate: a goal quiet since ``since`` may still be woken at ``at``. One
-    predicate for ``idle_wake_prompt`` (the gate) and ``_idle_checkin_can_follow`` (the prediction)."""
-    return at - since <= _IDLE_WAKE_HORIZON_S
 # No-progress stop: this many judged-``continue`` turns in a row with no tool call (the agent is only
 # answering the judge) pauses the goal. 0 disables.
 DEFAULT_NO_PROGRESS_TURNS = 4
@@ -408,6 +401,7 @@ class GoalState:
     # Idle wakes since the last real event (see DEFAULT_CHECKIN_MINUTES) and when the last one fired.
     idle_wakes: int = 0
     last_idle_wake_at: float = 0.0
+    wake_held_at: float = 0.0  # when the emergency stop last held a wake: only the stale gate reads it
     # Per-goal check-in interval in minutes (-1 = use goals.checkin_minutes; 0 = off for this goal). Also
     # how long a pid/session park may hold before the gateway checks on the process.
     checkin_minutes: int = -1
@@ -476,7 +470,7 @@ class GoalState:
             "waiting_on_delegations", "idle_wakes", "toolless_turns", "revision", "evaluation_writes", "blocker_checks", "round",
             "report_minutes", "report_unchanged")}
         floats = {k: float(data.get(k) or 0.0) for k in (
-            "created_at", "last_turn_at", "waiting_until", "waiting_since", "last_idle_wake_at", "next_blocker_check_at",
+            "created_at", "last_turn_at", "waiting_until", "waiting_since", "last_idle_wake_at", "wake_held_at", "next_blocker_check_at",
             "last_report_at", "last_status_at", "report_quiet_at", "report_unchanged_at")}
         return cls(
             goal=data.get("goal", ""),
@@ -2237,7 +2231,7 @@ class GoalManager:
         if s.incomplete_retry_wait:
             return
         lifted = min(time.time(), s.waiting_until)
-        if lifted and not _within_idle_horizon(lifted, max(s.last_turn_at, s.last_idle_wake_at, s.created_at)):
+        if lifted and not status_due.within_idle_horizon(lifted, max(s.last_turn_at, s.last_idle_wake_at, s.created_at)):
             s.last_idle_wake_at = lifted  # a park longer than the horizon: quiet counts from its end, not stale
         self.stop_waiting()
 
@@ -2799,7 +2793,7 @@ class GoalManager:
         """Whether ``idle_wake_prompt`` will ever wake this goal after a held turn. Mirrors its gates:
         the gateway poller runs only with a positive config interval, the goal's own interval wins,
         the check-in budget, and the stale horizon: the check-in plus one poll slack must come due
-        while ``_within_idle_horizon`` still holds, or no poll ever fires it."""
+        while ``status_due.within_idle_horizon`` still holds, or no poll ever fires it."""
         s = self._state
         if s is None or not checkin_minutes or checkin_minutes <= 0:
             return False
@@ -2808,7 +2802,7 @@ class GoalManager:
             return False
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
         base = max(last_turn_at, s.last_idle_wake_at, s.created_at)
-        return _within_idle_horizon(max(time.time(), base + interval) + _IDLE_WAKE_POLL_SLACK_S, base)
+        return status_due.within_idle_horizon(max(time.time(), base + interval) + _IDLE_WAKE_POLL_SLACK_S, base)
 
     def idle_wake_prompt(
         self, now: Optional[float] = None, *, checkin_minutes: float = DEFAULT_CHECKIN_MINUTES,
@@ -2826,15 +2820,19 @@ class GoalManager:
         if self._state and status_due.lift_if_off(self._state, now) and not self._claim_wake():
             return None
         s = self._state
-        idle_since = max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.last_report_at, s.last_status_at, s.created_at) if s else 0.0
+        idle_since = max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.last_report_at, s.last_status_at, s.created_at, s.wake_held_at) if s else 0.0
         if (not status_due.report_due(s, now) or s.incomplete_retry_wait
-                or not _within_idle_horizon(now, idle_since + status_due.extra_report_s(s))
+                or not status_due.within_idle_horizon(now, idle_since + status_due.extra_report_s(s))
                 or (s.idle_wake_attempt or "").startswith("retry:")):
             return self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins,
                                              probe=self._probe_for(probe), answer=answer)
         s.idle_wake_attempt, s.woken_from, s.last_report_at = "idle:" + uuid4().hex, None, now  # ty: ignore[invalid-assignment]
         prompt = GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal) + status_due.owner_status_line(s)
         return prompt if self._claim_wake() else None
+
+    def hold_wake(self) -> None:
+        if self._state and status_due.hold_wake(self._state, time.time()):
+            self._claim_wake()
 
     def _claim_wake(self) -> bool:
         """Record a wake, compare-and-set against the row it was decided on. Lost (another process replaced,
@@ -2885,7 +2883,7 @@ class GoalManager:
                 and not (owner and s.waiting_until)):
             return None
         wait = None if (retry_wake := s.incomplete_retry_wait or orphan) or owner else wait_of(s)
-        if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.waiting_until, s.created_at)):
+        if not status_due.within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.waiting_until, s.created_at, s.wake_held_at)):
             return None  # stale/abandoned goal: never wake it out of the blue (a timed park counts from its deadline)
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
         capped = not checkins or s.idle_wakes >= max(0, int(max_checkins))

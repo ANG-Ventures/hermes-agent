@@ -17,6 +17,8 @@ from hermes_constants import get_default_hermes_root
 OFF_SWITCH = "state/goal-adaptive-wakes.off"
 MAX_REPORT_MINUTES = 480
 SAME_READ_S = 600  # two status reads closer than this are one
+IDLE_WAKE_HORIZON_S = 6 * 3600
+HOLD_NOTE_S = 3600  # how often a held wake is noted on the goal; well inside the horizon
 
 GOAL_CHECKIN_PREFIX = "[Goal check-in"
 GOAL_CHECKIN_PROMPT_TEMPLATE = (
@@ -107,6 +109,24 @@ def owner_status_line(state: Any) -> str:
         return ""
     state.owner_asked = state.waiting_on_owner
     return GOAL_OWNER_STATUS_LINE.format(items=state.waiting_on_owner)
+
+
+def within_idle_horizon(at: float, since: float) -> bool:
+    """The idle scan's stale gate: a goal quiet since ``since`` may still be woken at ``at``. One
+    predicate for ``idle_wake_prompt`` (the gate) and ``_idle_checkin_can_follow`` (the prediction)."""
+    return at - since <= IDLE_WAKE_HORIZON_S
+
+
+def hold_wake(state: Any, now: float) -> bool:
+    """Note that the emergency stop holds this goal's wakes, so that the time held does not make it stale. True when
+    the note is new. A goal that was stale before the hold stays stale."""
+    since = max(state.last_turn_at, state.last_idle_wake_at, state.waiting_since, state.waiting_until,
+                state.last_report_at, state.last_status_at, state.created_at, state.wake_held_at)
+    if (state.status != "active" or now - state.wake_held_at < HOLD_NOTE_S
+            or not within_idle_horizon(now, since + extra_report_s(state))):
+        return False
+    state.wake_held_at = now
+    return True
 
 
 def extra_report_s(state: Any) -> float:
