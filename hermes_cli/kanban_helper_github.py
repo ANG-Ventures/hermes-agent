@@ -62,11 +62,11 @@ def bound(board: Optional[str], task_id: str) -> list:
     def rows() -> list:
         """The contract has no row of its own. One that the card has a row for is what the row says."""
         own = [row for row in prs.prs_for_card(task_id, open_only=False) if row.board == (board or "default")]
-        ruled = {(row.repo.lower(), row.number) for row in own}
-        return op.implementation_refs_from(reversed(own)) + [ref for ref in contract if (ref.repo.lower(), ref.number) not in ruled]
+        ruled = {prs._key(row.repo, row.number) for row in own}
+        return op.implementation_refs_from(reversed(own)) + [ref for ref in contract if prs._key(ref.repo, ref.number) not in ruled]
     found: dict = {}
     for ref in op.read_prs(task_id, "helper_github", recorded, rows):
-        found.setdefault((ref.repo.lower(), ref.number), ref)
+        found.setdefault(prs._key(ref.repo, ref.number), ref)
     return [ref for ref in found.values() if op.is_fleet_ref(ref) and _REPO.fullmatch(ref.repo)]
 
 
