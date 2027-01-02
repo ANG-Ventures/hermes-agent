@@ -42,7 +42,7 @@ from typing import Any, List, Optional, Tuple
 from agent.i18n import t
 from gateway import inbound_record, inbox_log
 from gateway.drain_notice import EDITED, HELD, kept, stored_again, waits_in_queue
-from gateway.fork_ext.restart_followups import followup_name, spool_dir, spool_followup
+from gateway.fork_ext.restart_followups import followup_path, spool_followup
 from gateway.kanban_wake_freshness import log_steer_dropped
 from gateway.platforms.base_delivery_ledger import reply_still_sending
 from gateway.platforms.event import MessageType
@@ -284,8 +284,8 @@ def _to_store(runner: Any, key: str, event: Any, reason: str) -> Optional[dict[s
     call = runner._followup_to_spool(key, event, None, reason=reason)
     if call is not None:  # an edit keeps its place
         event._hermes_kept_ts = call["now"] = since or call["now"]
-        call["name"] = followup_name(call["now"])
-        event._followup_files = (*event._followup_files, str(spool_dir() / call["name"]))
+        call["path"] = followup_path(call["now"])
+        event._followup_files = (*event._followup_files, str(call["path"]))
     return call
 
 
@@ -304,7 +304,7 @@ def _takes_over(runner: Any, event: Any, path: str) -> bool:
 
 async def _save(runner: Any, key: str, event: Any, reason: str, call: Optional[dict[str, Any]]) -> None:
     text, since = (call["text"], call["now"]) if call else (event.text, getattr(event, "_hermes_kept_ts", None))
-    path = str(spool_dir() / call["name"]) if call else ""
+    path = str(call["path"]) if call else ""
     await note_joined(runner._delivery_adapter_for(event.source), event)
     async with kept(runner).lock:  # a load in between would take the new file for one of a dead process
         written = await asyncio.to_thread(spool_followup, **call) if call is not None else None
@@ -364,7 +364,7 @@ def _now_released(runner: Any, key: str, adapter: Any, events: Any, *, joined: b
             for event, call in zip(events, calls):
                 if not event._followup_files or any(e is event for e in held_list(runner, key) or ()):
                     continue
-                if call and str(spool_dir() / call["name"]) not in event._followup_files:
+                if call and str(call["path"]) not in event._followup_files:
                     continue  # ``save_queue`` stored it meanwhile
                 if call:
                     await _save(runner, key, event, EDITED, call)

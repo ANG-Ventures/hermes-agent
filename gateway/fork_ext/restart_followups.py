@@ -353,9 +353,14 @@ class _Spool:
         return [p.name for p in self.directory.glob("*.kept-*.json")]
 
 
-def followup_name(ts: float, chat: str = "") -> str:
+def _followup_name(ts: float, chat: str = "") -> str:
     """Time-ordered, so that a boot replays in arrival order (FIFO per chat)."""
     return f"{int(ts * 1e6):020d}-{uuid.uuid4().hex[:8]}{chat}.json"
+
+
+def followup_path(ts: float) -> Path:
+    """Where a follow-up of that time will be, for a caller that must name the file before it is written."""
+    return spool_dir() / _followup_name(ts)
 
 
 def _prepare(
@@ -372,14 +377,14 @@ def _prepare(
     kept: bool = False,
     replaces: Collection[str] = (),
     updates: Collection[str] = (),
-    name: Optional[str] = None,
+    path: Optional[Path] = None,
 ) -> Optional[Tuple[Path, Dict[str, Any]]]:
     """``(file path, record)`` for one follow-up, not written yet; None when it must not be stored.
 
     ``kept`` marks a message its sender is told nothing about: refused (None) over
     ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from,
     ``updates`` the ids of the update files (``gateway.update_files``) whose messages it holds.
-    ``name``: the file's, when the caller named it ahead (``followup_name``).
+    ``path``: the file's, when the caller named it ahead (``followup_path``).
 
     ``event`` is the ``event_fields`` dict of the parked MessageEvent, or a call that makes ``(text, event)``
     of ``text`` as they may be stored (on the writing thread); without it the record replays as a plain user
@@ -432,7 +437,7 @@ def _prepare(
             if len(others) >= MAX_KEPT or sum(f"{chat}." in n for n in others) >= MAX_KEPT_PER_CHAT:
                 logger.warning("PHASE=restart_followup_limit session=%s kept=%d", session_key, len(others))
                 return None
-        name = name or followup_name(ts, chat)
+        name = path.name if path is not None else _followup_name(ts, chat)
         if kept:
             spool.names.append(name)
         return spool.directory / name, record
