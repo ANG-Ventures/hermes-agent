@@ -202,6 +202,7 @@ def _obligation_setup(p: argparse.ArgumentParser) -> None:
     a.add_argument("--card", dest="task_id")
 
 
+_TOKEN_ON_STDIN = _arg("--operator-token-on-stdin", action="store_true")     # a step of `coordinator move`: the caller's token is its first stdin line
 _TASK_ID = _arg("task_id")
 _ATTR_FLAGS = [_arg("--host"), *(_arg("--" + name, action="append")
                                for name in ("requires", "reach", "repo", "kind", "scope"))]
@@ -359,8 +360,9 @@ _REQUIRES_UNKNOWN_OK = _arg(
 _STUDIO_PIN_OK = _arg(
     "--studio-pin-ok", dest="studio_pin_ok", metavar="REASON",
     help="Create a card (or edit a body to one) that pins the Studio beside a browser need, or declares "
-         "requires: studio-host (normally refused; t_542759ce, t_5ef4be2f). The reason is recorded as a "
-         "studio_pin_override event.",
+         "requires: studio-host (normally refused; t_542759ce, t_5ef4be2f). On a card a worker runs the reason "
+         "must start with 'ssh cannot:' and say why ssh studio cannot do the work (t_e448fb9e). The reason is "
+         "recorded as a studio_pin_override event.",
 )
 _RETIRED_REPO_OK = _arg(
     "--retired-repo-ok", dest="retired_repo_ok", metavar="REASON",
@@ -822,9 +824,12 @@ _SPECS = [
         _cmd("pack", [_arg("--final", action="store_true"), _arg("--release-running", action="store_true"),
                       _arg("--to-home", default=""), _arg("--to-root", default=""), _arg("--token", default=""),
                       _arg("--reach", default=""),
-                      _arg("--remote-cmd", default=""), _arg("--mover", default="")], help=argparse.SUPPRESS),
+                      _arg("--remote-cmd", default=""), _arg("--mover", default=""), _TOKEN_ON_STDIN],
+             help=argparse.SUPPRESS),
+        _cmd("consent", [_arg("--to-home", default=""), _arg("--giver", default=""), _arg("--origin", default=""),
+                         _TOKEN_ON_STDIN], help=argparse.SUPPRESS),
         _cmd("fit", [_arg("--token", default="")], help=argparse.SUPPRESS),
-        _cmd("files-out", help=argparse.SUPPRESS),
+        _cmd("files-out", [_TOKEN_ON_STDIN], help=argparse.SUPPRESS),
         _cmd("files-in", [_arg("--token", required=True)], help=argparse.SUPPRESS),
         _cmd("reaches", [_arg("--ssh", required=True), _arg("--remote-cmd", required=True),
                          _arg("--home", required=True)], help=argparse.SUPPRESS),
@@ -834,7 +839,8 @@ _SPECS = [
         _cmd("point", [_arg("--state", required=True, choices=("here", "away")), _arg("--home", default=""),
                        _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
                        _arg("--epoch", type=int, default=0), _arg("--token", default=""),
-                       _arg("--origin", default=""), _arg("--not-moved", action="store_true")], help=argparse.SUPPRESS),
+                       _arg("--origin", default=""), _arg("--not-moved", action="store_true"),
+                       _arg("--giver", default=""), _TOKEN_ON_STDIN], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
         _cmd("serve-piped", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),

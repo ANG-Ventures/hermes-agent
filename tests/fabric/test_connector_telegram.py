@@ -8,6 +8,7 @@ the session each ran in. Only ids and kinds were read, and the ids were replaced
 import asyncio
 import json
 import logging
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -19,7 +20,7 @@ import pytest_asyncio
 telegram = pytest.importorskip("telegram", reason="needs the real python-telegram-bot")
 
 import plugins.platforms.telegram.adapter as telegram_platform
-from fabric.connector.core import ConnectorServer
+from fabric.connector.core import ConnectorServer, encode_frame, event_to_wire
 from fabric.connector.ownership import ChatOwnership
 from fabric.connector.telegram import offsets as offsets_module
 from fabric.connector.telegram.inbound import (
@@ -33,12 +34,14 @@ from fabric.connector.telegram.inbound import (
 from fabric.connector.telegram.offsets import UpdateOffsets
 from fabric.connector.telegram.outbound import TELEGRAM_OPS, TelegramOutbound
 from fabric.contracts import wire
+from gateway import fabric_turn, inbound_record
 from gateway.config import Platform, PlatformConfig
 from gateway.platform_registry import platform_registry
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.relay import register_relay_adapter
 from gateway.relay.adapter import RelayAdapter
+from gateway.relay.adapter_inbound_media import localize_inbound_media
 from gateway.relay.ws_transport import _event_from_wire
 from gateway.session import SessionSource
 from plugins.platforms.telegram import telegram_status_indicator
@@ -790,6 +793,67 @@ async def test_an_edit_is_no_repeat_of_its_message():
     [first], [second] = (await read_together([sent]))[0], (await read_together([edited]))[0]
     assert second.wire["text"] == "blue"
     assert host_ids([first]) != host_ids([second])
+
+
+def names_there(event):
+    """What a session host names the messages of *event* by when it places the turn (``fabric_turn._parts``)."""
+    made_of = inbound_record.sent(_event_from_wire(json.loads(encode_frame(event.wire))))
+    return {part["id"] for one in made_of for part in fabric_turn._parts("s", one)}
+
+
+@pytest.mark.asyncio
+async def test_a_host_knows_each_message_of_a_joined_event_by_its_own_name():
+    """Prism 5d297d49ed43: joined messages came under one id made for the join, so a message that came again alone or
+    in other company was one nobody knew, and ran again."""
+    raws = [update(number, PRIVATE, text=text) for number, text in ((11, "eleven"), (12, "twelve"), (13, "thirteen"))]
+    [eleven], [twelve], [thirteen] = [(await read_together([raw]))[0] for raw in raws]
+    [first], [second] = (await read_together(raws[:2]))[0], (await read_together(raws[1:]))[0]
+    assert names_there(first) == names_there(eleven) | names_there(twelve)
+    assert names_there(second) == names_there(twelve) | names_there(thirteen)
+    edited = {"update_id": 14, "edited_message": {**raws[0]["message"], "text": "blue", "edit_date": 1_800_000_001}}
+    [edit] = (await read_together([edited]))[0]
+    assert not names_there(edit) & names_there(eleven)
+    assert names_there(edit) <= names_there((await read_together([edited, raws[1]]))[0][0])
+
+
+def test_an_album_keeps_each_items_file_through_the_link_and_the_hosts_download(tmp_path):
+    """A photo that is read again without the rest of its album is the same photo; one that cannot be fetched is in no
+    message."""
+    def item(number):
+        path = tmp_path / f"{number}.png"
+        path.write_bytes(b"photo %d" % number)
+        return MessageEvent(text="", source=SessionSource(platform=Platform.TELEGRAM, chat_id=CHAT, user_id=CHAT),
+                            message_id=str(number), message_type=MessageType.PHOTO, media_urls=[str(path)], media_types=["image/png"])
+
+    def arrived(event, missing=()):
+        class Client:
+            def is_relay_media_url(self, _url):
+                return True
+
+            async def download_with_name(self, url, suggested_name=None):
+                if url in missing:
+                    return None
+                here = tmp_path / f"fetched-{uuid.uuid4().hex}"
+                here.write_bytes(Path(url.removeprefix("https://c/relay/media")).read_bytes())
+                return str(here), suggested_name
+        there = _event_from_wire(json.loads(encode_frame(event_to_wire(event, lambda path: f"https://c/relay/media{path}"))))
+        asyncio.run(localize_inbound_media(there, Client))
+        return [{part["id"] for part in fabric_turn._parts("s", one)} for one in inbound_record.sent(there)]
+    alone = [arrived(item(number))[0] for number in (1, 2)]
+    album, second = item(1), item(2)
+    inbound_record.note_sent(album)
+    album.extend_media(second)
+    inbound_record.mark_merged(album, second)
+    assert arrived(album) == alone
+    without = arrived(album, missing=[f"https://c/relay/media{second.media_urls[0]}"])
+    assert without[0] == alone[0] and not without[1] & alone[1]
+
+
+@pytest.mark.parametrize("made_of", ["x", [1], [{"files": "x"}], [{"message_id": "1", "files": [7, -1, "0", True]}]])
+def test_a_made_of_that_is_none_costs_no_message(made_of):
+    event = _event_from_wire({"text": "hi", "message_id": "1", "media_urls": ["https://x/a"], "made_of": made_of,
+                              "source": {"platform": "telegram", "chat_id": CHAT}})
+    assert event.text == "hi" and all(one.files == () for one in event._made_of or ())
 
 
 @pytest.mark.asyncio

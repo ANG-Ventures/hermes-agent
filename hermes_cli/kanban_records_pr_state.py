@@ -5,6 +5,9 @@ import json
 import logging
 import os
 import re
+import shlex
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -280,6 +283,63 @@ def check_release(author, body, *, unproven=False):
                 'and put the reason on the next line. To set a hold, begin its reason with another word than `release`.')
 
 
+def check_merge_hold(task_id, author, body, notes=None):
+    """Refuse an operator's ``merge-hold:`` comment that names no end a script can check, on a card with no PR an operator
+    reads anyway (hermes-home ``scripts/lib/land_hold_comment.py`` decides, rc 4 and its one line; its off switch is
+    there). It runs as a process of its own: it reads GitHub and the lander's code, which a gateway must not keep loaded
+    from the day it started. No checker, or one that fails, refuses nothing: the lander applies the same rule to the
+    comment when it reads the PR. What it prints about a comment it accepts (the hold holds no open PR yet) goes into the
+    list ``notes``, for the writer."""
+    from hermes_cli.kanban_close_on_guard import _fleet_root, comment_can_hold
+
+    checker = _fleet_root() / 'scripts' / 'lib' / 'land_hold_comment.py'
+    lines = (_MARKER.fullmatch(line) for line in (body or '').strip().split('\n'))
+    if not any(m and m[1].lower() == 'merge-hold' for m in lines) or not comment_can_hold(author, body) \
+            or not checker.is_file():
+        return
+    try:
+        r = subprocess.run([sys.executable, str(checker), 'check', '--card', task_id], input=body, capture_output=True,
+                           text=True, encoding='utf-8', errors='replace', timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logging.getLogger(__name__).warning('merge-hold comment on %s not checked: %s', task_id, exc)
+        return
+    if r.returncode == 4 and r.stdout.strip():
+        raise ValueError(r.stdout.strip())
+    if r.returncode or r.stderr.strip():
+        logging.getLogger(__name__).warning('merge-hold comment on %s: rc %s %s', task_id, r.returncode,
+                                            r.stderr.strip()[-300:])
+    if r.returncode == 0 and r.stdout.strip() and notes is not None:
+        notes.append(r.stdout.strip())
+
+
+def land_held_note(task_id, comment_id, author, body):
+    """What to tell the operator whose comment says a PR lands (`<repo> <n> at <head>: LAND`, `... read. LAND.`) while a
+    hold still stops that PR: such a comment releases nothing. '' when none does. hermes-home ``scripts/lib/land_held.py``
+    answers, as a process of its own like the checker above; any LAND is asked about, the grammar is that reader's alone.
+    One that fails is said too, with the command to run by hand: silence would read as released. A
+    ``HERMES_KANBAN_SANDBOX`` board below the fleet root is not asked about: that reader answers from the fleet's board."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_close_on_guard import _fleet_root, comment_can_hold
+
+    reader = _fleet_root() / 'scripts' / 'lib' / 'land_held.py'
+    if not re.search(r'(?<![\w-])LAND(?![\w-])', body or '') or not comment_can_hold(author, body) \
+            or not reader.is_file() \
+            or (kb.kanban_sandbox_enabled() and kb.kanban_home().resolve() != _fleet_root().resolve()):
+        return ''
+    command = [sys.executable, str(reader), 'note', '--card', task_id, '--comment', str(comment_id)]
+    try:
+        r = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
+        said, why = r.stdout.strip(), f'rc {r.returncode} {r.stderr.strip()[-200:]}'
+        failed = r.returncode != 0
+    except subprocess.TimeoutExpired:
+        said, why, failed = '', 'no answer in 60 s', True
+    except (OSError, subprocess.SubprocessError) as exc:
+        said, why, failed = '', str(exc)[:200], True
+    if failed:
+        said = f'HOLD NOT CHECKED ({why}): a hold may still stop the PR; run by hand: {shlex.join(command)}'
+    return '\n' + said if said else ''
+
+
 def _pr_key(text):
     from hermes_cli.kanban_pr_gate import _QUALIFIED_RE, _URL_RE
 
@@ -440,14 +500,12 @@ def _parks(c, tid):
     return parks
 
 
-def _from_parks(rows, parks):
+def _from_parks(rows, parks, had):
     """``rows`` with a park's successor counted from the park. Its hand-back is of the run that the park ended, so
     :func:`_history` counts it from the start of that run, next to the PR it replaced or even before it (296b8c5694d5).
     Half a second after: what the same hand-back gave, and a line of that second, come first. Not when the card has no
     row for the closed PR, one in the same repo: nothing then leads from the line to the park, and its wait would go to
-    another PR."""
-    had = {row.pr for row in rows}
-
+    another PR. ``had``: the PRs the card has a row for, also one it only works on."""
     def dated(row):
         # The park writes its event after the row: it can be of the next second.
         first = min((when for old, new, when in parks if new == row.pr and (old in had or old[0] != new[0])
@@ -528,7 +586,8 @@ def _comment_links(c, tid, body, by, proof, *, local=False, said_at=None, change
     # What a line without a repo, or without its child, is about: the card can have been given other PRs since.
     history = [] if said_at is None else _history(c, tid, merged)
     parks = [] if said_at is None else _parks(c, tid)
-    dated = _from_parks(history, parks)   # not for _spent: the later date would end waits
+    had = {tuple(r) for r in c.execute('SELECT repo,number FROM card_prs WHERE task_id=?', (tid,))} if parks else set()
+    dated = _from_parks(history, parks, had)   # not for _spent: the later date would end waits
     repos = {repo for repo, _ in (sources if said_at is None else [row.pr for row in _had(dated, said_at)])}
     for value in _markers(body, 'lands-after', 'stacked-on'):
         parts, parent = value.split(), _PARENT_AT.fullmatch(value)

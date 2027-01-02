@@ -11,9 +11,13 @@ before it.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections import OrderedDict
-from typing import Any, Iterable
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from gateway.platforms.helpers import machine_boot
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +99,17 @@ class SeenChatsState:
     _CHECK_S = 900.0
     _lock: Any
     _writer: Any
+    _state_path: Callable[[], Path]
+    flush: Callable[[], bool]
 
     def _init_seen(self) -> None:
+        # Commands that began, the ids of each in a line that ends in a dot, beside the state file. A line is written on the event loop right before
+        # the command acts, which the state file is too slow for; it survives a kill, not a power cut.
+        self._begun_path = self._state_path().with_suffix(".begun")
+        self._begun_lock = threading.Lock()
+        self._begun_is_ours = False            # the file holds only what this process began
+        self._starting: dict[int, str] = {}    # a command about to act -> the machine's boot when that was written down
+        self._split_unsaved = False            # what ``split_from_restored`` did is not on disk yet
         self._seen: dict[str, dict[str, Any]] = {}
         self._seen_max = 0   # the newest message id heard in any chat; before any, when Discord first connected
         self._first = 0      # when Discord first connected: nothing from before it is read
@@ -112,6 +125,7 @@ class SeenChatsState:
             return
         # An id later than now was stored under a wrong clock: read as now, or nothing is recovered until then.
         limit = snowflake_at(now)
+        acted = self._may_have_acted(raw.get("starting"))
         chats = raw.get("chats")
         for cid, rec in (chats.items() if isinstance(chats, dict) else ()):
             if not isinstance(rec, dict) or not _as_id(rec.get("c")):
@@ -120,7 +134,7 @@ class SeenChatsState:
             entry["r"] = _ranges(rec.get("r"), entry["c"], limit)
             entry["l"] = _heard(rec.get("l"), entry["c"])
             unfinished = rec.get("h")
-            entry["o"] = {_as_id(mid) for mid in (unfinished if isinstance(unfinished, list) else ())} - {0}
+            entry["o"] = {_as_id(mid) for mid in (unfinished if isinstance(unfinished, list) else ())} - {0} - acted
             for key in ("u", "gid"):
                 if rec.get(key):
                     entry[key] = str(rec[key])
@@ -154,7 +168,46 @@ class SeenChatsState:
         open_ids = {mid for rec in chats.values() for mid in rec.get("h", ())}
         if joined := {str(mid): turn for mid, turn in self._joined.items() if mid in open_ids}:
             seen["joined"] = joined
+        if starting := {str(mid): boot for mid, boot in self._starting.items() if mid in open_ids}:
+            seen["starting"] = starting
         return {"seen": seen}
+
+    def _may_have_acted(self, starting: Any) -> set[int]:
+        """Of the commands a dead process was about to run, those that are not run again: each that began, and each
+        written down before the machine last started, which can have lost the line that says so. A line without its dot
+        is of an append that failed, and that command did not run."""
+        if not isinstance(starting, dict) or not starting:
+            return set()
+        try:
+            lines = self._begun_path.read_text(encoding="utf-8-sig").splitlines()
+            begun = {_as_id(mid) for line in lines if line.endswith(" .") for mid in line.split()[:-1]}
+        except FileNotFoundError:
+            begun = set()
+        except OSError:
+            return {_as_id(mid) for mid in starting}  # cannot tell: never twice
+        now = machine_boot()  # "" where a boot has no name (Windows): that proves nothing, so never twice
+        return {_as_id(mid) for mid, boot in starting.items() if _as_id(mid) in begun or not now or boot != now}
+
+    def command_about_to_start(self, message_ids: Iterable[Any]) -> bool:
+        """Write down that these commands begin next, still unfinished until ``command_begins``. False when it could
+        not be written. BLOCKING, as ``flush`` is."""
+        ids, boot = self.unfinished_of(message_ids), machine_boot()
+        with self._lock:
+            self._starting.update(dict.fromkeys(ids, boot))
+        if not self.flush():
+            return False
+        with self._begun_lock:
+            if not self._begun_is_ours:  # the state just written settles what an earlier process began
+                self._begun_path.write_bytes(b"")
+                self._begun_is_ours = True
+        return True
+
+    def command_begins(self, message_ids: Iterable[Any]) -> None:
+        """These commands act now: no later start runs them. One short append, so it runs on the event loop: between
+        it and the command no other task gets a turn."""
+        with open(self._begun_path, "a", encoding="utf-8") as file:
+            file.write(f"\n{' '.join(str(_as_id(mid)) for mid in message_ids)} .")  # the line before may be cut short
+        self.settled(message_ids)
 
     def _open_gaps_locked(self) -> None:
         self._gap_gen += 1
@@ -278,6 +331,8 @@ class SeenChatsState:
         while len(self._taken) > self._MAX_TAKEN:
             self._taken.popitem(last=False)
         self._joined.pop(mid, None)  # it runs by itself now
+        if swept:  # its row will not hold what was joined to it
+            self._joined = {other: turn for other, turn in self._joined.items() if turn != mid}
         rec = self._seen.get(cid)
         if rec is not None:
             rec["o"].discard(mid)
@@ -313,11 +368,16 @@ class SeenChatsState:
             self.read(message.channel.id, after or mid, mid, dm_user=dm_user, guild_id=guild_id)
         self.take(message.channel.id, mid)
 
-    def take(self, channel_id: Any, message_id: Any) -> None:
-        """A sweep is about to run this message: this process holds it from now on."""
+    def take(self, channel_id: Any, message_id: Any) -> bool:
+        """A sweep is about to run this message: this process holds it from now on. True when others were joined to it:
+        the caller writes to disk that they no longer are before its row can exist, or a later start takes that row
+        for theirs."""
+        mid = _as_id(message_id)
         with self._lock:
-            self._take_locked(str(channel_id), _as_id(message_id), hold=True, swept=True)
+            had_joined = mid in self._joined.values()
+            self._take_locked(str(channel_id), mid, hold=True, swept=True)
         self._writer.schedule()
+        return had_joined
 
     def swept(self, message_ids: Iterable[Any]) -> dict[int, str]:
         """Those of ``message_ids`` that a sweep of this process gave and that are not finished, each with its chat."""
@@ -353,6 +413,22 @@ class SeenChatsState:
                     self._joined[mid], new = turn, True
         return new
 
+    def split_from_restored(self, restored: Callable[[int], bool]) -> bool:
+        """A turn restored from the gateway's files holds the messages its file names, and ``restored`` says so of each.
+        One that an earlier process joined to it after the file was written is not in it: it runs by itself. True until
+        that is on disk (``split_saved``): the caller writes it before the turn's row can exist."""
+        with self._lock:
+            left = [mid for mid, turn in self._joined.items()
+                    if mid not in self._taken and restored(turn) and not restored(mid)]
+            for mid in left:
+                del self._joined[mid]
+            self._split_unsaved = self._split_unsaved or bool(left)
+            return self._split_unsaved
+
+    def split_saved(self) -> None:
+        with self._lock:
+            self._split_unsaved = False
+
     def joined_into(self, message_ids: Iterable[Any]) -> list[int]:
         """The unfinished messages that were joined into the turns of these."""
         ids = {_as_id(mid) for mid in message_ids} - {0}
@@ -371,6 +447,7 @@ class SeenChatsState:
         with self._lock:
             found = False
             for mid in ids:
+                self._starting.pop(mid, None)
                 found = self._held.pop(mid, None) is not None or found
                 self._joined.pop(mid, None)
             for rec in self._seen.values():

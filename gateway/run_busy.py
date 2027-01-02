@@ -336,7 +336,7 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
     inbound record (``None`` for a steer with no platform message), which the steer row then carries. The agent also
     gets the event's staged inbox note; the subagents a steer fans out to do not."""
     text = owner_inbox_note.with_staged_note(text, event)
-    record = inbound_record.display_metadata(event).get(inbound_record.KEY) if event is not None else None
+    record = inbound_record.steer_record(event) if event is not None else None
     lock = _provenance_lock(agent) if agent is not None else None
     with inbound_record.steering(event, internal), lock if lock is not None else contextlib.nullcontext():
         fresh = _steer_buffer_empty(agent)
@@ -348,8 +348,8 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         if accepted and lock is not None:
             consent = _steer_consent(event, internal)   # bound to the turn it arrived in; no row: for the leftover alone
             row = getattr(agent, "_turn_user_row", None)
-            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=(row, *consent) if consent else None, wake=event if internal else None)
+            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record, consent=(row, *consent) if consent else None,
+                                wake=event if internal else None, made_of=inbound_record.sent(event) if event is not None and not internal else ())
     return accepted
 
 
@@ -391,9 +391,9 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
     with lock:
-        for drained_text, entries, words, shared, _parts in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
+        for drained_text, entries, words, shared, parts in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
-                return inbound_record.steer_display_metadata(drained_text, entries, words, shared)
+                return inbound_record.steer_display_metadata(drained_text, entries, words, shared, parts)
     return inbound_record.steer_display_metadata(text, ())
 
 
@@ -435,14 +435,14 @@ def take_unread_person_steer(agent: Any) -> tuple:
 
 
 def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, record: Any = None,
-                        consent: Optional[tuple] = None, ticket: Any = None, wake: Any = None) -> None:
+                        consent: Optional[tuple] = None, ticket: Any = None, wake: Any = None, made_of: tuple = ()) -> None:
     if not (cleaned := (text or "").strip()):
         return
     attrs = agent.__dict__
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket, wake))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, ticket, wake, made_of))
     # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
     over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
     if over:
@@ -638,7 +638,7 @@ class GatewayBusySessionMixin:
         *meta* (``leftover_steer_display_metadata``): the steer keeps its inbound record and message id. One whose chat
         was shared, or could not be counted, keeps that and its writers, also when it was meant for a private turn."""
         own = inbound_record.leftover_source(meta, source)
-        writers = {} if own is source else inbound_record.leftover_writers(meta, own)
+        writers = {"_contributions": inbound_record.leftover_contributions(meta)} if own is source else inbound_record.leftover_writers(meta, own)
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, own, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
@@ -2595,10 +2595,15 @@ class GatewayBusySessionMixin:
         adapter = self._delivery_adapter_for(event.source)
         if not adapter:
             return False  # let default path handle it
+        self.expand_busy_alias(event, builtin=False)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         _skill, _skill_reply = await self._busy_command_turn(event, session_key, adapter)
         if _skill:
             if _skill_reply:
                 await self._send_busy_reply(event, adapter, _skill_reply)
+            return True
+        if self._waits_for_idle(event):
+            if _kept := self._defer_quick_command(session_key, event):
+                await self._send_busy_reply(event, adapter, _kept)
             return True
         # Internal synthetic events (delegation / background completions) must never interrupt or
         # steer; they surface as a NEW turn when idle. Plugin events carry untrusted payload text, so
@@ -2758,11 +2763,63 @@ class GatewayBusySessionMixin:
             dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None))
         return t("gateway.busy.setting_deferred", command=name)
 
-    def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
-        """Pop the FIRST kept setting, marked released (never appended again), or None.
-        Synchronous: the adapter starts it with no await in between."""
+    def _waits_for_idle(self, event: MessageEvent) -> bool:
+        """A person's quick command (``quick_commands``). Typed mid-turn it was steered in or queued as text, so the
+        model read it and nothing ran it."""
+        command = event.get_command() if event.allow_gateway_control and not event.internal else None
+        return bool(command) and self._hm_quick_command(command)[1] is not None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+
+    def _defer_quick_command(self, quick_key: str, event: MessageEvent) -> Optional[str]:
+        """Keep a quick command in the line of the mid-turn settings, which no photo merges into and no queued message
+        waits behind; the reply. One that was released and found another turn running goes back to the head, silent."""
+        line = self._session_state(quick_key).conversation.deferred_settings
+        event._gateway_accepted = True
+        if getattr(event, "_deferred_released", False):
+            event._deferred_released = False
+            line.insert(0, event)
+            return None
+        line.append(dataclasses.replace(event, suppress_public_echo=False, deferred_reply_text=None))
+        return t("gateway.busy.command_deferred", command=event.get_command())
+
+    def _start_deferred_setting(self, session_key: str) -> None:
+        """A turn ended. An adapter's own task takes the kept settings and commands when it ends; a turn that none runs
+        (a relay's, one recovered at the start) leaves them to this. Messages waiting in the chat's queue go first, as
+        the notice said, chosen as at any turn end: the task that runs the last of them takes the kept ones."""
+        from gateway import queue_mgmt
+        from gateway.wake_queue_fold import read_fold_after
         state = self._peek_session_state(session_key)
-        if state is None or not state.conversation.deferred_settings:
+        if state is None or not state.conversation.deferred_settings or self._draining:
+            return
+
+        async def start() -> None:
+            line, fold_after = state.conversation.deferred_settings, 0
+            queued = queue_mgmt.active_items(self, session_key, self._delivery_adapter_for(line[0].source)) if line else []  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            if queued and not any(queue_mgmt.is_person_item(self, e) for e in queued):  # else nothing folds
+                fold_after = await asyncio.to_thread(read_fold_after)
+            adapter = self._delivery_adapter_for(line[0].source) if line and not self._draining else None
+            if adapter is None or session_key in adapter._active_sessions:
+                return
+            if (owner := adapter._session_tasks.get(session_key)) is not None and not owner.done():
+                return
+            if self._is_session_running(session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                return
+            # The first into the slot, so that the next one takes its place there: with an empty slot the orphan rescue
+            # would run the second message ahead of the one started here.
+            queue_mgmt.rewrite_active(self, session_key, adapter, queue_mgmt.active_items(self, session_key, adapter))
+            event = self._select_and_dequeue(session_key, adapter, fold_after)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            if event is None:
+                event = self.take_deferred_setting(session_key)
+            if event is not None:
+                adapter._start_session_processing(event, session_key)
+        with contextlib.suppress(RuntimeError):  # no loop here: a release off the loop, at the stop
+            loop = asyncio.get_running_loop()
+            self._retain_background_task(loop.create_task(start()))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+
+    def take_deferred_setting(self, session_key: str) -> Optional[MessageEvent]:
+        """Pop the FIRST kept setting or quick command, marked released (a setting is never appended again), or None,
+        also while a turn no adapter task runs is on. Synchronous: the adapter starts it with no await in between."""
+        state = self._peek_session_state(session_key)
+        if state is None or not state.conversation.deferred_settings or self._is_session_running(session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return None
         event = state.conversation.deferred_settings.pop(0)
         event._deferred_released = True
@@ -2894,7 +2951,7 @@ class GatewayBusySessionMixin:
             return await queue_mgmt.release(self, quick_key, source, adapter, busy=True)
         if op.is_management:
             await _busy_accepted()
-            return queue_mgmt.apply_management(self, op, quick_key, adapter, by=event)
+            return await queue_mgmt.manage(self, op, quick_key, adapter, by=event)
         queued_text = op.text
         # A /queue carrying media or reply context is valid with no prompt text (image caption).
         has_media = bool(getattr(event, "media_urls", None))
@@ -3215,23 +3272,29 @@ class GatewayBusySessionMixin:
         await self._queue_command_turn(session_key, event, event, adapter, stop_epoch=epoch)
         return True, None
 
-    async def _busy_goal_command(self, event: MessageEvent, quick_key: str, source):
-        # Control verbs are safe mid-run (state only); setting new goal text is rejected so we don't
-        # race a second continuation against the current turn. wait/gate take an argument. A local
-        # slash.exec returns the kickoff for its client to queue behind the turn (#165903), and the
-        # turn that never saw the goal is not judged against it (``_post_turn_goal_continuation``).
+    @staticmethod
+    def _busy_refuses_words(name: str, args: str) -> bool:
+        """/goal and /loop act beside a turn on their control words only. A local slash.exec (the sink) is the
+        exception for /goal: its client queues the kickoff behind the turn (#165903)."""
         from gateway.session_command_sink import active_sink
         from hermes_cli.goal_command import is_goal_control
+        if name == "goal":
+            return not is_goal_control(args) and active_sink() is None
+        return name == "loop" and args.strip().lower() not in {
+            "", "status", "pause", "resume", "stop", "clear", "cancel", "off", "help", "--help", "-h"}
 
-        if is_goal_control(event.get_command_args() or "") or active_sink() is not None:
+    async def _busy_goal_command(self, event: MessageEvent, quick_key: str, source):
+        # Control verbs are safe mid-run (state only); setting new goal text is rejected so we don't
+        # race a second continuation against the current turn. wait/gate take an argument. The turn that
+        # never saw the goal is not judged against it (``_post_turn_goal_continuation``).
+        if not self._busy_refuses_words("goal", event.get_command_args() or ""):
             await _busy_accepted()
             return await self._handle_goal_command(event)
         return t("gateway.busy.reject_goal")
 
     async def _busy_loop_command(self, event: MessageEvent, quick_key: str, source):
         # Mirrors /goal: control verbs are safe mid-run; a new loop is rejected.
-        _loop_arg = (event.get_command_args() or "").strip().lower()
-        if not _loop_arg or _loop_arg in {"status", "pause", "resume", "stop", "clear", "cancel", "off", "help", "--help", "-h"}:
+        if not self._busy_refuses_words("loop", event.get_command_args() or ""):
             await _busy_accepted()
             return await self._handle_loop_command(event)
         return t("gateway.busy.reject_loop")

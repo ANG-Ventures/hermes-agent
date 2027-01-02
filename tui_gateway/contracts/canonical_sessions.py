@@ -208,6 +208,11 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
     declared_cache_scope: bool | None = None
 
 
+class CanonicalRetryTarget(Result):
+    row_id: int
+    content: JsonValue | None = None
+
+
 class CanonicalSnapshot(Result):
     session_id: str
     stored_session_id: str
@@ -216,6 +221,9 @@ class CanonicalSnapshot(Result):
     messages_omitted: bool | None = None
     # Present only when ``display_projection`` was asked: the rows as main's TUI rendered them.
     display_messages: list[TranscriptMessage] | None = None
+    # With them, while the owner's ``records.message_origin`` is on: the stored row ``/retry`` rewinds to and the
+    # request in it, without a joined summary; null when there is none. Absent, the client picks the row.
+    retry_target: CanonicalRetryTarget | None = None
     message_count: int
     running: bool
     authority_epoch: int

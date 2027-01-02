@@ -13,7 +13,7 @@ Order of the checks is load-bearing:
 2. the card's lane (``lane_of``) is not in ``migrated_lanes`` -> ``legacy_route {reason:
    lane_not_migrated}``. No ledger read, no ``BROWSER_*`` token: an unmigrated lane is placed exactly
    as today (AC-1.15 (i)/(ii)).
-3. ``browser:ephemeral`` holds no identity: a lease plan on the T3 host (ci-box when the worker's host
+3. ``browser:ephemeral`` holds no identity: a lease plan on the T3 host (EPHEMERAL_HOST when the worker's host
    runs no ``browserd``, s3.3).
 4. identity row: absent -> ``BROWSER_IDENTITY_UNPROVISIONED``; ``sealed_at`` unset -> ``legacy_route
    {reason: unsealed}``; ledger unreadable -> a wait (the card stays ``ready``).
@@ -117,8 +117,8 @@ def _policy(row: Mapping) -> dict:
 
 
 def ephemeral_host(worker_host: Optional[str], local: Iterable[str] = ()) -> str:
-    """The browserd host for a worker's ``browser:ephemeral``: its own when it runs one (the Studio, ci-box, or a
-    host in ``browsers.local_ephemeral_hosts``, t_2dca69d0), else ci-box."""
+    """The browserd host for a worker's ``browser:ephemeral``: its own when it runs one (the Studio, the T3 host, or a
+    host in ``browsers.local_ephemeral_hosts``, t_2dca69d0), else EPHEMERAL_HOST."""
     return worker_host if worker_host in BROWSERD_HOSTS or (worker_host and worker_host in local) else EPHEMERAL_HOST
 
 

@@ -1611,8 +1611,10 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
             for page in range(1, _HANDBACK_PR_MAX_PAGES + 1):
                 pulls = open_page(page)
                 for pr in pulls:
-                    if not op.branch_names_card((pr.get("head") or {}).get("ref"), task_id):
+                    head_ref = (pr.get("head") or {}).get("ref")
+                    if not op.head_owner(head_ref).is_card(task_id):
                         continue
+                    prs.head_found(conn, op._prg.PrRef(repo, pr["number"]), head_ref, source="timeout", task_id=task_id)
                     if excluded is not None and (pr["number"] in excluded or any(
                         link.role == prs.IMPLEMENTS and link.task_id != task_id
                         for link in prs.cards_for_pr(repo, pr["number"], conn=conn)
@@ -1622,9 +1624,9 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
                         return answer
                 if len(pulls) < 100:
                     break
-        except _krec.RecordsUnreadable:
-            raise
         except Exception as exc:
+            if isinstance(exc, _krec.RecordsUnreadable) or _krec.is_refusal(exc):
+                raise
             _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
         return None
 
@@ -1880,15 +1882,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         handback = None
         if (handback_fn is not None and _kdb.work_policy(row).retry
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
-            try:
-                handback = handback_fn(conn, tid, int(row["active_started_at"]))
-            except _krec.RecordsUnreadable as exc:
-                # Finish accounting for all killed workers before surfacing the failed read.
-                read_error = exc
-                error = f"{error}; handback records unreadable: {exc}"
-            except Exception as exc:
-                _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
-                handback = None
+            handback, unread, refused = _kb._krp.look_for_pushed(conn, tid, handback_fn, int(row["active_started_at"]))
+            if refused:   # to end the run now would lose its PR
+                continue
+            if unread:   # finish accounting for all killed workers before surfacing the failed read
+                read_error, error = unread, f"{error}; handback records unreadable: {unread}"
         with _krec.one_card(conn, tid, "runtime limit") as step, _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
@@ -1922,6 +1920,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     error=error,
                     metadata=payload,
                 )
+                _kb._krp.record_timeout(conn, tid, handback, run_id)
                 _kb._append_event(
                     conn, tid, "timed_out", payload, run_id=run_id,
                 )
@@ -3293,7 +3292,7 @@ def _host_fault(exc: BaseException) -> Optional[dict]:
     if isinstance(exc, _kb._kwh.RemoteWorkspaceUnavailable):
         _kb._kwh.note_board_fault(exc.host, exc.board, str(exc), exc.workspace)
         return {"board_fault": {"host": exc.host, "board": exc.board}}
-    # t_62763de9: the ssh to the pool host failed at the transport (mbp-2026 roaming off the LAN, 2026-11-30/12-01).
+    # t_62763de9: the ssh to the pool host failed at the transport (a laptop roaming off the LAN, 2026-11-30/12-01).
     # The host is skipped for HOST_FAULT_SECONDS on every board and the card spills on the next tick, uncharged.
     if isinstance(exc, _kb._kwh.RemoteHostUnreachable):
         _kb._kwh.note_host_unreachable(exc.host, str(exc))
@@ -5805,7 +5804,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
     manifest = _manifest_affinity(skills, assignee) if allowlisted and skills else {}
     targets = _manifest_targets(skills, assignee) if allowlisted and skills else {}
     # Studio last resort (t_e604c0f9 on top of t_c2fce87e's host_preference switch: fleet/allocation-policy.json
-    # host_preference.consumers.kanban "on" + mac-studio in last_resort; off/absent = the old rules): a bare
+    # host_preference.consumers.kanban "on" + the Studio in last_resort; off/absent = the old rules): a bare
     # `host: studio` with no requires: reason the Studio serves is dropped, and local_files is continuity only.
     _fleet_dir = _kb.kanban_home() / "fleet"
     last_resort = _studio_last_resort(_fleet_dir)
@@ -6077,7 +6076,7 @@ _last_resort_cache: dict = {}
 
 
 def _studio_last_resort(fleet_dir) -> bool:
-    """``allocation_policy.load(fleet).is_last_resort(mac-studio)`` (t_c2fce87e's ONE switch), re-read only when the
+    """``allocation_policy.load(fleet).is_last_resort(<the Studio>)`` (t_c2fce87e's ONE switch), re-read only when the
     policy file's stat changes or the env override does: ``_route_row`` asks once per ready row per tick."""
     from hermes_cli import kanban_worker_pool as _kwp
     from hermes_cli import allocation_policy as _ppol
@@ -6224,7 +6223,7 @@ def _browser_join_on() -> bool:
 
 def _relay_joinable(plans, worker_host: str, local_ephemeral=()) -> bool:
     """The s7 join this build takes: every plan is a ``browser:ephemeral`` on a Linux browserd the dispatcher
-    relays to over ssh: ci-box for a worker on any host (ci-box's own workers too, ``--source-host ci-box``,
+    relays to over ssh: the T3 host for a worker on any host (the T3 host's own workers too, ``--source-host <itself>``,
     t_36b46ab2), or the worker's own host when it is in ``browsers.local_ephemeral_hosts`` (t_2dca69d0).
     Identity leases and Studio-local ephemerals stay held."""
     from hermes_cli import kanban_browser_gate as _kbg
@@ -6412,7 +6411,7 @@ def _browser_release_lease(host: str, token: str) -> dict:
 
 def _browser_release_joined(conn, claimed, join: dict, env: Mapping[str, str], why: str) -> None:
     """A lease the join took for a worker that never ran (spawn failed, claim lost): release it now so a
-    retry does not strand one ci-box ephemeral per failed spawn. Best effort; the reaper's TTL is the floor."""
+    retry does not strand one T3 ephemeral per failed spawn. Best effort; the reaper's TTL is the floor."""
     (plan,) = join["plans"]
     try:
         r = _browser_release_lease(plan["host"], env["BROWSER_LEASE_TOKEN"])
@@ -7211,9 +7210,8 @@ def _dispatch_once_locked(
         try:
             from hermes_cli import kanban_budget as _kbudget
 
-            # Single-board addressing, NOT enumeration — do not wrap in
-            # enumerating_boards(); that would suppress exactly the pin-vs-board
-            # contradiction warning this lookup should surface.
+            # Single-board addressing, NOT a sweep: this lookup should surface a
+            # pin-vs-board contradiction, so it passes the board's name.
             if _kbudget.evaluate_board_budget(
                 board,
                 _kb.kanban_db_path(board=board),
@@ -7573,7 +7571,7 @@ def _dispatch_once_locked(
             _kept_reviews.append(_rrow)
         review_rows = _kept_reviews
     # A card a per-card gate deferred is not published (t_f3587344): a published card that cannot start held every
-    # later start of every other workload on its host until door_hold_max_s (ci-box 2026-12-10, t_6ded0980). The
+    # later start of every other workload on its host until door_hold_max_s (a CI host 2026-12-10, t_6ded0980). The
     # gates run below, so this publish leaves out the cards deferred when last gated, and the withdraw after both
     # loops removes a card deferred for the first time this tick. Starts keep publishing first (fault order).
     # A deferred card is left out BEFORE host selection, so it holds no host slot a passing card needs (Prism
@@ -9521,6 +9519,9 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     return parsed if parsed >= minimum else default
 
 
+_STUB_MODULES = ("hermes_cli.kanban_loop_stub", "hermes_cli.kanban_native_worker")
+
+
 def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
     """Put the running install's package root on a module-form worker's path.
 
@@ -9533,7 +9534,13 @@ def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
     root is version-safe to propagate; ``hermes_cli.main``'s own bootstrap
     then owns dependency activation as usual. A resolved shim path owns its
     imports and is left alone. Same pin cron's external worker uses (#112729).
+
+    A delegation unit and a worker's stub start from their commit's folder when ``commit_folders`` is on.
     """
+    if cmd[1:3] == ["-P", "-m"] and (cmd[3] in _STUB_MODULES or cmd[-1] == "delegation-unit"):
+        from hermes_cli.commit_folders import enter
+        if enter(cmd, env):
+            return
     if cmd[1:4] != ["-P", "-m", "hermes_cli.main"]:
         return
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
@@ -10159,7 +10166,7 @@ def _default_spawn(
     env[KANBAN_OWNER_PID_ENV] = KANBAN_OWNER_PID_PENDING
     env["HERMES_KANBAN_WORKSPACE"] = workspace
     # A worker never writes the host's gateway service definitions: a scratch E2E gateway a worker
-    # started rewrote ACE-AI's real unit on boot (t_8749a807). Inherited by every child it spawns.
+    # started rewrote a pool host's real unit on boot (t_8749a807). Inherited by every child it spawns.
     from hermes_cli.gateway_service_owner import INSTALL_DISABLED_ENV
     env[INSTALL_DISABLED_ENV] = "1"
     # Tag the worker's session so it lands in state.db as `kanban`, not as an

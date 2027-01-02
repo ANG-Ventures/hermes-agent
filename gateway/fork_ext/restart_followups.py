@@ -13,7 +13,9 @@ silent until he re-sent by hand.
 This module is the durable carrier: one JSON file per follow-up under
 ``<home>/gateway/restart_followups/``, written by the draining process, loaded
 by the next boot into the existing startup-restore inbound queue and deleted
-only when the follow-up is answered (``gateway.drain_notice``). While a process
+only when the follow-up is answered (``gateway.drain_notice``). A prompt that
+/stop holds or /queue edit changed is here as well, from then on
+(``gateway.queue_mgmt.save_queue``): a hard kill would lose both. While a process
 works on one, its name says so (``mark_in_work``): a process that dies leaves it
 to the next one, which offers it again. Best-effort: a spool failure is logged
 LOUDLY by the caller, never raised into the turn.
@@ -274,21 +276,28 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             json.dumps(value)
         except (TypeError, ValueError):
             return None, f.name
-        out[f.name] = value
+        # A copy: it is written later, and a photo that joins the event meanwhile has a file of its own.
+        out[f.name] = list(value) if isinstance(value, list) else value
+    if joined := getattr(event, JOINED_IDS, ()):  # not a dataclass field
+        out[JOINED_IDS] = list(joined)
     return out, None
 
 
 # init=False MessageEvent flags that ARE carried: set on the rebuilt event by ``restore_carried_flags``.
 CARRIED_FLAGS = ("_leftover_steer", "_absorbed_person_input", "_maybe_answered")
+JOINED_IDS = "merged_message_ids"  # the platform ids of all the messages it was joined from (``mark_merged``)
 
 
 def restore_carried_flags(event: Any, fields: Any) -> None:
-    """Set each ``CARRIED_FLAGS`` flag the spooled ``fields`` hold as True on the rebuilt ``event``."""
+    """Set each ``CARRIED_FLAGS`` flag the spooled ``fields`` hold as True on the rebuilt ``event``, and its
+    ``JOINED_IDS``."""
     if not isinstance(fields, dict):
         return
     for name in CARRIED_FLAGS:
         if fields.get(name) is True:
             setattr(event, name, True)
+    if fields.get(JOINED_IDS):
+        setattr(event, JOINED_IDS, tuple(fields[JOINED_IDS]))
 
 
 def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
@@ -304,7 +313,7 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
     known = {f.name for f in dataclasses.fields(MessageEvent) if f.init} - set(NOT_CARRIED_FIELDS)
     kwargs: Dict[str, Any] = {}
     for name, value in fields.items():
-        if name in CARRIED_FLAGS:
+        if name in CARRIED_FLAGS or name == JOINED_IDS:
             continue   # restored by restore_carried_flags after construction
         if name not in known:
             logger.warning("restart follow-up field %r is unknown to this build; dropped", name)
@@ -316,6 +325,8 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
         elif name == "media_urls" and isinstance(value, list):
             value = [spooled_file(path) for path in value]
         kwargs[name] = value
+    if fields and "_contributions" not in fields:   # an earlier build's: it does not say whether a steer became it
+        kwargs["_one_message"] = False
     return kwargs
 
 
@@ -345,6 +356,16 @@ class _Spool:
         return [p.name for p in self.directory.glob("*.kept-*.json")]
 
 
+def _followup_name(ts: float, chat: str = "") -> str:
+    """Time-ordered, so that a boot replays in arrival order (FIFO per chat)."""
+    return f"{int(ts * 1e6):020d}-{uuid.uuid4().hex[:8]}{chat}.json"
+
+
+def followup_path(ts: float) -> Path:
+    """Where a follow-up of that time will be, for a caller that must name the file before it is written."""
+    return spool_dir() / _followup_name(ts)
+
+
 def _prepare(
     spool: _Spool,
     session_key: str,
@@ -359,12 +380,14 @@ def _prepare(
     kept: bool = False,
     replaces: Collection[str] = (),
     updates: Collection[str] = (),
+    path: Optional[Path] = None,
 ) -> Optional[Tuple[Path, Dict[str, Any]]]:
     """``(file path, record)`` for one follow-up, not written yet; None when it must not be stored.
 
     ``kept`` marks a message its sender is told nothing about: refused (None) over
     ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from,
     ``updates`` the ids of the update files (``gateway.update_files``) whose messages it holds.
+    ``path``: the file's, when the caller named it ahead (``followup_path``).
 
     ``event`` is the ``event_fields`` dict of the parked MessageEvent, or a call that makes ``(text, event)``
     of ``text`` as they may be stored (on the writing thread); without it the record replays as a plain user
@@ -417,8 +440,7 @@ def _prepare(
             if len(others) >= MAX_KEPT or sum(f"{chat}." in n for n in others) >= MAX_KEPT_PER_CHAT:
                 logger.warning("PHASE=restart_followup_limit session=%s kept=%d", session_key, len(others))
                 return None
-        # Time-ordered name so boot replays in arrival order (FIFO per chat).
-        name = f"{int(ts * 1e6):020d}-{uuid.uuid4().hex[:8]}{chat}.json"
+        name = path.name if path is not None else _followup_name(ts, chat)
         if kept:
             spool.names.append(name)
         return spool.directory / name, record
@@ -560,7 +582,9 @@ def take_followups(
                 continue
             if only is not None and not only(record):
                 continue
-            age = current - float(record.get("ts", 0.0))
+            # ``ts`` is its place in the queue. One that /queue stored is as old as its file: a prompt that waited
+            # for hours behind a /stop or a long turn is not stale the moment it is released.
+            age = current - (path.stat().st_mtime if record.get("reason") == "queue_edited" else float(record.get("ts", 0.0)))
             # A /queue item held by /stop never auto-runs (it is restored to the held store), so
             # downtime cannot make it stale (spec 2026-10-12 D22).
             taken = _IN_WORK.search(path.name)

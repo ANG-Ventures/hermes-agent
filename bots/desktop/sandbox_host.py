@@ -115,7 +115,7 @@ def marker_sandbox_alive(marker: dict[str, Any]) -> bool:
 def remote_root(env: Any) -> str:
     """``<sandbox tmp>/hermes-bot-desktop``, suffixed with the login on an ssh host. A pool host's /tmp is
     shared by every login that works there: a root another login made 0700 refused mkdir to the next one
-    (kanbanw's, left when workers moved to the host owner's login), so every placed browser failed (t_f1a3ee84)."""
+    (a retired worker login's, left when workers moved to the host owner's login), so every placed browser failed (t_f1a3ee84)."""
     base = f"{streams.sandbox_temp_dir(env).rstrip('/')}/hermes-bot-desktop"
     login = getattr(env, "user", None) if streams.shell_joined(env) else None
     return f"{base}-{login}" if login else base
@@ -333,7 +333,7 @@ def start(env: Any, profile: str, *, geometry: str, wait_seconds: float = 20.0,
     # whole group (Xvnc, dbus, Xfce) with one kill. `setsid -f` forks, so `$!` would be the wrong pid: the
     # launcher records ITS OWN pid (= its session id) before doing anything else.
     # The display: the first of :20.. that no live server holds. A docker sandbox gets :20; an ssh host may
-    # already run other logins' and other profiles' screens (t_f1a3ee84: kanbanw's Xvnc held :20 on ace-media).
+    # already run other logins' and other profiles' screens (t_f1a3ee84: the worker login's Xvnc held :20 on a pool host).
     # A lock we own whose server died is free again (the launcher clears it).
     pick = ("for n in $(seq 20 99); do l=/tmp/.X$n-lock; "  # no-tmp: ok — X11 lock path, fixed by the protocol
             "{ [ ! -e $l ] && [ ! -e /tmp/.X11-unix/X$n ]; } && break; "  # no-tmp: ok — X11 socket path

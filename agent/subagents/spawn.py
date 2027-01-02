@@ -1440,8 +1440,8 @@ def _apply_output_schema(
     schema_valid, schema_errors = validate_output(first_text, output_schema)
     retries = 0
     # A turn stopped because its rows could not be saved gets no correction: its text is the failure's explanation,
-    # and the correction would take those rows as history, which marks them saved without writing them.
-    unsaved = str(result.get("failure_reason") or "").startswith("session_persistence_failed")
+    # and the correction would take those rows as history, which marks them saved without writing them. Nor does a host block.
+    unsaved = str(result.get("failure_reason") or "").startswith(("session_persistence_failed", "host_blocked"))
     if (
         not schema_valid
         and not unsaved
@@ -2905,7 +2905,7 @@ def _run_single_child(
             child_task_id, getattr(child, "_delegate_placement", None),
             cancelled=lambda: getattr(child, "_interrupt_requested", False) is True,
             on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report),
-            studio_reason=getattr(child, "_delegate_studio_reason", None))
+            studio_reason=getattr(child, "_delegate_studio_reason", None), brief=getattr(child, "_delegate_brief", ""))
         child._placement_label = _pool_outcome.label
         child._placement_outcome = _pool_outcome
         if _pool_outcome.host == _dpp.NOT_STARTED:
@@ -3299,7 +3299,7 @@ def _run_single_child(
         _output_schema = getattr(child, "_delegate_output_schema", None)
         _schema_valid, _schema_errors, _schema_retries = _apply_output_schema(
             child,
-            result,
+            result := _dpp.mark_blocked(_pool_lease, result),  # first: a correction would replace the words it reads
             task_index=task_index,
             child_task_id=child_task_id,
             stream_callback=_relay_child_text,
@@ -4978,8 +4978,8 @@ def _delegate_task_impl(
         durable=_batch_owned and not _backend_routed and _durable_intent_expected(cfg),
         model=creds.get("model"), task_transcripts=_task_transcripts,
         context=context, role=top_role, origin_session_id=_wake_sid)
-    failures = starter.notices = FailureNotices(
-        _batch_owned, starter.unit_id, task_list, live_paths=live_paths, show_paths=_show_paths, refused=refused)
+    failures = starter.notices = FailureNotices(_batch_owned, starter.unit_id, task_list, recovered=bool(_recovery_spec),
+                                                live_paths=live_paths, show_paths=_show_paths, refused=refused)
     for i, t in enumerate(task_list):
         route = routes[i]
         if route.error:
@@ -5218,9 +5218,9 @@ def _delegate_task_impl(
             # Upstream #116000: a finished child of a detached unit is on the unit's row before the join, so an
             # owner death loses only the children still running. Boot recovery reads it.
             unit_id = getattr(children[0][2], "_delegation_unit_id", None)
-            if not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING:
-                if _batch_mod.record_unit_child(unit_id, entry) != "dropped" and siblings_live:
-                    failures.report(entry)
+            detached = not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING
+            if not (detached and _batch_mod.record_unit_child(unit_id, entry) == "dropped") and siblings_live:
+                failures.report(entry)
 
         if n_tasks == 1:
             # Single task -- run directly (no thread pool overhead)

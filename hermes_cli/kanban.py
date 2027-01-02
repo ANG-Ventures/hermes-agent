@@ -31,6 +31,8 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_linear_holds as klh
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli import kanban_started_by as _ksb
+from hermes_cli.kanban_live_comments import poster_receipt
+from hermes_cli.kanban_records_pr_state import land_held_note
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
@@ -43,6 +45,7 @@ from hermes_cli.kanban_output import (
 from hermes_cli.kanban_actors import chat_comment_note
 from hermes_cli.kanban_admit import cmd_admit as _cmd_admit
 from hermes_cli.kanban_create_warnings import create_warnings
+from hermes_cli.kanban_db_schedule import park_reminder, parse_at
 from hermes_cli.kanban_studio_allowlist import cmd_studio_override as _cmd_studio_override
 from hermes_cli.kanban_boards import _dispatch_boards
 for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd_repair",
@@ -51,10 +54,12 @@ for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd
 from hermes_cli import kanban_verb_input as kvi
 from hermes_cli.kanban_close_on_guard import check_comment as check_close_on_comment
 from hermes_cli.kanban_close_on_guard import HoldAuthorRefused, ReleaseSuperseded
+from hermes_cli.kanban_host_forms import host_form, host_form_refusal
 from hermes_cli.kanban_parser import build_parser
 from hermes_cli.kanban_parser import (
     HUMAN_CREATED_BY, _LIVE_BAND_OPERATORS, create_default_priority, live_band_default,
 )
+from hermes_cli.kanban_slash_surface import WRITER_NAMES_FILES, WorkerStopRefused
 from hermes_cli.kanban_pr_freshness import DraftPrError
 from hermes_cli.kanban_branch_base import StaleBaseError
 from hermes_cli import kanban_close_dry_run as _dry, kanban_close_receipts
@@ -1155,7 +1160,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if unknown and not unknown_ok:
         return _err(f"kanban create: {unknown}", 2)
     from hermes_cli import kanban_studio_browser_pin as _ksbp
-    studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
+    studio_pin_ok = _ksbp.accepted_override(getattr(args, "studio_pin_ok", None), args)
     studio_pin = _ksbp.refusal(args.body)
     if studio_pin and not studio_pin_ok:
         return _err(f"kanban create: {studio_pin}", 2)
@@ -1214,7 +1219,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 _default_priority = live_band_default(conn, _priority_author)
                 if _default_priority is None:
                     _default_priority = create_default_priority(args.created_by)
-            overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+            overrides: dict[str, Any] = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
             _event_mark = kb.SqliteRecordStore(conn).max_event_id()
             task_id = kb.SqliteRecordStore(conn).create_task(
                 title=args.title,
@@ -3544,16 +3549,16 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     run_id, session_ref = safe_comment_provenance(args.task_id)
+    notes: list[str] = []
     with kb.connect_closing() as conn:
         if run_id is None:
             # Human review lane: the session holding ``claim --review`` on this
             # card attests to that review run (the claim is the provenance).
             run_id = _operator_review_run_id(conn, args.task_id)
         try:
-            kb.SqliteRecordStore(conn).add_comment(
-                args.task_id, author, body,
-                run_id=run_id, session_ref=session_ref, claimed_author=claimed,
-                if_latest_release=getattr(args, "if_latest_release", None),
+            cid = kb.SqliteRecordStore(conn).add_comment(
+                args.task_id, author, body, run_id=run_id, session_ref=session_ref, claimed_author=claimed,
+                if_latest_release=getattr(args, "if_latest_release", None), hold_notes=notes,
             )
         except ReleaseSuperseded as exc:
             return _err(f"kanban: comment not posted (--if-latest-release): {exc}", 3)
@@ -3564,10 +3569,9 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             # A `flagship override:` body is the authorization record itself;
             # only flagship authority writes one (Prism 7a9e431141ad).
             return _err(f"kanban: comment not posted: {exc}", 2)
-        from hermes_cli.kanban_live_comments import poster_receipt
-
         receipt = poster_receipt(conn, args.task_id, author)
-    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "") + chat_comment_note())
+    print(f"Comment added to {args.task_id}" + (f" ({receipt})" if receipt else "")
+          + "".join(f"\n{note}" for note in notes) + land_held_note(args.task_id, cid, author, body) + chat_comment_note())
     return 0
 
 
@@ -3582,13 +3586,13 @@ def _granted_comment(args: argparse.Namespace, body: str, grant_id: str) -> int:
     _run_id, session_ref = safe_comment_provenance(args.task_id)
     with kb.connect_closing() as conn:
         try:
-            kb.SqliteRecordStore(conn).add_comment(args.task_id, author, body, session_ref=session_ref, grant_id=grant_id,
-                                                   if_latest_release=getattr(args, "if_latest_release", None))
+            cid = kb.SqliteRecordStore(conn).add_comment(args.task_id, author, body, session_ref=session_ref, grant_id=grant_id,
+                                                         if_latest_release=getattr(args, "if_latest_release", None))
         except GrantRefused as exc:
             return _err(f"kanban: granted comment refused, nothing posted: {exc}", 3)
         except ReleaseSuperseded as exc:
             return _err(f"kanban: comment not posted (--if-latest-release): {exc}", 3)
-    print(f"Comment added to {args.task_id} (as {author} via grant {grant_id})")
+    print(f"Comment added to {args.task_id} (as {author} via grant {grant_id})" + land_held_note(args.task_id, cid, author, body))
     return 0
 
 
@@ -4120,7 +4124,6 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     unknown = _krw.refusal(body)
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
-    studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
     from hermes_cli.kanban_records import placement_edit_view
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
@@ -4139,8 +4142,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
     rc = 0
     with kbc.connect_closing() as conn:
+        card = kb.SqliteRecordStore(conn).get_task(args.task_id)
+        studio_pin_ok = _ksbp.accepted_override(getattr(args, "studio_pin_ok", None), card)
         refusal, studio_pin = _ksbp.edit_preflight(
-            body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
+            body, studio_pin_ok, lambda: card,
             lambda: placement_edit_view(conn, args.task_id),
         )
         why, unknown = _krw.edit_preflight(conn, args.task_id, body, unknown, unknown_ok)
@@ -4148,13 +4153,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             return _err(f"kanban edit: {refusal or why}", 2)
         if retired:
             # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
-            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
-            old_slugs = {s for s, _ in _krr.hits(old.body)} if old is not None else set()
-            if old is None or all(s in old_slugs for s, _ in _krr.hits(body)):
+            old_slugs = {s for s, _ in _krr.hits(card.body)} if card is not None else set()
+            if card is None or all(s in old_slugs for s, _ in _krr.hits(body)):
                 retired = None
             elif not retired_ok:
                 return _err(f"kanban edit: {retired}", 2)
-        overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+        overrides: dict[str, Any] = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
         def edit_fields():
             return kb.SqliteRecordStore(conn).edit_task(
                 args.task_id, title=title, body=body, typed_attrs=typed_attrs,
@@ -4350,18 +4354,9 @@ def _cmd_block(args: argparse.Namespace) -> int:
                     print(f"{tid} → triage (unblock loop detected — {verdict}){suffix}")
                 else:
                     print(f"Blocked {tid}{suffix}")
+    if len(failed) < len(ids) and (reminder := park_reminder(until)):
+        print(reminder)
     return 0 if not failed else 1
-
-
-def _parse_wake_at(value: str) -> int:
-    """``--at`` value -> epoch seconds. Accepts epoch digits or ISO-8601
-    (a naive timestamp is local time, like every other human-typed time)."""
-    value = (value or "").strip()
-    if value.isdigit():
-        return kb.validate_wake_at(int(value))
-    from datetime import datetime
-
-    return kb.validate_wake_at(int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()))
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -4378,7 +4373,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
         wake_at = int(time.time())
     elif getattr(args, "at", None):
         try:
-            wake_at = _parse_wake_at(args.at)
+            wake_at = parse_at(args.at)
         except ValueError:
             print(f"invalid --at {args.at!r} (epoch seconds or ISO-8601)", file=sys.stderr)
             return 1
@@ -4448,6 +4443,8 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             else:
                 when = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(wake_at))
                 print(f"Wake set {tid} at {when} (dispatcher promotes on its next tick at/after)")
+    if len(failed) < len(ids) and (reminder := park_reminder(wake_at)):
+        print(reminder)
     return 0 if not failed else 1
 
 
@@ -4951,9 +4948,9 @@ def _cmd_archive(args: argparse.Namespace) -> int:
                 failed = True
                 print(f"cannot archive {tid}: {held}", file=sys.stderr)
                 continue
-            except ClosedUnmergedPrError as closed_err:
+            except (ClosedUnmergedPrError, WorkerStopRefused) as refusal:
                 failed = True
-                print(f"cannot archive {tid}: {closed_err}", file=sys.stderr)
+                print(f"cannot archive {tid}: {refusal}", file=sys.stderr)
                 continue
             if not archived:
                 failed = True
@@ -6159,12 +6156,9 @@ WEB_CHAT_SURFACE: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_
 
 
 def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,
-              chat_admin_key: Optional[str] = "allow_admin_from") -> str:
-    """Execute a ``/kanban …`` string and return captured stdout/stderr.
-
-    ``rest`` is everything after ``/kanban`` (may be empty).  Used from
-    both the interactive CLI (``self._handle_kanban_command``) and the
-    gateway (``_handle_kanban_command``) so formatting is identical.
+              chat_admin_key: Optional[str] = "allow_admin_from", host_paths: bool = True) -> str:
+    """Execute a ``/kanban …`` string (``rest``: everything after ``/kanban``) and return captured
+    stdout/stderr. Used from the interactive CLI and the gateway so formatting is identical.
 
     ``session_id`` is the invoking chat session. The gateway passes it
     explicitly so ``create`` stamps it and the home-session guard sees it;
@@ -6176,6 +6170,8 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     ``_CHAT_ADMIN_ONLY_ACTIONS``. ``None`` (the interactive CLI) is a shell.
     ``chat_admin_key`` is the admin-list key for the sender's scope, named in
     the refusal (``group_allow_admin_from`` for a group chat).
+    ``host_paths=False`` (a non-admin in a chat that has an admin list) refuses the forms that act on
+    this computer (``kanban_host_forms``) and marks a handoff so that no file it names is attached.
     """
     if chat_admin is None and WEB_CHAT_SURFACE.get():
         chat_admin, chat_admin_key = False, None
@@ -6183,10 +6179,11 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.
     hand = kb.HAND_TYPED_SLASH.set(True)
-    in_slash = kvi.IN_SLASH.set(True)
+    in_slash, files = kvi.IN_SLASH.set(True), WRITER_NAMES_FILES.set(host_paths)
     try:
         return _run_slash(rest, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
     finally:
+        WRITER_NAMES_FILES.reset(files)
         kvi.IN_SLASH.reset(in_slash)
         kb.HAND_TYPED_SLASH.reset(hand)
         _SLASH_SESSION_ID.reset(token)
@@ -6237,14 +6234,10 @@ def slash_action(rest: str) -> Optional[str]:
 
 def _run_slash(rest: str, *, chat_admin: Optional[bool] = None,
                chat_admin_key: Optional[str] = "allow_admin_from") -> str:
-    import io
-
     tokens = _slash_tokens(rest)
 
-    # Bare ``/kanban`` or ``/kanban help`` / ``--help`` / ``-h`` / ``?``:
-    # show the curated short-help block instead of dumping argparse's full
-    # usage tree (which is enormous and reads as garbage in a chat
-    # bubble).  Per-subcommand help still works via ``/kanban foo -h``.
+    # Bare ``/kanban`` or ``/kanban help`` / ``--help`` / ``-h`` / ``?``: show the curated short-help block instead of
+    # argparse's full usage tree (garbage in a chat bubble). Per-subcommand help still works via ``/kanban foo -h``.
     if not tokens or tokens[0] in {"help", "--help", "-h", "?"}:
         return _SLASH_KANBAN_HELP
     kanban_parser, subparsers = _slash_parser()
@@ -6281,6 +6274,8 @@ def _run_slash(rest: str, *, chat_admin: Optional[bool] = None,
     action = getattr(args, "kanban_action", None)
     if chat_admin is False and action in _CHAT_ADMIN_ONLY_ACTIONS:
         return chat_admin_refusal(action, chat_admin_key)
+    if not WRITER_NAMES_FILES.get() and (form := host_form(args)):
+        return host_form_refusal(form)
     # t_043d310e (Prism 34dced7ff3b4): a non-admin chat may set/clear only its OWN
     # session's setting; the shell CLI keeps --session for any session.
     if (chat_admin is False and action == "session-orchestrator"

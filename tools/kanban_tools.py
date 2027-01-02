@@ -25,9 +25,11 @@ from hermes_cli.goals import judge_goal
 from hermes_cli.kanban_identity import actor_evaluation, ask_once, harness_of, inherited_card, safe_comment_provenance, verified_profile_author
 from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
+from utils.url_safety import create_ssrf_safe_client, is_safe_url
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_create_warnings import brief_warnings
 from hermes_cli.kanban_db_project_link import same_dir_workspace
+from hermes_cli.kanban_db_schedule import park_reminder
 from hermes_cli import kanban_coordinator
 from hermes_cli.kanban_lazy import Module
 from hermes_cli.kanban_off_turn import OffTurn
@@ -41,6 +43,7 @@ from tools.kanban_tools_schemas import (
 logger = logging.getLogger(__name__)
 klh = Module("hermes_cli.kanban_linear_holds")
 _kbn = Module("hermes_cli.kanban_db_notify")
+_krstate = Module("hermes_cli.kanban_records_pr_state")
 
 
 def _current_session_id() -> Optional[str]:
@@ -474,6 +477,8 @@ def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
     store = kb.SqliteRecordStore(conn)
     run = store.latest_run(tid)
     landed = store.get_task(tid)
+    if landed and landed.status == "scheduled" and (reminder := park_reminder(landed.next_eligible_at)):
+        extra["reminder"] = reminder
     return _ok(task_id=tid, run_id=run.id if run else None,
                status=landed.status if landed else default_status, **extra)
 
@@ -1333,9 +1338,6 @@ def _handle_block(args: dict, **kw) -> str:
                 until = kb.parse_wake_at(str(until_raw))
             except ValueError:
                 raise _Reject(f"invalid until {until_raw!r} (+<N>[smhd], epoch seconds or ISO-8601)")
-        # The goal loop treats ANY blocked status as terminal, so kanban_block
-        # would be an escape hatch around the completion judge: goal_mode tasks
-        # may only block on genuine external blockers.
         # Goal-mode block gate (Issue #38696, sibling of the kanban_complete judge gate in #38367).
         # kanban_block is a second exit path out of the goal loop — run_kanban_goal_loop() treats ANY
         # `blocked` status as terminal, identically to `done`, regardless of kind. Without this, a worker
@@ -1358,8 +1360,7 @@ def _handle_block(args: dict, **kw) -> str:
         landed = store.get_task(tid)
         extra: dict = {"block_kind": landed.block_kind}
         if landed.status == "scheduled":
-            extra["until"] = landed.next_eligible_at
-            extra["note"] = kb.format_deferred_until(landed.next_eligible_at)
+            extra.update(until=landed.next_eligible_at, note=kb.format_deferred_until(landed.next_eligible_at))
         return _ok_landed(kb, conn, tid, "blocked", **extra)
 
 
@@ -1532,10 +1533,7 @@ def _handle_comment(args: dict, **kw) -> str:
     # caller args: comments are injected into future workers' system prompts, so an
     # args["author"] override could forge a directive from ``hermes-system``.
     # Cross-task commenting stays unrestricted — it is the handoff channel between tasks.
-    # Comments are injected into the next worker's system prompt by ``build_worker_context`` as
-    # ``**{author}** (timestamp): {body}`` — accepting an ``args["author"]`` override let a worker forge a
-    # comment from an authoritative-looking name like ``hermes-system`` and poison the future-worker context
-    # with what reads as a system directive. See #19713.
+    # (``build_worker_context`` renders them as ``**{author}** (timestamp): {body}``. See #19713.)
     author = _persisted_identity()
     # ``run_id`` / ``session_ref`` follow the same rule: ``safe_comment_provenance``
     # (env + session contextvar), so a model cannot attribute its write to a
@@ -1543,9 +1541,12 @@ def _handle_comment(args: dict, **kw) -> str:
     run_id, session_ref = safe_comment_provenance(str(tid))
     with _board(args.get("board"), verb="comment", card_ids=(tid,)) as (kb, conn):
         store = kb.SqliteRecordStore(conn)
+        notes: list[str] = []
         cid = store.add_comment(
-            tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref)
-        return _ok(task_id=tid, comment_id=cid)
+            tid, author=author, body=str(body), run_id=run_id, session_ref=session_ref, hold_notes=notes)
+    held = "" if run_id else _krstate.land_held_note(tid, cid, author, str(body)).strip()
+    return _ok(task_id=tid, comment_id=cid, **({"held_still": held} if held else {}),
+               **({"hold_note": "\n".join(notes)} if notes else {}))
 
 
 def _store_attachment(board, tid, filename, data, content_type, **extra: Any) -> str:
@@ -1612,12 +1613,11 @@ _MAX_ATTACH_URL_REDIRECTS = 5
 def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[str]]:
     """Fetch ``url`` over http(s) capped at ``max_bytes`` -> ``(data, content_type)``.
     Every hop is SSRF-checked (redirects followed manually) so a model-controlled URL, or a
-    public host 302ing, cannot reach loopback/private/cloud-metadata ranges. ``ValueError``
+    public host 302ing, cannot reach loopback/private/cloud-metadata ranges; the client checks
+    again as it connects, so a name that rebinds in between is refused too. ``ValueError``
     for bad scheme, blocked target, too many redirects, or a body over the cap (checked
     while streaming, so nothing oversize is buffered)."""
     from urllib.parse import urljoin, urlparse
-    import httpx
-    from utils.url_safety import is_safe_url
     current_url = url
     for _ in range(_MAX_ATTACH_URL_REDIRECTS + 1):
         scheme = (urlparse(current_url).scheme or "").lower()
@@ -1628,8 +1628,8 @@ def _download_url_with_cap(url: str, max_bytes: int) -> tuple[bytes, Optional[st
                 f"URL blocked by SSRF protection (private/internal address): {current_url}")
         chunks: list[bytes] = []
         total = 0
-        with httpx.stream("GET", current_url, headers={"User-Agent": "hermes-kanban/attach"},
-                          timeout=30, follow_redirects=False) as resp:
+        with create_ssrf_safe_client(headers={"User-Agent": "hermes-kanban/attach"}, timeout=30) as client, \
+                client.stream("GET", current_url) as resp:
             if resp.is_redirect:
                 location = resp.headers.get("location")
                 if not location:

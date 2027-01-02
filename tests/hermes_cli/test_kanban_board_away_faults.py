@@ -1230,3 +1230,56 @@ def test_new_rows_and_owed_rows_take_turns_when_one_row_takes_the_boards_whole_p
         state = ow.home_scan(_sent_again(state, within=0.5), time.time())
     assert _held_cards(state) == {new[0], owed}         # the new row, then the owed one; the second new row is next
     assert state["row_failures"] == {}
+
+
+@pytest.mark.parametrize("deferred", ["while away", "before the move"])
+def test_a_pinned_gateways_deferred_wake_fires_at_the_ceiling_while_the_board_is_away(hosts, monkeypatch, deferred):
+    """Prism e30ac1527a8d: the home was sent this computer's pin with the wake, and refused its own board each tick.
+    A wake deferred before the board moved keeps its pin here, and the home is not sent it."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from gateway import kanban_wake_defer as wd
+    from gateway import kanban_watchers_notifier as kwn
+    from hermes_cli import kanban_wakes
+
+    a, _task = _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — it drops the pin under test; both homes are in tmp_path
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(a / "kanban.db"))
+    assert kb.claim_pin() == str((a / "kanban.db").resolve())
+    send, asked, sent, ended = kco._send, [], [], []
+
+    def far(pointer, serve, payload, **kw):
+        with monkeypatch.context() as there:        # the pin is this computer's, not the home's
+            there.delenv("HERMES_KANBAN_DB")
+            asked.append(payload["reader"])
+            return send(pointer, serve, payload, **kw)
+
+    async def wake(_runner, _adapter, _plat, row, *_a):
+        sent.append(row["task_id"])
+
+    async def finish(row, outcome, **_kw):
+        ended.append(outcome)
+
+    monkeypatch.setattr(kco, "_send", far)
+    monkeypatch.setattr(wd, "wake_mode", lambda _runner: ("on", True))
+    monkeypatch.setattr(wd, "prepare", lambda _runner: None)
+    monkeypatch.setattr(wd, "_send_wake", wake)
+    monkeypatch.setattr(kwn, "finish_pending", finish)
+    monkeypatch.setattr(kwn, "_adapter_for_subscription", lambda *_a: object())
+    monkeypatch.setattr(kanban_wakes, "gateway_op", lambda _op, _board, *, refs, **_kw: {"1": refs[0]})
+    runner = SimpleNamespace(_wake_gate_profile=lambda *_a: "default")
+    with monkeypatch.context() as then:
+        if deferred == "before the move":
+            then.setattr(kco, "away", lambda *_a: None)
+        row = wd._state(runner).add(
+            board="default", sub={"task_id": task, "platform": "discord", "chat_id": "c1", "conversation_id": "conv"},
+            sub_profile=None, cursor=10**6, kinds=["review_requested"], text="t", reason="gate", owner="owner",
+            home_sid=None, session_key="", event_ts=1, now=1000.0, wake_refs=[["w1", 1, 1]])
+    assert ("db_pin" in row) == (deferred == "before the move")
+    for now, fired in ((1001.0, 0), (1000.0 + wd.ceiling_seconds(), 1)):
+        assert asyncio.run(wd._fire_due(runner, now, lambda _row: "still busy")) == fired
+    assert asked == ["notify-wake-drop-reason"] * 2
+    assert (sent, ended) == ([task], ["delivered"])

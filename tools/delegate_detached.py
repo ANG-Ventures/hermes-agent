@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, Optional
 
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.own_python import own_python
+from process_identity import name_delegation_unit
 from tools import macos_spawn
 
 logger = logging.getLogger(__name__)
@@ -680,6 +681,9 @@ def spawn_child(*, record: Dict[str, Any], attempt_id: str, profile_home: Path,
         pass
     # -P: the workspace cwd is never on sys.path, so a workspace ``tools`` package cannot shadow the worker.
     command = [own_python(), "-P", "-m", "tools.delegate_detached", "--job", str(job_dir)]
+    env = served_profile_child_env(target_home=str(profile_home), inherit_credentials=True)
+    from hermes_cli.commit_folders import enter  # health: allow PLC0415 -- a child imports this module before its dependencies
+    own_folder = enter(command, env)
     dispatch = restart_safe_gateway_child_argv(
         command, unit_suffix=f"delegation-{job_dir.name}",
         require_restart_safe_scope=False, outlives_parent=True,
@@ -693,12 +697,12 @@ def spawn_child(*, record: Dict[str, Any], attempt_id: str, profile_home: Path,
     }
     _write_json(job_dir / "spec.json", spec)
     _write_json(job_dir / "spawn.json", {"attempt_id": attempt_id, "intent_at": time.time()})
-    env = served_profile_child_env(target_home=str(profile_home), inherit_credentials=True)
     # Same boot as the cron external worker (cron/worker_bootstrap.py): pin this checkout and PM's
     # committed dependency generation, and mark the child so main() leases + activates it first.
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
 
-    env = pin_hermes_tree_on_pythonpath(env, _RUNTIME_ROOT)
+    if not own_folder:
+        env = pin_hermes_tree_on_pythonpath(env, _RUNTIME_ROOT)
     env[WORKER_BOOT_MARKER] = "1"
     workspace = (record.get("execution") or {}).get("workspace_hint")
     cwd = workspace if workspace and os.path.isdir(workspace) else None
@@ -823,6 +827,7 @@ def _child_main(job_dir: Path, *, code_moved: Optional[str] = None) -> int:
             "status": "error", "summary": None, "error": f"unknown detached spec version {spec.get('schema_version')!r}"})
         return 1
     record = spec.get("record") or {}
+    name_delegation_unit(spec.get("live_delegation_id") or "")
     result: Dict[str, Any]
     parent_box: Dict[str, Any] = {}
     cancelled = threading.Event()

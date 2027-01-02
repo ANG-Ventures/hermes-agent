@@ -176,9 +176,12 @@ def test_control_metadata(rig):
     from tests.gateway.test_control_socket_wake import RecordingAdapter, _human_turn, _params, _runner
     from gateway import kanban_wake_freshness as fresh
 
-    _human_turn(rig.store)
+    from hermes_cli import conversations
+
+    entry = _human_turn(rig.store)
+    conversations.upsert(entry.origin, profile="default", session_key=entry.session_key, session_id=entry.session_id)
     adapter = RecordingAdapter()
-    params = _params(text="opaque", card_id=rig.tid, obligation_ids=["ob_123456789abc"])
+    params = _params(text="opaque", user_id=entry.origin.user_id, card_id=rig.tid, obligation_ids=["ob_123456789abc"])
     assert asyncio.run(_runner(rig.store, adapter)._deliver_control_wake(params))["delivered"]
     event, = adapter.handled
     assert event.metadata["obligation_ids"] == params["obligation_ids"]
@@ -463,6 +466,31 @@ def test_import_without_a_pin(rig):
     assert "db_pin" not in row
     rec.switch(rig.home, owed_wakes="on")
     runner = rig.runner()
+    assert asyncio.run(defer.tick(runner)) == 1 and not defer._state(runner).rows
+    assert len(rig.adapter.handled) == 1 and rig.states() == [("delivered",)]
+
+
+def test_a_wake_deferred_while_the_board_was_away_is_imported_when_it_is_back(rig, monkeypatch):
+    """Prism cb72325ca39d: the pin of then named a file of this computer, and the wake was another computer's board's."""
+    from hermes_cli import kanban_coordinator as coordinator
+
+    add = defer.PendingWakes.add
+
+    def add_away(*args, **kwargs):
+        with monkeypatch.context() as m:
+            m.setattr(coordinator, "away",
+                      lambda *_a: coordinator.Pointer(state=coordinator.AWAY, home="b-host", ssh="b"))
+            return add(*args, **kwargs)
+
+    rec.switch(rig.home, owed_wakes="off")
+    with monkeypatch.context() as then:
+        then.setenv("HERMES_KANBAN_DB", str(pinned_copy(rig, then)))
+        then.setattr(defer.PendingWakes, "add", add_away)
+        rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="on")
+    runner = rig.runner()       # restarted without the pin, and the board is here again
+    row, = defer._state(runner).rows.values()
+    assert "db_pin" not in row
     assert asyncio.run(defer.tick(runner)) == 1 and not defer._state(runner).rows
     assert len(rig.adapter.handled) == 1 and rig.states() == [("delivered",)]
 

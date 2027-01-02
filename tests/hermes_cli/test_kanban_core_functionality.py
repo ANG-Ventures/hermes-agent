@@ -690,7 +690,7 @@ def test_default_spawn_does_not_auto_load_any_skill(kanban_home, monkeypatch):
         return FakeProc()
 
     monkeypatch.setattr("subprocess.Popen", fake_popen)
-    # venue-independent: under a systemd unit (INVOCATION_ID set, e.g. the ACE-AI test gate) the restart-safe
+    # venue-independent: under a systemd unit (INVOCATION_ID set, e.g. a pool host's test gate) the restart-safe
     # scope policy refuses a spawn for a task with no run id; this test is about skill flags, not topology
     monkeypatch.delenv("INVOCATION_ID", raising=False)
 
@@ -1225,7 +1225,7 @@ def _drive_worker_exit(conn, tid, fake_pid, raw_status):
 
     The fake pids are dead by fiat for the CLAIM too, not just the reap:
     claim_task's ``_prior_worker_still_alive`` probes the previous run's
-    spawned pid, and on a host with a large pid_max (ci-box: 4194304) a
+    spawned pid, and on a host with a large pid_max (a CI host: 4194304) a
     literal like 991002 can be a live unrelated process (a root kworker on
     2026-10-27, t_61a33e01), which refused the next claim.
     """

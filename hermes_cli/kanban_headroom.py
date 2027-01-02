@@ -4,7 +4,7 @@
 list (first OK-band host, then least ``projected()`` with priority as the tie).
 With ``<root>/config/fleet-hosts.json`` present it now asks
 ``placement.choose()`` (vendored from hermes-home, #3945): headroom gate ->
-Job overrides (affinity / continuity / priority) -> ci-box first while under
+Job overrides (affinity / continuity / priority) -> the default_first host first while under
 its physical cores -> most headroom. The order of ``kanban-pool.json``
 ``priority`` is no longer read on that path; the list only enumerates hosts.
 
@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from hermes_cli.fleet_placement import admission, placement
+from hermes_cli.kanban_board_ref import BoardRef, swept
 
 _log = logging.getLogger(__name__)
 
@@ -155,7 +156,7 @@ def sample_fields(load5: Optional[float], remote_now: Optional[float], text: str
     for k in ("mem_available_gb", "psi_cpu_some10", "psi_mem_some10", "system_pct") + V2_FIELDS + UTIL_FIELDS:
         out[k] = _num(doc.get(k))
     out.update({k: doc.get(k) for k in SWAP_FIELDS})
-    # the latency-SLO guard (ACE-AI voice hub): True refuses in admit_class; only a real bool is carried
+    # the latency-SLO guard (a voice service): True refuses in admit_class; only a real bool is carried
     if isinstance(doc.get("slo_breach"), bool):
         out["slo_breach"] = doc["slo_breach"]
     # t_163921b8 serving gate (Prism 0e8402372c2d): the linux sampler's ``serving``. Dropped here, every
@@ -797,14 +798,14 @@ def _alloc_current(rid: str) -> str:
     return alloc_client._current(rid)
 
 
-def _persist_replacement(connect, slug: str, task_id: str, old: str, new: str) -> None:
+def _persist_replacement(connect, ref: BoardRef, task_id: str, old: str, new: str) -> None:
     conn = None
     try:
-        conn = connect(board=slug)
+        conn = connect(board=ref)
         record_replacement(conn, task_id, old, new)
     except Exception as exc:
         _log.warning("kanban pool: reservation replacement %s -> %s (%s on board %s) not recorded: %s",
-                     old, new, task_id, slug, exc)
+                     old, new, task_id, ref.slug, exc)
     finally:
         if conn is not None:
             try:
@@ -1297,15 +1298,15 @@ def running_reservations(conn) -> List[Tuple[str, str, Optional[str]]]:
     return _krw.running_reservations(conn, out)
 
 
-def _still_holds(connect, slug: str, rid: str) -> bool:
+def _still_holds(connect, ref: BoardRef, rid: str) -> bool:
     """Whether a running card still names ``rid``: a run that ended after the renewal read its board released
     the row itself. An unreadable board answers True (the leak is reported)."""
     conn = None
     try:
-        conn = connect(board=slug)
+        conn = connect(board=ref)
         return any(held == rid for _tid, held, _via in running_reservations(conn))
     except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
-        _log.warning("kanban pool: board %s not re-read, reservation %s is taken as held: %s", slug, rid, exc)
+        _log.warning("kanban pool: board %s not re-read, reservation %s is taken as held: %s", ref.slug, rid, exc)
         return True
     finally:
         if conn is not None:
@@ -1327,14 +1328,13 @@ def renew_running(boards, connect, path, *, now: Optional[float] = None,
     Returns ``{"renewed": n, "lapsed": n}``."""
     counts = {"renewed": 0, "lapsed": 0}
     lost_s = 0.0
-    for b in boards or ():
-        slug = (b.get("slug") if isinstance(b, dict) else None) or "default"
+    for ref in swept(boards or ()):
         conn = None
         try:
-            conn = connect(board=slug)
+            conn = connect(board=ref)
             rows = running_reservations(conn)
         except Exception as exc:
-            _log.warning("kanban pool: reservation renewal could not read board %s: %s", slug, exc)
+            _log.warning("kanban pool: reservation renewal could not read board %s: %s", ref.slug, exc)
             continue
         finally:
             if conn is not None:
@@ -1354,7 +1354,7 @@ def renew_running(boards, connect, path, *, now: Optional[float] = None,
                         # (Prism 82b5db46c257), else a restart loses the row the run-end release needs.
                         new = _alloc_current(rid)
                         if new != rid:
-                            _persist_replacement(connect, slug, tid, rid, new)
+                            _persist_replacement(connect, ref, tid, rid, new)
                 else:
                     ok = placement.renew(rid, ttl_s=RESERVE_TTL_S, path=path, now=now, lock_timeout_s=give_up_s)
             except placement.PlacementError as exc:
@@ -1365,8 +1365,8 @@ def renew_running(boards, connect, path, *, now: Optional[float] = None,
                 continue
             if ok:
                 counts["renewed"] += 1
-            elif _still_holds(connect, slug, _alloc_current(rid) if via == VIA_ALLOC_CLIENT else rid):
+            elif _still_holds(connect, ref, _alloc_current(rid) if via == VIA_ALLOC_CLIENT else rid):
                 counts["lapsed"] += 1
                 _log.warning("kanban pool: headroom reservation LEAK: %s (%s on board %s) expired while its "
-                             "run is live; the scorer did not count it", rid, tid, slug)
+                             "run is live; the scorer did not count it", rid, tid, ref.slug)
     return counts

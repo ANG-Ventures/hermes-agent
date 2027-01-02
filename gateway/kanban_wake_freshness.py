@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from utils.files import atomic_json_write, read_json_or_empty
 
@@ -210,6 +210,27 @@ def current_status(conn: Any, task_id: str) -> str:
     return status
 
 
+def claimed_now(board: Optional[str]) -> dict:
+    """The board a claim made in this tick names, with the pin it was named under."""
+    from hermes_cli.kanban_db import claim_pin
+
+    return {"board": board, "db_pin": claim_pin()}
+
+
+def pin_of(record: dict) -> dict:
+    """What a record made from ``record`` keeps of the pin its board was claimed under: nothing without one."""
+    return {"db_pin": record["db_pin"]} if record.get("db_pin") else {}
+
+
+def on_board(record: dict, func: Callable, *args: Any, **kwargs: Any) -> Any:
+    """``func(...)``, which opens the board of a claim or handback ``record`` by name (blocking): the file it was claimed
+    on, or a refusal (``kanban_db.claimed_board_resolution``). The scope ends with the call: a helper must not inherit it."""
+    from hermes_cli.kanban_db import claimed_board_resolution
+
+    with claimed_board_resolution(record):
+        return func(*args, **kwargs)
+
+
 def read_status(board: Optional[str], task_id: str) -> Optional[str]:
     """:func:`current_status` on ``board``. Raises if the board can't be read."""
     from hermes_cli import kanban_db as kb
@@ -245,10 +266,13 @@ def log_stale(board: Optional[str], task_id: str, kind: str, event: int, stage: 
 async def live_kinds(board: Optional[str], task_id: str, events: list, waking: dict) -> set:
     """t_07ffc6cb: the notifier re-reads the card at SEND time. The kinds of *waking* (event id -> kind) that are still
     news; the others are dropped, and their rows wait in :data:`PARKED` for the owner side's pass."""
+    from hermes_cli.kanban_db import pin_first_board_resolution
+
     if not waking:
         return set()
     try:
-        status = await asyncio.to_thread(read_status, board, task_id)
+        with pin_first_board_resolution():   # claimed in this tick
+            status = await asyncio.to_thread(read_status, board, task_id)
     except Exception as exc:  # health: allow BLE001 -- an unreadable status keeps the wake: a duplicate is the safe failure
         logger.debug("kanban notifier: status re-read for %s failed: %s", task_id, exc)
         status = None
@@ -265,12 +289,15 @@ async def live_kinds(board: Optional[str], task_id: str, events: list, waking: d
 def card_entry(board: Optional[str], task_id: str, kinds: Iterable[str], event_ts: Any,
                text: str, closed_news: bool = False, *, delegation_id: Optional[str] = None,
                status: Optional[str] = None, action: Optional[str] = None, fork_died: bool = False,
-               events: Iterable[Optional[int]] = (), claim_key: Optional[str] = None) -> dict:
+               events: Iterable[Optional[int]] = (), claim_key: Optional[str] = None,
+               db_pin: Optional[str] = None) -> dict:
     # t_a5b60f4b: wake_id / enqueued_at / status_at_enqueue / delegation feed the release log and the
     # release-time checks (a card entry is built right before the wake is handed to the adapter).
     entry = {"board": board or "", "task_id": task_id, "kinds": sorted(set(kinds)),
              "event_ts": event_ts, "text": text, "wake_id": uuid.uuid4().hex[:12],
              "enqueued_at": time.time(), "status_at_enqueue": status}
+    if db_pin:   # ``kanban_db.claimed_board_resolution``
+        entry["db_pin"] = db_pin
     if ids := sorted({i for i in events if i is not None}):   # the board events it is about: one release row each
         entry["events"] = ids
     if delegation_id:
@@ -595,10 +622,10 @@ def _classify(card: dict, status: Optional[str], session_id: str) -> str:
         since = card.get("event_ts") or since
     if session_id and since is not None:
         try:
-            if kinds == ["schedule_elapsed"] and _session_acted(
+            if kinds == ["schedule_elapsed"] and on_board(card, _session_acted,
                     card.get("board"), str(card.get("task_id") or ""), session_id, float(since), timer=True):
                 return STALE_REPARKED
-            if _session_acted(card.get("board"), str(card.get("task_id") or ""), session_id, float(since)):
+            if on_board(card, _session_acted, card.get("board"), str(card.get("task_id") or ""), session_id, float(since)):
                 return STALE_SUPERSEDED
         except Exception as exc:
             logger.debug("kanban wake freshness: acted read for %s failed (%s)", card.get("task_id"), exc)
@@ -708,7 +735,7 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
     live, rows, read = [], [], []
     for card in cards:
         try:
-            status = read_status(card.get("board"), str(card.get("task_id") or ""))
+            status = on_board(card, read_status, card.get("board"), str(card.get("task_id") or ""))
         except Exception as exc:
             logger.debug("kanban wake freshness: cannot read %s (%s); keeping it",
                          card.get("task_id"), exc)

@@ -280,6 +280,7 @@ async def test_an_unadmitted_discord_interaction_reaches_no_command(gateway, mon
 
     await transport._handle_frame(json.dumps(_frame(interaction_type, "mallory", data)))
 
+    assert not adapter._admission_lanes  # nothing was started for it, off the reader
     assert dispatched == []
     assert adapter.send.await_count == replies
 
@@ -305,17 +306,20 @@ async def test_a_discord_interaction_from_an_admitted_sender_or_an_admin_runs(ga
 
     await transport._handle_frame(json.dumps(_frame(2, sender, {"name": "status"})))
 
-    assert dispatched == ["/status"]
     await async_wait_until(lambda: adapter.send.await_count > replies, timeout=10)
+    assert dispatched == ["/status"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("data", [{"name": "approve"}, {"name": "deny"}])
 async def test_an_unadmitted_discord_prompt_answer_still_reaches_the_runner(gateway, monkeypatch, data):
     """``/approve`` and ``/deny`` pass the intake: the runner answers them as the unadmitted sender."""
+    from tests.waiting import async_wait_until
+
     _runner, transport, adapter = gateway
     dispatched = _spy_dispatch(adapter, monkeypatch)
 
     await transport._handle_frame(json.dumps(_frame(2, "mallory", data)))
 
+    await async_wait_until(lambda: dispatched, timeout=10)
     assert dispatched == [f"/{data['name']}"]

@@ -233,3 +233,36 @@ def test_a_parent_opened_again_puts_the_hold_back(c):
     assert kinds(c, tid) == ['start_hold', 'time']
     tick(c, due)
     assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+
+
+@pytest.mark.parametrize('assignee', ['worker', 'human:apollo'])
+@pytest.mark.parametrize('edge', ['blocks', 'after-merge', 'none'])
+def test_every_switch_gives_one_answer_for_a_hold_with_done_parents(c, home, caplog, edge, assignee):
+    """Live cards t_4b82d24a and t_d6ff3a71: the text called a hold sticky that its parents had released, then let the
+    card go all the same. A person's card stays blocked because of its assignee, not because of the hold."""
+    parent = kb.create_task(c, title='parent')
+    tid = kb.create_task(c, title='held', assignee=assignee, initial_status='blocked')
+    if edge != 'none':
+        kb.link_tasks(c, parent, tid, kind=edge)
+    kb.add_comment(c, tid, 'apollo', 'not before the other two land')
+
+    def sticky():
+        answers = set()
+        for mode in ('off', 'shadow', 'on'):
+            rec.switch(home, waits=mode)
+            assert waits.record_switch.mode('waits', fresh=True) == mode
+            answers.add(kb._has_sticky_block(c, tid))
+        return answers
+
+    assert sticky() == {True}
+    # complete_task promotes at once: read the answers between the parent's end and the tick.
+    c.execute("UPDATE tasks SET status='done', completed_at=1 WHERE id=?", (parent,))
+    if edge == 'after-merge':
+        kb._append_event(c, tid, 'after_merge_released', {'parent': parent})
+        c.execute("UPDATE task_links SET kind='derived-from' WHERE child_id=?", (tid,))
+    assert sticky() == {edge == 'none'}
+    rec.switch(home, waits='shadow')
+    assert waits.record_switch.mode('waits', fresh=True) == 'shadow'
+    tick(c)
+    assert status(c, tid) == ('ready' if edge != 'none' and assignee == 'worker' else 'blocked')
+    assert 'shadow difference' not in caplog.text

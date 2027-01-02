@@ -1,5 +1,5 @@
-"""Byte copies of hermes-home ``scripts/lib/{placement,admission,work_estimate,admission_demand,alloc_client}.py``
-(t_29403e19).
+"""Byte copies of hermes-home ``scripts/lib/{placement,admission,work_estimate,admission_demand,alloc_client,
+roles_runtime}.py`` (t_29403e19).
 
 The fleet has ONE placement scorer and ONE admission predicate; the fork may not import hermes-home code, so it
 carries copies. ``VENDORED.json`` pins the source ref and each file's sha256, and
@@ -16,9 +16,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from . import admission, placement, work_estimate
+from . import admission, placement, roles_runtime, work_estimate
 
-__all__ = ["admission", "admission_demand", "placement", "work_estimate"]
+__all__ = ["admission", "admission_demand", "placement", "roles_runtime", "work_estimate"]
 
 
 def __getattr__(name):

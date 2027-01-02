@@ -825,6 +825,12 @@ For **durable execution** that must survive session closure or process restart, 
 - `terminal(background=true, persist_on_release=true)` — a shell command that outlives its session (session end, `/new`, compression). A gateway or host shutdown still ends it.
 :::
 
+### One commit per unit (`commit_folders.enabled`)
+
+On a source checkout that an update rewrites while work runs, a background unit that loads a module late can mix the old and the new version. `commit_folders.enabled: true` in the root `config.yaml` (default `false`) starts each background unit, and each Kanban worker's stub on the board's host, from a folder of its own commit: `runtime/hermes-agent-commits/gen-<commit>` under the Hermes root. The folder is the checkout's `HEAD`; uncommitted edits in the checkout are not in it. The setting is read at every start, so neither turning it on nor off needs a restart, and the gateway itself keeps running from the checkout.
+
+The first start after an update builds the folder and waits at most 4 seconds for it. The very first folder takes longer, up to a minute or so; each later one is a copy-on-write copy of the one before it where the disk supports that. A start that gets no folder uses the checkout, as with the setting off, and logs one `PHASE=commit_folder start=checkout` line with the reason. Each build then removes the folders no process uses, except the newest and any chosen in the last 10 minutes. With 12 folders in use (about 4.4 GB), or less than 10 GB free on the disk, none is built. Not available on native Windows or when Hermes manages its own Python packages (`hermes pm`).
+
 ## Key Properties
 
 - Each subagent gets its **own terminal session** (separate from the parent)

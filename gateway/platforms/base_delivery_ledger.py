@@ -73,7 +73,13 @@ async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_conten
 
 async def clear_turn_marker(adapter: Any, event: Any) -> None:
     """Clear the crash marker handed to this delivery lifecycle. Before a ledgered send this is all that
-    happens: the drain stays asleep until the reply is out (``BasePlatformAdapter._release_turn_marker``)."""
+    happens: the drain stays asleep until the reply is out (``BasePlatformAdapter._release_turn_marker``).
+
+    A turn that a gateway stop cancels keeps its marker: the agent's thread runs on and can still store the reply,
+    which nobody is left to send. The next start finds it by the marker."""
+    task = asyncio.current_task()
+    if task is not None and task.cancelling() and getattr(adapter.gateway_runner, "_draining", False) is True:
+        return
     if (getattr(event, "_turn_marker_handoff", False) and getattr(event, "_gateway_active_turn_token", None)
             and adapter.gateway_runner is not None):
         await adapter.gateway_runner._clear_durable_active_turn(event)

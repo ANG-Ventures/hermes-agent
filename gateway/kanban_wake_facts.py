@@ -164,7 +164,7 @@ def _read_card(entry: dict) -> tuple[str, list, list]:
     from hermes_cli.kanban_output import _fmt_ts
 
     task_id, board = entry["task_id"], entry.get("board") or "default"
-    card = read_wake_card(task_id, int(entry["event_id"]), board=board)
+    card = _ow._fresh.on_board(entry, read_wake_card, task_id, int(entry["event_id"]), board=board)
     with kb.scoped_current_board(board):
         found = kb.read_card_runs(task_id)
     task, comments = card.task, card.comments

@@ -5600,7 +5600,7 @@ def _run_cron_write_guard(job: dict[str, Any], op: str) -> None:
 
     try:
         proc = subprocess.run(
-            [str(guard), op], input=json.dumps(job, default=str), capture_output=True,
+            [str(guard), op], input=json.dumps(_apply_skill_fields(job), default=str), capture_output=True,
             text=True, encoding="utf-8", errors="replace", timeout=CRON_WRITE_GUARD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         raise ValueError(
@@ -6180,7 +6180,10 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
                 updates["model"], allow_flagship_reason=updates.get("allow_flagship_reason")
             )
 
-        updated = _apply_skill_fields({**job, **updates})
+        merged = {**job, **updates}
+        aligned = _apply_skill_fields(merged)  # a malformed stored value raises here, before the save
+        # Without a named skill the fill would be an edit of the tracked jobs.json.
+        updated = aligned if {"skill", "skills"}.intersection(updates) else merged
         # A legacy row persisted before this guard may still hold "auto"; any update of
         # it heals the MERGED record so the write cannot carry the sentinel forward
         # (e.g. a no_agent=False flip).
@@ -6233,7 +6236,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
                 updated.get("monitor_url") or None,
                 bool(updated.get("no_agent")),
                 _normalize_job_optional_text(updated.get("script")))
-        if any(k in updates for k in _PAYLOAD_FIELDS) and job_payload_is_empty(updated):
+        if any(k in updates for k in _PAYLOAD_FIELDS) and job_payload_is_empty(_apply_skill_fields(updated)):
             raise ValueError(EMPTY_PAYLOAD_ERROR)
         if {"timezone", "grace_minutes"}.intersection(updates):
             validate_schedule_knobs(
@@ -7346,6 +7349,8 @@ def claim_job_for_fire(
                 save_jobs(jobs)
             return False
         was_enabled = job.get("enabled", True)
+        # Filled in the run's copy only, so an empty payload is seen; a malformed value raises unclaimed.
+        skills = _normalize_skill_list(job.get("skill"), job.get("skills"))
         if force:
             _activate_job_record(job)
         # Per-acquisition token: a process may legitimately reclaim its own stale lease, and the
@@ -7359,7 +7364,8 @@ def claim_job_for_fire(
             _journal_toggled(was_enabled, job, reason="forced run")
         if not return_job:
             return True
-        claimed = dict(copy.deepcopy(job), _scheduled_instant=instant)
+        claimed = dict(copy.deepcopy(job), _scheduled_instant=instant, skills=skills,
+                       skill=skills[0] if skills else None)
         if _occurrence_mode() == "on" and _split_store() and not _jobs_lock_state.occ_unavailable:
             # Admission rollback compares this snapshot to the persisted schedule.
             claimed.pop(NEXT_RUN_EXPR_KEY, None)
@@ -7909,8 +7915,12 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     from cron.dispatch_hold import grace_starts_at
     from cron.missed_runs import _book_missed, job_catches_up
 
-    overdue_s = _elapsed_seconds(d.scan.now, d.next_run_dt)
+    overdue_s = late_s = _elapsed_seconds(d.scan.now, d.next_run_dt)
+    if not manual_run and (due := extra_fire.waits_since(d.job)):  # a boot can have moved the slot; its run is late all the same
+        late_s = max(overdue_s, _elapsed_seconds(d.scan.now, due))
     if overdue_s <= ONESHOT_GRACE_SECONDS:
+        if late_s > ONESHOT_GRACE_SECONDS:
+            d.job[LATE_FIRE_KEY] = int(late_s)
         return False
     cron_dir, due_at = _current_cron_store().cron_dir, d.next_run_dt.timestamp()
     claim = d.job.get("run_claim")
@@ -7920,7 +7930,7 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     d.outage = store_health.outage_covers(cron_dir, due_at, ONESHOT_GRACE_SECONDS) or bool(
         isinstance(claim, dict) and claim.get("outage") and not d.job.get("fire_claim"))
     if d.outage:
-        d.job[LATE_FIRE_KEY] = int(overdue_s)
+        d.job[LATE_FIRE_KEY] = int(late_s)
         return False
     catchup_s = _oneshot_catchup_seconds()
     # A run before this slot (a run-now, ``extra_fire.settle``) is not a run of it.
@@ -7928,7 +7938,7 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     ran = last_run is not None and _instant_after(last_run, d.next_run_dt)
     if (unclaimed and not manual_run and overdue_s <= catchup_s and not ran
             and d.job.get("catch_up") is not False):
-        d.job[LATE_FIRE_KEY] = int(overdue_s)
+        d.job[LATE_FIRE_KEY] = int(late_s)
         logger.warning(
             "Job '%s': one-shot due %s is %.0f min past due (inside the %ds restart catch-up "
             "window) — firing late now",
@@ -7941,16 +7951,10 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         return False
     if job_catches_up(d.job):
         if unclaimed and not manual_run:
-            d.job[LATE_FIRE_KEY] = int(overdue_s)
+            d.job[LATE_FIRE_KEY] = int(late_s)
         logger.info("Job '%s' missed its one-shot time %s; firing it once now (catch_up on).",
                     d.label, d.next_run)
         return False
-    if unclaimed and (raw := d.scan.find(d.job["id"])) and extra_fire.drop_expired(raw):
-        logger.warning("Job '%s': the run-now asked for at %s was not started within its grace; dropped. The job is "
-                       "still due at %s", d.label, d.next_run, raw["next_run_at"])
-        _note_occurrence(d.job["id"], ended="missed")
-        d.scan.needs_save = True
-        return True
     if unclaimed:
         from cron.jobs_oneshot_diagnostics import write_missed
 
@@ -7962,6 +7966,28 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         d.scan.on_saved.append(lambda job=d.job: record_cron_missed(job))
         d.scan.on_saved.append(lambda job=d.job, first=d.next_run: _book_missed(
             job, 1, first, "one-shot past its grace window; catch-up off", capped=False))
+    return True
+
+
+def _drop_expired_run_now(job: dict[str, Any], scan: _DueScan) -> bool:
+    """``extra_fire.drop_expired`` on the stored record and on *job*, so this scan goes on with the slot under it. True:
+    there is none, as the job's own run is over. The record ends here, for it is not a reminder that never ran."""
+    asked, raw = job.get("next_run_at"), scan.find(job["id"]) if extra_fire.queued(job) else None
+    if raw is None or not extra_fire.drop_expired(raw, scan.now):
+        return False
+    job["next_run_at"] = raw["next_run_at"]
+    extra_fire.drop_markers(job)
+    logger.warning("Job '%s': the run-now asked for at %s was not started within its grace; dropped. %s",
+                   job.get("name", job["id"]), asked,
+                   f"The job is still due at {raw['next_run_at']}" if raw["next_run_at"] else "Its own run is over")
+    _note_occurrence(job["id"], ended="missed")
+    scan.needs_save = True
+    if raw["next_run_at"]:
+        return False
+    from cron.shutdown_replay import _claimed_attempt
+
+    run = _claimed_attempt(str(job["id"]), {"at": asked})
+    _settle_completed_oneshot(job, scan, run.get("finished_at") or run["claimed_at"])
     return True
 
 
@@ -8006,6 +8032,13 @@ def _oneshot_dispatch_limit_reached(job: dict[str, Any], scan: _DueScan) -> bool
     from cron.jobs_oneshot_diagnostics import write_wedged
     write_wedged(job)
     return True
+
+
+def _restore_taken_off(job: dict[str, Any], scan: _DueScan, rows: Optional[list]) -> Optional[str]:
+    """``_restore_unclaimed_slot``, or its form by *rows*, the job's open occurrence rows, where they decide."""
+    if rows is None:
+        return _restore_unclaimed_slot(job, scan)
+    return _restore_dispatch(job, scan, occurrence_store.unclaimed_dispatch(job, rows, scan.now))
 
 
 def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str]:
@@ -8086,12 +8119,10 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
     ):
         return False
 
+    if _drop_expired_run_now(job, scan):
+        return False
     rows = _jobs_lock_state.occ_rows.get(str(job["id"]))
-    if rows is None:
-        restored = _restore_unclaimed_slot(job, scan)
-    else:
-        restored = _restore_dispatch(job, scan, occurrence_store.unclaimed_dispatch(job, rows, now))
-    next_run = restored or job.get("next_run_at") or _recover_missing_next_run(job, scan)
+    next_run = _restore_taken_off(job, scan, rows) or job.get("next_run_at") or _recover_missing_next_run(job, scan)
     if not next_run:
         return False
     # A pinned job's stored instant must be normalized into ITS zone: the cron repair and

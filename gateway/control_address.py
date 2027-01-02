@@ -42,3 +42,14 @@ def control_address(runner: Any, params: dict) -> ControlAddress:
     sub = {"chat_id": chat_id, "chat_type": chat_type,
            **{name: str(params.get(name) or "").strip() for name in ("thread_id", "user_id", "user_id_alt", "scope_id")}}
     return ControlAddress(platform, adapter, sub, profile)
+
+
+def with_workspace(runner: Any, adapter: Any, sub: dict) -> dict:
+    """*sub* with the Slack workspace that only the adapter knows, in row mode. The contention gate and the lookup both
+    take it from here: a profile route on the workspace then gives both the same profile."""
+    from gateway.kanban_home_link import wake_mode
+    from gateway.kanban_watchers_notifier import _wake_scope_id
+
+    if wake_mode(runner)[0] != "on":
+        return sub
+    return {**sub, "scope_id": sub["scope_id"] or _wake_scope_id(adapter, sub)}

@@ -1,12 +1,36 @@
-"""What ``/retry`` must not take away with the answer it replaces: notices that arrived on their own. Pure."""
+"""What ``/retry`` sends again, and what it must not take away with the answer it replaces: notices that arrived on
+their own. Pure."""
 from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+from session_rules import origin
 from session_rules.display_kinds import MACHINERY_DISPLAY_KINDS
-from session_rules.turns import ABSORBED_MESSAGE_UIDS, message_uid_or_none, uid_list, user_originated_turn_view
+from session_rules.turns import (
+    ABSORBED_MESSAGE_UIDS, _opens_with_replay_frame, _without_replay_frame, message_uid_or_none, opened_turn,
+    restates_inflight_request, uid_list, user_originated_turn_view,
+)
 
 Row = dict[str, Any]
+
+
+def as_opener(row: Row) -> Row:
+    """*row* as a client's /retry reads it: without its display kind when it opened a turn (``opened_turn``). The kind of
+    a gateway's wake says that nobody typed it, not that it asks nothing. The chat's own /retry does not read rows so:
+    it leaves a notice where it is (``plan_retry``)."""
+    if not row.get("display_kind") or not opened_turn(row):
+        return row
+    return {key: value for key, value in row.items() if key != "display_kind"}
+
+
+def without_replay_frame(content: Any, row: Row) -> Any:
+    """*content*, which a client's /retry sends of the stored *row*, without the compressor's words to the model in front
+    of a restated request: a request stored as parts (one with an image) gets them again at each restatement. As stored
+    unless ``records.message_origin`` is on."""
+    if origin.switched_on() and restates_inflight_request(row):
+        while _opens_with_replay_frame(content):
+            content = _without_replay_frame(content)
+    return content
 
 
 def _is_notice(row: Mapping[str, Any]) -> bool:
@@ -27,12 +51,12 @@ def _last_typed(history: Sequence[Row], rows: Sequence[Row]) -> tuple[int | None
     """``(index in history, index in rows)`` of the last typed message. Read from the stored rows: in the repaired
     replay a notice joined in front of it can make the whole row read as machinery."""
     for at in range(len(rows) - 1, -1, -1):
-        if (uid := message_uid_or_none(rows[at])) and user_originated_turn_view(rows[at]) is not None:
+        if (uid := message_uid_or_none(rows[at])) and user_originated_turn_view(rows[at], requests=True) is not None:
             index = next((i for i, row in enumerate(history) if uid in _uids(row)), None)
             if index is not None:
                 return index, at
     return next((i for i in range(len(history) - 1, -1, -1)
-                 if user_originated_turn_view(history[i]) is not None), None), None
+                 if user_originated_turn_view(history[i], requests=True) is not None), None), None
 
 
 def plan_retry(history: Sequence[Row], rows: Sequence[Row]) -> tuple[list[Row], int, list[Row]] | None:
@@ -53,7 +77,7 @@ def plan_retry(history: Sequence[Row], rows: Sequence[Row]) -> tuple[list[Row], 
     target = history[index]
     uids = _uids(target)
     joined = [i for i, row in enumerate(rows) if message_uid_or_none(row) in uids]
-    if user_originated_turn_view(target) is None or any(_is_notice(rows[i]) for i in joined):
+    if user_originated_turn_view(target, requests=True) is None or any(_is_notice(rows[i]) for i in joined):
         history = [*history[:index], *(rows[i] for i in joined if i < at), rows[at]]
         index = len(history) - 1
     kept: list[Row] = []

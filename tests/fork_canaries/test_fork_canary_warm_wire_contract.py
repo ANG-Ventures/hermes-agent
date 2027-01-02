@@ -3,7 +3,7 @@
 The fork's voice hub (pipecat-house-voice ``server/tier3_warm_client.py``) drives this gateway over
 ``/api/ws``. The 2026-10-01 upstream parity merge (2d966948b0, #1624) replaced ``tui_gateway/contracts``
 with ``extra="forbid"`` models that did not know two fork params: ``session.create`` ``cache_scope``
-and ``prompt.submit`` ``room``. Nothing in this repo failed; on ACE-AI every tier-2 voice turn
+and ``prompt.submit`` ``room``. Nothing in this repo failed; on a pool host every tier-2 voice turn
 answered 4000 for ~30 min (t_f146c725). This file is the test that goes red on the NEXT such merge
 before it ships.
 

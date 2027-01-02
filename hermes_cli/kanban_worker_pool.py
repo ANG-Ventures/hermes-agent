@@ -5,7 +5,9 @@ KWLB v0.1 (PRD ``plans/2026-10-03_kanban-worker-load-balancing-PRD.md`` §5.1-§
 Hosts come from two files under the fleet root (``<kanban_home>/fleet``):
 
 * ``fleet-roles.json``: role ``kanban-worker`` = ``{"slots": N}`` (schema 1,
-  the same validators as the CI and Prism readers);
+  the same validators as the CI and Prism readers), each host's ``state`` and
+  ``last_change`` from ``<kanban_home>/state/fleet-roles-runtime.json``
+  (``roles_runtime.overlay``, t_7652703f);
 * ``kanban-pool.json``: the kanban sidecar (``priority``, ``capacity_pct``,
   ``studio_only`` (deny-list: every other profile is a pool profile) or the
   legacy ``profiles`` allow-list, ``studio_bound_skills``, ``hosts.<id>.{enabled, absence,
@@ -62,7 +64,9 @@ from hermes_cli import kanban_placement_reasons as _reasons
 from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
 from hermes_cli.config_backend import config_exists
+from hermes_cli.fleet_placement import roles_runtime
 from hermes_cli.kanban_coordinator import fed, key_here
+from hermes_cli.kanban_home_files import retired_names
 from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
 
 logger = logging.getLogger(__name__)
@@ -182,10 +186,10 @@ CI_HOSTS_FILE = "ci-hosts.json"
 
 # Card-body signals that the work needs the Studio's signed-in browser or GUI
 # session (card t_3e6c9b2b; incident t_79436ebf placed a ":9222/:9224 on the
-# Studio" card on ace-media). The NARROW list from the placement spec
+# Studio" card on a pool host). The NARROW list from the placement spec
 # (Obsidian "Fleet Work Placement -- Host Affinity and Continuation" s2.3):
 # a bare or loopback CDP port (``:9222``, ``localhost:9223``, never
-# ``http://ace-ai:9222``, a remote browser is not Studio state), "signed-in
+# ``http://host-a:9222``, a remote browser is not Studio state), "signed-in
 # browser", "add to cart", peekaboo. A bare ``CDP`` matched 460 of 5,350
 # card bodies in 14 days, mostly infra, and is deliberately NOT a signal.
 STUDIO_BODY_RE = re.compile(
@@ -193,7 +197,7 @@ STUDIO_BODY_RE = re.compile(
     re.IGNORECASE)
 # Studio-only resources a card body names (card t_aea826a9: t_dec6d40f named
 # the vault + skills-shared, t_6af0c092 the relay logs + a sub-vps ssh; both
-# spilled to ci-box and blocked). THE one table: ``card_needs`` derives a
+# spilled to a CI host and blocked). THE one table: ``card_needs`` derives a
 # card's needs from it, the reach matrix row's ``caps`` says which needs a
 # worker host covers, and hermes-home's kanban_pool_lint imports both.
 # Over 14 days (5,045 bodies) the table matched 1,000; the bare words
@@ -208,7 +212,7 @@ CARD_NEEDS: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
     ("studio_launchd", re.compile(r"\blaunchctl\b|Library/LaunchAgents\b")),
     # t_40abb42b: the card RUNS something in the Studio's live home tree
     # (t_50f2fa37 said run `~/.hermes/scripts/dpx-alias-key-leak-lint.py`,
-    # spilled to ci-box, which has no ~/.hermes, and blocked). An executor
+    # spilled to a CI host, which has no ~/.hermes, and blocked). An executor
     # word right before a HOME-ABSOLUTE scripts/config/state/var path; a
     # repo-relative ``scripts/x.py`` or a bare path mention is not a need.
     # 14 days, 7,124 bodies: a bare mention matched 515 (48 placed
@@ -414,10 +418,9 @@ def _read_json(path: Path):
 
 
 def derived_profiles(profiles_dir: Path, studio_only: Iterable[str]) -> Tuple[str, ...]:
-    """Pool profiles under the deny-list (t_7b1eca07): every named profile with a
-    ``config.yaml`` under ``profiles_dir``, minus ``studio_only``, sorted. A
-    native-command lane in the result is still refused by ``portable()``."""
-    deny = {s.strip().lower() for s in studio_only or ()}
+    """Pool profiles under the deny-list (t_7b1eca07), sorted: every named profile with a ``config.yaml``, minus
+    ``studio_only`` and what the board's first home stopped sending. ``portable()`` still refuses a native lane."""
+    deny = {s.strip().lower() for s in studio_only or ()} | retired_names(profiles_dir)
     try:
         names = sorted(p.name for p in Path(profiles_dir).iterdir()
                        if not p.name.startswith(".") and config_exists(p / "config.yaml"))
@@ -431,12 +434,15 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
     pool plus a warning."""
     fleet_dir = Path(fleet_dir)
     try:
-        roles_doc = _read_json(fed(fleet_dir / ROLES_FILE))
+        roles_path = fed(fleet_dir / ROLES_FILE)
+        roles_doc = _read_json(roles_path)          # takes a BOM, which roles_runtime.load refuses; read before the state
+        if isinstance(roles_doc, dict) and isinstance(roles_doc.get("hosts"), dict):
+            roles_doc = roles_runtime.overlay(roles_path, roles_doc)
         sidecar = _read_json(fleet_dir / SIDECAR_FILE)
     except (OSError, ValueError) as exc:
         return PoolConfig(warnings=(f"kanban pool: unreadable pool file: {exc}",),
                           refused="unreadable")
-    warnings: List[str] = []
+    warnings = [f"kanban pool: {h}: state {v!r} reads as draining" for h, v in getattr(roles_doc, "unknown", {}).items()]
     try:
         roles = {}
         if roles_doc is not None:
@@ -474,10 +480,10 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
                           refused="sidecar")
     prio: List[str] = sidecar["priority"]
     rows: dict = sidecar["hosts"]
-    gprofiles = tuple(sidecar.get("profiles") or ())
     # studio_only binds EVERY list a host serves, per-host overrides included,
-    # so no row can re-admit a denied profile (Prism 34f523dde2d6).
-    deny = {s.strip().lower() for s in sidecar.get("studio_only") or ()}
+    # so no row can re-admit a denied profile (Prism 34f523dde2d6), nor one the first home stopped sending.
+    deny = {s.strip().lower() for s in sidecar.get("studio_only") or ()} | retired_names(fleet_dir.parent / "profiles")
+    gprofiles = tuple(p for p in sidecar.get("profiles") or () if p.lower() not in deny)
     if "studio_only" in sidecar:
         # Deny-list (t_7b1eca07): every live profile is a pool profile unless the
         # sidecar keeps it on the Studio, so a new profile never lands Studio-bound.
@@ -742,7 +748,7 @@ def read_reach_users(fleet_dir: Path) -> Dict[str, str]:
 
 _HOST_TOKEN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 # The ssh-shaped ways a body drives a host (t_696a9a06, t_f1b135a8). A bare
-# word is prose: "ci-box burst 2/6" or "the ci-box build sheet" drive nothing,
+# word is prose: "host-a burst 2/6" or "the host-a build sheet" drive nothing,
 # and neither does a word that merely FOLLOWS a verb ("ssh in and check the ai
 # lane", "rsync the media library"): only the TARGET position binds.
 #   ssh/sftp/mosh [opts] [user@]<alias> ...      (first non-option operand)
@@ -837,7 +843,7 @@ _USER_AT_HOST_RE = re.compile(rf"(?<![\w.@-])([A-Za-z_][\w.-]*)@({_HOST_TOKEN})"
 
 def ssh_target_logins(body: Optional[str]) -> Dict[str, frozenset]:
     """``{target: logins}``: every login a body names for an ssh target, keyed by
-    the lower-cased target (``ssh ace@ci.ace`` -> ``{"ci.ace": {"ace"}}``). Read
+    the lower-cased target (``ssh me@host-a`` -> ``{"host-a": {"me"}}``). Read
     from ``user@host`` anywhere (ssh, scp, rsync, ``-H``) and from ``-l user`` on
     ssh/sftp. Over-reading only narrows self-reach, never widens it."""
     out: Dict[str, set] = {}
@@ -886,7 +892,7 @@ def _ssh_shaped_hosts(line: str) -> List[str]:
             t = _ssh_target(rest, verb)
             if t:
                 out.append(t)
-    # A verbless ``ace-ai:/path`` still binds a separator-bearing alias; the
+    # A verbless ``host-a:/path`` still binds a separator-bearing alias; the
     # \0 mark tells host_bound_targets it is verbless so a WORD alias never
     # binds this way (``ci:lint``, ``media:...`` in prose).
     out += [f"\0{h}" for h in _SCP_RE.findall(line)]
@@ -989,10 +995,10 @@ def known_ssh_hosts(fleet_dir: Path, *, ssh_config: Optional[Path] = None) -> Op
     return cfg | frozenset(reached)
 
 
-# A declared reach target (t_efd1497a): ``reach: dell-rugged`` / ``reach: ci-box, nas-fleet``. Only this line (or a
+# A declared reach target (t_efd1497a): ``reach: host-a`` / ``reach: host-a, host-b``. Only this line (or a
 # skill the index marks fleet-ssh / a manifest target) binds host_reach in :func:`reach_allowed_hosts`. An ssh example
 # in prose (what :func:`host_bound_targets` reads) is reported by :func:`host_reach_prose` and does not pin (Apollo 2026-11-19:
-# t_a0f9580e, a design-only card, was held on host_reach for quoting ``ssh root@dell-rugged true``).
+# t_a0f9580e, a design-only card, was held on host_reach for quoting ``ssh root@host-a true``).
 REACH_LINE_RE = re.compile(r"^[ \t]*reach:[ \t]*(.*?)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
 _REACH_NOTE_RE = re.compile(r"\s(?:\u2014|\u2013|--|#)|[(#]")
 
@@ -1030,9 +1036,9 @@ def host_bound_targets(body: Optional[str], skills: Iterable[str], aliases: Iter
     a body line that addresses a probed ssh alias in an ssh shape), and which aliases it names. A skill-bound card with
     no named alias has targets ``()``: it needs a host that reaches EVERYTHING the matrix probed.
 
-    Only ssh-shaped mentions count (``ssh [opts] [user@]ace-ai``,
-    ``ace-ai:/path``, ``-H ace-ai``), never a bare word: "ci-box burst 2/6"
-    or "the ci-box build sheet" is prose (t_696a9a06). Aliases compare whole,
+    Only ssh-shaped mentions count (``ssh [opts] [user@]host-a``,
+    ``host-a:/path``, ``-H host-a``), never a bare word: "host-a burst 2/6"
+    or "the host-a build sheet" is prose (t_696a9a06). Aliases compare whole,
     never as substrings. A ``host:<pin>`` line is not a target when it IS a
     pin (``any``, ``studio`` or one of ``pin_hosts``).
 
@@ -1132,7 +1138,7 @@ def access_bound_cap(body: Optional[str], aliases: Iterable[str], *,
     for a probed alias, with :func:`host_bound_targets`' discipline: only the
     ssh TARGET binds, aliases compare whole, a word-shaped alias must be a
     known ssh host, a ``host:<pin>`` line is never a target. ``<host>`` is the
-    canonical pin of the alias when ``canon`` names one (``ci`` -> ``ci-box``).
+    canonical pin of the alias when ``canon`` names one (``a`` -> ``host-a``).
 
     ``control-plane-read``: an explicit ``requires: control-plane-read`` line only
     (t_b720fdea). A LIVE path-shaped mention of kanban.db, gateway.log,
@@ -1204,8 +1210,8 @@ def reaching_hosts(reach: Mapping[str, Mapping[str, int]], targets: Iterable[str
     A host reaches ITSELF (t_8c580b20): a target that is the row's own host id,
     or an alias ``canon`` (``{alias: canonical pin}``, :func:`pin_aliases`)
     resolves to it, counts as reached. The writer records rc 255 there (a host
-    has no ssh alias to itself), which kept a card reading ci-box state off
-    ci-box (t_b58d9b08). Only a fresh row counts, as for every other target.
+    has no ssh alias to itself), which kept a card reading a CI host's state off
+    that host (t_b58d9b08). Only a fresh row counts, as for every other target.
 
     The self rule holds only for the worker's own account, judged on the
     EFFECTIVE login (operator ruling, Apollo 2026-11-20): the logins the body
@@ -1213,14 +1219,14 @@ def reaching_hosts(reach: Mapping[str, Mapping[str, int]], targets: Iterable[str
     ``-l``, ``-o User=``), else the user the alias resolves to in that host's
     ssh config (``config_logins[host][alias]``, :func:`read_reach_logins`).
     Every one must be that host's worker login: ``host_users[host]``
-    (:func:`worker_logins`, the sidecar's per-host ``ssh_user``), else ``self_user``. ``ssh ace@ci.ace`` is user ace, and a bare
-    ``ssh ci.ace`` whose config sets ``User fleetw`` is fleetw: a worker placed
-    on ci-box is kanbanw, so neither self-reaches; a peer whose fresh row
+    (:func:`worker_logins`, the sidecar's per-host ``ssh_user``), else ``self_user``. ``ssh me@host-a`` is user me, and a bare
+    ``ssh host-a`` whose config sets ``User other`` is other: a worker placed
+    on host-a is the worker login, so neither self-reaches; a peer whose fresh row
     proves the alias takes the card. No recorded config login: no self-reach.
     The rule covers EVERY alias of that host the body names, not only the
-    targets (``body_aliases`` plus the ``logins`` keys): ``reach: ci-box`` as
-    kanbanw next to ``ssh ace@ci.ace ...`` is a step as ace on ci-box, so
-    ci-box needs a real rc 0 (round-4 reader repro, Apollo 2026-11-20).
+    targets (``body_aliases`` plus the ``logins`` keys): ``reach: host-a`` as
+    the worker next to ``ssh me@host-a ...`` is a step as me on host-a, so
+    host-a needs a real rc 0 (round-4 reader repro, Apollo 2026-11-20).
     """
     want = tuple(targets) or tuple(aliases)
     if not want:
@@ -1273,7 +1279,7 @@ def card_pin(body: Optional[str]) -> Optional[str]:
 def resolve_pin(body: Optional[str], known_hosts: Iterable[str],
                 aliases: Optional[Mapping[str, str]] = None) -> Tuple[Optional[str], Optional[str]]:
     """``(pin, ignored)``. A pin is ``any``, the Studio (``studio``,
-    ``mac-studio``, ``local``, this machine's short hostname) or a host the
+    ``STUDIO_HOST``, ``local``, this machine's short hostname) or a host the
     pool registry knows, by id or by an alias in ``aliases`` (``{word:
     canonical}``, :func:`pin_aliases`); the CANONICAL pin is returned. Any
     other ``host: <word>`` line is not a pin: ``pin`` None, the word
@@ -1697,7 +1703,7 @@ def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
     ``()``. ``pool`` needs ``reach``, ``reach_aliases`` and ``hosts``.
 
     ``targets`` (``{skill: host}``) are the hosts a skill manifest says the
-    work targets (``host_affinity: ace-ai``, card t_9eeb9c40): they bind the
+    work targets (``host_affinity: host-a``, card t_9eeb9c40): they bind the
     card and join the named targets. A target the matrix never probed has no
     rc 0 anywhere, so it fails closed (stays local). A skill-bound card with
     no named alias still needs a host that reaches EVERYTHING."""
@@ -1722,7 +1728,7 @@ def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
     base = named
     if bound and not named:
         # Unnamed host-bound skill (t_641d1ab8): the pool host the body names
-        # ("on ACE-AI", ``host: ace-ai``) is the target; only with none, every
+        # ("on HOST-A", ``host: host-a``) is the target; only with none, every
         # alias SOME pool host reaches. An alias nobody reaches (haos, unifi at
         # rc 255 everywhere) would hold every such card forever.
         if requirements is None:
@@ -1776,7 +1782,7 @@ def prose_reach_preference(*, body: Optional[str], skills: Iterable[str], pool,
 def body_host_targets(body: Optional[str], pool) -> Tuple[str, ...]:
     """Pool hosts a body names, as canonical ids: a ``host:`` pin to a pool
     host, then every whole-word mention of a pool host id or a separator-
-    bearing registry alias (``ACE-AI``, ``ci.ace``) outside the origin/lineage
+    bearing registry alias (``HOST-A``, ``a.lan``) outside the origin/lineage
     header. ``ace-media-boot-heal.service`` is no mention (the id must end at
     a non-word, non-dash char). Word-shaped aliases (``ci``, ``media``) never
     count: they are English."""
@@ -1890,10 +1896,10 @@ def identity_args(path: Optional[str]) -> List[str]:
     would log in past the worker wrapper. A keyed connection also opts out of any ControlMaster
     (t_3911e84c): one that reuses a master never authenticates, so on an owner login it would ride
     the operator's own ~/.ssh/cm master past the wrapper, or open the master the operator's own
-    ssh then rides as a worker. A direct handshake measured 0.13 s Studio -> ace-ai.
+    ssh then rides as a worker. A direct handshake measured 0.13 s Studio -> a pool host.
     An unreadable key turns every auth method off: ssh would warn and log in with the
     IdentityFile the user's ssh_config names for the host, i.e. the owner's own key
-    (measured Studio -> ace@192.168.1.216: FLEET_WORKER_SESSION unset, rc 0)."""
+    (measured Studio -> <owner>@<pool host>: FLEET_WORKER_SESSION unset, rc 0)."""
     if not path:
         return []
     path = os.path.expanduser(path)  # os.access() reads a literal "~/..." as missing (a04c57100fc5)
@@ -2111,10 +2117,10 @@ def _probe_once(h: PoolHost, runner: Callable, *,
 
 
 # -- probe failure vs host down (t_64342f07) ----------------------------------
-# 2026-11-06: 31 ready cards waited ``pool_unavailable (ci-box: host
-# unreachable; ace-media: host unreachable)`` while both hosts answered ssh in
+# 2026-11-06: 31 ready cards waited ``pool_unavailable (host-a: host
+# unreachable; host-b: host unreachable)`` while both hosts answered ssh in
 # <2 s. The probe rides the ~/.ssh/config ControlMaster mux; a stale master
-# (ace-media, after a reboot) or a cold handshake on a loaded box (ci-box,
+# (after a reboot) or a cold handshake on a loaded box (the CI host,
 # 39 s) failed every tick. So: a failed muxed probe is retried ONCE on a direct
 # connection (no mux, longer handshake budget), and a host that answered
 # recently keeps its last sample for PROBE_GRACE_FAILS ticks before it reads
@@ -2233,7 +2239,7 @@ def probe_host(h: PoolHost, runner: Callable = subprocess.run, *,
 
 def _drop_stale_master(h: PoolHost) -> None:
     """The muxed probe failed and a direct one answered: the ControlMaster is
-    stale (ace-media 2026-11-06). Ask it to exit so the next tick re-masters;
+    stale (a pool host 2026-11-06). Ask it to exit so the next tick re-masters;
     best effort, bounded. A keyed host never used a master, and the one at its
     user@host is the operator's own session (t_3911e84c): leave it alone."""
     if h.ssh_identity:
@@ -2274,7 +2280,7 @@ def board_fault(host: str, board: str, *, now: Optional[float] = None) -> Option
 # -- per-host spawn-unreachable backoff (t_62763de9) --------------------------
 # A spawn whose ssh to the pool host failed at the TRANSPORT (rc 255: the host
 # is off the LAN, asleep, roaming) skips that host for HOST_FAULT_SECONDS, on
-# every board: the probe may have answered once this tick (mbp-2026 2026-12-01
+# every board: the probe may have answered once this tick (a laptop, 2026-12-01
 # 00:02 came up, then timed out) or still hold a grace sample, and a card that
 # lands there fails its mkdir. Unpinned cards fall through to the next host;
 # a card pinned to it reads ``pin_host_unreachable``. In-process, like the

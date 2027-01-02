@@ -16,7 +16,8 @@ What replay restores, and what it deliberately does not:
   the full text, so threads written after the snapshot come back. On
   2026-09-21 the subs-ace comment threads were the ONLY unrecoverable part of
   the wipe (card t_357330bf); everything else could be reconstructed. A comment
-  keeps its id, which events and records refer to.
+  keeps its id, which events and records refer to. When another comment has that id,
+  it gets a new one, and so does its event.
 * **Status / lifecycle events** are replayed into ``task_events`` so the
   audit trail is continuous across the restore seam.
 * **Close conditions** come back from ``close_condition`` records, each the whole
@@ -33,16 +34,21 @@ What replay restores, and what it deliberately does not:
   operator rather than half-invented -- inventing a plausible-looking row is
   exactly the failure mode this card is about.
 
-Which lines are replayed: those later than the snapshot's newest second, and those
-that stand in the file after the line of the snapshot's newest event, whatever
-the clock said when they were written. The event and its line have the same random
-``line_id``.
+Which lines are replayed: those written after the line of the snapshot's newest
+event, whatever the wall clock said. The event and its line have the same random
+``line_id``, and ``mono`` orders two lines. Where one of the two has no ``mono`` (an
+older build wrote it), a line counts as later by its place in the file or by its time.
+When that event has no line at all (raw SQL wrote it, or the journal was off), the newest
+event that has one takes its place, and ``mono`` says whether a line came after the second
+of the event without a line. Three cases are left to the time alone, later than the snapshot's
+newest second: none of the newest 10,000 events has a line, the clock was set back between
+the two events, or the line is from a later boot than the event that has one.
 
 Replay is idempotent: re-running against the same snapshot and journal produces
 the same DB. A comment is present when its id is taken and (task_id, author,
-body, created_at) match, or when they match under another id and the snapshot has
-the event of this post (an earlier recovery renumbered it); a line without an id is
-matched on those four alone.
+body, created_at) match, or when they match under another id and the snapshot's
+events say that an earlier recovery renumbered it; a line without an id is matched on
+those four alone. An event is present when its ``line_id`` is.
 """
 
 from __future__ import annotations
@@ -171,6 +177,8 @@ def replay_into(
     result = ReplayResult()
     conn = sqlite3.connect(str(into))
     conn.row_factory = sqlite3.Row
+    # The copied checkpoint triggers call this, and no witness speaks of a copy (as in kanban_comment_archive.make_whole).
+    conn.create_function("hermes_linear_checkpoint_dirty", 2, lambda *_: 1)
     try:
         watermark = _snapshot_watermark(conn) if since is None else float(since)
         result.snapshot_ts = watermark
@@ -194,7 +202,7 @@ def replay_into(
         for record in kanban_journal.read_entries(board):
             result.entries_read += 1
             ts = kanban_journal.stamp(record)
-            if ts <= watermark and not closes.after_snapshot(record, since):
+            if not closes.after_snapshot(record, ts > watermark, since):
                 continue
             kind = str(record.get("kind") or "")
             task_id = record.get("task_id")
@@ -238,7 +246,7 @@ def replay_into(
                     dupe_sql += " AND grant_id IS ?"
                     dupe_args.append(grant_id)
                 # An equal comment under another id is a second post, as long as this id is free.
-                comment_id = closes.comment_id(payload)
+                comment_id, event_id = closes.comment_id(payload), closes.post_event(task_id, payload)
                 if closes.has_comment(task_id, payload, conn.execute(dupe_sql, dupe_args)):
                     result.comments_already_present += 1
                     continue
@@ -282,6 +290,7 @@ def replay_into(
                     from hermes_cli.kanban_actors import stamp_comment
 
                     stamp_comment(conn, cur.lastrowid, author=author, proof="none")
+                closes.restored_comment(cur.lastrowid, payload, event_id)   # before the records: they look the event up
                 own_links = board in (None, "", kanban_db.DEFAULT_BOARD)
                 result.links_not_restored += _links_left_out(own_links, task_id, body)
                 # Derived records must never cost recovery the original comment.
@@ -330,7 +339,7 @@ def replay_into(
                     ).rowcount
                 continue
 
-            if closes.took(kind, task_id, payload):
+            if closes.took(kind, task_id, payload, record):
                 continue
 
             # Every other kind is a lifecycle event: replay it so the audit
@@ -342,7 +351,7 @@ def replay_into(
             payload = _event_payload(kind, payload)
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
             run_id = record.get("run_id")
-            if kind in ("placement", "allocation") and run_id is not None:
+            if kind in ("placement", "allocation") and run_id is not None and "unreadable_payload" not in payload:
                 # One placement row per run, as ``_write_placement`` keeps it (t_4b313c15, Prism 12234d70b060):
                 # a full record replaces an ``unrecorded`` placeholder in place, any other prior record stands,
                 # and a run with no row gets one. A (task, kind, second) dedup would keep the placeholder or
@@ -357,11 +366,7 @@ def replay_into(
                         conn.execute("UPDATE task_events SET payload = ? WHERE id = ?", (pl, prior[0]))
                         result.events_restored += 1
                     continue
-            elif closes.had_event(record, conn.execute(
-                "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? "
-                "AND created_at = ?",
-                (task_id, kind, int(ts)),
-            )):
+            elif closes.had_event(record, kind, int(ts)):
                 continue
             cur = conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "

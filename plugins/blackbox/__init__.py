@@ -1107,6 +1107,7 @@ def register(ctx) -> None:
     ctx.register_hook("post_tool_call", _on_post_tool_call)
     ctx.register_hook("on_session_end", _on_session_end)
     ctx.register_hook("on_turn_abandoned", _on_turn_abandoned)
+    ctx.register_hook("on_kanban_dispatch_tick", duet_late.on_dispatch_tick)
     # The slash command lives in commands.py; the loader only calls this
     # package-level register(), so delegate explicitly or /cost never wires in.
     try:

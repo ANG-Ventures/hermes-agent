@@ -735,11 +735,11 @@ def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap, *,
     quoted = requirements is not None and none
     access = [Requirement(cap_of(cap), HARD, ACCESS, f"ssh-root:{alias}")
               for alias, cap in (() if quoted else ssh_root_hits(body, cmap))]
+    # Rows hold what a card declares. What its text implies (a skill it names, a ``sniff`` term) has no row: it follows
+    # this tick's map, so it is read from the text with or without rows. Both must send a card that will use a browser
+    # past a host without one (t_64d5f1e4).
     if requirements is not None:
-        # Named skills are soft; attached skills above always use this tick's index.
         reqs.extend(Requirement(cap_of(w), SOFT, NAMED_SKILL, w) for w in requirements.soft)
-        reqs.extend(access)
-        return reqs, none
     if cmap.index_error is None:
         # Skill names are case-insensitive everywhere in the fleet: the cheap
         # prefilter must not drop "use the Browser-Access skill" (Prism eac2f2e68fe7).

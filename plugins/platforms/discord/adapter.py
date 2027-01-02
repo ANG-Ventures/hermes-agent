@@ -1200,7 +1200,7 @@ from plugins.platforms.discord.standalone_rest import (
     attachment_warnings, forum_result, multipart as _multipart, post_paced as _post_paced,
     read_bytes_limited as _standalone_read_response_bytes_limited)
 from plugins.platforms.discord.adapter_opus import load_opus_codec
-from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message
+from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message, sent_as
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
 from plugins.platforms.discord.adapter_skill_catalog import DiscordSkillCatalogMixin
 from plugins.platforms.discord.adapter_live_gates import DiscordLiveGatesMixin
@@ -3604,8 +3604,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         thread_name = _derive_forum_thread_name(content)
         starter_content = chunks[0] if chunks else thread_name
         opened, send_key = self.__dict__.setdefault("_forum_posts", {}), (metadata or {}).get("send_key")
+        post_key = (str(forum_channel.id), send_key)  # one key may name replies to two forums
         try:
-            thread = opened.get(send_key) or await forum_channel.create_thread(name=thread_name, content=starter_content)
+            thread = opened.get(post_key) or await forum_channel.create_thread(name=thread_name, content=starter_content)
         except Exception as e:
             logger.error("[%s] Failed to create forum thread in %s: %s", self.name, forum_channel.id, e)
             if isinstance(e, TimeoutError) and not request_never_left(e):
@@ -3615,7 +3616,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                                   raw_response={"partial_overflow": True, "post_unconfirmed": True})
             return SendResult(success=False, error=f"Forum thread creation failed: {e}")
         if send_key:
-            opened[send_key] = thread
+            opened[post_key] = thread
             while len(opened) > _FORUM_POSTS_KEPT:
                 del opened[next(iter(opened))]
         thread_channel, thread_id, _starter_msg, message_id = self._forum_thread_parts(thread)
@@ -5447,8 +5448,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         messages, which ones is on disk before its row can be, or a kill during the turn has the next start run the
         others again (6 of 170 in a kill run)."""
         try:
+            await restart_backfill_sweep.split_from_restored(self)
             ids = [*(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
-            if len(ids) > 1 and self._restart_recovery.joined(getattr(event, "message_id", None), ids):
+            if len(ids) > 1 and self._restart_recovery.joined(restart_backfill_sweep.turn_row_id(event), ids):
                 await asyncio.to_thread(self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a joined turn's messages", self.name, exc_info=True)
@@ -6999,11 +7001,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             raise ValueError(f"Blocked unsafe attachment URL (SSRF protection): {att.url}")
         import aiohttp
         from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
+        from gateway.platforms.helpers import ssrf_checked_aiohttp_get
+        from utils.url_safety import create_ssrf_safe_aiohttp_session
         _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
         _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
-        async with aiohttp.ClientSession(**_sess_kw) as session:
-            async with session.get(
-                att.url, timeout=aiohttp.ClientTimeout(total=30), **_req_kw,
+        async with create_ssrf_safe_aiohttp_session(**_sess_kw) as session:
+            async with ssrf_checked_aiohttp_get(
+                session, att.url, first_hop_vetted=True, timeout=aiohttp.ClientTimeout(total=30), **_req_kw,
             ) as resp:
                 if resp.status != 200:
                     raise Exception(f"HTTP {resp.status}")
@@ -7395,9 +7399,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             reply_to_message_id=reply_to_id, reply_to_text=reply_to_text,
             reply_to_author_id=reply_to_author_id, reply_to_is_own_message=reply_to_is_own,
             native_reply=getattr(message, "type", None) == discord.MessageType.reply or None,  # ty: ignore[missing-attribute]  # SDK
-            timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt,
-            channel_context=_channel_context,
-        )
+            timestamp=message.created_at, auto_skill=_skills, channel_prompt=_channel_prompt, channel_context=_channel_context)
+        event.record_sender(**sent_as(message, normalized_content, self._attachment_message_type))
         event.record_said(   # a clip also on the message replied to is not his alone
             normalized_content, [u for u in media_urls[:sender_media_count] if u not in media_urls[sender_media_count:]],
             forwarded=getattr(message, "message_snapshots", None))

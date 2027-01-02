@@ -4035,8 +4035,8 @@ def stranded(git,d,extra=()):
 
 # The hand-over probe's proof (kanban_worktree_port.probe_clone), shipped as ONE argv over ssh. It answers, it
 # never removes: removal goes by git_hold below. Linux caps one argv string at MAX_ARG_STRLEN
-# (128 KiB); the test pins it < 8 KB so it stays reviewable (t_f47e4e3f: a 64 KB argv ran on ace-media, ci-box and
-# fleet-nas; the fleet-nas seccomp note is middlewared's cron exec filter, not an argv length limit).
+# (128 KiB); the test pins it < 8 KB so it stays reviewable (t_f47e4e3f: a 64 KB argv ran on three pool hosts;
+# the NAS's seccomp note is middlewared's cron exec filter, not an argv length limit).
 # Only independently durable CLEAN repositories (or an empty dir) pass. Dirt that is
 # all residue (R/F == _RESIDUE_DIRS/_RESIDUE_FILES, untracked or ignored, no hidden-edit flag) is clean.
 # HEAD durability (t_3af8cae9, t_f47e4e3f): the clone must have no alternates, grafts, refs/replace, shallow file

@@ -6,7 +6,7 @@ another. Board resolution (S7): ``board=`` arg / the context board > ``HERMES_KA
 file path; the dispatcher injects it into workers) > ``default``. There is no current-board file and
 no board env var. A pin that contradicts an explicit board REFUSES (``KanbanPinDivergenceError``)
 when it is the inherited / production pin; board-enumerating machine flows (gateway notifier,
-watcher, dispatcher: ``pin_first_board_resolution`` / ``enumerating_boards``) always resolve through
+watcher, dispatcher: board handles, ``pin_first_board_resolution``) always resolve through
 the pin, so workers never see other boards.
 Concurrency: WAL + ``BEGIN IMMEDIATE`` + compare-and-swap on ``tasks.status``/``claim_lock`` —
 SQLite serializes writers so one claimer wins, losers see zero rows (no retries, no distributed
@@ -36,7 +36,7 @@ import psutil
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterable, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from hermes_cli.kanban_lazy import Module
 _kbd = Module("hermes_cli.kanban_db_dispatch")
@@ -64,6 +64,7 @@ from hermes_cli.kanban_constants import (  # names the CLI parser needs live the
     VALID_LINK_KINDS,
     VALID_SORT_ORDERS,
     VALID_STATUSES,
+    task_path_segment,
 )
 from hermes_cli.kanban_db_project_link import board_project_link, lookup_project, project_from_source_task
 from tools.toolsets import get_toolset_names
@@ -96,15 +97,15 @@ from hermes_cli import kanban_records_decisions as _krd
 from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
-from hermes_cli import kanban_records_close as _krc
-from hermes_cli import kanban_records_schema as _krs
+from hermes_cli import kanban_records_close as _krc, kanban_records_schema as _krs
 from hermes_cli import kanban_db_attrs as _attrs
 from hermes_cli.kanban_db_attrs import before_edit, body_before, sync_body, sync_reopened
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import actor_evaluation, actor_mode, actor_registry, ask_once, audit_author
 from hermes_cli.kanban_identity import comments_inside as _comments_inside, harness_made, inherited_card, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
-from hermes_cli.kanban_comment_archive import bring_back, bring_back_parents
+from hermes_cli.kanban_comment_archive import bring_back_parents
+from hermes_cli.kanban_reopen_rows import bring_back_rows
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -746,9 +747,9 @@ def pin_first_board_resolution():
 
     Fork: the pin already outranks ``board=`` for every caller here
     (:func:`kanban_db_path`); what this context switches off is the refusal of
-    :func:`_refuse_if_pin_contradicts_board_arg`, exactly like
-    :func:`enumerating_boards`. That one is a thread-local extent; this is a
-    ContextVar, so it follows ``asyncio.to_thread``.
+    :func:`_refuse_if_pin_contradicts_board_arg`. It is a ContextVar, so it
+    follows ``asyncio.to_thread``. A sweep that can hold on to its boards opens
+    them by handle instead (``kanban_board_ref.swept``).
     """
     token = _PIN_FIRST_BOARD_RESOLUTION.set(True)
     try:
@@ -762,6 +763,25 @@ def claim_pin() -> str:
     Empty without a pin, and then it is not kept."""
     pin = _kanban_path_override("HERMES_KANBAN_DB")
     return str(Path(pin).expanduser().resolve(strict=False)) if pin else ""
+
+
+@contextlib.contextmanager
+def claimed_board_resolution(record: dict):
+    """:func:`pin_first_board_resolution` for the board a stored ``record`` names, while the pin is the one it was
+    claimed under (:func:`claim_pin`). Under another one, or none, the name may mean another file now: refused, unless
+    it opens the recorded file. A record without a pin opens its name by the ordinary rules."""
+    pin = record.get("db_pin") or ""
+    if pin == claim_pin():
+        with pin_first_board_resolution():
+            yield
+        return
+    if pin:
+        named, claimed = (p.expanduser().resolve(strict=False)
+                          for p in (kanban_db_path(board=record.get("board") or None), Path(pin)))
+        if not _pin_file_agrees(named, claimed):
+            raise KanbanPinDivergenceError(
+                f"kanban: board {record.get('board')!r} was claimed on {claimed}, and its name now opens {named}")
+    yield
 
 
 @contextlib.contextmanager
@@ -961,156 +981,6 @@ def _refuse_if_override_escapes_hermes_home(override: Path) -> None:
 # just the first, or a caller could retry its way onto the live board.
 _CHECKED_PIN_BOARD_CONTRADICTIONS: set[tuple[str, str]] = set()
 
-# Depth of the innermost ``enumerating_boards()`` scope on THIS thread. Thread-
-# local because the dispatcher ticks boards in parallel via ``asyncio.to_thread``
-# (``_tick_once_for_board``), and a module-global counter would let one thread's
-# enumeration silence another thread's genuine single-board contradiction.
-_ENUMERATION_DEPTH = threading.local()
-
-
-def _enumeration_depth() -> int:
-    return getattr(_ENUMERATION_DEPTH, "value", 0)
-
-
-@contextlib.contextmanager
-def enumerating_boards():
-    """Mark a dynamic extent as ENUMERATING boards rather than ADDRESSING one.
-
-    The pin-contradiction guard exists for a caller that names ONE board and
-    gets another. A caller sweeping every board on disk is a different shape:
-    under a ``HERMES_KANBAN_DB`` pin every non-active slug trivially disagrees
-    with the pin, so an unscoped sweep would refuse on the first board and take
-    down every legitimate enumerator in the process (measured before this
-    extent existed: 64 contradiction reports on a single dispatcher sweep
-    across 65 live boards).
-
-    This is a DYNAMIC EXTENT, not a per-call flag, and that distinction is the
-    whole fix. The first cut passed ``warn_on_pin_contradiction=False`` at each
-    ``kanban_db_path()`` call site, which cannot work: enumerators also call
-    ``connect(board=slug)`` / ``connect_closing(board=slug)``, which re-resolve
-    the path internally with no flag to thread through. Measured on that design,
-    ``_board_task_counts`` still reported 8 contradictions over 8 boards
-    *despite* its call site being flagged. Wrapping the LOOP covers every nested
-    resolution, however deep, including ones added later.
-
-    Scoped to the current thread, and re-entrant.
-    """
-    _ENUMERATION_DEPTH.value = _enumeration_depth() + 1
-    try:
-        yield
-    finally:
-        _ENUMERATION_DEPTH.value = max(0, _enumeration_depth() - 1)
-
-
-class EnumeratedBoardSlug(str):
-    """A board slug DISCOVERED by sweeping ``boards/``, not named by a caller.
-
-    The pin-contradiction guard exists to catch a caller that *names* one board
-    and silently gets another. An enumerator never names a board — it reports
-    what is on disk — so its slugs must not trip the guard.
-
-    :func:`enumerating_boards` expresses that as a DYNAMIC EXTENT, and an extent
-    is the wrong shape for this data. It is bound to one thread and to one
-    moment, but an enumerated slug is a VALUE that outlives both: the notifier
-    sweeps boards in ``_collect()``, stores ``{"board": slug}`` in a delivery
-    dict, returns it (extent exits), then addresses that slug from a worker
-    thread via ``asyncio.to_thread``. Both axes were measured on this branch:
-
-        collect-then-address, SAME thread   -> REFUSED   (extent exited in TIME)
-        extent held, asyncio.to_thread      -> REFUSED   (extent lost by THREAD)
-
-    Marking the VALUE fixes both, because the value is what travels. Note that
-    a ``ContextVar`` would NOT have been enough for the second axis:
-    ``gateway/kanban_watchers.py::_run_in_fresh_context`` runs the offloaded
-    call in an empty ``Context()`` precisely to drop inherited ContextVars.
-
-    Verified to survive every hop on the real path: a ``dict`` entry, an
-    ``asyncio.to_thread`` argument, a list/queue, sqlite parameter binding,
-    f-strings, equality and dict-key use against plain ``str``.
-
-    This is deliberately structural. The alternative — re-entering the extent
-    at each point of use — works (measured: ALLOWED) but has to be *remembered*
-    at all ten board-scoped offload sites in ``gateway/kanban_watchers.py``, and
-    silently re-arms the outage the moment an eleventh is added. Marking at the
-    enumerator is one choke point that no call site can forget.
-
-    A ``str`` subclass, so every existing consumer keeps working unchanged.
-    Provenance deliberately does NOT survive serialization: a slug that
-    round-trips through JSON comes back a plain ``str`` and re-arms the guard,
-    which is the fail-CLOSED direction.
-    """
-
-    __slots__ = ()
-
-
-def _is_enumerated(board: Optional[str]) -> bool:
-    """True when this slug came from an enumerator rather than a caller."""
-    return isinstance(board, EnumeratedBoardSlug)
-
-
-def enumerated_slug(board):
-    """Stamp ``board`` as enumerator-produced, preserving ``None``.
-
-    Idempotent, and never raises on an odd value — provenance marking must not
-    become its own failure mode on a path whose whole job is not to fail open.
-    """
-    if board is None:
-        return None
-    if isinstance(board, EnumeratedBoardSlug):
-        return board
-    try:
-        return EnumeratedBoardSlug(board)
-    except Exception:  # pragma: no cover - defensive
-        return board
-
-
-def enumerating_each(boards):
-    """Iterate ``boards`` with :func:`enumerating_boards` held for each BODY.
-
-    ``for meta in enumerating_each(boards):`` puts the whole loop body inside
-    the extent, which is the shape that cannot half-apply. Wrapping only the
-    path resolve inside a per-board loop does not work: the body then calls
-    ``connect(board=slug)`` / ``count_notify_subs(board=slug)``, which
-    re-resolve internally and land OUTSIDE the extent. Measured on a simulated
-    dispatcher tick with the fingerprint scoped and the ``connect`` not: the
-    sweep still emitted warnings, and a genuine single-board contradiction
-    probed straight afterwards went silent. With the body inside the extent the
-    same sweep emitted 0 and the probe stayed loud.
-
-    The generator is suspended inside the context manager while the consumer
-    runs the body, so ``continue``, ``break``, ``return`` and exceptions all
-    unwind it correctly.
-
-    The yielded board also carries its ENUMERATED PROVENANCE on the slug value
-    itself (:class:`EnumeratedBoardSlug`), which is what covers the consumer
-    that stores the slug and addresses it later — after this extent has exited,
-    possibly from another thread. The extent alone could not: it is scoped to
-    one thread and one moment, and the notifier's slugs outlive both.
-    """
-    for board in boards:
-        with enumerating_boards():
-            yield _mark_board_meta(board)
-
-
-def _mark_board_meta(board: Any) -> Any:
-    """Stamp an enumerated board's ``slug`` (and any mapping copy) in place.
-
-    Board entries are ``dict``s from :func:`read_board_metadata`; consumers do
-    ``board_meta.get("slug")`` and carry that value onward. Stamping here means
-    every one of them inherits the provenance without changing a line — which
-    also covers the degraded ``except: boards = [read_board_metadata(DEFAULT)]``
-    fallback that never went through :func:`list_boards` at all.
-    """
-    try:
-        if isinstance(board, dict) and board.get("slug") is not None:
-            board["slug"] = enumerated_slug(board["slug"])
-            return board
-        if isinstance(board, str):
-            return enumerated_slug(board)
-    except Exception:  # pragma: no cover - defensive
-        pass
-    return board
-
 
 def _refuse_if_pin_contradicts_board_arg(board: Optional[str], override: Path) -> None:
     """Refuse when an EXPLICIT ``board`` arg disagrees with the pinned DB.
@@ -1132,20 +1002,14 @@ def _refuse_if_pin_contradicts_board_arg(board: Optional[str], override: Path) -
     Silent by design in the shapes that are not contradictions: ``board`` is
     None (the pin is then the intended source of truth), the pin already
     resolves to the requested board's DB (the normal worker case), the call
-    happens inside an :func:`enumerating_boards` extent (a sweep over every
-    board on disk is not a claim to be addressing any one of them), and the
+    runs under :func:`pin_first_board_resolution` (a sweep over every board on
+    disk is not a claim to be addressing any one of them), and the
     divergence is not hazardous per :func:`_pin_divergence_is_a_hazard` (the
     caller chose its own pin and is not being silently put on production).
     """
     if board is None:
         return
-    if _is_enumerated(board):
-        # Provenance travels with the VALUE, so this holds in any thread and at
-        # any later time — including the notifier's collect-in-the-loop,
-        # deliver-from-a-worker-thread shape, which the dynamic extent alone
-        # could not reach.
-        return  # sweeping every board, not addressing the one named.
-    if _enumeration_depth() > 0 or _PIN_FIRST_BOARD_RESOLUTION.get():
+    if _PIN_FIRST_BOARD_RESOLUTION.get():
         return  # sweeping every board, not addressing the one named.
     try:
         slug = _normalize_board_slug(board)
@@ -1178,8 +1042,8 @@ def _refuse_if_pin_contradicts_board_arg(board: Optional[str], override: Path) -
         f"board argument, so this caller would read (and write) a different "
         f"board than it asked for. Refusing. Set HERMES_KANBAN_SANDBOX=1 (or "
         f"unset the HERMES_KANBAN_* path pins) if you meant to address the "
-        f"board you named; if this call site sweeps every board, wrap its loop "
-        f"in kanban_db.enumerating_boards()."
+        f"board you named; if this call site sweeps every board, open each by "
+        f"its handle (kanban_board_ref.swept)."
     )
 
 # Slug validator: lowercase alphanumerics, digits, hyphens; 1–64 chars.
@@ -1323,7 +1187,7 @@ def _account_home_board_root() -> Optional[Path]:
     redirects its home first lost the deployed root (Prism round 2, #1873). The
     board files on disk are the identity; nothing a process sets can move them.
     Inert on fleet hosts: no ``~/kanban.db`` exists there (checked Studio and
-    ace-ai 2026-10-10).
+    a pool host 2026-10-10).
     """
     from hermes_state_roots import account_home as _os_account_home
     state = sys.modules.get("hermes_state")
@@ -1788,11 +1652,9 @@ def kanban_db_path(board: Optional[str] = None) -> Path:
     board the caller did not ask for.
 
     A caller that sweeps every board on disk is not addressing any one of them,
-    and under a pin every non-active slug trivially disagrees — so wrap such a
-    loop in :func:`enumerating_boards`, which suppresses the board-argument
-    check for the whole dynamic extent (including the nested ``connect()``
-    resolutions a per-call flag could never reach). Do NOT wrap a single-board
-    lookup: that is exactly the case the guard exists to catch.
+    and under a pin every non-active slug trivially disagrees — so such a loop
+    opens boards by handle (``kanban_board_ref.swept``). A single-board lookup
+    passes its name: that is exactly the case the guard exists to catch.
     """
     override = _kanban_path_override("HERMES_KANBAN_DB")
     if override:
@@ -1926,7 +1788,7 @@ def attachments_root(board: Optional[str] = None) -> Path:
 
 def task_attachments_dir(task_id: str, board: Optional[str] = None) -> Path:
     """Return the per-task attachment directory ``<root>/<task_id>/``."""
-    return attachments_root(board=board) / task_id
+    return attachments_root(board=board) / task_path_segment(task_id)
 
 
 def worker_logs_dir(board: Optional[str] = None) -> Path:
@@ -1987,7 +1849,7 @@ def _worker_log_run_segment(
     never as "same as last time".
     """
     try:
-        path = worker_logs_dir(board=board) / f"{task_id}.log"
+        path = worker_log_path(task_id, board=board)
         with path.open("rb") as log_f:
             log_f.seek(0, os.SEEK_END)
             size = log_f.tell()
@@ -2067,7 +1929,7 @@ def _worker_log_stderr_tail(
     is absent, unreadable, or contains malformed bytes.
     """
     try:
-        path = worker_logs_dir(board=board) / f"{task_id}.log"
+        path = worker_log_path(task_id, board=board)
         with path.open("rb") as log_f:
             log_f.seek(0, os.SEEK_END)
             size = log_f.tell()
@@ -3888,7 +3750,8 @@ class OrchestratorHomeRequired(ValueError):
 # Set by cron/scheduler_script.py on every script-job child (HERMES_CRON_SCRIPT
 # is also set there when the gh shim is installed).
 CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
-from hermes_cli.kanban_slash_surface import FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH  # noqa: E402
+from hermes_cli.kanban_slash_surface import (  # noqa: E402
+    FORWARDED_GATEWAY_SLASH, HAND_TYPED_SLASH, handoff_metadata, handoff_payload, refuse_worker_stop)
 
 
 def asked_from_gateway() -> bool:
@@ -9443,9 +9306,10 @@ def _validate_comment_args(
         check_comment_hold(task_id, author, body)
 
 
-def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False) -> None:
-    """Refuse a ``deadman: hold`` line the deadman would not honour, and an operator's ``merge-hold: release`` line with
-    more text on it (:func:`kanban_records_pr_state.check_release`), judged on the author as
+def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False, notes: Optional[list] = None) -> None:
+    """Refuse a ``deadman: hold`` line the deadman would not honour, an operator's ``merge-hold: release`` line with
+    more text on it and a ``merge-hold:`` line that names no checkable end
+    (:func:`kanban_records_pr_state.check_release`, ``check_merge_hold``), judged on the author as
     :func:`add_comment` STORES it (subagent marker included). A caller that writes its comment after
     a lifecycle transition calls this first, so a refusal never strands the transition (Prism e233b2a07b96)."""
     from hermes_cli.kanban_close_on_guard import check_hold_author
@@ -9454,6 +9318,7 @@ def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool =
         author = author.strip() + SUBAGENT_AUTHOR_MARKER
     check_hold_author(task_id, author, body)
     _krstate.check_release(author, body, unproven=unproven)
+    _krstate.check_merge_hold(task_id, author, body, notes)
 
 
 # Bound on an unhonoured ``--author`` label kept for forensics (see add_comment).
@@ -9473,6 +9338,7 @@ def add_comment(
     _kernel_approve: bool = False,
     grant_id: Optional[str] = None,
     unproven_author: bool = False,
+    hold_notes: Optional[list] = None,
     _proven: Optional[dict] = None,
 ) -> int:
     """Append a comment, recording who wrote it and from which run/session.
@@ -9505,6 +9371,8 @@ def add_comment(
     card, author, verb and session inside the insert's transaction; else
     :class:`~hermes_cli.kanban_sign_grants.GrantRefused` and nothing is written.
 
+    ``hold_notes``: a list that gets what the writer of an accepted ``merge-hold:`` line must be told.
+
     ``_proven``: what a caller that already holds the write lock knows about the author's proof, as keywords of
     ``kanban_actors.stamp_comment`` (``ahead``; a send-back's ``send_back``, ``held_run`` and ``session_ref``).
     """
@@ -9518,7 +9386,7 @@ def add_comment(
     run_id, session_ref = _validate_comment_provenance(run_id, session_ref)
     # A granted write is judged in _add_comment_txn after the grant validated, so the grant's own refusal wins.
     if grant_id is None:
-        check_comment_hold(task_id, author, body, unproven=unproven_author)
+        check_comment_hold(task_id, author, body, unproven=unproven_author, notes=hold_notes)
     now = int(time.time())
     if grant_id is not None:
         return _add_granted_comment(
@@ -9847,6 +9715,15 @@ def drop_cron_receipts(conn: sqlite3.Connection) -> int:
     return int(cur.rowcount or 0)
 
 
+def check_archive_task_ids(db_path: Path) -> None:
+    """``ValueError`` unless every card id of an imported archive's staged database is one plain path component."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with contextlib.closing(connect_tracked(db_path)) as conn:
+        for row in conn.execute("SELECT id FROM tasks UNION SELECT task_id FROM task_attachments"):
+            task_path_segment(row[0])
+
+
 def scrub_archive_cron_receipts(db_path: Path) -> None:
     """Clear the receipts in an imported archive's private staged database BEFORE it is published as a board, with its own
     triggers off, and raise ``ValueError`` if any survive (Prism 5287aa206aa9: one could skip the clearing UPDATE)."""
@@ -10006,8 +9883,10 @@ def get_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Att
     return None if r is None else Attachment.from_row(r)
 
 
-def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
-    """Delete the row (source of truth) and best-effort its blob; None when no row matched."""
+def delete_attachment(conn: sqlite3.Connection, attachment_id: int, board: Optional[str] = None) -> Optional[Attachment]:
+    """Delete the row (source of truth) and best-effort its blob; None when no row matched. The blob goes only when
+    it lies under *board*'s attachments root (``conn``'s board; None = the current one): a tampered or imported row
+    must not make this delete a host file."""
     with write_txn(conn):
         att = get_attachment(conn, attachment_id)
         if att is None:
@@ -10021,7 +9900,7 @@ def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[
     if not has_remaining_blob_reference:
         with contextlib.suppress(OSError):
             p = Path(att.stored_path)
-            if p.is_file():
+            if p.is_file() and attachments_root(board=board).resolve() in p.resolve().parents:
                 p.unlink()
     return att
 
@@ -10077,12 +9956,12 @@ def _journal_board_slug(conn: Optional[sqlite3.Connection] = None):
 
 
 def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> None:
-    """Best-effort journal append under ``conn``'s board; skipped for an unowned connection."""
+    """Best-effort journal append under ``conn``'s board; skipped for an unowned connection. ``mono`` is read now, under the lock."""
     try:
-        from hermes_cli import kanban_lock_time as klt
+        from hermes_cli import kanban_journal, kanban_lock_time as klt
         if (board := klt.journal_board(conn)) is _NO_JOURNAL_BOARD:
             return
-        _krec.journal(conn, lambda: klt.append_journal_line(conn, board, task_id, kind, payload, **kw))
+        _krec.journal(conn, lambda mono=kanban_journal.monotonic(): klt.append_journal_line(conn, board, task_id, kind, payload, mono=mono, **kw))
     except Exception:  # pragma: no cover - the journal is a net, never a gate
         pass
 
@@ -10102,6 +9981,7 @@ def _append_event(
         payload["after_comment_id"] = conn.execute(
             "SELECT COALESCE(MAX(id), 0) FROM task_comments WHERE task_id = ?", (task_id,),
         ).fetchone()[0]
+    payload = handoff_payload(kind, payload)
     payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _task_actors.event_writer(kind)
     if kind in _task_actors.STAMPED_KINDS:
@@ -10146,7 +10026,7 @@ def _append_event(
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, line_id, provisional[0]),
             )
             _kwaits.on_event(conn, task_id, kind, payload, event_id=provisional[0], run_id=run_id, landing=_status_after)
-            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999), line_id=line_id)
+            _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(wall := time.time(), provisional[2] + 0.999), line_id=line_id, wall=wall)
             return
     now = time.time()
     event = conn.execute(
@@ -10231,6 +10111,7 @@ def _end_run(
         # whoever booked it: a pinned run is booked in-process, not by alloc_client (t_b160accf)
         _fp = _kh.run_footprint_target(conn, task_id, run_id)
         on_commit(conn, lambda: _kh.release_run_reservation(conn, task_id, run_id, _rid, _via, _fp))
+    _krp.record_authors(conn, run_id)
     return run_id
 
 
@@ -10334,6 +10215,7 @@ def _end_or_synthesize_run(
     ``profile`` overrides the profile read off the task row for the synthesized
     run — transitions that reassign the task (e.g. review handoff) pass the
     acting profile captured before the rewrite."""
+    metadata = handoff_metadata(metadata)
     run_id = _end_run(conn, task_id, outcome=outcome, status=status, summary=summary, metadata=metadata)
     if run_id is None and synthesize:
         run_id = _synthesize_ended_run(conn, task_id, outcome=outcome, summary=summary, metadata=metadata, profile=profile)
@@ -10376,6 +10258,7 @@ def _synthesize_ended_run(
     )
     run_id = int(cur.lastrowid or 0)
     _stamp_no_worker_class(conn, run_id, synthetic=True)
+    _krp.record_authors(conn, run_id)
     return run_id
 
 
@@ -10577,10 +10460,10 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
         f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
+    # Explicit worker/operator blocks always require an unblock. Parentless creation holds are the
+    # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
+    # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
     if cur_status == "blocked" and _has_sticky_block(conn, task_id):
-        # Explicit worker/operator blocks always require an unblock. Parentless creation holds are the
-        # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
-        # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
         return None
     # An unreleased after-merge edge is open even past a done parent.
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
@@ -11996,7 +11879,7 @@ def reclaim_task(
     death cannot be proven.
     """
     row = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id "
+        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id, card_kind "
         "FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
@@ -12059,6 +11942,7 @@ def reclaim_task(
     # ``unblock_task`` / ``promote_task`` remain the only ways out of blocked.
     held_status = row["status"]
     preserve_status = held_status in ("blocked", "triage", "scheduled")
+    policy = _kdb.work_policy(row)
     with write_txn(conn):
         if _dead_claim_release_voided(conn, task_id, termination):
             # The override (and every dead-claimer release at the bound,
@@ -12081,26 +11965,23 @@ def reclaim_task(
             # verdict is a live worker the verdict never saw (FleetReview
             # 8a8140b0725a on #1404).
             "AND worker_pid IS ?",
-            (held_status if preserve_status else retry_status, task_id, prev_lock,
+            (held_status if preserve_status else policy.requeue_status(retry_status), task_id, prev_lock,
              row["current_run_id"], row["worker_pid"]),
         )
         if cur.rowcount != 1:
             return False
-        payload = {
-            "manual": True,
-            "reason": reason,
-            "prev_lock": prev_lock,
-            "retry_status": retry_status,
-        }
+        payload = {"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status}
         if preserve_status:
             # Make the non-promotion explicit in board history so an operator
             # who reclaims a blocked card can see why it did NOT go ready.
             payload["status_preserved"] = held_status
-        _record_reclaim(
+        run_id = _record_reclaim(
             conn, task_id, termination,
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
             payload=payload,
         )
+        if not preserve_status and not policy.retry:
+            _kdb.park_event(conn, task_id, outcome="reclaimed", retry_status=retry_status, run_id=run_id)
     # Operator intervention — they've looked at the task, so the
     # consecutive-failures counter is now stale. Give the next retry
     # a fresh budget. (_clear_failure_counter opens its own write_txn,
@@ -12375,20 +12256,7 @@ class ExternalCloseError(ValueError):
         )
 
 
-# Event kinds that take a card OUT of review (or end the review cycle). An ``assigned`` event while the latest
-# review cycle is open (after its ``review_requested``, before an exit, or after a resume back INTO review) is a
-# reviewer swap.
-# ``descendant_invalidated``: a reopened parent demotes the card to todo (Prism f696ae12d330).
-# ``gave_up``: the failure breaker blocks the card, untyped path without a ``blocked`` event (f696ae12d330).
-# ``scheduled``: a deferred review waits outside review (8b9c9d5fc015).
-_REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "blocked", "completed", "unblocked",
-                      "reopened", "requeued", "archived", "triage_resolved", "descendant_invalidated", "gave_up", "scheduled",
-                      "block_loop_detected")
-# Of those, the kinds that can also put the card BACK in review, and the payload key naming the destination:
-# ``unblocked`` / ``promoted`` with ``status: review`` (a parked or dependency-held review card resuming its review
-# phase; Prism 2a08733c4d2a); ``reopened`` with ``to_status: review`` (``reopen_task(to_status="review")``, no new
-# ``review_requested``; Prism 3ad3e981f866).
-_REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
+_REVIEW_EXIT_KINDS, _REVIEW_RESUME_KINDS = _krs.REVIEW_EXIT_KINDS, _krs.REVIEW_RESUME_KINDS
 
 
 def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize, stamp: Optional[tuple] = None):
@@ -12403,6 +12271,11 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys
     A review that goes on keeps that answer: the trigger's ``review_requested`` of a wake or a retry assigns nobody.
     ``(None, True)`` when the card was never reviewed. Events from ``before`` on are not read.
     ``stamp``: start at this event instead: ``(event, last_assignment_in_review, in review at the event)``."""
+    return _review_answer(task_id, "steps", lambda: _event_cycle_scan(conn, task_id, before, stamp),
+                          lambda: _krv.cycle_steps(conn, task_id, before, stamp))
+
+
+def _event_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int, stamp: Optional[tuple] = None):
     rr, last_in_review, in_review = stamp or (conn.execute(
         # ``+kind``: by the index on kind SQLite reads every event of the board of that kind (41 ms a card).
         "SELECT COALESCE(max(CASE WHEN json_valid(payload) AND json_extract(payload, '$.source') = "
@@ -13199,11 +13072,10 @@ def complete_task(
         unowned_prs: list = []
         branch_owned_prs: list = []
         pending_prs: list = []
+        _head_of = functools.partial(_krp.head_found, conn, source="completion", task_id=task_id)
         still_open = _open_pr.open_pr_refs(
-            result, summary, metadata=metadata, survivor_pr=survivor_pr,
-            query_fn=_pr_query, task_id=task_id, unowned=unowned_prs,
-            owned=branch_owned_prs, pending=pending_prs,
-        )
+            result, summary, metadata=metadata, survivor_pr=survivor_pr, query_fn=_pr_query, task_id=task_id,
+            unowned=unowned_prs, owned=branch_owned_prs, pending=pending_prs, owner_of=_head_of)
         if pending_prs and task_id:
             # Prism 3fe1617ce03d: a declared PR drops an undeclared prose ref whose lookup failed. One head-branch
             # read decides: it routes (and is OWN) only when still open on a branch naming this card.
@@ -13212,7 +13084,7 @@ def complete_task(
             for ref in pending_prs if _gh is not None else ():
                 pr = _fresh_probe._lookup_pr(_gh, ref)
                 if (isinstance(pr, dict) and str(pr.get("state") or "open").lower() == "open"
-                        and _open_pr.branch_names_card(str((pr.get("head") or {}).get("ref") or ""), task_id)):
+                        and _head_of(ref, str((pr.get("head") or {}).get("ref") or "")).is_card(task_id)):
                     still_open.append(ref)
                     branch_owned_prs.append(ref)
         if unowned_prs:
@@ -13515,9 +13387,8 @@ def complete_task(
             other = get_task(conn, sup_card)
             return _open_pr.card_supersession(
                 uncovered, card=sup_card, card_status=other.status if other else None,
-                card_prs=[pr for run in list_runs(conn, sup_card)
-                          for pr in _open_pr.authored_pr_refs(run.metadata)],
-                query_fn=_closed_query)
+                card_prs=_open_pr.own_work(conn, sup_card), query_fn=_closed_query,
+                owner_of=functools.partial(_krp.head_found, conn, source="supersession", task_id=task_id))
     try:
         _open_pr.enforce_not_closed_unmerged(
             task_id, result, summary, metadata=metadata,
@@ -14015,6 +13886,7 @@ def _persist_scratch_completion_artifacts(
     conn: sqlite3.Connection, task_id: str, metadata: dict,
 ) -> None:
     """Copy scratch-workspace completion artifacts before cleanup removes them."""
+    metadata.pop("_staged_artifacts", None)  # set below only: a caller's would register any file as an attachment
     raw_artifacts = metadata.get("artifacts")
     if not isinstance(raw_artifacts, (list, tuple)):
         return
@@ -14038,7 +13910,7 @@ def _persist_scratch_completion_artifacts(
     changed = False
 
     def _discard_copies() -> None:
-        _discard_staged_copies(used_destinations, attachment_dir)
+        _files.discard_staged(used_destinations, attachment_dir)
 
     for item in raw_artifacts:
         artifact = str(item).strip() if isinstance(item, str) else ""
@@ -14077,7 +13949,8 @@ def _persist_scratch_completion_artifacts(
             dest, out = _files.create_new(functools.partial(
                 _files.unique_attachment_path, attachment_dir, resolved_src.name, used_destinations))
             with out:
-                _copy_capped(resolved_src, out, artifact)
+                _files.copy_capped(resolved_src, out, KANBAN_ATTACHMENT_MAX_BYTES, ArtifactPreservationError(
+                    f"declared scratch artifact grew beyond the size limit: {artifact}"))
         except Exception as exc:
             _files.discard(() if dest is None else (dest,))
             _discard_copies()
@@ -14096,27 +13969,6 @@ def _persist_scratch_completion_artifacts(
         # Only copies made HERE need an attachment row: an already-stored
         # path in the list (a routed copy carried onto an approval) has one.
         metadata["_staged_artifacts"] = copied_paths
-
-
-def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None:
-    """Remove staged attachment copies whose DB rows never committed; a leaked
-    copy would make the retry stage ``name_1.ext`` next to an orphan."""
-    _files.discard(copies)
-    with contextlib.suppress(OSError):
-        attachment_dir.rmdir()
-
-
-def _copy_capped(src: Path, destination_file: BinaryIO, artifact: str) -> None:
-    """Chunked copy that aborts if the file grows past the attachment cap mid-copy."""
-    with src.open("rb") as source_file:
-        copied = 0
-        while chunk := source_file.read(1024 * 1024):
-            copied += len(chunk)
-            if copied > KANBAN_ATTACHMENT_MAX_BYTES:
-                raise ArtifactPreservationError(
-                    f"declared scratch artifact grew beyond the size limit: {artifact}"
-                )
-            destination_file.write(chunk)
 
 
 def _stage_routed_scratch_artifacts(
@@ -16415,7 +16267,7 @@ def request_review(
         )
     except Exception:
         if staged_copies:
-            _discard_staged_copies(_without_row(conn, staged_copies), staged_copies[0].parent)
+            _files.discard_staged(_without_row(conn, staged_copies), staged_copies[0].parent)
         raise
 
 
@@ -17680,7 +17532,7 @@ def reopen_task(
         if _task_status(conn, task_id) != "done":
             return False, f"task {task_id} changed state concurrently; retry"
         try:
-            bring_back(conn, [task_id])
+            bring_back_rows(conn, task_id)
         except ValueError as exc:
             return False, f"not reopened: {exc}"
         seen, = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ?", (task_id,)).fetchone()
@@ -18197,7 +18049,7 @@ def invalidate_descendants_for_parent_reopen(
                     conn, row["id"], outcome="reclaimed", status="todo",
                     summary=f"ancestor {task_id} reopened",
                 )
-            bring_back(conn, [row["id"]])
+            bring_back_rows(conn, row["id"])
             if previous_status == "done":
                 _landing.record_close(conn, row["id"], None)
                 _kbn.resubscribe_home(conn, row["id"])
@@ -18646,6 +18498,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
             (task_id,),
         ).fetchone()
         live_pid = int(prior["worker_pid"]) if prior is not None and prior["worker_pid"] else None
+        refuse_worker_stop(task_id, prior["status"] if prior is not None else None, live_pid)
         prior_lock = prior["claim_lock"] if prior is not None else None
         prior_run_id = prior["current_run_id"] if prior is not None else None
         prior_started = prior["worker_started_at"] if prior is not None else None
@@ -20970,7 +20823,7 @@ def _ownership_birth(pid: int) -> Optional[float]:
 # alive, so both must come from one clock whose birth reading cannot run early
 # by more than the slack (Prism fe32a904b73f). Linux psutil adds /proc/stat
 # ``btime``, an INTEGER second, so its epoch create_time reads up to ~1 s early
-# (ACE-AI: 0.093 s). /proc/<pid>/stat starttime against CLOCK_BOOTTIME has no
+# (a pool host: 0.093 s). /proc/<pid>/stat starttime against CLOCK_BOOTTIME has no
 # btime term and floors only to one tick (1/CLK_TCK, 10 ms). macOS reports
 # create_time from p_starttime in microseconds. Unverified platforms keep the
 # 2 s bound (integer btime + one tick, operator ruling 2026-11-01).
@@ -21373,7 +21226,7 @@ def _cmdline_profile_cards(cmdline) -> set[str]:
     Chrome on Linux rewrites its argv area for its process title, and the
     kernel's ``/proc/<pid>/environ`` window sits right after argv, so every
     Chrome process reads back an environment WITHOUT the run identity
-    (measured on ACE-AI: 0 of 11 chrome processes kept
+    (measured on a pool host: 0 of 11 chrome processes kept
     ``HERMES_KANBAN_TASK``; their ``cat`` helpers did). A browser profile
     under the card workspace (``.../workspaces/<card>/...`` or
     ``<repo>/.worktrees/<card>/...``) still names the card in its argv.
@@ -21478,7 +21331,7 @@ def _run_env_escapees(task_id: str, run_id: int) -> list[tuple[int, int]]:
 
 #: Lower-bound slack on a member's birth time. Linux psutil derives
 #: ``create_time`` from ``/proc/stat`` ``btime``, an INTEGER second, so a
-#: process can read as born up to 1 s before it was (ACE-AI: btime fraction
+#: process can read as born up to 1 s before it was (a pool host: btime fraction
 #: 0.0855 s, child births read 0.093 s early). Same slack as
 #: :func:`_owned_identities`.
 _BIRTH_SLACK_SECONDS = 1.0
@@ -22204,7 +22057,7 @@ def detect_progress_stalls(
             continue  # No agent progress signal: unknown, never reclaim.
         try:
             log_time = int(worker_log_path(row["id"], board=board).stat().st_mtime)
-        except OSError:
+        except (OSError, ValueError):
             log_time = start
         age = now - max(start, log_time, progress_at)
         if age < stall_seconds:
@@ -24761,19 +24614,19 @@ def gc_worker_logs(*, older_than_seconds: int = 30 * 24 * 3600, board: Optional[
 # Worker log accessor
 # ---------------------------------------------------------------------------
 def worker_log_path(task_id: str, *, board: Optional[str] = None) -> Path:
-    """Worker log path (may not exist). The dispatcher always passes ``board``
-    explicitly to avoid resolution ambiguity."""
-    return worker_logs_dir(board=board) / f"{task_id}.log"
+    """Worker log path (may not exist), always inside the logs dir: ``task_id`` must be one path component
+    (``ValueError``). The dispatcher always passes ``board`` explicitly to avoid resolution ambiguity."""
+    return worker_logs_dir(board=board) / f"{task_path_segment(task_id)}.log"
 
 
 def read_worker_log(
     task_id: str, *, tail_bytes: Optional[int] = None, board: Optional[str] = None,
 ) -> Optional[str]:
-    """Worker log text (last ``tail_bytes`` when set); None when the file is missing."""
-    path = worker_log_path(task_id, board=board)
-    if not path.exists():
-        return None
+    """Worker log text (last ``tail_bytes`` when set); None when the file is missing or the id names none."""
     try:
+        path = worker_log_path(task_id, board=board)
+        if not path.exists():
+            return None
         if tail_bytes is None:
             return path.read_text(encoding="utf-8-sig", errors="replace")
         size = path.stat().st_size
@@ -24786,7 +24639,7 @@ def read_worker_log(
                 if not f.readline().endswith(b"\n") and f.tell() >= size:
                     f.seek(probe)
             return f.read().decode("utf-8", errors="replace")
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 

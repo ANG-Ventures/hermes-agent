@@ -27,6 +27,7 @@ from hermes_cli import kanban_load_gate as klg
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import placement_ledger as pledger
 from hermes_cli import allocation_policy as ppolicy
+from hermes_cli.kanban_board_ref import BoardRef, swept
 from hermes_cli.kanban_priority_faults import door_config_present, say_absent
 
 logger = logging.getLogger("gateway.kanban_watchers")
@@ -44,7 +45,7 @@ _READY_SQL = "SELECT 1 FROM tasks WHERE status = 'ready' AND claim_lock IS NULL 
 # Demand = cards a worker would actually be spawned for. no_worker=1 (operator-only) cards are dropped before spawn
 # (Prism 8d48747ae751), and so are unassigned and human-lane cards (``human`` / ``human:<name>``, any case/space):
 # the same rule as kanban_db.is_worker_assignee. t_365e5753 (2026-10-30): 135 ready human:apollo review cards were
-# published as kanban demand 163 and held ~110 CI runners back on ci-box while 146 workflow runs queued.
+# published as kanban demand 163 and held ~110 CI runners back on a CI host while 146 workflow runs queued.
 _READY_COUNT_SQL = ("SELECT COUNT(*) FROM tasks WHERE status = 'ready' AND claim_lock IS NULL"
                     " AND COALESCE(no_worker, 0) = 0"
                     " AND TRIM(COALESCE(assignee, '')) <> ''"
@@ -225,11 +226,10 @@ def any_waking(boards, connect) -> bool:
 
 
 def _any_board(boards, connect, test) -> bool:
-    for b in boards:
-        slug = (b.get("slug") if isinstance(b, dict) else None) or "default"
+    for ref in swept(boards):
         conn = None
         try:
-            conn = connect(board=slug)
+            conn = connect(board=ref)
             if test(conn):
                 return True
         except Exception:
@@ -256,18 +256,15 @@ def out_of_tick_local_starts(boards, connect, since: float, own_claimer: str) ->
     The same rows ``kanban_ops._recent_local_starts`` books for the CLI path,
     minus this process's own spawns, which ``finish_tick`` already booked.
     ``key`` is ``(db path, run id)``. An unreadable board contributes nothing."""
-    from hermes_cli import kanban_db as _kb
-
     out, seen = [], set()
-    for b in boards or ():
-        slug = (b.get("slug") if isinstance(b, dict) else None) or "default"
+    for ref in swept(boards or ()):
         conn = None
         try:
-            path = str(_kb.kanban_db_path(slug).expanduser().resolve())
+            path = str(ref.db_path.resolve())
             if path in seen:
                 continue
             seen.add(path)
-            conn = connect(board=slug)
+            conn = connect(board=ref)
             for rid, started, lock in conn.execute(
                     _OUT_OF_TICK_SQL, (int(since), kwp.PIN_STUDIO)).fetchall():
                 if lock != own_claimer:
@@ -489,12 +486,12 @@ class GateTickBuilder:
         self.renew_reservations(give_up_s=PRE_DISPATCH_GIVE_UP_S)
         return self.build(boards)
 
-    def _tick_connect(self, board=None):
+    def _tick_connect(self, board: BoardRef):
         """``self._connect`` that remembers a board whose open raised, so the demand read does not re-open it."""
         try:
             return self._connect(board=board)
         except Exception:
-            self._unopenable.add(board or "default")
+            self._unopenable.add(board.slug)
             raise
 
     def _demand_skips(self, slug: str) -> bool:
@@ -517,14 +514,14 @@ class GateTickBuilder:
         if not klg.unified_admit():
             return None
         n, read = 0, 0
-        for b in boards:
-            slug = (b.get("slug") if isinstance(b, dict) else None) or "default"
+        for ref in swept(boards):
+            slug = ref.slug
             if self._demand_skips(slug):
                 logger.debug("kanban demand: board %s quarantined/unopenable this tick, counted as 0", slug)
                 continue
             conn = None
             try:
-                conn = self._tick_connect(board=slug)
+                conn = self._tick_connect(board=ref)
                 n += int(conn.execute(_READY_COUNT_SQL).fetchone()[0] or 0)
                 read += 1
             except Exception as exc:

@@ -84,3 +84,151 @@ async def test_resume_without_projection_is_unchanged(tmp_path, monkeypatch):
     reply = await native.dispatch({'id': 1, 'method': 'session.resume', 'params': {'session_id': 'old-tui'}})
     assert 'result' in reply, reply
     assert 'display_messages' not in reply['result']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('writer', ['human', 'wake', 'continuation'])
+@pytest.mark.parametrize('joined', [True, False])
+async def test_resume_names_the_request_a_retry_sends_again(tmp_path, monkeypatch, mode, writer, joined):
+    """Only while ``records.message_origin`` is on. The rewind to it hands back the same text."""
+    from session_rules import origin, turns
+    db, native = await _native(tmp_path, monkeypatch)
+    monkeypatch.setattr(native.authority.runner, '_evict_cached_agent', lambda route: None, raising=False)
+    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: mode)
+    asked, head = 'card t_1 is done', f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}'
+    row = {'role': 'user', 'content': asked, 'origin': writer}
+    if joined:
+        row = {'role': 'user', 'content': f'{head}\n\n{asked}', turns.COMPRESSED_SUMMARY_METADATA_KEY: True,
+               'display_metadata': {'origin_spans': [['summary', None, len(head)], [writer, None, len(asked)]]}}
+    answer = {'role': 'assistant', 'content': 'an answer'}
+    seed_session(db, 'chat', 'tui', model='fake-model')
+    ids = seed_messages(db, 'chat', {'role': 'user', 'content': 'old ask', 'origin': 'human'}, answer, row, answer)
+    db.sessions.end('chat', 'tui_shutdown')
+    params = {'session_id': 'chat', 'display_projection': True}
+    result = (await native.dispatch({'id': 1, 'method': 'session.resume', 'params': params}))['result']
+    if mode != 'on':
+        assert 'retry_target' not in result
+        return
+    assert result['retry_target'] == {'row_id': ids[2], 'content': asked}
+    omitted = (await native.dispatch({'id': 3, 'method': 'session.resume',
+                                      'params': {**params, 'omit_messages': True}}))['result']
+    assert 'retry_target' not in omitted
+    rewound = (await native.dispatch({'id': 2, 'method': 'session.mutate', 'params': {
+        'session_id': result['session_id'], 'request_id': 'r', 'expected_revision': result['revision'],
+        'expected_generation': result['execution_generation'], 'operation': 'rewind',
+        'payload': {'target_message_id': ids[2]}}}))['result']
+    assert rewound['target_message']['content'] == asked
+
+
+async def _retried(tmp_path, monkeypatch, mode, *rows):
+    """Resume a chat of *rows* and rewind to its last user row: ``(retry_target or its absence, receipt, kept texts)``."""
+    from session_rules import origin
+    db, native = await _native(tmp_path, monkeypatch)
+    monkeypatch.setattr(native.authority.runner, '_evict_cached_agent', lambda route: None, raising=False)
+    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: mode)
+    seed_session(db, 'chat', 'tui', model='fake-model')
+    ids = seed_messages(db, 'chat', {'role': 'user', 'content': 'old ask', 'origin': 'human'}, ANSWER, *rows)
+    db.sessions.end('chat', 'tui_shutdown')
+    params = {'session_id': 'chat', 'display_projection': True}
+    result = (await native.dispatch({'id': 1, 'method': 'session.resume', 'params': params}))['result']
+    rewound = (await native.dispatch({'id': 2, 'method': 'session.mutate', 'params': {
+        'session_id': result['session_id'], 'request_id': 'r', 'expected_revision': result['revision'],
+        'expected_generation': result['execution_generation'], 'operation': 'rewind',
+        'payload': {'target_message_id': ids[2]}}}))['result']
+    target = result.get('retry_target', 'absent')
+    kept = [m['content'] for m in conversation(db, 'chat', ConversationRequest(include_row_ids=True))]
+    return target if target == 'absent' else target['content'], rewound['target_message']['content'], kept
+
+
+ANSWER, WAKE = {'role': 'assistant', 'content': 'an answer'}, 'card t_1 is done'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['internal_notification', 'process_complete'])
+@pytest.mark.parametrize('joined', [True, False])
+async def test_a_retry_sends_a_wake_stored_with_its_display_kind(tmp_path, monkeypatch, kind, joined):
+    """Every wake a gateway stores has one. The rewind keeps the summary a compaction joined to it."""
+    from session_rules import turns
+    head = f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}'
+    row = {'role': 'user', 'content': WAKE, 'origin': 'wake', 'display_kind': kind}
+    if joined:
+        row.update(content=f'{head}\n\n{WAKE}', **{turns.COMPRESSED_SUMMARY_METADATA_KEY: True},
+                   display_metadata={'origin_spans': [['summary', None, len(head)], ['wake', None, len(WAKE)]]})
+    target, sent, kept = await _retried(tmp_path, monkeypatch, 'on', row, ANSWER)
+    assert target == sent == WAKE
+    assert kept == ['old ask', 'an answer', *([head] if joined else [])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('writer', ['human', 'wake', None])
+@pytest.mark.parametrize('joined', [True, False])
+async def test_a_retry_leaves_out_the_compressors_words_in_front_of_a_restated_request(
+        tmp_path, monkeypatch, mode, writer, joined):
+    """Written by the compressor itself. Switched off, the receipt is what it was."""
+    from agent.message_metadata import mark_inflight_restatement
+    from agent.session_persistence import record_restatement
+    from session_rules import turns
+    frame = turns._INFLIGHT_TASK_REPLAY_HEADER + '\n'
+    head = f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}'
+    asked = {'role': 'user', 'content': '  indented\nask', **({'origin': writer} if writer else {})}
+    if joined:
+        from session_rules.origin import Part
+        row = {'role': 'user', 'content': f"{head}\n\n{frame}{asked['content']}", turns.COMPRESSED_SUMMARY_METADATA_KEY: True}
+        record_restatement(row, asked, frame, asked['content'], [Part('summary', None, head)])
+    else:
+        row = {**asked, 'content': frame + asked['content']}
+        record_restatement(row, asked, frame, asked['content'], [])
+        mark_inflight_restatement(row)
+    target, sent, _kept = await _retried(tmp_path, monkeypatch, mode, row, ANSWER)
+    if mode == 'on':
+        assert target == sent == asked['content']
+    else:
+        assert target == 'absent' and sent == frame + asked['content']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+@pytest.mark.parametrize('times', [1, 2, 3])
+async def test_a_retry_leaves_out_every_line_the_compressor_put_before_a_request_with_an_image(
+        tmp_path, monkeypatch, mode, times):
+    """Restated by the compressor's own step, which puts its line before the parts again each time."""
+    from agent.context_compressor import ContextCompressor
+    from session_rules import turns
+    asked = [{'type': 'text', 'text': 'what is this?'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]
+    compressor = ContextCompressor(model='fake-model', config_context_length=100_000, quiet_mode=True)
+    summary = {'role': 'user', 'content': f'{turns.SUMMARY_PREFIX}\nwork\n\n{turns._SUMMARY_END_MARKER}',
+               turns.COMPRESSED_SUMMARY_METADATA_KEY: True}
+    row = {'role': 'user', 'content': asked, 'origin': 'human'}
+    for _ in range(times):
+        row = compressor._reappend_inflight_user_task([dict(summary), ANSWER], row)[-1]
+    frame = {'type': 'text', 'text': turns._INFLIGHT_TASK_REPLAY_HEADER + '\n'}
+    assert row['content'] == [frame] * times + asked
+    target, sent, _kept = await _retried(tmp_path, monkeypatch, mode, row, ANSWER)
+    if mode == 'on':
+        assert target == sent == asked
+    else:
+        assert target == 'absent' and sent == row['content']
+
+
+@pytest.mark.parametrize('later', [
+    {'content': 'a note no turn ran for', 'display_kind': 'internal_notification'},
+    {'content': 'handed to the running turn', 'origin': 'wake', 'display_kind': 'gateway_notice'}])
+def test_a_notice_that_opened_no_turn_is_not_the_request(monkeypatch, later):
+    from gateway.session_controls import retry_target
+    from session_rules import origin
+    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: 'on')
+    rows = [{'role': 'user', 'content': 'the ask', 'origin': 'human', 'row_id': 1}, {**ANSWER, 'row_id': 2},
+            {'role': 'user', 'row_id': 3, **later}]
+    assert retry_target(rows) == {'retry_target': {'row_id': 1, 'content': 'the ask'}}
+
+
+@pytest.mark.parametrize('rows', [
+    [], [{'role': 'assistant', 'content': 'hi', 'row_id': 1}],
+    [{'role': 'user', 'content': 'old ask', 'origin': 'human', 'row_id': 1, 'archived': True}]])
+def test_resume_names_no_request_when_there_is_none_to_retry(monkeypatch, rows):
+    from gateway.session_controls import retry_target
+    from session_rules import origin
+    monkeypatch.setattr(origin, '_mode', lambda *_args, **_kwargs: 'on')
+    assert retry_target(rows) == {'retry_target': None}

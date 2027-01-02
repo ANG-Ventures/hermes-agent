@@ -32,7 +32,8 @@ import psutil
 
 from agent.execution import enter_process_from_env
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
-from agent.subagents.redaction import stored_error
+from agent.subagents.redaction import redact_child_result, stored_error
+from process_identity import name_delegation_unit
 from tools.delegation_store import spill
 from hermes_cli.env_loader import launch_environ
 
@@ -101,6 +102,19 @@ def complete_card(task_id: str, summary: str, metadata: Optional[Dict[str, Any]]
     except Exception as exc:
         _log(f"card completion failed ({type(exc).__name__}: {exc}); the crash sweep parks it")
         return False
+
+
+def report_failed_child(task_id: str, entry: Dict[str, Any]) -> None:
+    """Put one failed child on this run's card while its siblings run. The gateway's drain tells the parent
+    (``async_delegation_kanban._tell_failed_children``); the unit's result still carries the whole entry."""
+    from tools import async_delegation_kanban as akb  # health: allow PLC0415 -- as read_unit: a timed start step loads it
+    from hermes_cli import kanban_db_graph  # health: allow PLC0415 -- as _kb: loaded after the process start is timed
+
+    kept = redact_child_result({k: entry[k] for k in akb.NOTICE_FIELDS if entry.get(k) is not None})
+    try:
+        kanban_db_graph.add_run_event(str(_kb().kanban_db_path(board=_board())), task_id, _run_id() or 0, akb.CHILD_FAILED_EVENT, **kept)
+    except Exception as exc:  # health: allow BLE001 -- the unit's result still reports the child; logged in one line
+        _log(f"failed child {entry.get('task_index')} not reported early ({type(exc).__name__}: {exc})")
 
 
 class _Beat(threading.Thread):
@@ -414,6 +428,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     body, record = read_unit(task_id)
     steps.done("read_card")
     delegation_id, attempt_id = body["delegation_id"], body["attempt_id"]
+    name_delegation_unit(delegation_id)
     home = Path(body.get("profile_home") or os.environ.get("HERMES_HOME") or "")
     if record is None:
         _log(f"{delegation_id} attempt {attempt_id} is not current: superseded, nothing to run")
@@ -437,6 +452,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     beat.start()
     status = "error"
     exit_code = 0
+    from agent.subagents import dispatch_state  # health: allow PLC0415 -- as the imports below: a timed start step
     from tools import delegate_pool_placement
     from hermes_cli.cron import _restore_signal_handlers
 
@@ -448,6 +464,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
             steps.done("first_child")  # built, and its host leased; its turn starts next
 
     delegate_pool_placement.child_host_recorder = _child_placed
+    dispatch_state.unit_child_failed = lambda entry: report_failed_child(task_id, entry)
     replaced = _record_lanes_on_signal(parent_box)
     try:
         _isolate_process_checkpoint(task_id)
@@ -512,6 +529,7 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         beat.stop.set()
         _restore_signal_handlers(replaced)
         delegate_pool_placement.child_host_recorder = None
+        dispatch_state.unit_child_failed = None
     complete_card(task_id, status, {"delegation_id": delegation_id, "status": status,
                                     "child_placement": [o._asdict() for o in child_hosts]})
     return exit_code

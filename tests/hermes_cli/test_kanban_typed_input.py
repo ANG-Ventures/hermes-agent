@@ -285,5 +285,5 @@ def test_retired_and_studio_overrides(board, cli, monkeypatch):
     cli("edit", tid, "--repo", "old/r", "--retired-repo-ok", "upstream fork")
     assert c.execute("SELECT count(*) FROM task_comments WHERE body LIKE '%upstream fork%'").fetchone()[0] == 1
     cli("edit", tid, "--requires", "studio-host", error="studio-pin")
-    cli("edit", tid, "--requires", "studio-host", "--studio-pin-ok", "operator step")
+    cli("edit", tid, "--requires", "studio-host", "--studio-pin-ok", "ssh cannot: an operator step there")
     assert c.execute("SELECT count(*) FROM task_events WHERE kind=?", (studio.OVERRIDE_EVENT,)).fetchone()[0] == 1

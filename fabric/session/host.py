@@ -8,8 +8,8 @@ its environment, as a worker loop gets them. After it both sides write lines:
   ``{"op": "end", "session_id"}`` (the session is leaving);
 * this process asks, and the gateway answers each ask: ``hello`` (with ``boot``, this process's own name: the
   gateway takes "the session left" only from the process whose hold it accepted), ``hold`` (the grants of the
-  sessions that may work, every ``HOLD_EVERY_S``), ``frame`` (one outbound action with its frame header), ``done``
-  (a turn's end) and ``released`` (the answer to ``end``).
+  sessions that may work, every ``HOLD_EVERY_S``), ``frame`` (one outbound action with its frame header), ``began``
+  (a turn's messages are noted as begun here: the gateway keeps them no more), ``done`` (a turn's end) and ``released`` (the answer to ``end``).
 
 The fleet's files on a session host are under ``ROOT`` (``~/.hermes-worker/fabric``): ``sync.json`` is the sync
 loop's config, and this process reads its ``host``, ``receiver``, ``keys`` and ``grants`` from it, so both agree. ``grants`` is a directory: this
@@ -46,10 +46,12 @@ gateway has messages of, and that neither the central copy nor this home holds, 
 The home the gateway sends carries one shell hook, the pool host's gate, failing closed (``kanban_loop_stub.
 derive_config``). ``register_gate`` registers it before the first turn; a process that could not runs none.
 
-**A message runs here once.** The gateway names each message of a turn (``deliveries``: an id it keeps on disk
-across its own restart, and the text). The ids whose turn began here are kept in the profile home (``RAN_DIR``),
-written before the agent is asked. A gateway that was killed after its send cannot tell whether the message
-arrived, and sends it again: a message whose id is kept is left out of the turn, and a turn with no other message
+**A message runs here once.** The gateway names each message of a turn and what is in it (``fabric.session.
+deliveries``: ids it gives again after its own restart). The ids whose turn began here are kept in the profile home
+(``RAN_DIR``), written before the turn's first model call: until then it spent nothing, and a kill leaves the message to
+run (a runtime that does not ask the hook there is noted before the agent is asked: ``_asks_before_model_calls``).
+A gateway that was killed after its send cannot tell whether the message
+arrived, and sends it again: a message of which every id is kept is left out of the turn, and a turn with no other message
 runs nothing and answers ``already_ran``; every answer names the ids it left out (``left_out``). A session process that was killed leaves the file: the next one here
 refuses the same id. An id is kept on the computer that began its turn, and does not move with the conversation.
 """
@@ -66,12 +68,13 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Optional
 
 from fabric.lease import LeaseClient, http_post
 from fabric.receiver.service import call
+from fabric.session.deliveries import to_ask
 from fabric.sync import arrive, home_lock
 from fabric.sync.__main__ import _admin
 from fabric.sync.pull import _acked, _unpushed
@@ -88,7 +91,7 @@ logger = logging.getLogger(__name__)
 ROOT = "~/.hermes-worker/fabric"
 HOLD_EVERY_S = 5.0
 COPIED_WAIT_S = 60.0    # how long a leaving session waits for the sync loop to copy its last rows
-#: In the profile home: a file per session, a JSON list of the delivery ids whose turn began on this computer,
+#: In the profile home: a file per session, a JSON list of the ids (``deliveries._parts``) whose turn began on this computer,
 #: oldest first. The newest ``RAN_KEPT`` are kept: the gateway sends again only what it still holds unsent.
 RAN_DIR = "fabric-ran"
 RAN_KEPT = 512
@@ -99,7 +102,7 @@ def _ran_file(home: Path, session_id: str) -> Path:
 
 
 def ran_before(home: Path, session_id: str) -> list[str]:
-    """The delivery ids of the session whose turn began on this computer."""
+    """The ids of the session whose turn began on this computer."""
     try:
         return json.loads(_ran_file(home, session_id).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -107,7 +110,7 @@ def ran_before(home: Path, session_id: str) -> list[str]:
 
 
 def note_ran(home: Path, session_id: str, ids: list[str]) -> None:
-    """The turn of *ids* begins: they are on disk before the agent is asked. Called under the session's turn
+    """The turn of *ids* begins: they are on disk before a model is asked. Called under the session's turn
     lock, so one writer; the file is replaced whole, so a kill leaves the old list or the new one."""
     path = _ran_file(home, session_id)
     path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -117,6 +120,14 @@ def note_ran(home: Path, session_id: str, ids: list[str]) -> None:
         out.flush()
         os.fsync(out.fileno())
     os.replace(fresh, path)
+
+
+def _asks_before_model_calls(agent: Any) -> bool:
+    """Whether the turn *agent* runs next asks ``Fence.before_model_call`` before it spends. The codex app-server
+    runtime runs the whole turn in its own process and fires no such hook. The primary's runtime counts beside the
+    live one: an agent a fallback moved off it goes back at the start of a turn."""
+    primary = getattr(agent, "_primary_runtime", None) or {}
+    return "codex_app_server" not in (getattr(agent, "api_mode", None), primary.get("api_mode"))
 
 
 class SessionLink(Link):
@@ -154,6 +165,7 @@ class Fence:
         self.lease = lease
         self.agents: dict[str, Any] = {}     # session id -> the agent whose turn runs now
         self.stopped: dict[str, str] = {}    # session id -> why the lease stopped its running turn
+        self.begins: dict[str, Callable[[], None]] = {}     # session id -> what notes that its turn's messages began
 
     def _turn_of(self, session_id: str) -> Optional[str]:
         """The session whose running turn a call under *session_id* is part of: itself, or the turn it is a delegate
@@ -177,8 +189,21 @@ class Fence:
         # Every owner is asked: ``may_work`` is also what stops a session whose time ran out.
         return bool(owners) and all([self.lease.may_work(sid) for sid in owners])
 
+    def begin(self, session_id: str) -> None:
+        """The running turn of *session_id* spends from now on. Once a turn."""
+        note = self.begins.pop(session_id, None)
+        if note is not None:
+            note()
+
     def before_model_call(self, session_id: str = "", **_: Any) -> None:
-        if not self.allows(session_id):
+        if self.allows(session_id):
+            for owner in self.owners(session_id):
+                try:
+                    self.begin(owner)
+                except (OSError, ValueError):   # unnoted it could run a second time: it asks no model
+                    logger.exception("fabric session %s: that its turn began cannot be written down", owner)
+                    self.stop(owner, "what ran here cannot be written down")
+        else:
             for owner in self.owners(session_id):
                 if not self.lease.may_work(owner):
                     self.stop(owner, "the lease does not allow a model call")
@@ -501,6 +526,26 @@ class SessionHost:
         except Exception:   # health: allow BLE001 -- the refusal's text still goes to the user
             logger.warning("fabric session %s: the refused turn stays in the transcript", session_id, exc_info=True)
 
+    def _began(self, session_id: str, names: list[str], turn: str) -> None:
+        """The messages *names* of the turn begin: noted here, then told the gateway, which keeps them no more. The turn
+        does not wait for that: one that is not heard is sent again, and left out. The thread that tells waits for the
+        note: a process killed between the note and the model call leaves a message that never runs, and the start of a
+        thread there takes up to 10 ms on a loaded computer."""
+        over, noted = threading.Event(), []
+
+        def tell() -> None:
+            over.wait()
+            if noted:
+                with contextlib.suppress(LinkClosed):
+                    self.link.request("began", turn=turn)
+        # health: allow HX012 -- this process serves one profile home for its whole life
+        threading.Thread(target=tell, name="fabric-began", daemon=True).start()
+        try:
+            note_ran(self.home, session_id, names)
+            noted.append(True)
+        finally:
+            over.set()
+
     def turn(self, message: dict) -> None:
         session_id, grant, result = message["session_id"], message["grant"], {"failed": True}
         mine = None
@@ -535,8 +580,7 @@ class SessionHost:
                 # The messages of the turn whose turn did not begin here before: a gateway that was killed after
                 # its send sends the message again, and it is not run a second time.
                 named = message.get("deliveries") or []
-                began = set(ran_before(self.home, session_id))
-                new = [delivery for delivery in named if delivery["id"] not in began]
+                new, names, asked = to_ask(self.home, named, ran_before(self.home, session_id))
                 if message["turn"] in self.stops:    # stopped while the conversation was pulled
                     ran = {"interrupted": True}
                 elif named and not new:
@@ -548,12 +592,17 @@ class SessionHost:
                     # After the rows as repaired, not as stored: a dropped call leaves the message before it last.
                     if new and history and history[-1].get("role") == "user":
                         history.append(self._close_unanswered(session_id, after_calls))
-                    if new:     # the last step before the agent: a turn that fails before it began nothing
-                        note_ran(self.home, session_id, [delivery["id"] for delivery in new])
+                    if new:     # a turn that fails or is killed before its first model call began nothing
+                        self.fence.begins[session_id] = lambda: self._began(session_id, names, message["turn"])
+                        if not _asks_before_model_calls(agent):     # its tools can run before this process hears of it
+                            self.fence.begin(session_id)
                     ran = agent.run_conversation(
-                        user_message="\n\n".join(delivery["message"] for delivery in new) if new else message["message"],
+                        user_message=asked if new else message["message"],
                         conversation_history=history)
+                    if not ran.get("interrupted"):      # it answered without a model call
+                        self.fence.begin(session_id)
             finally:
+                self.fence.begins.pop(session_id, None)
                 self.fence.agents.pop(session_id, None)
             if ran.get("failure_reason") == "content_policy_blocked":
                 self._retain_refused(session_id, ran.get("refused_turn_boundary_row_id"))
@@ -562,7 +611,8 @@ class SessionHost:
                                                        "context_overflow", "already_ran")}
             # ``left_out``: the turn's verdict is not of these messages (the gateway's cleanup after a refusal).
             result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None),
-                          left_out=[delivery["id"] for delivery in named if delivery not in new])
+                          left_out=[delivery["id"] for delivery in named
+                                    if delivery["id"] not in {kept["id"] for kept in new}])
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):
                 action = {"op": "send", "session_id": session_id, "message_uid": message["turn"], "part": 0,

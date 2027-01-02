@@ -218,6 +218,7 @@ _EXCLUDED_ROOT_PATH_GLOBS = (
     ("var", "graphify"),                    # code-graph builds (rebuilt from the repos)
     ("mirrors",),                           # bare git mirrors of GitHub repos (`kanban clone` objects)
     ("runtime", "hermes-agent"),           # deploy checkout of the fork, advanced by fleet/deploy.sh
+    ("runtime", "hermes-agent-commits"),   # one checkout per deployed commit, built again from git (commit_folders)
     ("kanban", "workspaces-aside"),         # parked kanban scratch workspaces (same class as workspaces/)
     ("state", "test-gate", "cache"),        # test-gate PASS cache, keyed by tree hash
     # 2026-10-18 (Apollo ruling, t_5bea54fb): 420.6 GiB of sub-VPS failure evidence, 59 % of the post-fix full. Its
@@ -251,7 +252,7 @@ _EXCLUDED_ROOT_PATH_GLOBS = (
 # ROOT-anchored FILE globs: one fnmatch pattern per path component and the same length as the path, so
 # ``var/oneshot/*.tgz`` matches only files directly in var/oneshot/. 2026-10-25 (t_7da95544):
 _EXCLUDED_ROOT_FILE_PATH_GLOBS = (
-    ("var", "oneshot", "*.tgz"),            # land-home-pr.sh `git archive` exports shipped to ACE-AI (~190 MB each,
+    ("var", "oneshot", "*.tgz"),            # land-home-pr.sh `git archive` exports shipped to a pool host (~190 MB each,
                                             # 176 of them = 28 GiB); regenerable from the PR ref
     ("state", "gitconfig-watch", "*.ndjson"),  # gcw_es / backstop_poller append-only event logs (22 GiB); the
                                             # restic machine lane excludes them for the same reason

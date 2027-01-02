@@ -177,3 +177,45 @@ def test_planless_header_vs_flag(board, monkeypatch):
     assert tid not in tick(conn).placement_waits
     attrs.set_attr(conn, tid, 'host', 'example.com', source='flag')
     assert tick(conn).placement_waits[tid].startswith('pin_unknown_host')
+
+
+NEEDS = {'a browser word': 'open the page in a headless browser', 'a named skill': 'hosts are in skill ssh-machines'}
+
+
+@pytest.fixture
+def needs(monkeypatch):
+    """Only ace-media has the capabilities that the two texts of NEEDS imply; an unpinned card goes to ace-ai first."""
+    import re
+    from hermes_cli import kanban_host_capabilities as khc
+    words = ('browser-public', 'fleet-ssh')
+    cmap = khc.CapabilityMap(capabilities=words, sniff=(('browser-public', re.compile('headless browser')),),
+                             index={'ssh-machines': ('fleet-ssh',)},
+                             hosts={'ace-ai': frozenset(), 'ace-media': frozenset(words)})
+    caps = khc.CapabilityTick(cmap, khc.ENFORCE, words, ('ace-ai', 'ace-media'))
+    monkeypatch.setattr(dispatch, '_capability_tick', lambda cfg: caps)
+    return caps
+
+
+@pytest.mark.parametrize('said,host', [
+    (NEEDS['a browser word'], 'ace-media'), (NEEDS['a named skill'], 'ace-media'), ('plain work', 'ace-ai'),
+    ('requires: none\n' + NEEDS['a browser word'], 'ace-ai'), ('host: ace-ai\n' + NEEDS['a browser word'], 'ace-ai')])
+def test_rows_keep_a_card_off_a_host_that_lacks_what_its_text_implies(board, needs, monkeypatch, said, host):
+    """t_64d5f1e4: no row holds such a need, and with the rows deciding the card could start on any pool host."""
+    conn, modes = board
+    tid = card(conn, said)
+    for modes['placement'] in ('off', 'on'):
+        assert tick(conn, _plan()).routes[0]['host'] == host, modes
+    modes['placement'] = 'shadow'
+    plan = _plan()
+    monkeypatch.setattr(type(plan), 'take', lambda *a, **kw: None)
+    tick(conn, plan, dry=False)
+    assert not conn.execute("SELECT payload FROM task_events WHERE kind='placement_diff'").fetchall()
+
+
+def test_a_row_card_says_which_word_leaves_a_host_out(board, needs):
+    conn, _ = board
+    tid = card(conn, NEEDS['a browser word'])
+    row = conn.execute('SELECT * FROM tasks WHERE id=?', (tid,)).fetchone()
+    view = dispatch._PlacementRow(row, attrs.requirements(conn, tid))
+    (limit,), *_ = dispatch._host_limits(view, 'alpha', _plan(), needs, ('ace-media',), None)
+    assert 'browser-public' in limit.why('ace-ai') and 'headless browser' in limit.why('ace-ai')

@@ -858,7 +858,7 @@ from gateway.platforms.base_exec_approval import (
 from gateway.platforms.base_streaming_tts import (
     AudioFormat, StreamingTTSHandle, streaming_tts_should_skip_whole_file, streaming_tts_turn_key)
 from agent.secret_scope import is_multiplex_active
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, abandon_processing, closing_turn, shared_sender_suffix, text_batch_slot
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, TextReply, abandon_processing, closing_turn, shared_sender_suffix, text_batch_slot
 from gateway.warning_notifications import diagnostic_wake_muted
 from hermes_cli.conversations import ConversationStoreUnavailable
 from hermes_cli.observability.shared_metrics_gateway import records_delivery, stop_reply_clock
@@ -1921,9 +1921,10 @@ _PLAINTEXT_GATEWAY_RESTART_PATTERNS: tuple[re.Pattern[str], ...] = (
 def coerce_plaintext_gateway_command(event: MessageEvent) -> None:
     """Rewrite a tiny set of DM plaintext admin phrases (exact matches only) into slash commands so
     ``restart gateway`` never reaches the LLM/tool path (a self-restart from inside the running
-    agent leaves the gateway stuck in ``draining`` waiting on that agent)."""
+    agent leaves the gateway stuck in ``draining`` waiting on that agent). Not one that /queue stored: it was
+    taken as a prompt."""
     with contextlib.suppress(Exception):
-        if event is None or event.message_type != MessageType.TEXT:
+        if event is None or event.message_type != MessageType.TEXT or getattr(event, "_queue_saved", None) is not None:
             return
         text = (event.text or "").strip()
         if not text or text.startswith("/"):
@@ -3063,8 +3064,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             from gateway.fork_ext.restart_followups import report_refused_followup
             report_refused_followup(source, "profile_route_rejected")
             # Dropped, not held: let a later backfill recover it (runner path: _report_refused_restart_followup).
-            if getattr(source, "_restart_followup_session", None):
-                mid = getattr(source, "_restart_followup_message_id", None)
+            for mid in getattr(source, "_restart_followup_message_ids", ()):
                 # The runner's registry too: _wire_adapter_handlers hands its held ids to a
                 # replacement adapter (reconnect), which would reinstate this stale hold.
                 release = getattr(getattr(self, "gateway_runner", None), "_release_held_platform_message", None)
@@ -5029,6 +5029,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         # Event.wait); never via _process_message_background, whose cleanup races the running task (#4926).
         src = event.source
         self._canonicalize(src)  # identity FIRST (direct callers may skip handle_message)
+        if hasattr(self.gateway_runner, "expand_busy_alias"):
+            self.gateway_runner.expand_busy_alias(event, plugin=False)  # a plugin's: in the busy handler, in scope
         cmd = event.get_command()
         from hermes_cli.commands import (is_interrupt_then_dispatch, should_bypass_active_session)
         if should_bypass_active_session(cmd):
@@ -5344,8 +5346,9 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                                         *, is_ephemeral_response: bool, cleanup=None) -> _ExtractedResponse:
         """Split MEDIA tags, URLs, then bare paths (except ephemeral notices). Only bare paths
         dedup against history; recover text if extraction leaves nothing to send."""
-        force_document = "[[as_document]]" in response
-        pre_extract = response
+        if isinstance(response, TextReply):
+            return _ExtractedResponse(str(response), [], [], [], force_document_attachments=False, pre_extract=response)
+        force_document, pre_extract = "[[as_document]]" in response, response
         # Rebind the routed profile for Docker translation and bare-path validation (#109024).
         with self._media_delivery_scope(event.source):
             media_files, response = await asyncio.to_thread(self.extract_media, response)
@@ -5361,8 +5364,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             if not is_ephemeral_response:
                 local_files, text_content = self.extract_local_files(text_content)
                 local_files = await asyncio.to_thread(self.filter_local_delivery_paths, local_files, session_key=session_key)
-        history = (await self._bounded_history_media_paths_for_session(session_key)
-                   if local_files else None)
+        history = await self._bounded_history_media_paths_for_session(session_key) if local_files else None
         if history:
             suppressed = [p for p in local_files if p in history]
             if suppressed:

@@ -27,6 +27,7 @@ from typing import Any, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as rec
 from hermes_cli.kanban_records_prs import IMPLEMENTS, _key, prs_for_card
+from hermes_cli.kanban_records_schema import step_now
 from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN
 
 
@@ -127,6 +128,45 @@ def _newest(conn: sqlite3.Connection, task_id: str, *kinds: str) -> Optional[int
     row = conn.execute(f"SELECT id {_EVENTS} ({', '.join('?' * len(kinds))}) ORDER BY id DESC LIMIT 1",
                        (task_id, *kinds)).fetchone()
     return row[0] if row else None
+
+
+def cycle_steps(conn: sqlite3.Connection, task_id: str, before: int, stamp: Optional[tuple] = None) -> tuple[Optional[list], bool]:
+    """The answer of ``kanban_db._review_cycle_scan`` from the recorded steps."""
+    # The hand-off that began the cycle: the newest one, but not one that a raw move made up as long as there is another.
+    began, last_inside, inside = stamp or (conn.execute(
+        "SELECT COALESCE(max(CASE WHEN NOT repaired THEN event_id END), min(event_id)) FROM review_steps "
+        "WHERE task_id = ? AND kind = 'review_requested' AND event_id < ?", (task_id, before)).fetchone()[0], True, True)
+    if began is None:
+        return None, True
+    swaps: list = []
+    for event, kind, phase, assignee, resumed, left in conn.execute(
+            "SELECT event_id, kind, phase, assignee, resumed, exit_id FROM review_steps WHERE task_id = ? AND event_id > ? AND "
+            "event_id < ? ORDER BY event_id", (task_id, began, before)):
+        if kind == "review_requested":
+            last_inside = last_inside or not (
+                resumed or rec.resumed(task_id) and event == _newest_but_comments(conn, task_id)
+                or inside and _retried(conn, task_id, left))
+            swaps, inside = [], True
+        elif phase == "assigned":
+            last_inside = inside
+            if inside and assignee:
+                swaps.append(assignee)
+        elif phase:
+            inside = phase == "in"
+            if inside and assignee:
+                last_inside = True
+                swaps.append(assignee)
+    return swaps, last_inside
+
+
+def _newest_but_comments(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    return conn.execute("SELECT max(id) FROM task_events WHERE task_id = ? AND kind <> 'commented'", (task_id,)).fetchone()[0]
+
+
+def entered_review(conn: sqlite3.Connection, task_id: str, trigger: int) -> Optional[int]:
+    """The event that last put the card into review at or before the event ``trigger``."""
+    return conn.execute("SELECT max(event_id) FROM review_steps WHERE task_id = ? AND event_id <= ? AND phase = 'in'",
+                        (task_id, trigger)).fetchone()[0]
 
 
 class _Seen(NamedTuple):
@@ -337,11 +377,15 @@ def goes_on(conn: sqlite3.Connection, task_id: str, entry: sqlite3.Row, in_revie
     otherwise another round began after the last exit they tell of, and that round lost its hand-off."""
     from hermes_cli.kanban_db import _json_dict
 
-    if brought_back(conn, task_id, entry["id"]):
-        return True
+    return brought_back(conn, task_id, entry["id"]) or in_review and _retried(
+        conn, task_id, _json_dict(entry["payload"]).get("review_exit_id"))
+
+
+def _retried(conn: sqlite3.Connection, task_id: str, left: Optional[int]) -> bool:
+    """The first entry into review after the exit ``left`` was the retry of a reviewer's run."""
     came = conn.execute("SELECT old_run_id FROM task_status_audit WHERE task_id = ? AND new_status = 'review' AND "
                         "old_status != 'review' AND id > ? ORDER BY id LIMIT 1",
-                        (task_id, _json_dict(entry["payload"]).get("review_exit_id"))).fetchone() if in_review else None
+                        (task_id, left)).fetchone()
     return came is not None and review_run(conn, task_id, came[0])
 
 
@@ -459,6 +503,7 @@ def record_entry(conn: sqlite3.Connection, task_id: str, event_id: int, reviewer
     seen = _seen(conn, task_id)._replace(event=event_id + (not rec.in_verb()))
 
     def rows() -> None:
+        step_now(conn, event_id)   # the scan in ``_current`` reads the steps
         if _current(conn, task_id, seen) is None:
             conn.execute("INSERT INTO review_cycles (task_id, reviewer, opened_at, open_event) VALUES (?, ?, ?, ?)",
                          (task_id, reviewer, at, event_id))

@@ -300,3 +300,20 @@ async def test_control_and_clarify_messages_bypass_text_debounce():
     adapter._message_handler.assert_awaited_once_with(answer)
     assert session_key not in adapter._text_debounce
     assert session_key not in adapter._pending_messages
+
+
+@pytest.mark.parametrize("photo", [False, True])
+def test_a_message_merged_into_the_resume_event_gives_the_turn_its_id(photo):
+    """The resume of a restart has no message id, so the turn's row named no message: a second kill had the next
+    start store and run the person's message again (t_41c4d142)."""
+    from gateway.platforms.base import merge_pending_message_event
+    resume = _make_event("")
+    resume.internal, resume.message_id = True, None
+    slot = {"k": resume}
+    first, second = _make_event("one"), _make_event("two")
+    if photo:
+        first.message_type, first.media_urls, first.media_types = MessageType.PHOTO, ["/tmp/a.png"], ["image/png"]
+    merge_pending_message_event(slot, "k", first, merge_text=True)
+    merge_pending_message_event(slot, "k", second, merge_text=True)
+    assert slot["k"] is resume and resume.message_id == "msg-one"
+    assert resume.merged_message_ids == ("msg-one", "msg-two")

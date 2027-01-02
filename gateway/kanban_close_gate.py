@@ -3,7 +3,7 @@
 t_dcc4ed08 (2026-10-02 17:30, Apollo scope add): the lifecycle feed rendered every
 request-changes as ``🛑 ... review requested changes/BLOCK: <text>``. At 17:18 eight of them
 went out for cards whose PR had MERGED and which were handed back only to prove a native-tick
-close gate ("2 quiet ticks + mdutil -s", "p99 < 200ms one hour", "ACE-AI failed=0 + doctor
+close gate ("2 quiet ticks + mdutil -s", "p99 < 200ms one hour", "host-a failed=0 + doctor
 rc0"). That is not a block, and the stop sign was false.
 
 A send-back is a LANDED CLOSE GATE when either of these holds:

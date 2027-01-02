@@ -5,6 +5,7 @@ about "no calls" counts requests that reached a socket. Drains are driven by han
 """
 
 import http.server
+import itertools
 import json
 import logging
 import re
@@ -125,6 +126,8 @@ class _Hindsight(_Fake):
 
     def __init__(self):
         self.docs, self.facts, self.no_route, self.writing = {}, {}, None, set()
+        self.clock = (f"2027-01-01T00:00:00.{n:06d}+00:00" for n in itertools.count(1))   # the database's: no two changes at once
+        self.written = {}   # document -> when it was stored last
         self.said = {}   # what /ext/fleet/memory-delete adds to its answer
         self.closed = set()   # documents that lost a fact
         self.links = {}   # memory id -> what /ext/fleet/linked answers
@@ -136,7 +139,7 @@ class _Hindsight(_Fake):
 
     def retain(self, item):
         doc = item["document_id"]
-        self.docs[doc] = item
+        self.docs[doc], self.written[doc] = item, next(self.clock)
         self.facts = {k: f for k, f in self.facts.items() if f["document_id"] != doc}
         for line in filter(None, item["content"].split("\n")):
             fid = str(uuid.uuid4())
@@ -223,7 +226,8 @@ class _Hindsight(_Fake):
         if kind == "memories" and method == "PATCH":
             if rest not in self.facts:
                 return 404, {"detail": f"Memory unit '{rest}' not found"}
-            self.facts[rest].update(state=body["state"], invalidation_reason=body.get("reason"))
+            self.facts[rest].update(state=body["state"], invalidation_reason=body.get("reason"),
+                                    invalidated_at=next(self.clock) if body["state"] == "invalidated" else None)
             return 200, self.facts[rest]
         if rest is None:  # the document list, two to a page
             ids = sorted(d for d, i in self.docs.items() if params.get("q", "").lower() in i["content"].lower()
@@ -237,7 +241,7 @@ class _Hindsight(_Fake):
             self.facts = {k: f for k, f in self.facts.items()
                           if f["document_id"] != rest or f["state"] == "invalidated"}
             return 200, {"document_id": self.docs.pop(rest)["document_id"]}
-        return 200, {"id": rest, "original_text": self.docs[rest]["content"]}
+        return 200, {"id": rest, "original_text": self.docs[rest]["content"], "updated_at": self.written[rest]}
 
 
 @pytest.fixture
@@ -1824,6 +1828,7 @@ def test_mem0_maintenance_window_does_not_stop_hindsight_saves(stores, make, mon
 
 # ---------------------------------------------------------------- memory_remember: a correction and what it replaces
 OLD, NEW = "the NAS is at .10", "the NAS is at .20"
+WHOLE, MARKED = "whole:old", f'{NEW} (Corrects: "{OLD}")'
 
 
 def _save(hs, doc, *facts, agent="apollo", text=None, **metadata):
@@ -1852,10 +1857,10 @@ def test_a_correction_forgets_the_fact_it_names_and_restore_brings_it_back(store
     _save(hs, "old", OLD)
     _save(hs, "other", "the UPS is a PR3000")
     p = make("hindsight", supersedes_retires=True)
-    out = p.remember(NEW, supersedes=OLD)
+    out = p.remember(NEW, supersedes=WHOLE)
     assert out["verdict"] == "stored_supersedes" and out["retired"] == {"id": "old", "facts": 1}
     (new,) = set(hs.docs) - {"old", "other"}
-    assert hs.live("old") == [] and hs.live(new) == [NEW] and hs.live("other")
+    assert hs.live("old") == [] and hs.live(new) == [MARKED] and hs.live("other")
     assert _reasons(hs) == {f"[FORGOTTEN] superseded_by:{new}"}
     assert hs.docs[new]["metadata"]["supersedes"] == OLD
     order = [c[0] for c in hs.calls if c[0] == "PATCH" or c[1].endswith("/memories")]
@@ -1863,7 +1868,27 @@ def test_a_correction_forgets_the_fact_it_names_and_restore_brings_it_back(store
     ledger = (home / "mem0-destructive-ledger.jsonl").read_text()
     assert '"mode": "supersedes"' in ledger and OLD not in ledger and p._velocity_count("forget") == 1
     assert _call(p, "memory_forget", memory_id="old", restore=True)["result"] == "restored"
-    assert hs.live("old") == [OLD] and hs.live(new) == [NEW]
+    assert hs.live("old") == [OLD] and hs.live(new) == [MARKED]
+
+
+def test_a_statement_of_several_facts_cannot_be_named_whole(stores, make):
+    _, hs, _ = stores
+    _save(hs, "old", OLD, "it runs TrueNAS", text="what was typed")
+    out = make("hindsight", supersedes_retires=True).remember(NEW, supersedes=WHOLE)
+    assert len(out["live_facts"]) == 2 and len(hs.live("old")) == 2
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_a_correction_is_shown_before_the_memory_it_corrects(stores, make, switch):
+    _, hs, _ = stores
+    _save(hs, "first", "the UPS is a PR3000")
+    _save(hs, "old", OLD)
+    _save(hs, "between", "my DNS is AdGuard")
+    p = make("hindsight", supersedes_retires=True)
+    p.remember(NEW, supersedes=OLD)
+    shown = [r["memory"] for r in _call(make("hindsight", supersedes_retires=switch), "memory_search", query="NAS")["results"]]
+    rest = ["the UPS is a PR3000", OLD, "my DNS is AdGuard"]
+    assert shown == (rest[:1] + [MARKED] + rest[1:] if switch else [*rest, MARKED])
 
 
 @pytest.mark.parametrize("named", [OLD, OLD.replace(" ", "\n "), f"{OLD} | When: today"])
@@ -1950,7 +1975,7 @@ def test_another_agents_or_a_whole_turns_facts_are_not_retired(stores, make):
 def test_the_names_own_wildcards_are_plain_characters(stores, make, text):
     _, hs, _ = stores
     _save(hs, "old", text)
-    assert make("hindsight", supersedes_retires=True).remember(NEW, supersedes=text)["retired"]["id"] == "old"
+    assert make("hindsight", supersedes_retires=True).remember(NEW, supersedes=text)["old_save"]["id"] == WHOLE
 
 
 def test_a_correction_that_cannot_hide_the_old_fact_says_so(stores, make):
@@ -1958,7 +1983,7 @@ def test_a_correction_that_cannot_hide_the_old_fact_says_so(stores, make):
     _save(hs, "old", OLD)
     p = make("hindsight", supersedes_retires=True)
     hs.no_route = "PATCH"
-    out = p.remember(NEW, supersedes=OLD)
+    out = p.remember(NEW, supersedes=WHOLE)
     assert "hiding it failed" in out["not_retired"] and "error" not in out
     assert hs.live("old") == [OLD] and len(hs.docs) == 2
 
@@ -1987,13 +2012,13 @@ def test_nothing_is_retired_for_a_correction_that_left_no_fact(stores, make, mon
     _save(hs, "old", OLD)
     p, real = make("hindsight", supersedes_retires=True), hs.retain
     monkeypatch.setattr(hs, "retain", lambda item: real({**item, "content": ""}))
-    assert "no fact" in p.remember(NEW, supersedes=OLD)["not_retired"] and hs.live("old") == [OLD]
+    assert "no fact" in p.remember(NEW, supersedes=WHOLE)["not_retired"] and hs.live("old") == [OLD]
 
 
 def test_retiring_counts_against_the_hourly_forget_limit(stores, make):
     _, hs, _ = stores
     _save(hs, "old", OLD)
-    out = make("hindsight", supersedes_retires=True, max_forget_per_hour=0).remember(NEW, supersedes=OLD)
+    out = make("hindsight", supersedes_retires=True, max_forget_per_hour=0).remember(NEW, supersedes=WHOLE)
     assert "hourly forget limit" in out["not_retired"] and hs.live("old") == [OLD]
 
 
@@ -2095,19 +2120,19 @@ def test_read_only_retires_nothing_a_correction_names(stores, make):
     _, hs, home = stores
     _save(hs, "old", OLD)
     _save(hs, "gone", "the UPS is a PR3000")
-    make("hindsight", supersedes_retires=True).remember("the UPS is a PR2200", supersedes="the UPS is a PR3000")
+    make("hindsight", supersedes_retires=True).remember("the UPS is a PR2200", supersedes="whole:gone")
     assert hs.live("gone") == []  # the same call from a writable profile does retire
     p = make("hindsight", read_only=True, supersedes_retires=True)
     ledger = home / "mem0-destructive-ledger.jsonl"
     before = (dict(hs.docs), json.dumps(hs.facts), ledger.read_text())
     hs.calls = []
 
-    out = p.remember(NEW, supersedes=OLD)
+    out = p.remember(NEW, supersedes=WHOLE)
     assert out["verdict"] == "refused" and "retired" not in out and hs.calls == []
     assert "read-only" in _call(p, "memory_forget", memory_id="gone", restore=True)["error"]
 
     client = p._get_client()  # below the tool: the lookup may read, the retire may not write
-    facts, why = client.find_superseded(OLD)
+    facts, why = client.find_superseded(WHOLE)
     assert len(facts) == 1 and why == ""
     with pytest.raises(PermissionError):
         client.retire(facts, "new")

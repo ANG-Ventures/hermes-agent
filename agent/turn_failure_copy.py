@@ -76,6 +76,12 @@ LOST_CHAT_TURN_NOTICE = (
     "not be run again. It may have partly run: check what it did before you send it again. The "
     "conversation is not paused, so your next message runs normally."
 )
+# The turn finished, but its reply was given up: its tries are spent or it is a day old. Messages a /stop held
+# were waiting for it.
+LOST_REPLY_NOTICE = (
+    "Hermes finished your last message but could not deliver the reply, and has stopped trying. The messages "
+    "you queued behind it run now. Ask again if you still need that reply."
+)
 
 
 def lost_chat_turn_text(messages: int) -> str:

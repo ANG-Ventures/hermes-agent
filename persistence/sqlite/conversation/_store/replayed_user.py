@@ -14,7 +14,7 @@ def _canonical_replayed_user_content(msg: dict[str, Any]) -> tuple[Any, bool]:
         return None, False
     if (steer := sidecar_steer_text(msg)) is not None:
         return steer, False
-    handoff, live_view = split_user_originated_turn(msg)
+    handoff, live_view = split_user_originated_turn(msg, requests=True)
     is_composite = handoff is not None and live_view is not None
     return live_view.get("content") if is_composite else msg.get("content"), is_composite
 

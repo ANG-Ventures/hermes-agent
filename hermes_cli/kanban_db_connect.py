@@ -25,7 +25,7 @@ import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
 from hermes_cli.kanban_archive_read import link_beside
-from hermes_cli import kanban_close_dry_run as _dry
+from hermes_cli import kanban_close_dry_run as _dry, kanban_records_schema
 from hermes_cli.kanban_board_ref import BoardRef, check_pin
 from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
 from hermes_cli.kanban_db_header import _validate_sqlite_header
@@ -1993,7 +1993,7 @@ def _settle_open_runs(conn: sqlite3.Connection) -> None:
 # Legacy DBs used a ``TEXT PRIMARY KEY`` id (nullable ``TEXT last_event_id``
 # for ``kanban_notify_subs``); the additive migrations can't change a column
 # type, so drift requires a rebuild. Each entry pairs the canonical CREATE
-# TABLE with the indexes DROP TABLE takes down with it. ``idx_runs_one_open`` and the claim
+# TABLE with the indexes and triggers DROP TABLE takes down with it. ``idx_runs_one_open`` and the claim
 # triggers of ``task_runs`` are not listed: ``enforce_one_open_run`` puts them back after the
 # rebuild, because a board with two open runs for one card must open without the index.
 # ``test_rebuilt_schema_matches_fresh`` guards this against SCHEMA_SQL drift.
@@ -2012,7 +2012,7 @@ _REBUILD_SPECS = {
         " payload TEXT, created_at INTEGER NOT NULL)",
         (
             "CREATE INDEX idx_events_task ON task_events(task_id, created_at)",
-            "CREATE INDEX idx_events_run ON task_events(run_id, id)",
+            "CREATE INDEX idx_events_run ON task_events(run_id, id)", *kanban_records_schema.STEP_TRIGGERS,
         ),
     ),
     "task_comments": (
@@ -2190,7 +2190,7 @@ def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
 # mirrors is durable, never while the transaction can still roll back. An entry
 # exists ONLY while an outer ``write_txn`` is open on that connection (created
 # at BEGIN, popped at COMMIT/ROLLBACK), so nothing can outlive the transaction
-# it was queued in (Prism 907d56fc45e5). Held strongly: its id cannot be reused. Third: ``journal_board``'s answer.
+# it was queued in (Prism 907d56fc45e5). Held strongly: its id cannot be reused. Third: ``journal_board``'s answer, then ``newest_event``'s.
 _POST_COMMIT: dict = {}
 
 
@@ -2212,7 +2212,7 @@ def on_commit(conn: sqlite3.Connection, fn) -> None:
 
 
 def _post_commit_open(conn) -> None:
-    _POST_COMMIT[id(conn)] = (conn, [], [])
+    _POST_COMMIT[id(conn)] = (conn, [], [], _kb._krec.newest_event(conn))
 
 
 def _post_commit_mark(conn) -> int:

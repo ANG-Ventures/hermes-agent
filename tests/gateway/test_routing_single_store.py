@@ -1137,9 +1137,17 @@ def _restarted_in_outage(open_store, unread, store) -> tuple:
     return store, recover
 
 
+def _restarted_after_outage(open_store, store, recover) -> SessionStore:
+    """*store* opened again once state.db answers: the outage's sessions.json was never reconciled."""
+    store.flush()
+    store.close_all_db_handles()
+    recover()
+    return open_store()
+
+
 @pytest.mark.parametrize("scoped", [False, True, "no origin"])
 @pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
-@pytest.mark.parametrize("restart", [None, "start", "outage start", "in the outage"])
+@pytest.mark.parametrize("restart", [None, "start", "outage start", "in the outage", "unreconciled"])
 def test_a_slack_claim_made_blind_is_undone(open_store, unread, monkeypatch, scoped, first, second, restart):
     """Neither the index nor the session row can be read when T1 claims: once the index says the session is T2's, under
     the old key or T2's own, T1 is off it for good, though its claim rewrote the row. A route under T2's own key says so
@@ -1159,6 +1167,8 @@ def test_a_slack_claim_made_blind_is_undone(open_store, unread, monkeypatch, sco
     assert store.get_or_create_session(_slack("T1")).session_id == session
     if restart == "in the outage":
         store, recover = _restarted_in_outage(open_store, unread, store)
+    elif restart == "unreconciled":
+        store, recover = _restarted_after_outage(open_store, store, recover), lambda: None
     recover()
     _routes(store)
     store.flush()
@@ -1239,7 +1249,8 @@ def test_another_workspaces_unnamed_route_does_not_follow_a_slack_claim(open_sto
 @pytest.mark.parametrize("rounds", [1, 2])
 @pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
 @pytest.mark.parametrize("scoped, then", [(False, None), (True, None), (False, "restart"), (False, "idle prune"),
-                                          (False, "restart in the outage"), (True, "restart in the outage")])
+                                          (False, "restart in the outage"), (True, "restart in the outage"),
+                                          (False, "unreconciled"), (True, "unreconciled")])
 def test_a_blind_slack_claim_is_undone_after_a_compression(
         open_store, unread, monkeypatch, scoped, then, first, second, rounds):
     """T1 claimed T2's session blind and compressed it before the index could be read: T1's route names the child, the
@@ -1266,6 +1277,8 @@ def test_a_blind_slack_claim_is_undone_after_a_compression(
         lineage.append(child)
     if then == "restart in the outage":
         store, recover = _restarted_in_outage(open_store, unread, store)
+    elif then == "unreconciled":
+        store, recover = _restarted_after_outage(open_store, store, recover), lambda: None
     recover()
     _routes(store)
     store.flush()
@@ -1365,7 +1378,7 @@ def test_a_slack_row_under_the_old_key_does_not_replace_a_session_of_the_new_key
 
 
 @pytest.mark.parametrize("first, second", [("T1", "T2"), ("T2", "T1")])
-@pytest.mark.parametrize("choice, restarts, kept", [(False, 1, False), (False, 2, False), (None, 1, True)])
+@pytest.mark.parametrize("choice, restarts, kept", [(False, 1, False), (False, 2, False), (None, 1, True), (None, 2, True)])
 def test_a_yolo_off_before_a_restart_in_the_outage_outranks_the_slack_row_under_the_old_key(
         open_store, unread, first, second, choice, restarts, kept):
     """T2 switches the /yolo of its row off in the outage: the restart reads that from the file, where a route without
@@ -1392,3 +1405,310 @@ def test_a_yolo_off_before_a_restart_in_the_outage_outranks_the_slack_row_under_
         store.flush()
         store.close_all_db_handles()
         store = open_store()
+
+
+@pytest.mark.parametrize("durable, sent, restarts, recovered, kept", [
+    (True, [False], 1, "after the start", False), (True, [False], 1, "before it", False),
+    (None, [False], 1, "after the start", False), (None, [False], 1, "before it", False),
+    (True, [True, False], 2, "after the start", False), (True, [False, True], 1, "after the start", True),
+    (True, [], 2, "after the start", True), (True, [], 1, "before it", True), (None, [], 2, "before it", None)])
+def test_a_yolo_off_before_a_restart_in_the_outage_holds_for_a_route_that_never_moved(
+        open_store, unread, durable, sent, restarts, kept, recovered):
+    """Telegram. The file has the off then, state.db's row does not: also when the next start can read state.db again. An
+    off that the start only assumed is not one, and the file's on is not believed: state.db's own value stands then."""
+    store, key, session, recover = _outage_store(
+        open_store, unread, file={"yolo": durable}, durable={"yolo": durable, "reasoning_override": {"effort": "high"}})
+    store.get_or_create_session(_source("1"))
+    for enabled in sent:
+        store.set_session_yolo(key, enabled)
+    for _ in range(restarts):
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    if recovered == "before it":
+        recover()
+        store.close_all_db_handles()
+        store, recover = open_store(), lambda: None
+    entry = _after(open_store, store, key, recover)
+    assert (entry.session_id, entry.yolo) == (session, kept)
+    assert entry.reasoning_override == {"effort": "high"}
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_a_yolo_switched_on_after_the_file_was_finished_stays(open_store, unread, outage):
+    """The old file has an off, state.db is recorded to have replaced that file: its later ON is the newer word."""
+    store, key, _, recover = _outage_store(open_store, unread, file={"yolo": False}, durable={"yolo": True})
+    if not outage:
+        store.close_all_db_handles()
+        recover()
+        store = open_store()
+    assert _after(open_store, store, key, recover if outage else lambda: None).yolo is True
+
+
+def test_the_same_yolo_off_again_in_the_outage_is_newer_than_the_finished_file(open_store, unread):
+    """The off changes nothing the finished file said, so only the save itself can tell that it is from this outage."""
+    store, key, _, recover = _outage_store(open_store, unread, file={"yolo": False}, durable={"yolo": True})
+    assert store.set_session_yolo(key, False)
+    store, recover = _restarted_in_outage(open_store, unread, store)
+    assert _after(open_store, store, key, recover).yolo is False
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_an_outage_save_leaves_only_routes_beside_the_readme(open_store, unread, recovered):
+    """The fleet's strict reader of the file (hermes-home's ``mirror_routes``) takes ``_README`` out and refuses the whole
+    file for any other value that is no route. The file stays as the outage left it after state.db is back."""
+    store, key, _, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})
+    store.set_session_yolo(key, False)
+    store.flush()
+    if recovered:
+        recover()
+        for _ in range(2):
+            store.get_or_create_session(_source("2"))
+            store.flush()
+            store.close_all_db_handles()
+            store = open_store()
+            _routes(store)
+    assert "saved_at" in _file(store).read_text()  # this is the outage's version of the file
+    saved = json.loads(_file(store).read_text())
+    assert saved.pop("_README") and key in saved
+    assert [name for name, row in saved.items() if not (isinstance(row, dict) and row.get("session_id"))] == []
+
+
+def test_a_yolo_on_after_the_files_off_was_taken_over_stays(open_store, unread):
+    """A start with state.db readable takes the off from the file once: the user's next ON is not undone by it."""
+    store, key, _, recover = _outage_store(open_store, unread, file={"yolo": True}, durable={"yolo": True})
+    store.set_session_yolo(key, False)
+    store.close_all_db_handles()
+    recover()
+    store = open_store()
+    _routes(store)
+    assert store._entries[key].yolo is False
+    store.set_session_yolo(key, True)
+    assert _after(open_store, store, key, lambda: None).yolo is True
+
+
+def test_an_old_releases_file_without_a_yolo_choice_switches_nothing(open_store):
+    """Its ``yolo: false`` also meant no choice, so a ``--yolo`` launch still decides after the update."""
+    key = "agent:main:telegram:dm:1"
+    row = _row(key, _source("1"), "s", datetime.now())
+    del row["yolo_toggle"]
+    store = open_store()
+    _seed_rows(store, {key: row}, {key: row})
+    store = open_store()
+    _routes(store)
+    assert store._entries[key].yolo is None
+
+
+@pytest.mark.parametrize("recovered", ["after the start", "before it"])
+@pytest.mark.parametrize("durable, kept", [(None, None), (True, False)])
+def test_an_old_releases_yolo_false_stays_no_choice_when_an_outage_saves_the_file(
+        open_store, unread, durable, kept, recovered):
+    """The outage start reads it as off and saves that. It is still an off against an on only, after two restarts."""
+    key, now = "agent:main:telegram:dm:1", datetime.now()
+    row = _row(key, _source("1"), "s", now)
+    del row["yolo_toggle"]
+    store = open_store()
+    store.persistence.sessions.create(NewSession(session_id="s", source="telegram", session_key=key))
+    _seed_rows(store, {key: row}, {key: _row(key, _source("1"), "s", now, yolo=durable)})
+    store = open_store()
+    recover = unread(store)
+    for _ in range(2):
+        assert store.get_or_create_session(_source("1")).session_id == "s"
+        assert store._entries[key].yolo is False
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    if recovered == "before it":
+        store, recover = _restarted_after_outage(open_store, store, recover), lambda: None
+    assert _after(open_store, store, key, recover).yolo is kept
+
+
+def test_a_yolo_off_of_the_file_holds_when_its_slack_route_moves_after_a_restart(open_store, unread):
+    """The off is under the chat's old key in the file, and T2's key takes the route: the next save has it as an off."""
+    old, now = MOVES["slack workspace"][0], datetime.now()
+    store = open_store()
+    _slack_sessions(store, s=(old, "T2"))
+    _seed_rows(store, {old: _row(old, _slack("T2"), "s", now, yolo=False)},
+               {old: _row(old, _slack("T2"), "s", now, yolo=True)})
+    store = open_store()
+    recover = unread(store)
+    entry = store.get_or_create_session(_slack("T2"))
+    key = entry.session_key
+    assert key != old and entry.session_id == "s"
+    store, recover = _restarted_in_outage(open_store, unread, store)
+    assert _after(open_store, store, key, recover).yolo is False
+
+
+@pytest.mark.parametrize("outage", [False, True])
+def test_a_yolo_off_under_a_workspaces_own_slack_key_holds_over_a_row_with_another_origin(open_store, unread, outage):
+    """The key names T1 in the file and in state.db: whatever the row's origin says, it is the same chat."""
+    key, now = MOVES["slack workspace"][3], datetime.now()
+    _seed_rows(open_store(), {key: _row(key, _slack("T1"), "s", now, yolo=False)},
+               {key: _row(key, _slack("T2"), "s", now, yolo=True)})
+    store = open_store()
+    recover = unread(store) if outage else lambda: None
+    _routes(store)
+    assert _after(open_store, store, key, recover).yolo is False
+
+
+@pytest.mark.parametrize("team", ["T1", "T2"])
+def test_a_slack_row_ahead_of_an_old_files_route_does_not_go_back(open_store, unread, monkeypatch, team):
+    """The start could read no session row either, so it kept the file's route on a compressed session. The file is a compression behind state.db's row of T2, and the next child is not adopted yet: T2's route goes on
+    from its row, and where the file gives the older session to T1, T1 is off it."""
+    store, key = open_store(), "agent:main:slack:dm:T2:D1"
+    sessions, lineage = store.persistence.sessions, ["a", "b", "c"]
+    for parent, sid in zip([None, *lineage], lineage):
+        if parent:
+            sessions.end(parent, "compression")
+        sessions.create(NewSession(session_id=sid, source="slack", session_key=key, parent_session_id=parent))
+    store.close_all_db_handles()
+    store, recover = _outage(
+        open_store, unread, {f"agent:main:slack:dm:{team}:D1": (_slack(team), "a", 0)}, {key: (_slack("T2"), "b", 1)})
+
+    def unreadable(_session_id):
+        raise OSError("state.db cannot be read")
+
+    with monkeypatch.context() as blind:
+        blind.setattr(store._persistence_for_key(key).sessions, "get", unreadable)
+        assert list(_routes(store).values()) == ["a"]
+    recover()
+    assert _routes(store) == {key: "b"}
+    assert store.get_or_create_session(_slack("T1")).session_id not in lineage
+    assert store.get_or_create_session(_slack("T2")).session_id == "c"
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_compression_child_published_as_state_db_recovers_goes_to_the_owner(
+        open_store, unread, monkeypatch, scoped, restarted):
+    """T1 claimed T2's session blind and compresses it again. The index can be read after the last child is published,
+    before T1's route is on it: the adoption finds the conversation is T2's."""
+    session, old = _slack_dm_of_t2(open_store, scoped=scoped), MOVES["slack workspace"][0]
+    store = open_store()
+    recover = unread(store)
+
+    def unreadable(_session_id):
+        raise OSError("state.db cannot be read")
+
+    with monkeypatch.context() as blind:
+        blind.setattr(store._persistence_for_key(old).sessions, "get", unreadable)
+        claimed = store.get_or_create_session(_slack("T1"))
+    assert claimed.session_id == session
+    lineage, key = [session], claimed.session_key
+    for number in range(2):
+        sessions, child = store.persistence.sessions, f"child{number}"
+        if number == 1:
+            if restarted:
+                store, recover = _restarted_in_outage(open_store, unread, store)
+                sessions = store.persistence.sessions
+            recover()
+        sessions.end(lineage[-1], "compression")
+        sessions.create(NewSession(session_id=child, source="slack", session_key=key, parent_session_id=lineage[-1]))
+        store._record_gateway_session_peer(child, key, _slack("T1"))
+        assert store.adopt_compression_child(key, lineage[-1], child) is (number == 0)
+        lineage.append(child)
+    assert store.persistence.sessions.get(lineage[-1]).origin["scope_id"] == "T2"
+    for _ in ("after the outage", "after a restart"):
+        assert store.get_or_create_session(_slack("T1")).session_id not in lineage
+        assert store.get_or_create_session(_slack("T2")).session_id == lineage[-1]
+        store.flush()
+        store.close_all_db_handles()
+        store = open_store()
+
+
+def test_a_child_published_as_state_db_recovers_is_adopted_by_its_own_workspace(open_store, unread):
+    """Nobody else's conversation: the owner's route is a compression behind for a moment, and still moves on."""
+    session, key = _slack_dm_of_t2(open_store, scoped=True), "agent:main:slack:dm:T2:D1"
+    store = open_store()
+    recover = unread(store)
+    assert store.get_or_create_session(_slack("T2")).session_id == session
+    lineage, sessions = [session], store.persistence.sessions
+    for number in range(2):
+        child = f"child{number}"
+        if number:
+            recover()
+        sessions.end(lineage[-1], "compression")
+        sessions.create(NewSession(session_id=child, source="slack", session_key=key, parent_session_id=lineage[-1]))
+        assert store.adopt_compression_child(key, lineage[-1], child)
+        lineage.append(child)
+    assert _routes(store) == {key: "child1"}
+
+
+@pytest.mark.parametrize("restarted", [False, True, "unreconciled"])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_a_claimed_slack_session_goes_back_when_the_claimer_has_a_route_of_its_own(
+        open_store, unread, monkeypatch, restarted, compressed):
+    """state.db has T1 on its own session, which the old file does not know, so T1 claims T2's blind. T2 starts fresh.
+    T1 is back on its own, and once that route is pruned T1 does not find the session it had claimed."""
+    session, old = _slack_dm_of_t2(open_store, scoped=True), MOVES["slack workspace"][0]
+    key, now = MOVES["slack workspace"][3], datetime.now()
+    store = open_store()
+    _slack_sessions(store, mine=(key, "T1"))
+    raw_holder(store._routing_persistence)._execute_write(lambda conn: conn.execute(
+        "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES (?, ?, ?, 0)",
+        (store._routing_scope(), key, json.dumps(_row(key, _slack("T1"), "mine", now)))))
+    recover = unread(store)
+
+    def unreadable(_session_id):
+        raise OSError("state.db cannot be read")
+
+    with monkeypatch.context() as blind:
+        blind.setattr(store._persistence_for_key(old).sessions, "get", unreadable)
+        assert store.get_or_create_session(_slack("T1")).session_id == session
+    claimed, sessions = session, store.persistence.sessions
+    if compressed:
+        claimed = "child"
+        sessions.end(session, "compression")
+        sessions.create(NewSession(session_id=claimed, source="slack", session_key=key, parent_session_id=session))
+        assert store.adopt_compression_child(key, session, claimed)
+        store._record_gateway_session_peer(claimed, key, _slack("T1"))
+    store.persistence.sessions.touch_activity(claimed, 3e9)  # the newest of T1's rows while it names T1
+    if restarted == "unreconciled":
+        store, recover = _restarted_after_outage(open_store, store, recover), lambda: None
+    elif restarted:
+        store, recover = _restarted_in_outage(open_store, unread, store)
+    fresh = store.get_or_create_session(_slack("T2"), force_new=True).session_id
+    recover()
+    assert _routes(store) == {key: "mine", "agent:main:slack:dm:T2:D1": fresh}
+    assert store.persistence.sessions.get(claimed).origin["scope_id"] == "T2"
+    _expire(store, key)
+    assert store.get_or_create_session(_slack("T1")).session_id == "mine"
+
+
+@pytest.mark.parametrize("outage", [False, True])
+@pytest.mark.parametrize("owner, claimer", [("T1", "T1"), (None, "T1"), ("T2", "T2"), ("T2", None)])
+def test_a_slack_key_says_whose_route_it_is_when_its_origin_does_not(open_store, unread, outage, owner, claimer):
+    """T1 claimed T2's session, in the file only, and the claim rewrote the session's row. Each key names its
+    workspace; the origin of one of the two names the other workspace, or none. T1 still gets off the session."""
+    key, mine = "agent:main:slack:dm:T2:D1", MOVES["slack workspace"][3]
+    store = open_store()
+    _slack_sessions(store, s=(mine, "T1"))
+    store.close_all_db_handles()
+    now = datetime.now()
+    _seed_rows(store, {mine: _row(mine, _slack(claimer), "s", now)}, {key: _row(key, _slack(owner), "s", now)})
+    store = open_store()
+    recover = unread(store) if outage else lambda: None
+    _routes(store)
+    recover()
+    assert _routes(store) == {key: "s"}
+    store.flush()
+    assert store.persistence.sessions.get("s").origin["scope_id"] == "T2"
+    assert store.get_or_create_session(_slack("T1")).session_id != "s"
+    assert store.get_or_create_session(_slack("T2")).session_id == "s"
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_slack_row_with_a_text_origin_does_not_stop_the_reconcile(open_store, unread, caplog, moved):
+    """The row stays as it is, with one line in the log, and the other chats get their rows."""
+    slack, chat, now = MOVES["slack workspace"][0], "agent:main:telegram:dm:1", datetime.now()
+    rows = {slack: {**_row(slack, _slack(), "s", now, yolo=False), "origin": "legacy"},
+            chat: _row(chat, _source("1"), "t", now, reasoning_override={"effort": "high"})}
+    _seed_rows(open_store(), {slack: _row(slack, _slack(), "s", now)} if moved else {}, rows)
+    store = open_store()
+    recover = unread(store)
+    _routes(store)
+    if moved:
+        slack = store.get_or_create_session(_slack("T1")).session_key
+    recover()
+    assert _routes(store) == {slack: "s", chat: "t"}
+    assert store._entries[chat].reasoning_override == {"effort": "high"}
+    assert store._entries[slack].yolo is False
+    assert len([record for record in caplog.records if "is no object" in record.getMessage()]) == 1
+    store.flush()
+    assert _rows(store) == {slack: "s", chat: "t"}

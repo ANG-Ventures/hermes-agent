@@ -1156,6 +1156,101 @@ async def test_a_command_given_again_while_it_waits_is_acknowledged_when_it_was_
 
 
 @pytest.mark.asyncio
+async def test_a_waiting_command_runs_once_however_many_newer_ones_came_before_it_is_given_again(tmp_path, monkeypatch):
+    """Prism a29c25fbdc9e: 512 newer commands pushed its key out of the memory of what was seen, and the same frame on
+    the next link started it a second time. The same after it ran: its ACK can be lost with the link."""
+    async with _gateway(tmp_path, 'relay-command-many') as (runner, _authority, send, outgoing, adapter):
+        _stub_model(runner, monkeypatch)
+        monkeypatch.setattr(adapter, '_SEEN_INBOUND_MAX', 8)
+        gate = asyncio.Event()
+        handled = _answering_commands(adapter, monkeypatch, {'/help': gate})
+
+        async def newer(start):
+            for n in range(start, start + 10):
+                await send(f'1700000000.01{n:04d}', 'D6', f'/status {n}')
+            await async_wait_until(lambda: len(handled) >= start + 10 - 1000, timeout=10, what='the newer ones')
+        await send('1700000000.000955', 'D5', '/help')
+        await newer(1000)
+        await send('1700000000.000955', 'D5', '/help')
+        await send('1700000000.000956', 'D7', '/status last')  # read after the repeat
+        await async_wait_until(lambda: ('/status last', True) in handled, timeout=10, what='the marker')
+        gate.set()
+        await async_wait_until(lambda: _acked(outgoing).count('buf-1700000000.000955') == 2, timeout=10, what='its ACKs')
+        await send('1700000000.000955', 'D5', '/help')
+        await async_wait_until(lambda: _acked(outgoing).count('buf-1700000000.000955') == 3, timeout=10, what='a third')
+        assert [text for text, _ in handled].count('/help') == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ends, text, message_id', [
+    ('runs', '/once', '1700000000.002010'), ('cancelled', '/once', '1700000000.002010'),
+    ('runs', 'Approve', '1700000000.002010'), ('cancelled', 'Approve', '1700000000.002010'), ('runs', '/once', None)])
+async def test_an_approved_new_does_not_stop_the_reader_and_keeps_its_place(
+        tmp_path, monkeypatch, ends, text, message_id):
+    """Prism 2646ab891755: the press on /new's card ran the reset on the socket reader. Every other chat waited for it,
+    and a send inside it waited for a result only that reader could read. dd4df62de2a4: a press whose text is no slash
+    command was acknowledged, and the same press given again too, while the reset still waited.
+    49772ad657f6: a press from a Discord holder has no message id."""
+    from approval import slash_confirm
+    async with _gateway(tmp_path, 'relay-confirm') as (runner, _authority, send, outgoing, adapter):
+        executed, gate, began, sent = _stub_model(runner, monkeypatch), asyncio.Event(), asyncio.Event(), []
+
+        async def reset(_choice):
+            began.set()
+            await gate.wait()
+            sent.append((await adapter.send('D5', 'reset')).success)
+            return 'a new conversation'
+        slash_confirm.register('the session', 'confirm', 'new', reset)
+        prompt_id = adapter._mint_prompt('slash_confirm', {
+            'session_key': 'the session', 'confirm_id': 'confirm', 'chat_id': 'D5'}, timeout_s=60)
+
+        async def press():
+            await send.links[-1].send(json.dumps({'type': 'inbound', 'bufferId': 'buf-press', 'event': {
+                'text': text, 'message_id': message_id,
+                'source': {'platform': 'slack', 'chat_type': 'dm', 'chat_id': 'D5', 'user_id': 'U-D5'},
+                'prompt_response': {'prompt_id': prompt_id, 'option_id': 'once'}}}) + '\n')
+        if ends == 'cancelled':  # before its turn: it was not answered, and comes again
+            ahead = adapter._admission_lanes[('slack', 'D5')] = asyncio.create_task(asyncio.Event().wait())
+            await press()
+            await async_wait_until(lambda: adapter._admission_lanes.commands, timeout=10, what='the press')
+            for task in adapter._admission_lanes.commands.values():
+                task.cancel()
+            await async_wait_until(lambda: not adapter._admission_lanes.commands, timeout=10, what='its end')
+            ahead.cancel()
+            assert prompt_id in adapter._pending_prompts and 'buf-press' not in _acked(outgoing)
+        await press()
+        await asyncio.wait_for(began.wait(), 10)
+        await press()  # the connector gives it again on its next link
+        await send('1700000000.002020', 'D5', 'behind it')
+        await send('1700000000.002030', 'D6', 'another chat')
+        await async_wait_until(lambda: executed == ['another chat'], timeout=10, what='the other chat')
+        assert 'buf-press' not in _acked(outgoing)
+        gate.set()
+        await async_wait_until(lambda: executed == ['another chat', 'behind it'], timeout=10, what='the one behind it')
+        await async_wait_until(lambda: _acked(outgoing).count('buf-press') == 2, timeout=10, what='its ACKs')
+        assert sent == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_discord_command_does_not_stop_the_reader(tmp_path, monkeypatch):
+    """Prism a5fb8f6a9558: a slash command that comes as a forwarded interaction was handled on the socket reader, and
+    its answer waited there for a result only that reader could read: 30 s for each send."""
+    import base64
+    from gateway.relay import admitted_authors
+    monkeypatch.setattr(admitted_authors, 'interaction_admitted', lambda *_args, **_kwargs: True)
+    async with _gateway(tmp_path, 'relay-forwarded') as (runner, _authority, send, _outgoing, adapter):
+        executed, handled = _stub_model(runner, monkeypatch), _answering_commands(adapter, monkeypatch)
+        body = {'id': 'i1', 'type': 2, 'channel_id': 'D5', 'guild_id': 'g1', 'data': {'name': 'help'},
+                'member': {'user': {'id': 'u1', 'username': 'ben'}}}
+        await send.links[-1].send(json.dumps({'type': 'passthrough_forward', 'forward': {
+            'platform': 'discord', 'botId': 'app', 'method': 'POST', 'path': '/interactions', 'headers': [],
+            'bodyB64': base64.b64encode(json.dumps(body).encode()).decode()}}) + '\n')
+        await send('1700000000.002110', 'D6', 'another chat')
+        await async_wait_until(lambda: executed == ['another chat'] and handled, timeout=10, what='both')
+        assert [text for text, _ in handled] == ['/help']
+
+
+@pytest.mark.asyncio
 async def test_a_message_sent_after_new_goes_to_the_new_conversation(tmp_path, monkeypatch):
     """In an idle chat ``handle_message`` only starts /new: the message behind it was committed to the old one."""
     from gateway.session_persistence import authority_persistence
