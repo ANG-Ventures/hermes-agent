@@ -1107,23 +1107,6 @@ class SessionPersistenceMixin(SessionStoreHost):
         """What a whole-index verdict set on the held *row* since it was *loaded* (``_apply_to_held_row``)."""
         return {name: value for name, value in row.items() if loaded is not None and loaded.get(name) != value}
 
-    def _track_outage_load_locked(self, entries: dict[str, SessionEntry]) -> None:
-        if self._state.routing_fallback_baseline is not None:
-            for entry in entries.values():
-                entry.track_changes()
-        else:
-            self._state.forget_moves_locked()
-
-    def _track_outage_route_locked(self, entry: SessionEntry, replaced: Optional[SessionEntry]) -> None:
-        """Routing is about to publish *entry* for want of a route, or for *replaced*, which had ended. While
-        state.db's index is unread it may know better, unless the user had made *replaced* here. A ``/yolo`` off sent to
-        *replaced* here, or its clear, holds for the chat."""
-        if self._state.awaits_db_reconcile and (replaced is None or replaced.touched is not None):
-            sent = replaced is not None and not replaced.yolo and not replaced.yolo_unconfirmed
-            if sent:
-                entry.yolo = replaced.yolo
-            entry.track_changes("updated_at", *(("yolo",) if sent else ()))
-
     @property
     def _routing_file_is_only_copy(self) -> bool:
         """A store pinned to no state.db: sessions.json takes every save, so it is never older than anything."""
@@ -1292,7 +1275,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         conflicted = self._find_session_key_conflict(entries=entries) is not None
         if conflicted:
             logger.warning("Legacy duplicate session routes await canonical migration")
-        return retired_keys, conflicted
+        return retired_keys | self._state.db_retirements, conflicted  # and the old keys of ``_follow_file_moves``
 
     def _strip_mirror_after_load(self) -> None:  # noqa: atomic-write-on-loop loop-conditional guard: runs on a worker thread whenever a loop is running
         """Best-effort :meth:`strip_retired_mirror_routes`; file I/O, so never on an event loop (the first
@@ -1351,8 +1334,14 @@ class SessionPersistenceMixin(SessionStoreHost):
             file.loaded = file.on_disk = file_version(raw)
             data = json.loads(raw.decode("utf-8-sig"))
             self._note_file_only_routes(data, in_db, db_read=db_loaded)
-            if db_loaded and self._loaded_a_finished_file():
+            finished = self._loaded_a_finished_file()
+            if db_loaded and finished:
                 return retired
+            self._name_file_workspaces(data, db_read=db_loaded)
+            if not finished:
+                self._state.note_file_moves(data)
+            if db_loaded:
+                self._follow_file_moves(entries, held, data)
             self._state.file_offs_over_loaded(entries, held)  # state.db's rows, none if it was not read
             self._undo_file_claims(data, entries)
             for key, entry_data in data.items():
@@ -1641,6 +1630,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                         kwargs["retired_keys"] = retired_keys
                     retired = replacer({k: json.dumps(v) for k, v in data.items()}, **kwargs)
                     db_saved = True
+                    state.moves_saved(generation)
                     state.db_retirements.difference_update(retired_keys)
                     # A retired route the save skipped stays out of the mirror too: its fence may
                     # age out (a prune's), and the next start's legacy import would restore it.
@@ -1687,6 +1677,8 @@ class SessionPersistenceMixin(SessionStoreHost):
                     mirror_written = True
             if db_due:
                 state.mark_db_sync(failed=db_failed)
+            if db_failed:  # the retry is refused for two spellings of one chat unless it retires the old one too
+                state.db_retirements.update(retired_keys - data.keys())
             self._finish_routing_file(db_saved)
             state.persisted_routing_generation = generation
             self._valid_routing_keys = set(data)

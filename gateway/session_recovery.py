@@ -4,6 +4,7 @@ peer). Mixin split out of ``gateway/session.py``; bound onto ``SessionStore`` vi
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import json
 import math
@@ -567,12 +568,63 @@ class SessionRecoveryMixin(SessionStoreHost):
             logger.debug("Compression chain of session %s could not be read: %s", session_id, exc, exc_info=True)
             return (session_id,)
 
+    def _name_file_workspaces(self, in_file: dict[str, Any], *, db_read: bool) -> None:
+        """Give each Slack route of *in_file* (sessions.json) the workspace its key names. At a start that could read
+        state.db (*db_read*) one with no origin gets its session's first, as ``_parsed_durable_routes`` gives state.db's:
+        without it nothing says that two workspaces share a session."""
+        from gateway.session import SessionEntry
+        for key, row in in_file.items():
+            if key.split(":")[2:3] != ["slack"] or not isinstance(row, dict):
+                continue
+            if db_read and not isinstance(row.get("origin"), dict):
+                with contextlib.suppress(KeyError, TypeError, ValueError):  # the import says what is wrong with it
+                    if stored := self._stored_origin(SessionEntry.from_dict(row), slack_route=True):
+                        row = {**row, "origin": stored.to_dict()}
+            in_file[key] = self._with_keys_workspace(key, row)
+
+    def _track_outage_load_locked(self, entries: dict[str, SessionEntry]) -> None:
+        if self._state.routing_fallback_baseline is not None:
+            for entry in entries.values():
+                entry.track_changes()
+        else:
+            self._state.forget_moves_locked()
+
+    def _track_outage_route_locked(self, entry: SessionEntry, replaced: Optional[SessionEntry]) -> None:
+        """Routing is about to publish *entry* for want of a route, or for *replaced*, which had ended. While
+        state.db's index is unread it may know better, unless the user had made *replaced* here. A ``/yolo`` off sent to
+        *replaced* here, or its clear, holds for the chat."""
+        if self._state.awaits_db_reconcile and (replaced is None or replaced.touched is not None):
+            sent = replaced is not None and not replaced.yolo and not replaced.yolo_unconfirmed
+            if sent:
+                entry.yolo = replaced.yolo
+            entry.track_changes("updated_at", *(("yolo",) if sent else ()))
+
+    def _follow_file_moves(self, entries: dict[str, Any], held: dict[str, Any], in_file: dict[str, Any]) -> None:
+        """``follow_file_moves`` for a start that could read state.db: its rows as loaded, which a save then replaces."""
+        state = self._state
+        rows = {key: json.dumps(entries[key].to_dict() if key in entries else held[key])
+                for key in {*state.file_moves, *state.file_moves.values()} if key in entries or key in held}
+        if not state.file_moves.keys() & rows.keys():
+            return
+        durable = self._parsed_durable_routes(rows)
+        parsed = state.follow_file_moves(durable, in_file, self._routing_entry_from_json)
+        if parsed == durable:
+            return
+        for key in rows:
+            entries.pop(key, None)
+            held.pop(key, None)
+        for key, entry, raw in parsed:
+            if entry is not None:
+                entries[key] = entry
+            else:
+                held[key] = json.loads(raw)
+        state.routing_db_sync_pending = True  # due at once: no ``mark_db_sync``, which would also put off a give-back
+
     def _undo_file_claims(self, in_file: dict[str, Any], durable: dict[str, SessionEntry]) -> None:
         """``_undo_loaded_claims`` for a start that could read state.db's routes (*durable*): drop from *in_file*
         (sessions.json) each Slack route on a conversation that state.db routes for another workspace. The claim rewrote
         the session's row, so that says nothing; it is owed to the owner, also where the key has a route of its own.
         A key that names a workspace says whose the route is, in both, whatever the origin says."""
-        in_file.update({key: self._with_keys_workspace(key, row) for key, row in in_file.items() if isinstance(row, dict)})
         routes = {key: entry for key, entry in durable.items() if key.split(":")[2:3] == ["slack"]}
         for key, route in routes.items():
             route.origin = (self._slack_source_of_key(route.origin, key) if route.origin else None) or route.origin

@@ -152,6 +152,9 @@ class RoutingIndexState:
     # key -> the keys its route's row may be under, first the one the surviving route was loaded under
     outage_moves: dict[str, list[str]] = field(default_factory=dict)
     outage_moved_keys: set[str] = field(default_factory=set)  # every key in those lists: each row has one owner
+    # A key state.db's row is still under -> its route's key now, and the generation when it moved; until a save lands
+    unsaved_moves: dict[str, tuple[str, int]] = field(default_factory=dict)
+    file_moves: dict[str, str] = field(default_factory=dict)  # those of the loaded sessions.json, by its ``outage_note``
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
     file_yolo_offs: dict[str, dict[str, Any]] = field(default_factory=dict)  # the loaded sessions.json's rows with a /yolo off
     # The routed Slack sessions' latest compression continuations, as of the last read of state.db's routes.
@@ -235,7 +238,15 @@ class RoutingIndexState:
     def route_moved_locked(self, key: str, old_keys: Iterable[str]) -> None:
         """The route of *old_keys* (the surviving one's first) is now *key*'s. Noted while state.db's index is unread:
         its row for that route is still under an old key. A key one route has left is not the row of the next route to
-        use that name."""
+        use that name. Noted for the next start too, until state.db has taken a save with it."""
+        old_keys = list(old_keys)
+        for old, (now, _) in list(self.unsaved_moves.items()):
+            if now in old_keys:
+                self.unsaved_moves[old] = (key, self.routing_generation)
+        for old in old_keys:
+            self.unsaved_moves.setdefault(old, (key, self.routing_generation))
+        if self.unsaved_moves.get(key, ("",))[0] == key:
+            del self.unsaved_moves[key]
         if not self.routing_db_loaded:
             keys: list[str] = []
             for old in dict.fromkeys((*old_keys, key)):
@@ -283,7 +294,8 @@ class RoutingIndexState:
         """What a sessions.json that state.db did not take says of itself: whose /yolo nobody chose since the start,
         which is no choice after a restart either (a route without one that is not named here was cleared, by a /new),
         whose is an old release's ``yolo: false`` (``_off_in_file``), and when, so that it is no version state.db ever
-        finished, also where its routes are the same. A route that moved has its off under its old key."""
+        finished, also where its routes are the same. A route that moved has its off under its old key. Last, which key
+        state.db's row of a moved route is still under."""
         assumed, legacy = [], []
         for key, entry in list(self.entries.items()):
             if not entry.yolo and entry.yolo_unconfirmed:
@@ -292,7 +304,9 @@ class RoutingIndexState:
                     assumed.append(key)
                 elif "yolo_toggle" not in off:
                     legacy.append(key)
-        return {OUTAGE_NOTE: {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy}}
+        moved = {old: key for old, (key, _) in list(self.unsaved_moves.items())}
+        return {OUTAGE_NOTE: {
+            "saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy, "moved": moved}}
 
     def note_file_offs(self, in_file: dict[str, Any]) -> None:
         """Keep the rows of sessions.json that have a /yolo off, by what its ``outage_note`` says of them. In a file with
@@ -310,6 +324,46 @@ class RoutingIndexState:
             elif choice is False:
                 self.file_yolo_offs[key] = row
 
+    def note_file_moves(self, in_file: dict[str, Any]) -> None:
+        """Keep the moves that the ``outage_note`` of sessions.json names, which state.db never took."""
+        note = in_file.get(OUTAGE_NOTE)
+        moved = note.get("moved") if isinstance(note, dict) else None
+        self.file_moves = {old: key for old, key in moved.items() if isinstance(key, str)} if isinstance(moved, dict) else {}
+        self.unsaved_moves.update((old, (key, 0)) for old, key in self.file_moves.items())
+
+    def moves_saved(self, generation: int) -> None:
+        """state.db took the whole index as of *generation*."""
+        for old, (_, moved_at) in list(self.unsaved_moves.items()):
+            if moved_at < generation:
+                self.unsaved_moves.pop(old, None)
+
+    def follow_file_moves(
+        self, parsed: list[tuple[str, Any, str]], in_file: dict[str, Any], parse: Callable[[str, str], Any],
+    ) -> list[tuple[str, Any, str]]:
+        """state.db's rows (*parsed*) with each route that had moved before sessions.json (*in_file*) was saved under the
+        key it has there: that start is over, so only the file's note says so. As in ``follow_moves_locked``, the newest
+        of two spellings wins, and a row that is another chat's stays where it is."""
+        rows = {row[0]: row for row in parsed}
+        sources: dict[str, list[str]] = {}
+        for old, key in self.file_moves.items():
+            live = in_file.get(key)
+            if old in rows and isinstance(live, dict) and {"session_key", "platform", "chat_type"} <= live.keys():
+                sources.setdefault(key, []).append(old)
+        gone: set[str] = set()
+        followed: dict[str, tuple[str, Any, str]] = {}
+        for key, olds in sources.items():
+            keys = [*olds, *([key] if key in rows and key not in self.file_moves else [])]
+            found = {old: data for old in keys if (data := _json_object(rows[old][2])) is not None}
+            gone |= found.keys()
+            gone -= self._take_rows_left_behind(key, in_file[key], found)
+            if found:
+                newest = max(found, key=lambda old: (_updated_at(found[old]), old == key))
+                # The file's route against itself: what the row lacks is only the address of the new key.
+                followed[key] = rows[key] if newest == key else self._row_under_new_key(
+                    key, found[newest], in_file[key], in_file[key], parse)
+        self.db_retirements |= gone - followed.keys() - in_file.keys()
+        return list({**{key: row for key, row in rows.items() if key not in gone}, **followed}.values())
+
     def forget_moves_locked(self) -> None:
         self.outage_moves.clear()
         self.outage_moved_keys.clear()
@@ -322,10 +376,13 @@ class RoutingIndexState:
         key it has in the *current* index, so that it is reconciled with its own row; its loaded row moves too. A row
         that is another chat's, or whose new key state.db had given away, stays where it is. A Slack route whose session
         any row gives to another workspace has no claim to it, also where that row was never under an old key of it.
-        A /yolo off of a sessions.json that is not a *finished_file* goes over the rows first."""
+        The moves and the /yolo offs of a sessions.json that is not a *finished_file* go over the rows first."""
         assert self.routing_fallback_baseline is not None
-        if not finished_file:
-            parsed = self.file_offs_over_rows(parsed)
+        if finished_file:  # state.db has those moves, and may have given the old names to other routes since
+            for old in self.file_moves:
+                self.unsaved_moves.pop(old, None)
+        else:
+            parsed = self.file_offs_over_rows(self.follow_file_moves(parsed, self.routing_fallback_baseline, parse))
         rows = {row[0]: row for row in parsed}
         loaded = dict(self.routing_fallback_baseline)  # read here, written there: one route's new key can be another's old
         followed = {key: row for key, row in rows.items() if key not in self.outage_moved_keys}
@@ -615,6 +672,9 @@ class SessionStoreHost:
         def _give_back_claimed_sessions(self) -> None: ...
         def _parsed_durable_routes(self, durable: dict[str, str]) -> list[tuple[str, Any, str]]: ...
         def _stored_origin(self, entry: SessionEntry, *, slack_route: bool = False) -> Optional[SessionSource]: ...
+        def _name_file_workspaces(self, in_file: dict[str, Any], *, db_read: bool) -> None: ...
+        def _follow_file_moves(self, entries: dict[str, Any], held: dict[str, Any], in_file: dict[str, Any]) -> None: ...
+        def _track_outage_load_locked(self, entries: dict[str, SessionEntry]) -> None: ...
         def _undo_file_claims(self, in_file: dict[str, Any], durable: dict[str, SessionEntry]) -> None: ...
         def _disputed_file_route(self, key: str, entry: SessionEntry) -> bool: ...
         def _poisoned_route_owner(self, session_key: str, session_id: str) -> Optional[str]: ...
