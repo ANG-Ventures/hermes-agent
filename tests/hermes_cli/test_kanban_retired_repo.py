@@ -214,13 +214,14 @@ def test_no_operator_flag_passes_from_the_web_chat(board, capsys, monkeypatch, f
     # Prism c8492fcd6a5d: only --retired-repo-ok asked for the browser.
     tid = _create(LIVE)
     before, web = _body(tid), surface != "terminal"
+    why = "ssh cannot: the data stays there"       # the form --studio-pin-ok asks for on a worker card
     if surface == "browser cli.exec":
         monkeypatch.setenv(kc.WEB_CHAT_ENV, "1")
     token = kc.WEB_CHAT_SURFACE.set(surface == "browser /kanban")
     try:
-        made = kc._cmd_create(_parse("create", "t", "--body", body, "--unhomed", "--assignee", "peer", flag, "why"))
+        made = kc._cmd_create(_parse("create", "t", "--body", body, "--unhomed", "--assignee", "peer", flag, why))
         assert (f"kanban create: {flag} is an operator CLI flag" in capsys.readouterr().err) == web
-        edited = kc._cmd_edit(_parse("edit", tid, "--body", body, flag, "why"))
+        edited = kc._cmd_edit(_parse("edit", tid, "--body", body, flag, why))
         assert (f"kanban edit: {flag} is an operator CLI flag" in capsys.readouterr().err) == web
     finally:
         kc.WEB_CHAT_SURFACE.reset(token)

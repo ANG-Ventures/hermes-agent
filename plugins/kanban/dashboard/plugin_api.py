@@ -30,7 +30,8 @@ from fastapi import (
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from hermes_cli import kanban_db, kanban_needs_you, kanban_workflow
+from hermes_cli import kanban_db, kanban_needs_you, kanban_studio_browser_pin, kanban_workflow
+from hermes_cli.kanban_records import placement_edit_view
 from hermes_cli.kanban_identity import safe_comment_provenance, signed_in_user
 from hermes_constants import get_hermes_home
 from hermes_cli.web_read_coalescing import coalesced_read
@@ -665,6 +666,8 @@ def create_task(payload: CreateTaskBody, request: Request, board: Optional[str] 
         # CreateTaskBody field names match create_task's keyword parameters.
         fields = payload.model_dump()
         fields["session_id"] = (fields.get("session_id") or "").strip() or None
+        if why := kanban_studio_browser_pin.refusal(payload.body):
+            raise ValueError(why)
         mark = _linear_mark(conn)
         task_id = kanban_db.create_task(conn, created_by=_dashboard_author(request), board=board, **fields)
         task = kanban_db.get_task(conn, task_id)
@@ -877,6 +880,10 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         task = _require_task(conn, task_id)
         if _review_exit_refused(task.status, payload.status) or _claimed_review_exit_refused(conn, task_id, payload.status):
             raise _conflict(_REVIEW_EXIT_REFUSAL)
+        why, _ = kanban_studio_browser_pin.edit_preflight(
+            payload.body, None, lambda: task, lambda: placement_edit_view(conn, task_id))
+        if why:     # before any other field of this patch is written
+            raise HTTPException(status_code=400, detail=why)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None

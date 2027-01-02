@@ -15,7 +15,11 @@ two cards really needed the Studio (a sign back in; a re-login with the keychain
 
 ``requires: browser-session`` with no pin is not refused: it places correctly. Who creates does not
 matter (operator, worker, chat): the only way past is the explicit override, CLI
-``--studio-pin-ok "<reason>"``, recorded as :data:`OVERRIDE_EVENT` on the card.
+``--studio-pin-ok "<reason>"``, recorded as :data:`OVERRIDE_EVENT` on the card. On a card a worker runs the reason
+must start with :data:`OVERRIDE_PREFIX` (:func:`accepted_override`, t_e448fb9e): on 2027-01-01 eleven worker cards
+were minted past this refusal with reasons such as "the builder exists only on the Studio", which ``ssh studio`` serves,
+and the Studio start line held them overnight.
+The dashboard's create and body edit run the check too, with no override.
 ``kanban edit --body`` runs the same check, same override, but only on an edit that ADDS the pin: a card whose old
 body is already refused keeps editing (t_5ef4be2f).
 
@@ -33,6 +37,10 @@ from hermes_cli.kanban_records import RecordsUnreadable
 SWITCH = "studio_pin_guard"
 OVERRIDE_EVENT = "studio_pin_override"
 OVERRIDE_FLAG = "--studio-pin-ok"
+OVERRIDE_PREFIX = "ssh cannot:"
+# The body lines that let a pool host run work on the Studio. The refusal and the start-line wake both name them.
+POOL_FORM = ("`requires: none` (or the card's other words) and `reach: studio`, each on its own line; the worker runs "
+             "each Studio command with `ssh -n studio '<command>'`")
 BROWSER_WORDS = ("browser-identity", "browser-session")
 STUDIO_HOST_WORD = "studio-host"
 
@@ -111,6 +119,19 @@ def verdict(body: Optional[str], *, requirements=None) -> Optional[str]:
     return None
 
 
+def accepted_override(reason: Optional[str], card) -> str:
+    """The ``--studio-pin-ok`` reason when it counts for ``card`` (a task, or create's args), else ``""``: then the
+    refusal stands. A card no worker runs takes any reason; an unassigned one is a worker card that has no lane yet."""
+    from hermes_cli import kanban_db as kb
+    reason = (reason or "").strip()
+    assignee = getattr(card, "assignee", None) or ""
+    if (getattr(card, "no_worker", False) or assignee in kb.OPERATOR_PROFILES
+            or assignee == "human" or assignee.startswith("human:")):
+        return reason
+    prefix, why = reason[:len(OVERRIDE_PREFIX)], reason[len(OVERRIDE_PREFIX):]
+    return reason if prefix.lower() == OVERRIDE_PREFIX and len(why.split()) >= 3 else ""
+
+
 def edit_preflight(body, override, read_old, read_view) -> tuple[Optional[str], bool]:
     """Return the refusal or whether to record an override. Read only for body edits.
     ``read_view``: ``kanban_records.placement_edit_view``."""
@@ -149,14 +170,16 @@ def refusal(body: Optional[str], *, requirements=None) -> Optional[str]:
         return None
     pins = ", ".join(studio_pins(body, requirements=requirements))
     override = (f"Override (operator, recorded on the card): `hermes kanban create ... {OVERRIDE_FLAG} "
-                "\"<why this card needs the Studio>\"`.")
+                f"\"{OVERRIDE_PREFIX} <why>\"`, only for work `ssh studio` cannot do (data that must not leave the Studio, "
+                "a timing of the Studio itself). A file, tool or key that exists only on the Studio is no reason: ssh "
+                "reaches it.")
     if rule == "browser":
         steps = ", ".join(name for name, _ in STUDIO_ONLY_STEPS)
         return (f"studio-pin: this card pins the Studio ({pins}) beside a browser need, and names no Studio-only "
                 f"step ({steps}). Pool route: drop the pin and keep the `requires:` browser line as it is; a pool "
                 "worker leases the Studio's signed-in identity. " + override)
-    return (f"studio-pin: `requires: {STUDIO_HOST_WORD}` pins the card to the Studio. Pool route: drop the line; "
-            "a pool worker reads the Studio over ssh (`ssh -n studio '<read-only command>'`). " + override)
+    return (f"studio-pin: `requires: {STUDIO_HOST_WORD}` pins the card to the Studio, and the Studio start line "
+            f"can hold it for hours. Write this instead: {POOL_FORM}. " + override)
 
 
 def record_override(conn, task_id: str, body: Optional[str], reason: str, *,

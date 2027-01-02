@@ -240,7 +240,7 @@ def test_edit_checks_operator_pin_before_body_write(subject, monkeypatch, capsys
     assert cli._cmd_edit(_parse("edit", tid, "--body", body)) == 2
     assert "studio-pin:" in capsys.readouterr().err
     assert not kb.get_task(conn, tid).body
-    assert cli._cmd_edit(_parse("edit", tid, "--body", body, "--studio-pin-ok", "local tools")) == 0
+    assert cli._cmd_edit(_parse("edit", tid, "--body", body, "--studio-pin-ok", "ssh cannot: local tools only")) == 0
     assert conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind=?",
                         (tid, browser.OVERRIDE_EVENT)).fetchone()
 

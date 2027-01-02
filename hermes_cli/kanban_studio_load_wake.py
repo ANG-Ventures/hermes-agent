@@ -91,20 +91,29 @@ def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], boar
     from hermes_cli import kanban_db as _kb
     from hermes_cli.fleet_placement.admission import START_OFF_REL
     from hermes_cli.kanban_placement_reasons import PIN_STUDIO
+    from hermes_cli.kanban_studio_browser_pin import POOL_FORM, STUDIO_HOST_WORD
+
+    def command(verb: str, *args: str) -> str:
+        return _kb.render_operator_command(board or _kb.get_current_board(), verb, task_id, *args)
+
     if not loop_on_host:
+        first = ""
         if host == PIN_STUDIO:      # Prism 2cdb7360bbb1: a door or another model on the pool moves nothing here
             late, doorless = "the card is bound to the Studio", None
+            first = (f"first, if a body line binds it (`requires: {STUDIO_HOST_WORD}`, `host: studio`), replace that line: "
+                     f"{POOL_FORM}. Save it with `{command('edit', '--body-file', '<file>')}`, then run "
+                     f"`{command('admit', '--host', 'any', '--reason', '<why>')}`. Otherwise: ")
         why = late or doorless
         return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. Its agent loop "
-                f"would run on the Studio{f' ({why})' if why else ''}, so `kanban admit` does not help. What moves it: " + (
+                f"would run on the Studio{f' ({why})' if why else ''}, so `kanban admit` does not help{' as the card stands' if first else ''}. "
+                f"What moves it: {first}" + (
                 "the line clearing" if late else "that provider on a pool host, or another model for the card" if doorless else
                 f"{'another host than ' + host if host else 'a pool host'} that can run its loop (green in "
                 "state/loop-host-readiness.txt for the running commit, has not refused this card, serves its assignee and its provider "
                 "login; no `loop: studio` line)") +
                 f", or the line's kill switch, the file {START_OFF_REL}: only the operator session that owns the trial "
                 "(card t_33d52b15) creates it, because it lets every held loop start on the Studio.")
-    admit = _kb.render_operator_command(board or _kb.get_current_board(), "admit", task_id,
-                                        "--host", host or "any", "--reason", "<why>")
+    admit = command("admit", "--host", host or "any", "--reason", "<why>")
     return (f"{task_id} is ready and the Studio start line has refused it for {minutes} min: {reason}. "
             f"If it cannot wait: `{admit}`. During the hold that starts a card whose agent loop runs on a pool host and "
             "refuses one whose loop would run on the Studio, because one more there makes the load worse.")
