@@ -56,6 +56,15 @@ LIMITS = {
 }
 
 
+class LimitSeen(AssertionError):
+    """What a known limit says of a cell, and the only failure such a cell may have: any other is a fault."""
+
+
+def holds(found, right):
+    if found != right:
+        raise LimitSeen(f"{found} is not {right}")
+
+
 class Faults(set):
     """What the database refuses now: its looks for a mark, its writes, both at the storage interface."""
 
@@ -96,6 +105,7 @@ class Chat:
         self.rig, self.runner, self.store, self.key, self.session_id = rig, runner, store, key, session_id
         self.turn, self.home, self.faults = turn, home, faults
         self.host, self.sent, self.began, self.runs = "host-b", Counter(), {"host-b": [], "host-c": []}, Counter()
+        self.history = []       # what the last turn was given to read, as it was when the turn began
 
     def rows(self):
         return placed.spoken_rows(self.store.load_transcript(self.session_id, repair_alternation=False))
@@ -144,8 +154,8 @@ class Chat:
         verdict = ENDS[end] if isinstance(ENDS[end], dict) else {"completed": True}
         bound = _SESSION_TURN_EVENT.set(event)      # as the gateway binds the turn's event around its run
         try:
-            waiting = self.turn(text, self.store.load_transcript(self.session_id), message_id=message_id,
-                                persist={"display_metadata": mark})
+            self.history = self.store.load_transcript(self.session_id)     # a turn that runs here can add to it
+            waiting = self.turn(text, self.history, message_id=message_id, persist={"display_metadata": mark})
             if self.host is None:
                 assert await waiting is None, "the turn runs in the gateway"
                 self.runs[text] += 1
@@ -205,7 +215,7 @@ def cells(limit, *axes):
     for cell in itertools.product(*axes):
         if HERE in cell and cell[1] in (LOOKS_FAIL_LATE, "nowhere"):
             continue    # the gateway writes the row of a turn it runs at the turn's end: nothing was written before
-        known = [pytest.mark.xfail(strict=True, raises=AssertionError, reason=f"limit {n}: {LIMITS[n]}")
+        known = [pytest.mark.xfail(strict=True, raises=LimitSeen, reason=f"limit {n}: {LIMITS[n]}")
                  for n in [limit(*cell)] if n]
         yield pytest.param(*cell, id=" | ".join(cell), marks=known)
 
@@ -253,10 +263,10 @@ def test_an_accepted_input_is_one_row_before_its_answer(tmp_path, monkeypatch, e
         assert rows[-2:] == [("user", "one more"), ("assistant", "ok")]
         its = rows[2:-2]
         if end in NO_ROW:
-            assert its == []
+            holds(its, [])
         else:
-            assert [text for role, text in its if role == "user"] == [
-                OVERSIZED_USER_PROMPT if end == "the message is too long" else PAY]
+            holds([text for role, text in its if role == "user"],
+                  [OVERSIZED_USER_PROMPT if end == "the message is too long" else PAY])
             assert end != "answered" or its[1:] == [("assistant", "done")]
     chat(tmp_path, monkeypatch, steps)
 
@@ -300,10 +310,15 @@ def test_a_message_runs_once_when_the_gateway_is_killed_in_its_turn(tmp_path, mo
         again = then == "it is delivered again"
         await one.run(PAY if again else "one more", "m1" if again else "m2", "ok", record="")
         one.faults.clear()
-        users = [text for role, text in one.rows() if role == "user"]
-        assert users == ([PAY] if again else [PAY, "one more"])
-        assert one.runs[PAY] == (0 if place == HERE and not again and killed == "before it began" else 1)
+        holds([text for role, text in one.rows() if role == "user"], [PAY] if again else [PAY, "one more"])
+        holds(one.runs[PAY], 0 if place == HERE and not again and killed == "before it began" else 1)
+        if place == HERE and not again:
+            assert placed.users(one.history) == [PAY], "the turn in the gateway reads it before the new one"
     chat(tmp_path, monkeypatch, steps)
+
+
+#: A turn is sent after some 0.02 s, locked or not. The lock is held until it is sent, however long that takes.
+SENT_WITHIN_S = 1.0
 
 
 def test_a_locked_database_and_another_conversations_message_hold_no_turn_back(tmp_path, monkeypatch):
@@ -317,8 +332,9 @@ def test_a_locked_database_and_another_conversations_message_hold_no_turn_back(t
             asked = time.monotonic()
             waiting = one.turn(PAY, [])
             await one.goes_out(waiting)
-            print(f"sent after {time.monotonic() - asked:.3f} s, the database still locked")
+            took = time.monotonic() - asked
             assert lock.in_transaction
+            assert took < SENT_WITHIN_S, f"sent after {took:.3f} s: it waited for the database"
         finally:
             lock.close()
         await async_wait_until(lambda: one.rows() == [("user", PAY)])
@@ -386,5 +402,5 @@ def test_nobody_writes_a_row_past_the_one_writer():
     for path in sorted(gateway.rglob("*.py")):
         for inside, name in called(ast.parse(path.read_text(encoding="utf-8"))):
             if name in found:
-                found[name].add((str(path.relative_to(gateway)), inside))
+                found[name].add((path.relative_to(gateway).as_posix(), inside))
     assert found == {name: set(allowed) for name, allowed in RAW_WRITERS.items()}

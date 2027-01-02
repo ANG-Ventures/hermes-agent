@@ -338,19 +338,19 @@ def drive(root: Path, runs: int, then: str, max_delay_ms: float, workers: int, s
     with ThreadPoolExecutor(workers) as pool:
         results = list(pool.map(lambda index: one(root / f"{then}-{index:03d}", then, max_delay_ms, index,
                                                   slow_record_ms, kill), range(runs)))
-    name = {"batch": "B", "voice": "the note"}.get(then, "A")
+    name, counted = {"batch": ("B", B), "voice": ("the note", VOICE)}.get(then, ("A", A))
     for index, result in enumerate(results):
         print(f"run {index:03d} delay={result['delay_ms']:>6} ms  {name} ran {result['ran_before_restart']} -> "
               f"{result['ran']}  A asked in {result['asked']} turn(s)  reply={result['reply'][:70]!r}")
     valid = [result for result in results if result["valid"]]
-    lost = sum(result["ran"] > 0 and not any(A in row for row in result["record"]) for result in valid)
+    lost = sum(result["ran"] > 0 and not any(counted in row for row in result["record"]) for result in valid)
     twice = sum(result["ran"] >= 2 for result in valid)
     never = sum(result["ran"] == 0 for result in valid)
     print(f"kill {kill}, then {then}: {runs} runs, {len(valid)} valid, pid {os.getpid()}: {name} ran twice in {twice}, "
           f"once in {len(valid) - twice - never}, never in {never}; {name} had run before the restart in "
           f"{sum(r['ran_before_restart'] > 0 for r in valid)}; the provider was asked A in two turns or more in "
           f"{sum(r['asked'] >= 2 for r in valid)}; A was joined to another message in a request in "
-          f"{sum(r['joined'] > 0 for r in valid)}; A ran and is not in the gateway's record in {lost}")
+          f"{sum(r['joined'] > 0 for r in valid)}; {name} ran and is not in the gateway's record in {lost}")
 
 
 if __name__ == "__main__":
