@@ -47,7 +47,8 @@ turns round when the clock is set back.
 ``mono`` (this boot's id, and the nanoseconds of the monotonic clock, taken under the same lock) gives the commit order
 of two lines of one boot whatever is done to the wall clock. :func:`read_entries` sorts by it, and by ``seq`` where one
 of the two lines has none. Replay finds the end of a snapshot by it.
-``ts`` is the epoch the event row was stamped with; replay matches rows by it. ``kind`` mirrors the ``task_events`` vocabulary plus the content-bearing kinds this
+``ts`` is the epoch the event row was stamped with; replay matches rows by it. A line taken later than that second has
+the wall clock of that moment, which belongs to its ``mono``, as ``wall``. ``kind`` mirrors the ``task_events`` vocabulary plus the content-bearing kinds this
 module adds (``comment_body``, ``task_body``, ``result``).
 
 ``close_condition`` lines carry a whole row of ``close_conditions``, and only a build that has hermes-agent#2306
@@ -69,6 +70,7 @@ module adds (``comment_body``, ``task_body``, ``result``).
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import logging
 import math
@@ -215,12 +217,18 @@ class OpenJournal:
     __del__ = close
 
 
-def monotonic() -> list:
-    """``mono`` of a line, as of now; empty when the boot has no id."""
+@functools.lru_cache(maxsize=1)
+def _boot() -> str:
+    """Asked once: every line needs it under the board's lock, and no process outlives its boot."""
     # Not at module top: it loads kanban_db, and the CLI parser imports this module.
     from hermes_cli.kanban_db_connect import _boot_id
 
-    boot = _boot_id()
+    return _boot_id()
+
+
+def monotonic() -> list:
+    """``mono`` of a line, as of now; empty when the boot has no id."""
+    boot = _boot()
     return [boot, time.monotonic_ns()] if boot else []
 
 
@@ -236,6 +244,7 @@ def append(
     seq: Optional[int] = None,
     line_id: Optional[str] = None,
     mono: Optional[list] = None,
+    wall: Optional[float] = None,
     into: Optional[OpenJournal] = None,
 ) -> bool:
     """Append one mutation record. Returns True when it reached the disk (with ``into``: when ``into`` has the
@@ -251,6 +260,7 @@ def append(
     ``seq``: its place in the commit order, for a caller that took it under the lock and writes the line later.
     ``line_id``: random, and also in the event row the line is for.
     ``mono``: :func:`monotonic` as of the board write, for a caller that writes the line later.
+    ``wall``: the wall clock at ``mono``, when ``ts`` is an earlier second than that.
     """
     if disabled():
         return False
@@ -266,6 +276,7 @@ def append(
         "payload": payload if payload is not None else {},
         **({"line_id": line_id} if line_id else {}),
         **({"mono": mono} if mono else {}),
+        **({"wall": wall} if wall is not None else {}),
     }
     try:
         line = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
@@ -291,10 +302,10 @@ def _note_failure(exc: BaseException, lost: int = 0) -> None:
         _stats["last_error"] = exc.__class__.__name__ + ": " + str(exc)
 
 
-def stamp(record: dict) -> float:
+def stamp(record: dict, field: str = "ts") -> float:
     """The ``ts`` of a line; 0 when it has none that can be read."""
     try:
-        return float(record.get("ts") or 0.0)
+        return float(record.get(field) or 0.0)
     except (TypeError, ValueError):
         return 0.0
 

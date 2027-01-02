@@ -9,6 +9,7 @@ import os
 import stat
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -369,6 +370,46 @@ async def test_a_stored_command_runs_at_most_once(home, command):
     await async_wait_until(lambda: left, what="the command")
     assert left == [(command, [])] and not kept(life.runner).in_work
     await life.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notices", [True, False])
+async def test_a_command_whose_file_cannot_be_deleted_is_dropped_and_told(home, monkeypatch, caplog, notices):
+    """Held until the delete worked, a stored /undo took back a turn that was newer than it (t_72469414)."""
+    rf.spool_followup("k", "/undo", _source().to_dict(), kept=True)
+    life, ran, unlink, stuck = _Life(home, notices), [], Path.unlink, [True]
+    handle = life.runner._handle_message
+
+    def _unlink(self, *args, **kw):
+        if stuck[0] and self.parent == rf.spool_dir():
+            raise PermissionError(13, "read-only")
+        return unlink(self, *args, **kw)
+
+    async def _handle(event):
+        ran.append(event.text)
+        return await handle(event)
+
+    monkeypatch.setattr(Path, "unlink", _unlink)
+    life.adapter.set_message_handler(_handle)
+    monkeypatch.setattr(life.adapter, "set_message_handler", lambda handler: None)
+    await life.start()
+    await life.write("newer")
+    await life.answered("newer")
+    assert len(_spooled()) == 1
+    stuck[0] = False
+    await _emptied()
+    await async_wait_until(lambda: len(life.sent) >= 2, what="the notice, or the reply of the command")
+    assert ran == ["newer"] and not life.runner._startup_restore_queue
+    await async_wait_until(lambda: not kept(life.runner).queued, what="the end of the retries")
+    assert sorted(life.sent) == ["I did not run /undo after the restart, please send it again", "answer to newer"]
+    marks = {text: bool((metadata or {}).get("_interim_send")) for _, text, metadata in life.adapter.sent_calls}
+    assert marks["I did not run /undo after the restart, please send it again"]  # unmarked, it seals a live stream
+    assert "PHASE=restart_command_dropped" in caplog.text
+    await life.stop()
+    after = await _started(home, notices)
+    await _settled(after)
+    assert after.taken == [] and after.sent == []
+    await after.stop()
 
 
 # ---- a turn that ends before the model saw its message ----

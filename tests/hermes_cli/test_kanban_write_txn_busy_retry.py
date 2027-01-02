@@ -15,6 +15,16 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 
 
+class _NoEvents:
+    """What write_txn's two SELECTs on task_events get: a board without events."""
+
+    def fetchone(self):
+        return (0,)
+
+    def fetchall(self):
+        return []
+
+
 class _FakeConn:
     """Records execute() calls and replays a scripted result per SQL statement.
 
@@ -34,6 +44,7 @@ class _FakeConn:
             outcome = outcomes.pop(0)
             if isinstance(outcome, Exception):
                 raise outcome
+        return _NoEvents()
 
     def count(self, prefix):
         prefix = prefix.upper()

@@ -1940,21 +1940,14 @@ class GatewayKanbanWatchersMixin:
             addressed = conversations.by_address(owner, conversations.address_of(source, shared=bool(shared)))
             if addressed:
                 cid = addressed.conversation_id
+        chat = conversations.get(cid) if cid else None
         if not cid:
             # A merge removes the loser's address and key, but its session
             # remains listed under the survivor. Never create a route here.
-            # After a /resume another chat runs that session: only the same chat is the survivor.
             old = self.session_store.lookup_by_session_key(key)
             if old:
-                candidate = conversations.of_session(old.session_id, profile=owner)
-                survivor = conversations.get(candidate) if candidate else None
-                asked = conversations.address_of(source, shared=True)
-                if (survivor and len(conversations.ids_for(candidate)) > 1
-                        and (survivor.platform, survivor.chat_id, survivor.thread_id)
-                        == (asked.platform, asked.chat_id, asked.thread_id)
-                        and asked.scope_id in ("", survivor.scope_id)):
-                    cid = candidate
-        chat = conversations.get(cid) if cid else None
+                chat = conversations.successor(old.session_id, conversations.address_of(source, shared=True),
+                                               set(filter(None, (source.user_id, source.user_id_alt))), profile=owner)
         if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
             raise StoredRouteGone("no live conversation for control wake")
         return self._build_wake_source(plat, adapter, sub, profile=profile, conversation=chat)

@@ -123,6 +123,7 @@ LEDGER_WRITES: dict[str, Callable[[Any], Any]] = {
 }
 LEDGER_READS: dict[str, Callable[[Any], Any]] = {
     "list_owned_failed_obligations": lambda c: c.list_owned_failed_obligations(owner=LIVE),
+    "list_session_obligations": lambda c: c.list_session_obligations(session_key="k"),
     "list_obligation_owners": lambda c: c.list_obligation_owners(),
     "list_runtime_retry_candidates": lambda c: c.list_runtime_retry_candidates("telegram", owner=LIVE),
 }

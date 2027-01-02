@@ -853,7 +853,7 @@ def mask_cards_for_tool(name: str, content):
 # Tools whose results carry attacker-controllable content (other people's pages, messages, posts,
 # remote docs; never local state); outputs under 32 chars skip wrapping.
 _UNTRUSTED_TOOL_NAMES = frozenset({
-    "web_extract", "web_search", "x_search", "discord", "discord_admin",
+    "web_extract", "web_search", "x_search", "discord", "discord_admin", "kanban_pull_request",
 })
 # Whole families classified by prefix, so a new tool in the family is covered with no edit here.
 # Every ``feishu_*`` tool is a Feishu/Lark API call returning documents/comments other people wrote;

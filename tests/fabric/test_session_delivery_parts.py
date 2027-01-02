@@ -169,6 +169,77 @@ def test_a_file_that_ran_is_given_again_beside_the_new_one_and_the_model_is_told
     there(tmp_path, monkeypatch, steps)
 
 
+# ---- a file the text names by its path
+
+
+def document(folder, name="doc_0123456789ab_plan.pdf", data=b"%PDF the plan"):
+    folder.mkdir(exist_ok=True)
+    path = folder / name
+    path.write_bytes(data)
+    return str(path)
+
+
+def note_of(*paths, caption="sum this up"):
+    """The text a turn has for documents, as the gateway's preparation writes it."""
+    from gateway.run import GatewayRunner
+    event = MessageEvent(text=caption, source=DM, message_id="m1", message_type=MessageType.DOCUMENT, media_urls=list(paths),
+                         media_types=["application/pdf"] * len(paths))
+    return GatewayRunner._prepend_inbound_document_notes(event, caption)
+
+
+def test_a_document_reaches_the_pool_computer_and_its_text_names_the_file_there(tmp_path, monkeypatch):
+    """The text said "It is saved at: <a path of the gateway's disk>", and no such file was on the computer. One
+    name begins with the other here."""
+    paths = [document(tmp_path / "cache"), document(tmp_path / "cache", "doc_0123456789ab_plan.pdf.sig", b"signed")]
+    message = entry(note_of(*paths), Sent("m1", words="sum this up", files=tuple(paths)))
+    assert all(path in message["row"]["content"] for path in paths)     # the chat can run here again
+
+    async def steps(say, asked):
+        await say(message)
+        [text] = asked
+        assert str(tmp_path / "cache") not in text and "sum this up" in text
+        kept = {path.name: path for path in (tmp_path / "host-b").rglob("doc_*") if path.is_file()}
+        assert {name: path.read_bytes() for name, path in kept.items()} == {
+            "doc_0123456789ab_plan.pdf": b"%PDF the plan", "doc_0123456789ab_plan.pdf.sig": b"signed"}
+        assert all(f"It is saved at: {path}. " in text for path in kept.values())
+        assert (await say(message))["already_ran"] is True
+    there(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("why", ["gone", "too large"])
+def test_a_document_that_cannot_be_sent_is_said_and_runs_when_it_can(tmp_path, monkeypatch, why):
+    path = document(tmp_path / "cache")
+    message = entry(note_of(path), Sent("m1", words="sum this up", files=(path,)))
+    fits = fabric_turn.MEDIA_MAX_BYTES
+
+    async def steps(say, asked):
+        if why == "gone":
+            (tmp_path / "cache" / "doc_0123456789ab_plan.pdf").unlink()
+        else:
+            monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", 3)
+        await say(message)
+        assert "could not be sent to this computer" in asked[0] and "sum this up" in asked[0]
+        assert path not in asked[0] and "It is saved at: (not on this computer). " in asked[0]
+        monkeypatch.setattr(fabric_turn, "MEDIA_MAX_BYTES", fits)
+        document(tmp_path / "cache")
+        await say(message)
+        assert "(not on this computer)" not in asked[1] and "Do not do again" in asked[1]
+    there(tmp_path, monkeypatch, steps)
+
+
+def test_a_document_beside_a_picture_and_one_at_a_public_address(tmp_path, monkeypatch):
+    """The picture goes to the model itself, the document to the disk there. An address is as good there as here."""
+    seen, plan, url = picture(tmp_path / "cache"), document(tmp_path / "cache"), "https://files.example/a.pdf"
+    message = entry(note_of(plan, url), Sent("m1", words="sum this up", files=(seen, plan, url)), pictures=[seen])
+
+    async def steps(say, asked):
+        await say(message)
+        [[text, image]] = asked
+        assert image["type"] == "image_url" and url in text["text"] and "could not be sent" not in text["text"]
+        assert plan not in text["text"] and str(tmp_path / "host-b") in text["text"]
+    there(tmp_path, monkeypatch, steps)
+
+
 # ---- 4. messages that were joined into one turn
 
 

@@ -328,13 +328,12 @@ def release_orphaned_claims() -> List[str]:
             key = _cutoff_key(f"orphaned-{job_id}", _parse(claim.get("at")) or J._hermes_now())
             if kept:
                 extra_fire.keep_slot(job, attempt)
-            elif asked:
-                extra_fire.keep_request(job)
             elif _is_once(job):
-                _retire_unreplayed(
-                    J, job, J._hermes_now().isoformat(),
-                    f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown.",
-                    status="unknown")
+                lost = f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown."
+                if asked:
+                    extra_fire.keep_request(job, False, lost, "unknown")
+                else:
+                    _retire_unreplayed(J, job, J._hermes_now().isoformat(), lost, status="unknown")
             rerun = _rerun_command(job, keep_slot=kept or asked)
             pages.append((key, (
                 f"cron job '{name}' ({job_id}) was claimed by {owner}, which died without a "
@@ -394,7 +393,7 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 else ("uncertain", "the marker carries no marked_at"))
             stamp = now.isoformat()
             if verdict == "terminal" and (slot or asked):
-                extra_fire.keep_slot(job, attempt) if slot else extra_fire.keep_request(job)
+                extra_fire.keep_slot(job, attempt) if slot else extra_fire.keep_request(job, *detail)
                 out["terminal"].append(job_id)
                 continue
             if verdict == "terminal":
@@ -414,12 +413,13 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 kind = "uncertain" if verdict == "uncertain" else "stale"
                 why = detail if kind == "uncertain" else (
                     f"the next boot came after its replay window ({int(_max_age_s() // 60)} min)")
+                lost = f"Interrupted by gateway shutdown; not replayed: {why}."
                 if slot:
                     extra_fire.keep_slot(job, attempt)
                 elif asked:
-                    extra_fire.keep_request(job)
+                    extra_fire.keep_request(job, False, lost)
                 else:
-                    _retire_unreplayed(J, job, stamp, f"Interrupted by gateway shutdown; not replayed: {why}.")
+                    _retire_unreplayed(J, job, stamp, lost)
                 out[kind].append(job_id)
                 logger.warning(
                     "cron.shutdown_replay.%s job='%s' id=%s run_id=%s age=%s: %s; "

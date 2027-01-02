@@ -8614,7 +8614,21 @@ class GatewayRunner(
                     seen.add(id(event))
                     if await self._preserve_followup_across_restart(key, event, None):
                         spooled += 1
+        spooled += await self._spool_kept_commands_for_restart()
         spooled += await self._spool_held_queues_for_restart(seen)
+        return spooled
+
+    async def _spool_kept_commands_for_restart(self) -> int:
+        """Spool the quick commands typed mid-turn that wait for their chat to be idle, behind what it has queued. A
+        kept /model, /reasoning or /fast stays: its notice says that a restart loses it, and the stop logs the drop."""
+        from hermes_cli.commands import resolve_command
+        spooled = 0
+        for key, state in list((self.__dict__.get("_sessions") or {}).items()):
+            line = state.conversation.deferred_settings
+            for event in [e for e in line if resolve_command(e.get_command()) is None]:
+                if await self._preserve_followup_across_restart(key, event, None):
+                    spooled += 1
+                    line[:] = [e for e in line if e is not event]
         return spooled
 
     async def _spool_held_queues_for_restart(self, seen: Optional[set] = None) -> int:
@@ -8721,7 +8735,7 @@ class GatewayRunner(
                 failed = [e for e in items if (key, id(e)) not in done]
                 if failed:
                     self._session_state(key).conversation.queued_events[:0] = failed
-        return total
+        return total + await self._spool_kept_commands_for_restart()
 
     async def _send_startup_restore_ack(
         self, adapter: Any, chat_id: Any, *, turn_slot_wait: bool = False,

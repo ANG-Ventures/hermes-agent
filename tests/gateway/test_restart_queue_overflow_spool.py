@@ -293,3 +293,38 @@ async def test_a_message_waiting_on_a_replaced_adapter_survives_a_gateway_stop(h
     runner.adapters[Platform.TELEGRAM] = _RecordingAdapter(Platform.TELEGRAM, [])
     assert await runner._spool_queued_for_restart() == 1
     turn.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("watchdog_kill", [False, True], ids=["clean-stop", "watchdog-kill"])
+async def test_a_quick_command_kept_mid_turn_is_given_again_after_what_was_queued(
+        home, monkeypatch, caplog, watchdog_kill):
+    """It was only in memory and a stop dropped it: Discord reads it again, Telegram and Matrix do not (t_41c4d142).
+    A kept /model is still dropped: its notice says so."""
+    caplog.set_level(logging.INFO)
+    park = _park
+
+    def park_and_keep(runner, **kw):
+        runner.config.quick_commands = {"council": {"type": "alias", "target": "/some-skill"}}
+        runner._session_state(KEY).turn.agent = object()
+        runner._defer_setting(KEY, "model", _person("/model fable"))
+        assert runner._waits_for_idle(_person("/council why"))
+        runner._defer_quick_command(KEY, _person("/council why"))
+        runner._session_state(KEY).turn.agent = None
+        park(runner, **kw)
+
+    monkeypatch.setitem(globals(), "_park", park_and_keep)
+    stored_when_given = []
+
+    async def handle_message(self, event):
+        if event.get_command():
+            stored_when_given.append([p for p in rf.spool_dir().glob("*.json") if "/council" in p.read_text()])
+        self._events.append(event)
+
+    monkeypatch.setattr(_RecordingAdapter, "handle_message", handle_message)
+    _spooled, events, _held = await _restart_and_boot(
+        home, monkeypatch, watchdog_kill=watchdog_kill, person_in_overflow=True)
+    texts = [e.text for e in events]
+    assert texts.count("/council why") == 1 and texts[-1] == "/council why", texts
+    assert events[-1].source.user_id == "u701" and not any("/model" in text for text in texts)
+    assert stored_when_given == [[]]   # its file goes first: a kill right after it began must not run it again

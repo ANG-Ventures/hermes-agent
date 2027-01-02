@@ -229,12 +229,13 @@ def request_waits(job: dict[str, Any], attempt: dict[str, Any]) -> bool:
             and (job_catches_up(job) or not _past_grace(job, _hermes_now())))
 
 
-def keep_request(job: dict[str, Any]) -> None:
-    """Leave only the queued run-now (``request_waits``): the slot under it is used up."""
-    from cron.jobs import _note_occurrence
+def keep_request(job: dict[str, Any], success: bool, error: Optional[str], status: Optional[str] = None) -> None:
+    """Record the outcome of the run that used up the slot, and leave only the queued run-now (``request_waits``)."""
+    from cron.jobs import _record_run_outcome, _hermes_now
 
-    _note_occurrence(job["id"], finished=False)
-    job[RESTORE_KEY] = None
+    request = {**held_markers(job), RESTORE_KEY: None}
+    _record_run_outcome(job, success, error, None, status, _hermes_now().isoformat())
+    job.update(request)
     _free_dispatch(job)
 
 
@@ -260,18 +261,19 @@ def _free_dispatch(job: dict[str, Any]) -> None:
         repeat["completed"] = min(int(repeat.get("completed") or 0), times - 1)
 
 
-def slot_used_or_release(job_id: str, attempt: dict[str, Any]) -> bool:
+def slot_used_or_release(job_id: str, attempt: dict[str, Any], success: bool = False, error: Optional[str] = None,
+                         status: Optional[str] = None) -> bool:
     """True, and nothing written: the lost run took the job's slot and nothing else waits. Else the pending slot of a
-    one-shot is not the one it was for, or a run-now was queued since: like a hand run's, its ledger row stays and the
-    job only loses the dead claims, as a ``last_run_at`` would say the job ran. Also False without the fire fence, when
-    ``mark_job_run`` writes nothing either."""
+    one-shot is not the one it was for: like a hand run's, its ledger row stays and the job only loses the dead claims,
+    as a ``last_run_at`` would say the job ran. Or a run-now was queued since: the outcome given here is recorded and the
+    run-now stays. Also False without the fire fence, when ``mark_job_run`` writes nothing either."""
     from cron.jobs import _under_fire_fence, _with_job, save_jobs
 
     def apply(jobs, _i, job):
         if left_slot(job, attempt):
             keep_slot(job, attempt)
         elif request_waits(job, attempt):
-            keep_request(job)
+            keep_request(job, success, error, status)
         else:
             return True
         for claim in ("fire_claim", "run_claim"):

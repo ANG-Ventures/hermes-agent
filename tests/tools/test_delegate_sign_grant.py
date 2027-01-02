@@ -254,7 +254,8 @@ def test_perform_api_call_revokes_on_the_model_it_actually_sends(board, monkeypa
 
     agent = _Child()
     agent.__dict__.update(child.__dict__, provider="anthropic", base_url="", api_mode="anthropic_messages",
-                          platform="subagent", _disable_streaming=True, _has_stream_consumers=lambda: False,
+                          platform="subagent", _disable_streaming=True,
+                          _interrupt_requested=False, _has_stream_consumers=lambda: False,
                           _interruptible_api_call=lambda kw: calls.append(kw["model"]) or NS(choices=[]),
                           _has_pending_redirect=lambda: False)
     monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware",
@@ -292,6 +293,7 @@ def test_mint_binds_the_model_the_parent_actually_dispatched(board, monkeypatch,
     parent = _Parent()
     parent.__dict__.update(model=MODEL, session_id="parent-sid", _delegate_depth=0, provider="anthropic",
                            base_url="", api_mode="anthropic_messages", platform="cli", _disable_streaming=True,
+                           _interrupt_requested=False,
                            _has_stream_consumers=lambda: False, _has_pending_redirect=lambda: False,
                            _interruptible_api_call=lambda kw: NS(choices=[]))
     monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware",
@@ -570,6 +572,7 @@ def _api_parent(**kw):
     parent = _Parent()
     parent.__dict__.update(model=MODEL, session_id="parent-sid", _delegate_depth=0, provider="anthropic",
                            base_url="", api_mode="anthropic_messages", platform="cli", _disable_streaming=True,
+                           _interrupt_requested=False,
                            _has_stream_consumers=lambda: False, _has_pending_redirect=lambda: False,
                            _interruptible_api_call=lambda kw: NS(choices=[]), **kw)
     return parent

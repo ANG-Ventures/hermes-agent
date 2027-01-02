@@ -1035,6 +1035,55 @@ def test_the_comment_command_refuses_a_release_with_a_reason(home, monkeypatch, 
         assert not kb.list_comments(c, tid)
 
 
+CHECKER = """import sys
+body = sys.stdin.read()
+open(__file__ + '.calls', 'a').write(' '.join(sys.argv[1:]) + chr(10))
+if 'crash' in body:
+    raise SystemExit('no board')
+if 'until:' not in body:
+    print('refused: names no end')
+    raise SystemExit(4)
+"""
+
+
+@pytest.fixture
+def checker(home):
+    """hermes-home's land_hold_comment.py, as the kernel meets it: a program under the fleet root."""
+    from hermes_cli.kanban_close_on_guard import _fleet_root
+    path = _fleet_root() / 'scripts' / 'lib' / 'land_hold_comment.py'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(CHECKER)
+    return lambda: (path.with_name(path.name + '.calls').read_text().splitlines()
+                    if path.with_name(path.name + '.calls').exists() else [])
+
+
+def test_a_hold_the_fleet_rule_refuses_is_not_posted(home, checker):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        before = list(c.iterdump())
+        with pytest.raises(ValueError, match='^refused: names no end$'):
+            kb.add_comment(c, tid, 'apollo', 'Mine.\nmerge-hold: I read it first')
+        assert list(c.iterdump()) == before and checker() == [f'check --card {tid}']
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: second. until: x/y#7 is merged')
+        assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == [
+            'second. until: x/y#7 is merged']
+
+
+def test_the_fleet_rule_is_asked_only_about_a_comment_that_can_hold(home, checker):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        for author, body in [('worker', 'merge-hold: mine'), ('apollo', 'I would post merge-hold: x'), ('apollo', 'hi')]:
+            kb.add_comment(c, tid, author, body)
+        assert checker() == []
+
+
+def test_a_checker_that_fails_refuses_nothing(home, checker):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='held')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: crash')
+        assert [r[0] for r in c.execute('SELECT reason FROM pr_holds WHERE lifted_at IS NULL')] == ['crash']
+
+
 @pytest.mark.parametrize('body', ['merge-hold: release', 'merge-hold: release\nRead by the operator at c69e5cdc.',
                                   'Read whole.\r\nmerge-hold: RELEASE  \r\nIt lands now.'])
 def test_a_bare_release_lifts_with_its_reason_on_the_next_line(home, body):

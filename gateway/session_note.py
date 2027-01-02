@@ -10,6 +10,8 @@ The saved line survives a restart. The row carries the note's id and ``append_co
 a crash between the row and the state write does not repeat it.
 
 A chat on (or pinned to) a pool computer is refused with that computer's name: it never reads the gateway's record.
+So is a chat whose session another chat runs too, after a ``/resume`` there: the line would be in that conversation. A
+line saved before the ``/resume`` waits until one of the two chats has left the session.
 Every refusal is ``{"written": false, "error": <reason>}`` with nothing saved. Nothing here ever starts a turn.
 Switch: ``gateway.control_note`` (default false), read on every request. Lines already saved are still written.
 """
@@ -67,6 +69,8 @@ async def accept(runner: Any, params: dict) -> dict:
         entry = await off_loop(runner, runner.session_store.lookup_by_session_key, key)
         if entry is None:
             raise AddressRefused("this gateway has no session for that chat")
+        if await off_loop(runner, _runs_elsewhere, runner, entry):
+            raise AddressRefused("another chat runs that chat's session too")
         async with runner._async_profile_scope_for_source(entry.origin):
             far = await asyncio.to_thread(_pool_computer, runner, entry)
     except AddressRefused:
@@ -84,9 +88,17 @@ def _pool_computer(runner: Any, entry: Any) -> str | None:
     return on if on is not None else host_pin.pinned_to(home, runner.session_store, entry.session_key)
 
 
+def _runs_elsewhere(runner: Any, entry: Any) -> bool:
+    """Whether another chat is on *entry*'s session: a ``/resume`` there leaves this chat's own route as it was."""
+    return any(other.session_id == entry.session_id and other.session_key != entry.session_key
+               for other in runner.session_store.list_sessions())
+
+
 # --- the row -------------------------------------------------------------------------------
 
 def _append(runner: Any, entry: Any, note_id: str, text: str) -> bool:
+    if _runs_elsewhere(runner, entry):
+        return False    # resumed in another chat since: a row here would be in that conversation
     store = runner.persistence
     home = host_pin.home_of(store)
     if (host_pin.placed_on(home, entry.session_id) is None

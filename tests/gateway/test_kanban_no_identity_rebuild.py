@@ -1,4 +1,6 @@
 """Wake delivery must not depend on the existence of the old file mirror."""
+import pytest
+
 from gateway import kanban_boomerang_wake as bw, kanban_wake_queue as queue
 from tests.gateway.test_kanban_boomerang_rows import entry
 from tests.gateway.test_kanban_notifier_conversation import rig  # noqa: F401
@@ -261,6 +263,116 @@ def test_control_follows_merge(request):
     assert board.adapter.handled[0].source.user_id == "survivor"
 
 
+def test_control_uses_the_conversation_it_checked(request, monkeypatch):
+    """The survivor is merged into a third member's conversation right after the check."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    ids = {}
+    for name in ("survivor", "third"):
+        route = board.store.get_or_create_session(replace(board.entry.origin, user_id=name))
+        ids[name] = conversations.upsert(route.origin, profile="default", session_key=route.session_key,
+                                         session_id=route.session_id)
+    assert conversations.merge(board.cid, ids["survivor"])
+    took_in = conversations.took_in
+
+    def then_merge(*args, **kwargs):
+        answer = took_in(*args, **kwargs)
+        assert answer and conversations.merge(ids["survivor"], ids["third"])
+        return answer
+
+    monkeypatch.setattr(conversations, "took_in", then_merge)
+    _control_to(board, "member")
+    assert conversations.get(ids["survivor"]).conversation_id == ids["third"]
+    assert [event.source.user_id for event in board.adapter.handled] == ["survivor"]
+
+
+def _same_chat_route(board, **ids):
+    """Another route in the asked chat, and the conversation that lists the asked member's old session under it."""
+    from dataclasses import replace
+    from hermes_cli import conversations
+
+    asked = board.store.get_or_create_session(replace(board.entry.origin, user_id="asked"))
+    other = board.store.get_or_create_session(replace(board.entry.origin, **ids))
+    assert other.session_key != asked.session_key
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    return cid
+
+
+def _control_to(board, user_id):
+    import asyncio
+
+    params = dict(platform="telegram", chat_id="chat-1", chat_type="group", text="hello", user_id=user_id)
+    return asyncio.run(board.runner()._deliver_control_wake(params))
+
+
+def test_control_refuses_another_members_chat_in_the_same_group(request):
+    """It lists the asked member's session and took in a third member's conversation, never the asked member's."""
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    cid = _same_chat_route(board, user_id="other")
+    assert conversations.merge(board.cid, cid) and len(conversations.ids_for(cid)) == 2
+    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="asked", user_id_alt="", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(Platform.TELEGRAM, board.adapter, sub, None)
+    assert not _control_to(board, "asked")["delivered"] and not board.adapter.handled
+
+
+def test_control_follows_the_member_to_their_new_key(request):
+    """The member's route is keyed by their other id now; nothing was merged."""
+    board = request.getfixturevalue("rig")
+    _same_chat_route(board, user_id="asked", user_id_alt="asked-alt")
+    assert _control_to(board, "asked")["delivered"]
+    assert board.adapter.handled[0].source.user_id_alt == "asked-alt"
+
+
+@pytest.mark.parametrize("platform, chat_id, shared, account", [
+    ("signal", "group:G", "+15550100", "uuid-"), ("google_chat", "spaces/X", "a@x.test", "users/")])
+def test_control_refuses_another_account_that_holds_the_members_shared_id(request, platform, chat_id, shared, account):
+    """A phone number or a mail address moved to another account: it matches, the account ids (user_id_alt) do not."""
+    from dataclasses import replace
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board, plat = request.getfixturevalue("rig"), Platform(platform)
+    origin = replace(board.entry.origin, platform=plat, chat_id=chat_id, user_id=shared)
+    asked, other = (board.store.get_or_create_session(replace(origin, user_id_alt=account + who)) for who in "ab")
+    assert asked.session_key != other.session_key
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    sub = dict(chat_id=chat_id, chat_type="group", thread_id="", user_id=shared, user_id_alt=account + "a", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(plat, board.adapter, sub, None)
+
+
+def test_control_refuses_the_same_ids_when_the_slack_workspace_is_unknown(request):
+    """Two Slack workspaces can share a channel id and a user id: matching ids do not show whose conversation it is."""
+    from dataclasses import replace
+    from gateway.config import Platform
+    from gateway.routing_identity import StoredRouteGone
+    from hermes_cli import conversations
+
+    board = request.getfixturevalue("rig")
+    origin = replace(board.entry.origin, platform=Platform.SLACK, user_id="asked", scope_id=None)
+    asked = board.store.get_or_create_session(origin)
+    other = board.store.get_or_create_session(replace(origin, scope_id="T_TWO"))
+    assert other.session_key != asked.session_key
+    cid = conversations.upsert(other.origin, profile="default", session_key=other.session_key,
+                               session_id=asked.session_id)
+    assert conversations.of_session(asked.session_id, profile="default") == cid
+    sub = dict(chat_id="chat-1", chat_type="group", thread_id="", user_id="asked", user_id_alt="", scope_id="")
+    with pytest.raises(StoredRouteGone):
+        board.runner()._control_source(Platform.SLACK, board.adapter, sub, None)
+
+
 def test_control_refuses_a_chat_that_only_resumed_the_session(request):
     """An unrelated merge into the chat that now runs the asked route's session proves nothing about that route."""
     import asyncio
@@ -346,6 +458,203 @@ def test_a_resumed_old_import_keeps_a_named_boards_spent_retries(request):
         assert json.loads(state.path.read_text())["retries"] == {tid: 1}
     wakes.gateway_op("boom_write", "ops", **old, changes=[], budgets={})   # a resumed import only fills a gap
     assert bw.BoomerangWakeState().retries(tid) == 1
+
+
+def test_a_resumed_import_lists_a_board_whose_counter_only_its_checkpoint_has(request):
+    """``default`` came back from a board copy, which carries no import mark, and the mirror is gone: the archive
+    names the board by a closed claim, and nothing but the board's own checkpoint has the counter."""
+    board = request.getfixturevalue("rig")
+    tid = _named_board("ops")
+    state = bw.BoomerangWakeState()
+    claim = _claim_on(board, "ops", tid, row="crash_first_occurrence")
+    assert state.claim(claim["key"], claim)
+    state.update_claim(claim["key"], state="terminal", outcome="retry")
+    assert bw.BoomerangWakeState().retries(tid) == 1
+    board.sql("DELETE FROM boomerang_imports")
+    board.sql("DELETE FROM wake_checkpoints")
+    state.path.unlink()
+    for _ in range(2):   # the import, and a start after it
+        assert bw.BoomerangWakeState().retries(tid) == 1
+
+
+def test_a_resumed_import_lists_a_board_whose_open_claim_only_its_rows_have(request):
+    """As above, for a helper that still runs and for a report still to send: no file has them, only the board's rows."""
+    board = request.getfixturevalue("rig")
+    running, reported = _named_board("ops"), _named_board("lab")
+    state = bw.BoomerangWakeState()
+    still = _claim_on(board, "ops", running, 2)
+    for claim in (_claim_on(board, "ops", running), still, _claim_on(board, "lab", reported)):
+        assert state.claim(claim["key"], claim)
+        if claim is not still:
+            state.update_claim(claim["key"], state="terminal", outcome="approve")
+    report = dict(claim_key=claim["key"], parts=["turn"], turn="undelivered")
+    state.update_claim(claim["key"], state="terminal", handback=("report", report))
+    assert still["key"] in state.claims() and set(state.handbacks()) == {"report"}
+    board.sql("DELETE FROM boomerang_imports")
+    board.sql("DELETE FROM wake_checkpoints")
+    state.path.unlink()
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert still["key"] in fresh.claims() and set(fresh.handbacks()) == {"report"}
+
+
+def test_a_report_settled_in_the_files_stays_settled_when_the_import_mark_is_lost(request):
+    """The file without the rows' mark was written with the switch off: it, not the older rows, says what is owed.
+    The report of a deleted card, which only its board has (``lab``), is kept."""
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        for event, did in ((1, "settled"), (2, "owed")):
+            claim = _claim_on(board, slug, tid, event)
+            assert state.claim(claim["key"], claim)
+            report = dict(claim_key=claim["key"], parts=["turn"], turn="text")
+            state.update_claim(claim["key"], state="terminal", outcome="approve", handback=(f"{slug}-{did}", report))
+    closed = _claim_on(board, "lab", _named_board("lab"))
+    assert state.claim(closed["key"], closed)
+    state.update_claim(closed["key"], state="terminal", outcome="approve")
+    with db.connect_closing(board="lab") as conn:
+        gone = kb.create_task(conn, title="gone", assignee="worker")
+    _retire_report(board, "lab", gone)
+    switch(board.home, owed_wakes="off")
+    files = bw.BoomerangWakeState()
+    assert set(files.handbacks()) == {"default-settled", "default-owed", "ops-settled", "ops-owed", "kept"}
+    files.drop_handback("kept")
+    for slug in ("default", "ops"):
+        files.drop_handback(f"{slug}-settled")
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert set(fresh.handbacks()) == {"default-owed", "ops-owed"} and set(fresh.dead_letters()) == {"kept"}
+
+
+def test_a_report_the_files_never_had_is_kept_when_the_import_mark_is_lost(request):
+    """The mirror was lost and a write with the switch off made a new one: a report or a running helper that it does
+    not name did not end, it is only in the rows. The archive names the board ``ops`` by a closed claim."""
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    running = []
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        claim, still = _claim_on(board, slug, tid, 1, row="crash_first_occurrence"), _claim_on(board, slug, tid, 2)
+        assert state.claim(claim["key"], claim) and state.claim(still["key"], still)
+        report = dict(claim_key=claim["key"], parts=["turn"], turn="undelivered")
+        state.update_claim(claim["key"], state="terminal", outcome="retry", handback=(slug, report))
+        running.append(still["key"])
+    closed = _claim_on(board, "ops", tid, 3)
+    assert state.claim(closed["key"], closed)
+    state.update_claim(closed["key"], state="terminal", outcome="retry")
+    state.path.unlink()
+    switch(board.home, owed_wakes="off")
+    assert bw.BoomerangWakeState().bump_retry("t_other") == 1
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert set(fresh.handbacks()) == {"default", "ops"} and set(running) <= set(fresh.claims())
+        assert (fresh.retries("t_other"), fresh.retries(board.tid), fresh.retries(tid)) == (1, 1, 1)
+
+
+def test_a_dead_letter_is_kept_when_the_archive_has_only_its_closed_claim(request):
+    """A dead letter does not hold its claim back from the archive, so after the loss of the mirror and of the import
+    mark the files name its event without its text. The report settled in the files before the loss stays settled."""
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    slugs = {"default": board.tid, "ops": _named_board("ops")}
+    for slug, tid in slugs.items():
+        for event, did in ((1, "dead"), (2, "settled")):
+            claim = _claim_on(board, slug, tid, event)
+            assert state.claim(claim["key"], claim)
+            report = dict(claim_key=claim["key"], parts=["turn"], turn=f"full read {slug}")
+            state.update_claim(claim["key"], state="terminal", outcome="approve", handback=(f"{slug}-{did}", report))
+        state.dead_letter(f"{slug}-dead", dict(state.handbacks()[f"{slug}-dead"], dead_at=1.0), left=[])
+    switch(board.home, owed_wakes="off")
+    for slug in slugs:
+        bw.BoomerangWakeState().drop_handback(f"{slug}-settled")
+    state.path.unlink()
+    assert bw.BoomerangWakeState().bump_retry("t_other") == 1
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert {did: row["turn"] for did, row in fresh.dead_letters().items()} == {
+            "default-dead": "full read default", "ops-dead": "full read ops"}
+        assert fresh.handbacks() == {}
+
+
+def test_a_restarted_helpers_report_is_kept_when_the_files_have_only_its_predecessor(request):
+    """The archive keeps the helper that a restart cut; its successor's report is only in the rows."""
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    switch(board.home, owed_wakes="off")   # a row has one key: only the files name a successor
+    state = bw.BoomerangWakeState()
+    for slug, tid in (("default", board.tid), ("ops", _named_board("ops"))):
+        cut = _claim_on(board, slug, tid)
+        successor = dict(cut, key=cut["key"] + "#restart1", delegation_id=f"{slug}-second")
+        assert state.claim(cut["key"], cut) and state.claim(successor["key"], successor)
+        state.update_claim(cut["key"], state="terminal", outcome="redispatched_after_restart",
+                           redispatched_as=successor["key"])
+    switch(board.home, owed_wakes="on")
+    state = bw.BoomerangWakeState()
+    for key in list(state.claims()):
+        report = dict(claim_key=key, parts=["turn"], turn="undelivered")
+        state.update_claim(key, state="terminal", outcome="retry", handback=(key.split("|")[0], report))
+    assert set(state.handbacks()) == {"default", "ops"}
+    state.path.unlink()
+    switch(board.home, owed_wakes="off")
+    bw.BoomerangWakeState().bump_retry("t_other")
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        assert set(bw.BoomerangWakeState().handbacks()) == {"default", "ops"}
+
+
+def test_a_failed_claim_on_a_named_board_spends_no_retry(request):
+    """An older counter of the card is on ``default``: what a claim spends is still written with the claim."""
+    import pytest
+    import sqlite3
+    from tests.hermes_cli.kanban_records_board import switch
+    from hermes_cli import kanban_db_connect as db
+
+    board = request.getfixturevalue("rig")
+    tid = _named_board("ops")
+
+    def on_ops(sql):
+        with db.connect_closing(board="ops") as conn:
+            conn.execute(sql)
+            conn.commit()
+
+    def spent():
+        state = bw.BoomerangWakeState()
+        return state.retries(tid), state.restart_spent(tid)
+
+    def claim_fails_then_lands(claim, before, after):
+        for event in ("INSERT", "UPDATE"):
+            on_ops(f"CREATE TRIGGER no_{event} BEFORE {event} ON owed_wakes BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        with pytest.raises(sqlite3.Error, match="refused"):
+            bw.BoomerangWakeState().claim(claim["key"], dict(claim))
+        assert spent() == before
+        for event in ("INSERT", "UPDATE"):
+            on_ops(f"DROP TRIGGER no_{event}")
+        assert bw.BoomerangWakeState().claim(claim["key"], dict(claim))
+        assert spent() == after
+
+    switch(board.home, owed_wakes="off")
+    assert bw.BoomerangWakeState().bump_restart_retry(tid) == 1   # its claim was pruned
+    switch(board.home, owed_wakes="on")
+    assert spent() == (0, 1)
+    first = _claim_on(board, "ops", tid, row="crash_first_occurrence")
+    claim_fails_then_lands(first, (0, 1), (1, 1))
+    again = dict(first, restart_redispatch=True, _replaces=first["delegation_id"], delegation_id="second")
+    claim_fails_then_lands(again, (1, 1), (1, 2))
+    assert bw.BoomerangWakeState().reset_counters(tid) and spent() == (0, 0)
 
 
 def _retire_report(board, slug, tid, did="kept"):

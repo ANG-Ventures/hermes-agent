@@ -491,9 +491,9 @@ def build_parser() -> argparse.ArgumentParser:
     lane.add_argument("--python", help="interpreter for the main pass (default: this one)")
     lane.add_argument("--ptb-python", help="interpreter with real python-telegram-bot for the ids that need it")
     lane.add_argument("--group", choices=("all", "dir", "files", "ptb"), default="all",
-                      help="dir = tests/fork_canaries in one process; files = the other ids, one process per file; "
+                      help="dir = tests/fork_canaries in one shared process; files = the other ids, one process per file; "
                            "ptb = ids that need real python-telegram-bot (run under that env)")
-    lane.add_argument("--part", type=_part, metavar="K/N", help="with --group files: run part K of N (about equal time each)")
+    lane.add_argument("--part", type=_part, metavar="K/N", help="with --group dir or files: run part K of N (about equal time each)")
     lane.add_argument("--only-platform", action="append", metavar="PLATFORM",
                       choices=("macos", canary_lane.FLEET_HOST),
                       help="run only the skip-allow entries of this platform (repeatable); a skip is then RED")

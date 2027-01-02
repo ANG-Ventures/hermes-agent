@@ -375,8 +375,12 @@ async def note_command_starts(adapter: Any, event: Any) -> bool:
     again after a restart has that on disk when this returns, so a command runs at most once. False: the caller must
     not run it (the adapter gave it again after a restart and could not write that down)."""
     note = getattr(adapter, "note_command_starts", None)
-    if inspect.iscoroutinefunction(note) and event.get_command():
-        return await note(event) is not False
+    if not event.get_command():
+        return True
+    if inspect.iscoroutinefunction(note) and await note(event) is False:
+        return False
+    # The only trace of a command killed right after this: its message already counts as finished.
+    logger.info("PHASE=command_start msg_id=%s", getattr(event, "message_id", None))
     return True
 
 
@@ -386,6 +390,12 @@ async def note_joined(adapter: Any, event: Any) -> None:
     note = getattr(adapter, "note_joined", None)
     if inspect.iscoroutinefunction(note):
         await note(event)
+
+
+def machine_boot() -> str:
+    """Names this boot of the machine. Not a boot time: setting the clock moves that."""
+    from hermes_cli.kanban_db_connect import _boot_id
+    return _boot_id()
 
 
 def in_durable_queue(adapter: Any, message_id: Any) -> bool:

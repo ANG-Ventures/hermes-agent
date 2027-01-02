@@ -27,6 +27,7 @@ from typing import Any, Callable, Optional
 from gateway.relay.holder_switch import (
     HOLDER_REDIAL_FIRST_S,
     HOLDER_REDIAL_MAX_S,
+    dialled,
     discord_holder,
     keep_secret_private,
     platform_blocks,
@@ -158,11 +159,11 @@ def relay_explicitly_disabled() -> bool:
 
 
 def relay_url() -> Optional[str]:
-    """Effective connector URL; an explicit platform disable vetoes even an env URL."""
+    """Effective connector URL, as it is dialled (``dialled``); an explicit platform disable vetoes even an env URL."""
     if relay_explicitly_disabled():
         return None
     holder = discord_holder()
-    return holder.url if holder else _env_or_cfg_url("GATEWAY_RELAY_URL", "relay_url")
+    return dialled(holder.url) if holder else _env_or_cfg_url("GATEWAY_RELAY_URL", "relay_url")
 
 
 def relay_platform_identities() -> list[tuple[str, str]]:
@@ -890,7 +891,7 @@ def register_relay_adapter(force: bool = False, url: Optional[str] = None) -> bo
                 # One gateway dials a holder, and its turns wait for the link: short windows, no fleet to spread.
                 to_holder = {"reconnect_backoff_s": HOLDER_REDIAL_FIRST_S,
                              "reconnect_max_backoff_s": HOLDER_REDIAL_MAX_S,
-                             "to_holder": True, "forwarded": holder.forwarded}
+                             "to_holder": True, "forwarded": holder.forwarded, "named_url": holder.url}
             transport = WebSocketRelayTransport(
                 resolved_url,
                 platform,

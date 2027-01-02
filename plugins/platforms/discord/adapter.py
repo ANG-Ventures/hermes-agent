@@ -5448,8 +5448,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         messages, which ones is on disk before its row can be, or a kill during the turn has the next start run the
         others again (6 of 170 in a kill run)."""
         try:
+            await restart_backfill_sweep.split_from_restored(self)
             ids = [*(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
-            if len(ids) > 1 and self._restart_recovery.joined(getattr(event, "message_id", None), ids):
+            if len(ids) > 1 and self._restart_recovery.joined(restart_backfill_sweep.turn_row_id(event), ids):
                 await asyncio.to_thread(self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a joined turn's messages", self.name, exc_info=True)

@@ -145,14 +145,14 @@ def test_a_host_whose_commit_sends_no_turns_yet_leaves_the_run_owing_them(card, 
     """The next fetch, once the host has the commit that sends them, brings them."""
     run = _run_store(tmp_path / "there" / "run")
     _record_turn(monkeypatch, run.parent)
-    _pool_host(tmp_path, monkeypatch)
-    older = tmp_path / "older.json"
+    older, answered = tmp_path / "older.json", tmp_path / "answered"
+    _pool_host(tmp_path, monkeypatch, f"[ -e {answered} ] || {{ touch {answered}; exec cat {older}; }}")
     older.write_text(json.dumps({"packed": remote.pack_store(run)}) + "\n", encoding="utf-8")
     with kb.connect_closing() as conn:
         run_id = _ended_run(card)
         _owe(conn, card, run_id, commit=COMMIT, transcript=str(run))
-        subprocess.run([sys.executable, "-m", transcript.__name__, str(kb.kanban_db_path()), card, str(run_id), "pool-1",
-                        str(run), "cat", str(older)], check=True, cwd=REPO)
+        subprocess.run([sys.executable, "-m", transcript.__name__, str(kb.kanban_db_path()), card, str(run_id)],
+                       check=True, cwd=REPO)
         assert _events(card, transcript.CAME) == []
         assert "sent no turns field" in _events(card, transcript.TRIED)[-1]["why"]
         _tick(conn, transcript._running)

@@ -27,6 +27,7 @@ from aiohttp import web
 from agent.i18n import t
 from fabric.connector.buffer import Buffer
 from fabric.connector.core.auth import LinkRefused
+from fabric.connector.core.media import NotTheFile, file_of
 from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.discord.inbound import InboundEvent, Sink
 from gateway.config import Platform
@@ -492,7 +493,12 @@ class DiscordOutbound:
         path = self._server.media.get(media_id)
         if path is None:
             return _failed("the uploaded file is no longer here")
-        answer = await self._send_file(action, kind, path)
+        try:
+            file = await asyncio.to_thread(file_of, action, path)
+        except (NotTheFile, OSError) as refused:
+            logger.error("connector: a file for chat %s was not posted: %s", _target(action), refused)
+            return _failed(str(refused))
+        answer = await self._send_file(action, kind, file)
         if answer["success"] and path.parent.parent == self._uploads:  # else the same frame may come again
             await asyncio.to_thread(shutil.rmtree, path.parent, True)
         return answer
