@@ -72,6 +72,16 @@ def _normalize_dashboard_cron_script(value: Any, profile_home: Path) -> Optional
     return str(relative)
 
 
+def _keep_script_as_sent(updates: dict[str, Any], sent: dict[str, Any], profile_home: Path) -> None:
+    """With cron overrides ``only``, save a script the way the form spells it. The sandbox check above answers the file
+    behind a symlink, and a link is not its target (``cron/tracked_definitions.py``): an untouched link would read as
+    an edit, and an edit from the target to a link as none."""
+    if updates.get("script"):
+        with _cron_store_scope(profile_home) as cron_jobs:
+            if cron_jobs._rs.overrides_mode() == "only":
+                updates["script"] = _cron_optional_text(sent["script"])
+
+
 def _validate_dashboard_cron_effective_job(job: dict[str, Any]) -> None:
     prompt = _cron_optional_text(job.get("prompt"))
     script = _cron_optional_text(job.get("script"))

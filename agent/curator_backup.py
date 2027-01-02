@@ -76,16 +76,24 @@ def _jobs_list(parsed: Any) -> Optional[list]:
 
 
 def _backup_cron_jobs_into(dest: Path) -> dict[str, Any]:
-    """Copy the live ``~/.hermes/cron/jobs.json`` into ``dest`` as ``cron-jobs.json``. Never raises: a missing/unreadable
-    file yields ``backed_up=False`` plus a reason, and the snapshot proceeds."""
+    """Copy the live ``~/.hermes/cron/jobs.json`` into ``dest`` as ``cron-jobs.json``; with cron overrides ``only``, the
+    jobs as they run, because the file lacks those made through the tool. Never raises: a missing/unreadable file yields
+    ``backed_up=False`` plus a reason, and the snapshot proceeds."""
     src = get_hermes_home() / "cron" / "jobs.json"
     info: dict[str, Any] = {"backed_up": False, "jobs_count": 0}
-    if not src.exists():
+    try:
+        from cron import jobs as cron_jobs
+        only = cron_jobs._rs.overrides_mode() == "only"
+        effective = json.dumps({"jobs": cron_jobs.load_jobs()}, ensure_ascii=False, indent=2) if only else None
+    except Exception as e:
+        logger.warning("Failed to read the cron jobs for the curator backup: %s", e, exc_info=True)
+        return {**info, "reason": f"read error: {e}"}
+    if effective is None and not src.exists():
         return {**info, "reason": "no cron/jobs.json present"}
     try:
         # utf-8-sig, same dialect as cron/jobs.load_jobs: a Windows-editor BOM would otherwise break json.loads
         # AND be written into the backup.
-        raw = src.read_text(encoding="utf-8-sig")
+        raw = src.read_text(encoding="utf-8-sig") if effective is None else effective
     except OSError as e:
         logger.debug("Failed to read cron/jobs.json for backup: %s", e)
         return {**info, "reason": f"read error: {e}"}
@@ -294,10 +302,11 @@ def _resolve_backup(backup_id: Optional[str]) -> Optional[Path]:
 
 def _restore_cron_skill_links(snapshot_dir: Path) -> dict[str, Any]:
     """Reconcile backed-up cron skill links into the live ``cron/jobs.json``. Only ``skills``/``skill`` are restored,
-    and only on jobs that still exist live (by ``id``) — everything else is live state. Backup-only jobs are skipped
-    and reported; live-only jobs untouched. Never raises; writes through ``cron.jobs`` under the scheduler's lock so
-    we don't race tick()."""
-    report: dict[str, Any] = {"attempted": False, "restored": [], "skipped_missing": [], "unchanged": 0, "error": None}
+    and only on jobs that still exist live (by ``id``) — everything else is live state. Backup-only jobs and jobs whose
+    skills change only by pull request are skipped and reported; live-only jobs untouched. Never raises; writes through
+    ``cron.jobs`` under the scheduler's lock so we don't race tick()."""
+    report: dict[str, Any] = {"attempted": False, "restored": [], "needs_pull_request": [], "skipped_missing": [],
+                              "unchanged": 0, "error": None}
     backup_file = snapshot_dir / CRON_JOBS_FILENAME
     if not backup_file.exists():
         return {**report, "error": f"snapshot has no {CRON_JOBS_FILENAME}"}
@@ -317,6 +326,7 @@ def _restore_cron_skill_links(snapshot_dir: Path) -> dict[str, Any]:
         return {**report, "attempted": True}  # we tried but there was nothing to do
     try:
         from cron.jobs import load_jobs, save_jobs, _jobs_lock
+        from cron.tracked_definitions import meaning, pull_request_ids
     except ImportError as e:
         return {**report, "error": f"cron module unavailable: {e}"}
 
@@ -324,6 +334,7 @@ def _restore_cron_skill_links(snapshot_dir: Path) -> dict[str, Any]:
     try:
         with _jobs_lock():
             live_jobs = load_jobs()
+            by_pull_request = pull_request_ids()
             changed, live_ids = False, set()
             for live in live_jobs:
                 jid = live.get("id") if isinstance(live, dict) else None
@@ -335,15 +346,19 @@ def _restore_cron_skill_links(snapshot_dir: Path) -> dict[str, Any]:
                     continue
                 cur = {"skills": live.get("skills"), "skill": live.get("skill")}
                 bkp = {"skills": backup.get("skills"), "skill": backup.get("skill")}
-                if cur == bkp:
+                if cur == bkp or (jid in by_pull_request and meaning(cur, "skills") == meaning(bkp, "skills")):
                     report["unchanged"] += 1
+                    continue
+                entry = {"job_id": jid, "job_name": backup.get("name") or jid, "from": cur, "to": bkp}
+                if jid in by_pull_request:
+                    report["needs_pull_request"].append(entry)
                     continue
                 for key, value in bkp.items():  # Restore, preserving absence (don't add a key the backup lacked).
                     if value is None:
                         live.pop(key, None)
                     else:
                         live[key] = value
-                report["restored"].append({"job_id": jid, "job_name": backup.get("name") or jid, "from": cur, "to": bkp})
+                report["restored"].append(entry)
                 changed = True
 
             # Jobs in backup but not live = user deleted them after the snapshot.
@@ -428,6 +443,7 @@ def _cron_summary(cron_report: dict[str, Any]) -> Optional[str]:
     # (attempted with nothing matched — empty snapshot or no overlapping ids — says nothing)
     parts = [f"{n} {label}" for n, label in (
         (len(cron_report.get("restored") or []), "job(s) had skill links restored"),
+        (len(cron_report.get("needs_pull_request") or []), "job(s) need a pull request to get their skill links back"),
         (len(cron_report.get("skipped_missing") or []), "backed-up job(s) no longer exist (skipped)"),
         (cron_report.get("unchanged", 0), "already matched"),
     ) if n]

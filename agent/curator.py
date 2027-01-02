@@ -880,10 +880,24 @@ def _rewrite_cron_refs(consolidated: list[dict[str, Any]], pruned: list[dict[str
         if consolidated_map or pruned_names:
             from cron.jobs import rewrite_skill_refs
             return rewrite_skill_refs(consolidated=consolidated_map, pruned=pruned_names)
-        return {"rewrites": [], "jobs_updated": 0, "jobs_scanned": 0}
+        return {"rewrites": [], "needs_pull_request": [], "jobs_updated": 0, "jobs_scanned": 0}
     except Exception as e:
-        logger.debug("Curator cron skill rewrite failed: %s", e, exc_info=True)
-        return {"rewrites": [], "jobs_updated": 0, "jobs_scanned": 0, "error": str(e)}
+        logger.warning("Curator cron skill rewrite failed: %s", e, exc_info=True)
+        return {"rewrites": [], "needs_pull_request": [], "jobs_updated": 0, "jobs_scanned": 0, "error": str(e)}
+
+
+def _cron_follow_up(run_dir: Optional[Path]) -> str:
+    """The line of the user-visible ``final_summary`` about cron jobs the pass could not repair; "" when there is none."""
+    try:
+        done = json.loads((run_dir / "run.json").read_text(encoding="utf-8-sig"))["cron_rewrites"] if run_dir else {}
+    except (OSError, ValueError, KeyError):  # no record of this pass; the log has the warning
+        return ""
+    if error := done.get("error"):
+        return f"\ncron jobs still name the archived skills: {error}"
+    if not (jobs := done.get("needs_pull_request")):
+        return ""
+    return (f"\n{len(jobs)} cron job(s) still name an archived skill and need a pull request: "
+            + ", ".join(str(j.get("job_name") or j.get("job_id")) for j in jobs[:10]) + (", …" if len(jobs) > 10 else ""))
 
 
 def _write_file(path: Path, label: str, render: Any) -> bool:
@@ -952,7 +966,7 @@ def _write_run_report(
     }
     _write_file(run_dir / "run.json", "run.json", payload)
     _write_file(run_dir / "REPORT.md", "REPORT.md", lambda: _render_report_markdown(payload))
-    if jobs_updated > 0:  # only when a job was touched, to keep no-op run dirs uncluttered
+    if jobs_updated > 0 or cron_rewrites["needs_pull_request"]:  # keep no-op run dirs uncluttered
         _write_file(run_dir / "cron_rewrites.json", "cron_rewrites.json", cron_rewrites)
     return run_dir
 
@@ -1000,6 +1014,9 @@ _REPORT_SECTIONS = (
     ("cron_rewrites", "Cron job skill references rewritten",
      "_Cron jobs that referenced a consolidated or pruned skill were updated in-place so they keep loading the right instructions "
      "on their next run. See `cron_rewrites.json` for the full record._\n", _cron_rewrite_lines, 25, "see `cron_rewrites.json`"),
+    ("cron_needs_pull_request", "Cron jobs that need a pull request",
+     "_Git tracks the definition of these jobs, so their skills were **not** changed. Until a pull request makes the change below, "
+     "they run without the archived skill._\n", _cron_rewrite_lines, 25, "see `cron_rewrites.json`"),
 )
 
 
@@ -1026,6 +1043,8 @@ def _render_report_markdown(p: dict[str, Any]) -> str:
         items = p.get(key) or []
         if key == "cron_rewrites":  # lets users audit that the auto-rewrite did the right thing
             items = items.get("rewrites") or []
+        elif key == "cron_needs_pull_request":
+            items = (p.get("cron_rewrites") or {}).get("needs_pull_request") or []
         if not items:
             continue
         lines += [f"### {title} ({len(items)})\n"] + ([intro] if intro else [])
@@ -1362,6 +1381,8 @@ def run_curator_review(
                 state2["last_report_path"] = str(report_path)
         except Exception as e:
             logger.debug("Curator report write failed: %s", e, exc_info=True)
+        final_summary += _cron_follow_up(report_path)
+        state2["last_run_summary"] = final_summary
         save_state(state2)
         _record_run_metric(trigger, dry_run, counts, before_report, after_report, llm_meta, hermes_home)
         _notify(on_summary, f"curator: {final_summary}")

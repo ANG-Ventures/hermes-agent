@@ -15,6 +15,7 @@ from cron.jobs import (
 )
 from cron.jobs_time import normalize_timezone, prune_inherited_knobs
 from cron.quota_hold import clear_state as _clear_quota_hold
+from cron.tracked_definitions import refuse_json_mode_edit
 from hermes_time import now as _hermes_now
 from utils import atomic_write_text
 
@@ -140,6 +141,7 @@ def import_job_definitions(shipped: dict[str, dict[str, Any]], *, paused_reason:
         for local in load_jobs():
             incoming = pending.pop(local.get("id"), None)
             merged.append(local if incoming is None else _merge_or_name(local, incoming))
+            refuse_json_mode_edit(local, merged[-1])
         merged.extend(_merge_or_name({"id": job_id, **seed}, incoming) for job_id, incoming in pending.items())
         save_jobs(merged)
 
