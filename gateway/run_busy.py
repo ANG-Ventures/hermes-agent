@@ -2571,8 +2571,9 @@ class GatewayBusySessionMixin:
                 and not self._is_session_running(session_key)):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             # No turn runs: the chat is busy only while its message before this one is parked. In the adapter's slot a
             # second command replaced the first, and a message queued behind a command waited until the chat's next
-            # turn: parking a command starts none.
-            park_during_start(self, event, behind=True)
+            # turn: parking a command starts none. Who sent it is checked when it is stored and when it is replayed, as
+            # for a message that finds the chat idle: to wait for that here would let a later one overtake it.
+            park_during_start(self, event)
             event._gateway_accepted = True
             return True
 

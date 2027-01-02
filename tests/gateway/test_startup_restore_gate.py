@@ -211,11 +211,12 @@ def test_messages_and_commands_typed_in_a_row_during_the_start_all_wait_in_order
         entered, go = asyncio.Event(), asyncio.Event()
 
         async def parks(event):
-            entered.set()
-            await go.wait()
+            if event.text == typed[0]:
+                entered.set()
+                await go.wait()
             park_during_start(runner, event)
         adapter.set_message_handler(parks)
-        typed = ["/one", "first", "/two", "second", "/three"]
+        typed = ["/one", "/status", "first", "/two", "second", "/three"]  # /status goes past the busy handler
         park_during_start(runner, MessageEvent(text="elsewhere", source=make_restart_source(chat_id="other"), message_id="x"))
         await adapter.handle_message(MessageEvent(text=typed[0], source=make_restart_source(), message_id="0"))
         await asyncio.wait_for(entered.wait(), 10)
@@ -232,3 +233,52 @@ def test_messages_and_commands_typed_in_a_row_during_the_start_all_wait_in_order
     for connected in (True, False):
         asyncio.run(_drive(connected))
     asyncio.run(_drive(True, notices=False))
+
+
+def test_inputs_that_reach_the_queue_late_each_get_their_own_place():
+    async def _drive():
+        runner, _adapter = make_restart_runner()
+        runner.config.platforms[Platform.TELEGRAM].gateway_restart_notification = False
+        runner.session_store = MagicMock()
+        one, two, three = (MessageEvent(text=text, source=make_restart_source(), message_id=text) for text in ("1", "2", "3"))
+        left = MessageEvent(text="left by the process before", source=make_restart_source(), message_id="0")
+        runner._queue_startup_restore_event(left)  # loaded now, and older than all of them
+        for event in (three, one, two):
+            park_during_start(runner, event)
+        assert runner._startup_restore_queue == [left, one, two, three]
+        assert one._hermes_kept_ts < two._hermes_kept_ts < three._hermes_kept_ts
+
+    asyncio.run(_drive())
+
+
+def test_a_stranger_who_writes_while_a_message_is_being_parked_is_neither_stored_nor_answered():
+    """It waits with the others, as on an idle chat; the store and the replay each ask who sent it."""
+    async def _drive():
+        runner, adapter = make_restart_runner()
+        runner.config.platforms[Platform.TELEGRAM].gateway_restart_notification = False
+        runner.session_store = MagicMock()
+        runner._startup_restore_in_progress = True
+        runner._is_user_authorized_for_source = lambda source: source.user_id != "stranger"
+        runner._followup_to_spool = MagicMock(return_value=None)
+        source = make_restart_source(chat_type="group")
+        source.user_id = "stranger"
+        event = MessageEvent(text="let me in", source=source, message_id="7")
+        key = runner._session_key_for_source(source)
+        assert await runner._handle_active_session_busy_message(event, key) is True
+        assert runner._startup_restore_queue == [event]
+        await event._hermes_storing
+        assert runner._followup_to_spool.call_count == 0
+        assert adapter.sent == []
+        known = MessageEvent(text="hello", source=make_restart_source(chat_type="group"), message_id="8")
+        assert await runner._handle_active_session_busy_message(known, key) is True
+        await known._hermes_storing
+        assert runner._followup_to_spool.call_count == 1, "one who may write is stored"
+        runner._startup_restore_in_progress = False
+        event._hermes_startup_restore_replay = True
+        runner._handle_message_with_agent = AsyncMock()
+        assert await runner._handle_message(event) is None  # the chat is idle again
+        adapter._active_sessions[key] = asyncio.Event()
+        assert await runner._handle_active_session_busy_message(event, key) is True  # or a turn runs
+        assert not adapter._pending_messages and not runner._handle_message_with_agent.called
+
+    asyncio.run(_drive())
