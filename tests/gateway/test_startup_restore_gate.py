@@ -11,6 +11,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 from gateway.config import Platform
+from gateway.drain_notice import park_during_start
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
@@ -200,8 +201,9 @@ class TestGreptileRaces:
 def test_messages_and_commands_typed_in_a_row_during_the_start_all_wait_in_order():
     """Kill rig, message, command, message, command: each that came while the one before was being parked went to the
     adapter's slot, where a second command replaced the first, or to the queue behind it, which only a turn empties."""
-    async def _drive(connected):
+    async def _drive(connected, notices=True):
         runner, adapter = make_restart_runner()
+        runner.config.platforms[Platform.TELEGRAM].gateway_restart_notification = notices
         runner.session_store = MagicMock()
         runner._startup_restore_in_progress = True
         if not connected:
@@ -211,9 +213,10 @@ def test_messages_and_commands_typed_in_a_row_during_the_start_all_wait_in_order
         async def parks(event):
             entered.set()
             await go.wait()
-            runner._queue_startup_restore_event(event)
+            park_during_start(runner, event)
         adapter.set_message_handler(parks)
         typed = ["/one", "first", "/two", "second", "/three"]
+        park_during_start(runner, MessageEvent(text="elsewhere", source=make_restart_source(chat_id="other"), message_id="x"))
         await adapter.handle_message(MessageEvent(text=typed[0], source=make_restart_source(), message_id="0"))
         await asyncio.wait_for(entered.wait(), 10)
         for n, text in enumerate(typed[1:], 1):
@@ -221,8 +224,11 @@ def test_messages_and_commands_typed_in_a_row_during_the_start_all_wait_in_order
         go.set()
         await asyncio.gather(*adapter._background_tasks)
         assert not adapter._pending_messages
-        assert sorted(e.text for e in runner._startup_restore_queue) == sorted(typed)
-        assert [e.text for e in runner._startup_restore_queue if e.text != "/one"] == typed[1:]
+        assert [e.text for e in runner._startup_restore_queue] == ["elsewhere", *typed]
+        if not notices:  # stored too: the next process sorts by this
+            stored = [e._hermes_kept_ts for e in runner._startup_restore_queue]
+            assert stored == sorted(set(stored))
 
     for connected in (True, False):
         asyncio.run(_drive(connected))
+    asyncio.run(_drive(True, notices=False))

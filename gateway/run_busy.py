@@ -2572,7 +2572,7 @@ class GatewayBusySessionMixin:
             # No turn runs: the chat is busy only while its message before this one is parked. In the adapter's slot a
             # second command replaced the first, and a message queued behind a command waited until the chat's next
             # turn: parking a command starts none.
-            park_during_start(self, event)
+            park_during_start(self, event, behind=True)
             event._gateway_accepted = True
             return True
 
