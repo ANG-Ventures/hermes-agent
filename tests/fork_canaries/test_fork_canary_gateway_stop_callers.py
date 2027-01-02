@@ -132,7 +132,7 @@ NAMED = {
         "hermes_cli/goal_judge_chain.py": "_stop",
         "hermes_cli/kanban_db.py": "_reap_run_env_escapees _reap_worker_session",
         "hermes_cli/kanban_db_dispatch.py": "_stop_own_spawn",
-        "hermes_cli/kanban_helper_stub.py": "_run",  # the helper ends itself at its time limit
+        "hermes_cli/kanban_helper_stub.py": "_run_on",  # the helper ends itself at its time limit
         "hermes_cli/kanban_linear_watch.py": "Sync.kill",  # the linear-sync child it started, at its time limit
         # a pool host's own run: the processes in its cgroup, that carry its name, or below its supervisor
         "hermes_cli/kanban_loop_attach.py": "_kill_descendants end_run reap supervise",
