@@ -458,6 +458,9 @@ def test_a_skill_rename_in_the_other_modes_changes_the_file(tracked, monkeypatch
 def test_the_json_switch_does_not_open_a_tracked_job(tracked, monkeypatch):
     """The switch folds the job made through the tool into the tracked file; git does not hold it, so it stays live."""
     _both_use(tracked, "old")
+    jobs = [_definition(FILE, skills=["old"], skill="old", script="job.sh"), _definition(ONCE, enabled=False, state="completed",
+            schedule={"kind": "once", "run_at": "2026-10-01T00:00:00+00:00"}, repeat=None)]
+    tracked.write_text(json.dumps({"jobs": jobs}))
     monkeypatch.setenv(rs.ENV_MODE, "json")  # with overrides still set to only
     assert {j["id"] for j in cj.load_jobs()} >= {FILE, LOCAL} and LOCAL in tracked.read_text()
     report = cj.rewrite_skill_refs(consolidated={"old": "new"})
