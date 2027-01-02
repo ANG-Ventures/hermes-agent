@@ -25,7 +25,7 @@ from hermes_constants import get_hermes_home
 from hermes_state import SessionDB
 
 from tests.gateway import test_kanban_owner_wake as owner_wake
-from tests.gateway.test_kanban_owner_wake import _blocked, _card, _event, _tick
+from tests.gateway.test_kanban_owner_wake import _blocked, _card, _cfg, _event, _tick
 from tests.gateway.test_kanban_wake_stale_drop import _archive, _archive_after_claim, _cfgless_owner_wake_off, _sub_card
 from tests.gateway.test_kanban_wake_window import _window
 
@@ -401,3 +401,83 @@ def test_a_replaced_wake_that_is_released_after_all_gets_that_row_too(env):
     _queue(env, old, new)
     fresh.filter_event(old)
     assert [(r["action"], r.get("revises")) for r in _rows()] == [("replaced", None), ("delivered", "replaced")]
+
+
+# --- the owner side reads the event and sends nothing -----------------------------------------------
+
+_GREEN_HANDBACK = {"reviewer": "human:apollo", "source": "lifecycle_entry_repair"}
+
+
+@pytest.mark.parametrize("kind,payload,body,why", [
+    ("review_requested", _GREEN_HANDBACK, None, "pr-not-red"),      # t_7e64065a, event 5520080
+    ("review_requested", {"reviewer": "_review-hold"}, None, "review-hold"),
+    ("changes_requested", {"reason": "fix the lint"}, None, "sent-back"),
+    ("completed", {"summary": "s"}, None, "frees-no-card"),
+    ("blocked", {"kind": "dependency", "reason": "t_1"}, None, "asks-nobody"),
+    ("gave_up", {"error": "x"}, "wake: off", "wake-off"),
+])
+def test_an_event_of_a_card_without_a_subscription_that_wakes_nobody_gets_a_row(env, kind, payload, body, why):
+    """The notifier never reads such a card, so the owner side's no is the last word on the event."""
+    _cfg(review_hold_assignee="_review-hold")
+    tid = _card(env, body=body)
+    _event(tid, kind, payload)
+    for _ in range(2):
+        assert _tick(env) == []
+    (row,) = _rows(tid)
+    assert (row["event"], row["action"], row["class"], row["stage"], row["kinds"]) == (
+        _events(tid, kind)[0], "dropped", why, "owner-wake", [kind])
+
+
+def test_the_notifier_has_the_row_of_a_subscribed_cards_event(env):
+    tid = _sub_card(env, "notify+wake")
+    _event(tid, "review_requested", _GREEN_HANDBACK)
+    asyncio.run(ow.tick(env["runner"], state=_from_start()))     # the owner side reads it first
+    assert _rows(tid) == []
+
+
+def test_events_that_owe_no_chat_a_wake_get_no_row(env):
+    """22,000 comments a day on cards that are not parked; the agent inbox has an operator card's event."""
+    tid, operators = _card(env), _card(env, session="operator:apollo")
+    _event(tid, "commented", {"author": "x", "status": "running"})
+    _event(operators, "changes_requested", {"reason": "fix the lint"})
+    assert _tick(env) == []
+    assert _rows() == []
+
+
+def test_only_the_gateway_of_the_cards_home_writes_the_row(env):
+    tid = _card(env)
+    _event(tid, "review_requested", _GREEN_HANDBACK)
+    env["runner"]._active_profile_name = lambda: "aegis"
+    asyncio.run(ow.tick(env["runner"], state=_from_start()))
+    assert _rows(tid) == []
+
+
+@pytest.mark.parametrize("why", ["wake-off", "no-live-home"])
+def test_a_held_event_dropped_at_delivery_gets_a_row(env, why):
+    tid = _card(env, session="owner" if why == "wake-off" else "20261003_cron_000000")
+    _blocked(tid)
+    _event(tid, "gave_up", {"error": "x"})
+    state = _from_start()
+    state.last_wake[f"default|{tid}"] = now = time.time()
+    asyncio.run(ow.tick(env["runner"], now=now, state=state))
+    assert state.pending and _rows(tid) == []
+    if why == "wake-off":
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET body = 'wake: off' WHERE id = ?", (tid,))
+    state.last_wake.clear()
+    asyncio.run(ow.tick(env["runner"], now=now, state=state))
+    assert state.pending == {} and env["adapter"].handled == []
+    assert [(r["event"], r["action"], r["class"]) for r in _rows(tid)] == [(_events(tid, "gave_up")[0], "dropped", why)]
+
+
+def test_the_boards_home_tells_the_asking_gateway_what_it_declined(env):
+    """The row is the asking gateway's: the home may run no gateway, and nobody reads a release log there."""
+    from gateway import kanban_owner_wake_away as away
+
+    tid = _card(env)
+    _event(tid, "review_requested", _GREEN_HANDBACK)
+    state = {name: {} for name in away._SCAN_STATE}
+    got = json.loads(json.dumps(ow.home_scan({**state, "record": away.RECORD}, time.time())))
+    assert _rows(tid) == []
+    (event,) = _events(tid, "review_requested")
+    assert [(d[1], d[3], d[-1]) for d in got["declined"]] == [(tid, event, "pr-not-red")]

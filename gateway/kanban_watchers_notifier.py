@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
-from gateway import kanban_operator_home as _oph
+from gateway import kanban_operator_home as _oph, kanban_wake_freshness
 from gateway.inbound_record import off_loop, share_as_stored
 from gateway.kanban_home_link import held_unread, unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
@@ -456,6 +456,7 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
         extra.setdefault("claim", sub["open_claim"])
     if op == "remove_notify_sub" and "made" in sub:
         extra.setdefault("made", sub["made"] or "")       # the row the caller read, not one made since under its key
+        kanban_wake_freshness.note_unsubscribed(board, sub["task_id"])
     pointer = kco.away()
     if pointer is not None:
         return _ask_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)

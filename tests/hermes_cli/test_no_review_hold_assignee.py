@@ -131,7 +131,7 @@ def test_owner(c, monkeypatch):
     monkeypatch.setattr(owner, 'handback_pr_verdict', lambda *a: dict(state='red', keys=['ci']))
     row = dict(task_id=tid, home_sid='home', run_id=None, result=None)
     item = dict(payload={'reviewer': 'worker'}, actor_profile='worker')
-    assert owner._classify_handback(kb, c, row, item, None, {}) is None
+    assert owner._classify_handback(kb, c, row, item, None, {}) == {**item, 'declined': 'review-hold'}
 
 
 def test_undo_before_shadow(c, monkeypatch):

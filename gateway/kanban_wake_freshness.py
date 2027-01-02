@@ -340,6 +340,8 @@ _RELEASED: dict = {}
 _LOGGED: dict = {}
 # (card, event) of every wake a chat, its wake window or a helper took: that wake writes the event's row.
 _HANDED: dict = {}
+# (board, card) -> when the notifier last ended a subscription of it: what became of the events until then is its to say.
+_UNSUBSCRIBED: dict = {}
 #: (board, card, event) -> (kind, status, time) of the notifier's drops. The owner side may still send a turn for the
 #: event, so ``kanban_owner_wake_rows.settle_parked`` decides on the row (t_a4cb9b28). Kept in a file as well: a
 #: gateway that stops before that pass leaves the row to the next one.
@@ -444,6 +446,15 @@ def note_handed(task_id: Any, events: Iterable[Any]) -> None:
         PARKED.pop(key, None)
     if parked:
         asyncio.get_running_loop().run_in_executor(None, save_parked)
+
+
+def note_unsubscribed(board: Optional[str], task_id: str) -> None:
+    _remember(_UNSUBSCRIBED, (board or "default", task_id), time.time())
+
+
+def notifier_read(board: Optional[str], task_id: str, created_at: Any) -> bool:
+    """Whether the card still had the subscription this gateway has ended since when its event was made."""
+    return float(created_at or 0) <= _UNSUBSCRIBED.get((board or "default", task_id), 0.0)
 
 
 def note_accepted(event: Any) -> None:
