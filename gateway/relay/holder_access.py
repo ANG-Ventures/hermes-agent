@@ -8,9 +8,9 @@ gateway checks each event itself as it comes (:func:`refuses`), so a removal cou
 waited at the holder.
 
 The rules are the Discord adapter's own (``_is_allowed_user``): a paired person; else the lists; with no list at all,
-everyone when the settings say so, or a channel the settings name. What only the holder can see of a person, the roles
-and the account name a list entry names, comes with the event (``admitted_by``), and counts only while the lists here
-still have it.
+everyone when the settings say so, or a channel the settings name. What only the holder can see, the person's roles,
+the account name a list entry names and the channel's name, comes with the event (``admitted_by``), and counts only
+while the lists here still have it.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ import contextlib
 import logging
 import os
 import re
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -28,7 +29,7 @@ logger = logging.getLogger("gateway.relay")
 
 #: How often the lists are looked at for a change the holder has not been told of.
 CHECK_S = 2.0
-_NOTE_HOLDER_S = 30.0  # and how often it is written down which holder this gateway is linked to
+_NOTE_HOLDER_S = 5.0  # and how often the holder is asked for a sign of life, and that one is written down
 _TRUE = frozenset({"true", "1", "yes"})
 #: ``<@123>``, ``<@!123>`` and ``user:123`` in a list are that id, as for the adapter.
 _PASTED = re.compile(r"^(?:<@!?|user:)([^>]*)>?$", re.IGNORECASE)
@@ -40,7 +41,7 @@ class Access:
     roles: tuple[str, ...] = ()
     paired: tuple[str, ...] = ()
     everyone: bool = False  # counts only when neither list has an entry, as in the adapter
-    channels: bool = False  # the settings name allowed channels; the same
+    channels: tuple[str, ...] = ()  # the allowed channels, by id or name; the same
     bots: bool = False
 
     def frame(self) -> dict[str, Any]:
@@ -58,7 +59,8 @@ class Access:
         if self.users or self.roles:
             names = {user_id, *_words(by.get("names"))}
             return bool("*" in self.users or names & set(self.users) or set(_words(by.get("roles"))) & set(self.roles))
-        return self.everyone or (self.channels and source.chat_type != "dm")
+        here = {source.chat_id, source.thread_id, source.parent_chat_id, *_words(by.get("channels"))}
+        return self.everyone or (source.chat_type != "dm" and ("*" in self.channels or bool(here & set(self.channels))))
 
 
 _TOLD = ("users", "roles", "paired", "everyone")  # the rest is asked of the event here
@@ -77,8 +79,6 @@ class AccessReader:
 
     def __init__(self, home: Path) -> None:
         self._home, self._read_from, self._access = home, None, None
-        self._extra: Mapping[str, Any] = {}
-        self._extra_of: Optional[tuple] = None
         self._in_file: set[str] = set()  # names the .env files have set: gone from there, the process still has them
 
     def read(self) -> Access:
@@ -93,28 +93,27 @@ class AccessReader:
             files = [_signature(self._home / ".env"), _signature(shared_pairing_store()._approved_path("discord"))]
             read_from = (config, *files, _managed_env_signature(), frozenset(os.environ.items()))
             if self._access is None or read_from != self._read_from:
-                self._access, self._read_from = self._from_files(config), read_from
+                self._access, self._read_from = self._from_files(), read_from
         except Exception as failed:  # health: allow BLE001 -- whatever cannot be read, the last answer stands
             if self._access is None:
                 raise AccessNotRead(f"who may talk to the bot is not known: {failed!r}") from failed
             logger.error("relay: who may talk to the bot could not be read again, the last lists stand: %r", failed)
         return self._access
 
-    def _from_files(self, config: tuple) -> Access:
+    def _from_files(self) -> Access:
         from gateway.authz_mixin import _coerce_allow_set
         from gateway.config import Platform, load_gateway_config
         from gateway.pairing import shared_pairing_store
         from hermes_cli.env_loader import resolve_home_dotenv
 
-        if config != self._extra_of:  # as the adapter's own live gates: one checked load for each edit
-            discord = load_gateway_config(strict=True).platforms.get(Platform.DISCORD)
-            self._extra, self._extra_of = (discord.extra if discord is not None else {}), config
+        discord = load_gateway_config(strict=True).platforms.get(Platform.DISCORD)
+        extra: Mapping[str, Any] = discord.extra if discord is not None else {}
         in_file = resolve_home_dotenv(self._home)
         self._in_file |= set(in_file)
 
         def setting(name: str, key: str = "") -> Any:
             value = in_file.get(name) if name in self._in_file else os.environ.get(name)
-            return value.strip() if value and value.strip() else self._extra.get(key) if key else None
+            return value.strip() if value and value.strip() else extra.get(key) if key else None
 
         def entries(value: Any) -> tuple[str, ...]:
             return tuple(sorted(_coerce_allow_set(value)))
@@ -123,7 +122,7 @@ class AccessReader:
             return str(setting(name, key) or "").strip().lower() in _TRUE
         users = setting("DISCORD_ALLOWED_USERS", "allow_from")
         allowed = {_PASTED.sub(r"\1", one).lower() for one in entries(
-            users if users is not None else self._extra.get("allowed_users"))} - {""}
+            users if users is not None else extra.get("allowed_users"))} - {""}
         roles = tuple(one for one in entries(setting("DISCORD_ALLOWED_ROLES", "allowed_roles")) if one.isdigit())
         everyone = is_on("DISCORD_ALLOW_ALL_USERS", "allow_all_users")
         if not everyone and not allowed and not roles and is_on("GATEWAY_ALLOW_ALL_USERS"):
@@ -133,7 +132,7 @@ class AccessReader:
         return Access(
             users=tuple(sorted(allowed)), roles=roles, everyone=everyone,
             paired=tuple(sorted(str(one["user_id"]) for one in shared_pairing_store().list_approved("discord"))),
-            channels=bool(entries(setting("DISCORD_ALLOWED_CHANNELS", "allowed_channels"))),
+            channels=entries(setting("DISCORD_ALLOWED_CHANNELS", "allowed_channels")),
             bots=str(setting("DISCORD_ALLOW_BOTS", "allow_bots") or "none").strip().lower() in {"mentions", "all"})
 
 
@@ -174,15 +173,20 @@ async def keep_told(transport: Any) -> None:
     while True:
         if transport.link_proven() and transport.is_platform_ready("discord"):
             try:
-                access, link = await asyncio.to_thread(reader().read), transport._ws
+                access = await asyncio.to_thread(reader().read)
+                link, about = transport._ws, transport.holder_about
                 if (link, access) != told:
                     await transport.send_access(access.frame())
                     told = link, access
-                if (now := asyncio.get_running_loop().time()) - noted >= _NOTE_HOLDER_S:
-                    await asyncio.to_thread(note_holder, transport.holder_about)
-                    noted = now
+                if time.monotonic() - noted >= _NOTE_HOLDER_S:
+                    # A link that went dark still looks up here, and its holder may have a successor by now: what is
+                    # written down is when the holder was last asked and answered.
+                    asked = time.time()
+                    await asyncio.wait_for(await link.ping(), _NOTE_HOLDER_S)
+                    await asyncio.to_thread(note_holder, about, asked)
+                    noted = time.monotonic()
             except Exception as failed:  # health: allow BLE001 -- asked again in a moment; each event is checked here
-                logger.warning("relay: the holder was not told who may talk: %r", failed)
+                logger.warning("relay: the holder was not told who may talk, or did not answer: %r", failed)
             await asyncio.sleep(CHECK_S)
         else:
             await transport.wait_platform_ready("discord", CHECK_S)

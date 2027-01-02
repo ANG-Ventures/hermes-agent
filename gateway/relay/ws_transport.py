@@ -1384,7 +1384,7 @@ class WebSocketRelayTransport:
                     self._said_second_holder = why
                     logger.error("relay: no link to the Discord holder at %s: %s", self._url, why)
                 raise _SecondHolder(why)  # before a message of it is taken
-            await asyncio.to_thread(holder_peer.note_holder, self.holder_about)
+            await asyncio.to_thread(holder_peer.note_holder, self.holder_about, time.time())
             holder_peer.LINK.up()
         # Read here, not from the challenge: that line has no seal, and a program in the way could write a version in.
         version = frame.get("link_version")

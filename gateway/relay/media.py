@@ -287,7 +287,10 @@ class RelayMediaClient:
         holder gives the message again on the next one, and the file with it."""
         tries = 0
         while True:
-            got, again = await self._download_try(url, suggested_name, sha256, mime, within_s=FILE_TRY_S)
+            if (left := until - time.monotonic()) <= 0:
+                logger.error("relay media: %s was not fetched in the time its message has: given up", url)
+                return None
+            got, again = await self._download_try(url, suggested_name, sha256, mime, within_s=min(FILE_TRY_S, left))
             if got is not None or not again:
                 return got
             if not link_up():

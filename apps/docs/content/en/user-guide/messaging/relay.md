@@ -206,11 +206,16 @@ one holds messages that were answered already. To go on with such a holder, stop
 computer that uses the same bot token: it answers every message a second time.
 
 An attachment is fetched again for up to 5 minutes when the link fails, and the chat is told of one that could not be
-fetched. When there is no link for 5 minutes, or the gateway refuses a message for good, it pages once if the fleet
+fetched. A typed command the gateway had begun when it was killed is not run a second time: if it is unknown whether it
+ran, the chat is told. When there is no link for 5 minutes, or the gateway refuses a message for good, it pages once if the fleet
 pager is installed on its computer; the chat of a refused message is told.
 
 Update the gateway and the holder together. An older version on one side gets no link, or a link on which no attachment
 is taken or given, while text still passes; the gateway's log says which side is older.
+
+To go back to `connection: local`, stop the gateway, then the holder, and start the gateway with the same directory
+(`HERMES_HOME`): one with another directory takes recent messages for missed and answers them again. What is typed while
+neither runs is not read: send it again.
 
 To switch over, start the holder, wait for `"discord_ready": true`, set `connection` and restart the gateway at once.
 No message is lost; one sent while both are connected is answered twice. To go back, first see

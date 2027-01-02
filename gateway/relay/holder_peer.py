@@ -29,8 +29,8 @@ INSTANCE = secrets.token_hex(8)
 _STARTED = time.monotonic()
 #: The file in the home that keeps which holder the gateway was last linked to, and when.
 LAST_HOLDER_FILE = "discord_holder_link.json"
-#: A holder and a gateway that start together: no second holder by so little.
-_SLACK_S = 5.0
+#: No second holder by so little: this computer's clock is set by a moment now and then.
+_SLACK_S = 1.0
 #: How long there is no link before a person is paged.
 LINK_DOWN_PAGE_S = 300.0
 
@@ -63,13 +63,13 @@ def second_holder(about: Any) -> str:
             f"with this one, move its connector/holder-<bot_id>.db away and restart it")
 
 
-def note_holder(about: Any) -> None:
-    """Blocking. This gateway has a link to the holder *about* now."""
+def note_holder(about: Any, at: float) -> None:
+    """Blocking. This gateway had a link to the holder *about* at the time *at*."""
     from utils.files import atomic_json_write
 
     if isinstance(about, Mapping) and about.get("id"):
         try:
-            atomic_json_write(_last_holder_path(), {"id": str(about["id"]), "seen_at": time.time()})
+            atomic_json_write(_last_holder_path(), {"id": str(about["id"]), "seen_at": at})
         except OSError as failed:
             logger.warning("relay: not written which Discord holder this gateway is linked to: %s", failed)
 

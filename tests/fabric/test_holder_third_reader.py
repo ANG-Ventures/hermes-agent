@@ -18,6 +18,7 @@ import pytest
 import hermes_yaml as yaml
 
 import gateway.relay.media as relay_media
+from gateway.relay import begun_commands
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent
 from gateway.relay.adapter import RelayAdapter
@@ -232,6 +233,66 @@ async def test_a_restarted_holder_still_goes_by_what_the_gateway_said(adapter, h
         assert held.adapter._is_allowed_user("77") and not held.adapter._is_allowed_user("42")
 
 
+@pytest.mark.asyncio
+async def test_an_account_name_put_on_the_list_later_is_heard(adapter, home, tmp_path, monkeypatch):
+    """The holder began with ids alone, so Discord lists no members to it. Its look-up dropped the name."""
+    monkeypatch.delenv("DISCORD_ALLOW_ALL_USERS")
+    monkeypatch.delenv("DISCORD_ALLOWED_USERS", raising=False)
+    (home.path / ".env").write_text("DISCORD_ALLOWED_USERS=42,alice\n")
+
+    def called(id, name, **names):
+        return SimpleNamespace(**{"id": id, "name": name, "display_name": name, "global_name": name, "bot": False, **names})
+    async with holding(adapter, tmp_path / "holder", home.port, allow_from=["42"]) as held:
+        held.discord.guilds = [SimpleNamespace(name="guild", members=[], member_count=9)]  # no intent, no members
+        async with gateway(tmp_path, home.port) as made:
+            turns = _stub_model(made.runner, monkeypatch)
+            await async_wait_until(lambda: held.adapter._username_resolved_ids == set() and held._access._word, timeout=15,
+                                   what="the holder is told")
+            await held.types("no alice", channel=17, user=78, author=called(78, "bob", display_name="alice"))
+            await held.types("from alice", channel=17, user=77, author=called(77, "Alice"))
+            await async_wait_until(lambda: turns, timeout=20, what="the turn of alice")
+            assert turns == ["from alice"]
+
+
+@pytest.mark.asyncio
+async def test_a_dm_comes_with_the_roles_its_sender_has(adapter, home, tmp_path, monkeypatch):
+    """A DM's author has no roles on it. The holder named every role on the list, and one the sender never had counted."""
+    monkeypatch.delenv("DISCORD_ALLOW_ALL_USERS")
+    monkeypatch.setattr("plugins.platforms.discord.adapter_authorization._read_dm_role_auth_guild", lambda: 1)
+    (home.path / ".env").write_text("DISCORD_ALLOWED_ROLES=200\n")  # 100 was taken off meanwhile
+    async with holding(adapter, tmp_path / "holder", home.port, allowed_roles=["100", "200"]) as held:
+        has = {42: 100, 77: 200}
+        held.discord.get_guild = lambda _id: SimpleNamespace(
+            id=1, get_member=lambda user: SimpleNamespace(roles=[SimpleNamespace(id=has[user]), SimpleNamespace(id=7)]))
+        await held.types("had 100")
+        await held.types("has 200", channel=17, user=77)
+        assert [one.event["admitted_by"] for one in held._buffer.unacked(held._buffer.chats())] == [
+            {"roles": ["100"]}, {"roles": ["200"]}]
+        async with gateway(tmp_path, home.port) as made:
+            turns = _stub_model(made.runner, monkeypatch)
+            await async_wait_until(lambda: turns and not held._buffer.chats(), timeout=20, what="nothing is held")
+            assert turns == ["has 200"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed, runs", [("12", True), ("#channel", True), ("77", False)])
+async def test_a_channel_taken_off_the_list_meanwhile_lets_nobody_talk(
+        adapter, home, tmp_path, monkeypatch, allowed, runs):
+    """With no user and no role listed, the allowed channels say who may talk. Any list of them let every channel in."""
+    monkeypatch.delenv("DISCORD_ALLOW_ALL_USERS")
+    home.settings(allowed_channels=["12"])
+    async with holding(adapter, tmp_path / "holder", home.port, allowed_channels=["12"]) as held:
+        await held.types("typed in 12", channel=12)
+        home.settings(allowed_channels=[allowed])
+        async with gateway(tmp_path, home.port) as made:
+            turns = _stub_model(made.runner, monkeypatch)
+            await async_wait_until(lambda: not held._buffer.chats(), timeout=20, what="nothing is held")
+            home.settings(allowed_channels=["12"])
+            await held.types("and this", channel=12)
+            await async_wait_until(lambda: "and this" in turns, timeout=20, what="the next turn")
+            assert turns == ["typed in 12"] * runs + ["and this"]
+
+
 # ---- 2 and 3: attachments -------------------------------------------------------------------------------------------
 
 def _document():
@@ -353,6 +414,17 @@ async def test_a_file_that_trickles_is_ended_and_its_sender_told(adapter, home, 
                                what="the sender is told")
 
 
+@pytest.mark.asyncio
+async def test_a_file_whose_message_has_no_time_left_is_not_asked_for(home, monkeypatch):
+    """Each further file of a message got a whole try of its own, and held up the chat by as much."""
+    asked = []
+    monkeypatch.setattr(relay_media, "open_credentialed_url", lambda req, timeout=None: asked.append(req))
+    client = relay_media.RelayMediaClient(home.url, HOST, SECRET)
+    assert await client.download_from_holder(f"{home.url}/relay/media/x", suggested_name=None, sha256="0", mime=None,
+                                             link_up=lambda: True, until=time.monotonic()) is None
+    assert asked == []
+
+
 # ---- 4: a command begun with the link down --------------------------------------------------------------------------
 
 @pytest.mark.asyncio
@@ -387,6 +459,7 @@ async def test_a_command_begun_with_the_link_down_is_not_run_by_the_next_gateway
         monkeypatch.setattr(acts, "let_go", lets_go)
         live._kept.clear()  # a new process
         live._consumed.clear()
+        begun_commands._begun_here.clear()
         async with gateway(tmp_path, home.port, "next") as made:
             await begin(made, "next")
             await async_wait_until(lambda: not held._buffer.chats(), timeout=20, what="it is acknowledged")
@@ -394,6 +467,20 @@ async def test_a_command_begun_with_the_link_down_is_not_run_by_the_next_gateway
             await async_wait_until(lambda: len(ran) > 1, timeout=20, what="the new one")
             await async_wait_until(lambda: not held._buffer.chats(), timeout=20, what="all is acknowledged")
             assert ran == ["first", "next"]
+
+
+@pytest.mark.asyncio
+async def test_a_command_whose_gateway_was_killed_before_it_ran_is_told_in_its_chat(
+        adapter, home, tmp_path, monkeypatch):
+    """Written down as begun, then killed: the next gateway cannot know that it never ran, and dropped it in silence."""
+    async with holding(adapter, tmp_path / "holder", home.port) as held:
+        await held.types("/q1")
+        entry, = held._buffer.unacked(held._buffer.chats())
+        (home.path / begun_commands.BEGUN_FILE).write_text(
+            json.dumps({f"discord:11:{entry.event['message_id']}": time.time()}))
+        async with gateway(tmp_path, home.port):
+            await async_wait_until(lambda: not held._buffer.chats(), timeout=20, what="it is acknowledged")
+            assert len([text for text in held.discord.said(11) if "/q1" in text and "may not have run" in text]) == 1
 
 
 # ---- 5: a chat of another profile -----------------------------------------------------------------------------------
@@ -493,6 +580,61 @@ async def test_a_gateway_whose_link_broke_has_its_place_back_before_one_that_ran
                 assert held.server.link_for(HOST).instance == "first"
         finally:
             await second.disconnect(budget_s=0)
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_began_just_before_the_break_waits_as_long(adapter, home, tmp_path, monkeypatch):
+    """It waited only until the break was older than its own age at the dial."""
+    async with holding(adapter, tmp_path / "holder", home.port) as held, gateway(tmp_path, home.port) as made:
+        began = time.monotonic() - 0.5
+        monkeypatch.setattr("gateway.relay.holder_peer.up_s", lambda: time.monotonic() - began)
+        link, second = held.server.link_for(HOST), dialling(home.port, "second")
+        made._transport.hold_redial()
+        made._transport._ws.transport.abort()
+        await async_wait_until(lambda: held.server.link_for(HOST) is None, what="the break")
+        second._supervisor = asyncio.create_task(second._reconnect_loop())
+        asyncio.get_running_loop().call_later(3, made._transport.release_redial)
+        try:
+            await async_wait_until(lambda: held.server.link_for(HOST) not in (None, link), timeout=20, what="a link")
+            assert held.server.link_for(HOST).instance == "first"
+        finally:
+            await second.disconnect(budget_s=0)
+
+
+def _last_seen(home):
+    return json.loads((home.path / "discord_holder_link.json").read_text())["seen_at"]
+
+
+@pytest.mark.asyncio
+async def test_a_holder_begun_some_seconds_before_the_first_one_went_is_a_second_one(adapter, home, tmp_path, caplog):
+    """When there was a link last was written down every 30 s, so up to 30 s beside the first one were not seen."""
+    spare_port = free_port()
+    async with contextlib.AsyncExitStack() as spares:
+        async with holding(adapter, tmp_path / "holder", home.port), gateway(tmp_path, home.port):
+            spare = await spares.enter_async_context(holding(adapter, tmp_path / "spare", spare_port))
+            began = time.time()
+            await async_wait_until(lambda: _last_seen(home) > began + 2, timeout=20, what="a newer sign of the first one")
+        await spare.types("held beside the first")
+        async with gateway(tmp_path, spare_port, "later", expect_link=False):
+            await async_wait_until(lambda: "second holder" in caplog.text, timeout=10, what="it is refused")
+            assert spare._buffer.chats()
+
+
+@pytest.mark.asyncio
+async def test_a_holder_that_no_longer_answers_is_not_written_down_as_there(adapter, home, tmp_path, monkeypatch):
+    """Its computer went dark and the connection still looks open: the holder begun in its place is no second one."""
+    _shorter(monkeypatch, access__CHECK_S=0.05, access___NOTE_HOLDER_S=0.1)
+    async with holding(adapter, tmp_path / "holder", home.port), gateway(tmp_path, home.port) as made:
+        first = _last_seen(home)
+        await async_wait_until(lambda: _last_seen(home) > first, timeout=10, what="it is written down again")
+        asked = []
+
+        async def ping():
+            asked.append(time.time())
+            return asyncio.get_running_loop().create_future()
+        made._transport._ws.ping = ping
+        await async_wait_until(lambda: len(asked) > 3, timeout=10, what="it is asked")
+        assert _last_seen(home) < asked[1]
 
 
 @pytest.mark.asyncio

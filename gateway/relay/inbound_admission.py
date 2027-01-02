@@ -5,7 +5,7 @@ import contextvars
 import logging
 import time
 
-from gateway.relay.begun_commands import has_begun
+from gateway.relay.begun_commands import begun_here, has_begun
 from gateway.relay.holder_pager import page_until_taken
 from gateway.relay.holder_switch import process_has_holder
 from gateway.relay.media import to_holder
@@ -33,6 +33,8 @@ ADMIT_WAIT_S = 300.0
 REFUSED_LINE = "⚠️ A message here was refused by this bot's gateway and was not read. Its operator has been told."
 GIVEN_UP_LINE = ("⚠️ A message here could not be taken in within 5 minutes and was not read. "
                  "Please send it again.")
+COMMAND_CUT_LINE = ("⚠️ This bot's gateway stopped while it began /{command}, so the command may not have run. It is not "
+                    "run again by itself. If it did nothing, please send it again.")
 #: Commands that give the chat another conversation, or end what runs in it. One that an idle chat's session task
 #: runs is waited for to its end, never to the end of a model turn: none of these starts one.
 _WAITED_TO_THE_END = frozenset({"new", "resume", "branch", "stop"})
@@ -133,6 +135,9 @@ def start_relay_command(adapter, event, dedupe_key):
         if runner is not None and await asyncio.to_thread(already_in_transcript, runner, event):
             return  # a skill whose turn a killed gateway had begun: that turn is recovered from its row
         if to_holder(adapter._transport) and await asyncio.to_thread(has_begun, event):
+            if not begun_here(event):
+                await _say_dropped(adapter, event, COMMAND_CUT_LINE.format(command=event.get_command()),
+                                   "begun by the gateway before this one")
             return
         if not overtakes:  # a /stop waits for no file
             await adapter.fetch_files(event)

@@ -2,7 +2,8 @@
 
 The holder forgets a command when the gateway acknowledges it, just before it acts. With the link down at that moment
 nothing is sent, and the next gateway was given the command again and ran it: a ``/restart`` restarted twice. So what
-began is written down here first, whatever the link does, and a command given again after that is not run again.
+began is written down here first, whatever the link does, and a command given again after that is not run again. A
+gateway killed between the two did not run it, and nothing here can tell: the chat is then told (``inbound_admission``).
 """
 
 from __future__ import annotations
@@ -18,8 +19,8 @@ logger = logging.getLogger("gateway.relay")
 BEGUN_FILE = "discord_holder_commands.json"
 #: As long as the holder keeps what it holds (``fabric.connector.buffer.KEEP_S``).
 KEEP_S = 7 * 24 * 3600.0
-_MAX = 4096
 _lock = threading.Lock()
+_begun_here: set[str] = set()  # by this process, which knows how each ended
 
 
 def _path() -> Path:
@@ -46,11 +47,12 @@ def note_begun(event: Any) -> None:
     if (key := _key(event)) is None:
         return
     with _lock:
+        _begun_here.add(key)
         now = time.time()
         begun = {one: at for one, at in _read(_path()).items() if at > now - KEEP_S}
         begun[key] = now
         try:
-            atomic_json_write(_path(), dict(list(begun.items())[-_MAX:]), indent=None, fsync_dir=True)
+            atomic_json_write(_path(), begun, indent=None, fsync_dir=True)
         except OSError as failed:
             logger.error("relay: not written that command %s began: a gateway that is stopped before the holder "
                          "hears of it runs it again: %s", event.message_id, failed)
@@ -64,3 +66,8 @@ def has_begun(event: Any) -> bool:
     logger.warning("relay: command %s in chat %s began before the holder heard of it: not run again",
                    event.message_id, event.source.chat_id)
     return True
+
+
+def begun_here(event: Any) -> bool:
+    """Whether this very process began *event*."""
+    return _key(event) in _begun_here

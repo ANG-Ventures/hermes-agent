@@ -874,6 +874,37 @@ async def test_the_first_piece_of_a_reply_whose_link_broke_is_shown_once(cut, po
     assert [sum(part.count(line.strip()) for part in shown) for line in lines] == [1] * len(lines), shown
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("whose", ["its own", "the next question's"])
+async def test_a_first_piece_still_unanswered_when_its_stream_ends_is_found_by_its_own_reply(
+        whose, server, held, host, monkeypatch):
+    """The stream is ended while the holder still owes the answer to its first piece. The reply to that question takes
+    the piece's place. Another question's that begins alike does not: it removed all the chat showed of the first."""
+    for where in ("gateway.relay.adapter.process_has_holder", "gateway.relay.holder_link.process_has_holder"):
+        monkeypatch.setattr(where, lambda: True)
+    seed(held)
+    seed(held, id=91)
+    carry_out, posted, answer = server.outbound, asyncio.Event(), asyncio.Event()
+
+    async def late(link, frame):
+        result = await carry_out(link, frame)
+        if not posted.is_set():
+            posted.set()
+            await answer.wait()
+        return result
+    server.outbound = late
+    opening = "Here is the summary you asked for, with the open points first. "
+    piece = asyncio.create_task(host.send(CHAT, opening, reply_to=QUESTION, metadata={"expect_edits": True}))
+    await asyncio.wait_for(posted.wait(), 10)
+    piece.cancel()
+    await asyncio.gather(piece, return_exceptions=True)
+    answer.set()
+    reply_to = QUESTION if whose == "its own" else "91"
+    assert (await host._send_with_retry(CHAT, opening + "There are two.", reply_to=reply_to)).success
+    shown = [m["text"] for m in held._client.shown()[2:]]
+    assert len(shown) == (1 if whose == "its own" else 2), shown
+
+
 async def _finishing_edit(host, message_id, text):
     """The gateway's edit that finishes a streamed reply (``edit_streamed_message``)."""
     token = FINISHING_STREAMED_REPLY.set(True)

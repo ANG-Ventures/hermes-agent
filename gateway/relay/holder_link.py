@@ -136,12 +136,10 @@ class SendOnce:
         if _send_key.get() is not None or not (metadata or {}).get("expect_edits") or not process_has_holder():
             return await send(chat_id, content, reply_to=reply_to, metadata=metadata)
         piece = _FirstPiece(secrets.token_hex(16), content, reply_to, metadata, time.monotonic() + SEND_AGAIN_S)
-        self._first_pieces.pop(str(chat_id), None)
-        result = await self._send_piece(chat_id, piece)
-        if not _outcome_unknown(result):
-            return result
         self._first_pieces[str(chat_id)] = piece  # the turn can end this call while it waits: then the reply asks
-        result = await self._piece_again(chat_id, piece, result)
+        result = await self._send_piece(chat_id, piece)
+        if _outcome_unknown(result):
+            result = await self._piece_again(chat_id, piece, result)
         if self._first_pieces.get(str(chat_id)) is piece and not _outcome_unknown(result):
             del self._first_pieces[str(chat_id)]
         return result
@@ -166,10 +164,11 @@ class SendOnce:
         result.raw_response = {**raw, "delivery_uncertain": True}
         return result
 
-    async def _first_piece_of(self, chat_id: Any, content: Any) -> Optional[str]:
-        """The id of the message with the first piece of the reply *content*, when its stream ended without one."""
+    async def _first_piece_of(self, chat_id: Any, content: Any, reply_to: Optional[str]) -> Optional[str]:
+        """The id of the message with the first piece of the reply *content*, when its stream ended without one. Both
+        answer one message (*reply_to*): another turn's reply that begins alike would remove this one's opening."""
         piece = self._first_pieces.get(str(chat_id))
-        if piece is None or not piece.begins(content):
+        if piece is None or not reply_to or piece.reply_to != reply_to or not piece.begins(content):
             return None
         del self._first_pieces[str(chat_id)]
         if time.monotonic() >= piece.until:
@@ -185,7 +184,9 @@ class SendOnce:
         try:
             chat_id = args[0] if args else kwargs.get("chat_id")
             content = args[1] if len(args) > 1 else kwargs.get("content")
-            cut = self._cut_beginning_of(chat_id, content) or await self._first_piece_of(chat_id, content)
+            reply_to = args[2] if len(args) > 2 else kwargs.get("reply_to")
+            cut = (self._cut_beginning_of(chat_id, content)
+                   or await self._first_piece_of(chat_id, content, reply_to))
             result = await send(*args, **kwargs)
             unknown = result if _outcome_unknown(result) else None
             if unknown is None and not _no_link(result):

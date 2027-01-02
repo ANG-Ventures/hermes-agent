@@ -58,10 +58,10 @@ class Link:
     generation: int = 0
     #: The address it dialled from, for the log.
     remote: str = ""
-    #: The gateway process, by its own sealed word (``holder_peer.INSTANCE``), and for how long it had run when it
-    #: dialled. "" for one that does not say.
+    #: The gateway process, by its own sealed word (``holder_peer.INSTANCE``), "" for one that does not say, and when it
+    #: began (``time.monotonic`` here).
     instance: str = ""
-    up_s: float = 0.0
+    began: float = 0.0
     alive: asyncio.Event = field(default_factory=asyncio.Event)  # it answered a ``link_check``
 
     def is_other_process(self, other: "Link") -> bool:
@@ -223,7 +223,7 @@ class ConnectorServer:
         seal, about = proven
         self._accepted += 1
         link = Link(gateway_id, ws, seal, generation=self._accepted, remote=str(request.remote or ""),
-                    instance=str(about.get("instance") or ""), up_s=float(about.get("up_s") or 0.0))
+                    instance=str(about.get("instance") or ""), began=time.monotonic() - float(about.get("up_s") or 0.0))
         if (first := await self._working_link_of_another(link)) is not None:
             logger.warning("connector: link %s refused: %s is another gateway process with the same name, and its link "
                          "works. Both would be given the same messages", link.name, first.name)
@@ -264,9 +264,9 @@ class ConnectorServer:
             older = self._links.get(link.gateway_id)
             if older is None:
                 broke, at = self._broke.get(link.gateway_id, (None, 0.0))
-                since = time.monotonic() - at
                 # One that began after the break is most likely the next gateway on that computer: no wait.
-                if broke is None or not link.is_other_process(broke) or link.up_s < since or since >= LINK_BACK_S:
+                if (broke is None or not link.is_other_process(broke) or link.began > at
+                        or time.monotonic() - at >= LINK_BACK_S):
                     return None
                 await asyncio.sleep(0.1)
             elif not link.is_other_process(older):

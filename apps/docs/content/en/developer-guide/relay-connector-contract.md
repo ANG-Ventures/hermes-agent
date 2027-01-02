@@ -756,8 +756,8 @@ another process that already ran by then. The `descriptor` frame may say `"holde
 the link to a holder that ran beside the one it was last linked to.
 
 `{"type": "access", "users", "roles", "paired", "everyone"}` (gateway → connector, to a Discord holder only) says who
-may talk to the bot, at each link and when it changes. An inbound event may have `admitted_by` (`{"names", "roles"}` or
-`{"bot": true}`): what only the connector sees of the sender. The gateway checks the sender of each event itself.
+may talk to the bot, at each link and when it changes. An inbound event may have `admitted_by` (`{"names", "roles",
+"channels"}` or `{"bot": true}`): what only the connector sees of the sender and the channel. The gateway checks the sender of each event itself.
 
 The connector closes 4401 for a proof of another secret, and 4408 for none in time, one of another connection, or a line
 without a good seal, and logs each. The gateway retries after any of them: whoever took the port can send any close
