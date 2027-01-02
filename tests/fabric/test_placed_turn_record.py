@@ -564,6 +564,7 @@ def queued(store):
 
 def restarted(rig, tmp_path):
     """The gateway's process ends here with what its store held in memory, and another one starts."""
+    fabric_turn._PROCESS = os.urandom(8).hex()
     store = rig.runner.session_store = SessionStore(tmp_path / "sessions", GatewayConfig())
     return store
 
@@ -578,7 +579,8 @@ def stored(store, session_id):
 def test_a_sent_message_whose_row_only_reached_the_retry_queue_is_written_once(
         tmp_path, monkeypatch, next_message, restart, user_stop):
     """host-b has the message and the write of its row fails. The copy on disk was let go though the row was only in
-    the store's memory: a gateway that ended then had neither. It is not sent again either: host-b has it."""
+    the store's memory: a gateway that ended then had neither. It is sent again only by a gateway that restarted and
+    does not know how its turn ended: the same message by its id, which host-b leaves out if it ran it."""
     async def steps(rig, store, _key, session_id, turn):
         current, unlock = [True], locked(monkeypatch)
         monkeypatch.setattr(Runner, "_run_still_current_fn", lambda *_a: lambda: current[0])
@@ -592,7 +594,8 @@ def test_a_sent_message_whose_row_only_reached_the_retry_queue_is_written_once(
         if restart:
             store = restarted(rig, tmp_path)
         resumed = turn(next_message, [], message_id="m2" if next_message else None)
-        assert (await sent_to(rig, resumed, count=2))["message"] == next_message
+        again = ["pay the invoice once"] if restart and not user_stop else []
+        assert (await sent_to(rig, resumed, count=2))["message"] == "\n\n".join(filter(None, [*again, next_message]))
         await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [], what="the rows of both")
         assert stored(store, session_id) == [
             ("user", text) for text in ("pay the invoice once", next_message) if text]
@@ -755,7 +758,7 @@ def test_new_keeps_a_message_that_is_sent_while_it_looks(tmp_path, monkeypatch):
     monkeypatch.setattr(fabric_turn, "waiting", looks)
     fabric_turn.unsent_on_leaving(tmp_path, "s1")
     sends[0].join(30)
-    assert read(tmp_path, "s1") == [{**entry, "sent": True, "session": "s1"}]
+    assert read(tmp_path, "s1") == [{**entry, "sent": True, "session": "s1", "open": ""}]
 
 
 def sent_before(rig, tmp_path, session_id, text="pay the invoice once", message_id="m1"):
@@ -1014,5 +1017,30 @@ def test_an_ended_conversation_gets_its_row_also_when_the_next_turn_is_refused(t
             context_prompt="")
         assert refused is not None and refused["api_calls"] == 0 and "user_row_written" not in refused
         assert stored(store, session_id) == [("user", "pay the invoice once")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("refused_first", [False, True], ids=["the next turn runs", "the next turn is refused"])
+def test_a_message_noted_as_sent_by_a_gateway_that_died_is_sent_again(tmp_path, monkeypatch, refused_first):
+    """The kill rig: a gateway killed after it noted the send and before the row, with the session process that had not
+    begun the turn, left a message that no turn ever ran. Only the computer knows that, so it is sent again, as the
+    same message; a turn that is refused before it was sent leaves it to the next one."""
+    async def steps(rig, _store, key, session_id, turn):
+        entry = fabric_turn._entry(session_id, "pay the invoice once", "m1", None)
+        fabric_turn.hold(tmp_path, session_id, entry)
+        fabric_turn._keep_sent(tmp_path, session_id, [entry], fabric_turn._PROCESS)
+        store = restarted(rig, tmp_path)
+        if refused_first:
+            away = rig.conns.pop("host-b")
+            assert "did not start" in (await turn("are you there", [], message_id="m0"))["final_response"]
+            assert stored(store, session_id) == []
+            rig.conns["host-b"] = away
+        again = turn("one more", [], message_id="m2")
+        sent = await sent_to(rig, again)
+        assert sent["message"] == "pay the invoice once\n\none more"
+        assert [delivery["id"] for delivery in sent["deliveries"]][0] == entry["owner"]
+        await answered(rig, again, result={"completed": True})
+        assert stored(store, session_id) == [("user", "pay the invoice once"), ("user", "one more")]
         assert fabric_turn.waiting(tmp_path, session_id) == []
     chat(tmp_path, monkeypatch, steps)

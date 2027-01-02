@@ -122,9 +122,12 @@ def _refusal(config: Any) -> str:
 #: conversation, and whoever writes that row looks for the mark first (``append_input_once``). Nothing takes its
 #: place before that but a line that waits for a row which says all of it (``_moved_here``). One that was not sent
 #: leaves when its message is refused to the user, or runs in the gateway. ``session``: the session the row is of, as
-#: another session's turn writes it when its own has ended (``_write_ended``). ``queued``: the marks of earlier rows of
+#: another session's turn writes it when its own has ended (``_write_ended``). ``open``: the gateway process that sent
+#: it, until it saw the end of that turn or the user stopped it. Another process that finds it open and without its
+#: row sends it again: only the computer knows whether it ran, and it leaves out what it ran. ``queued``: the marks of earlier rows of
 #: the message that the store's retry queue still held when it ran in the gateway after all; they are taken back.
 WAITING_DIR = "fabric-waiting"
+_PROCESS = uuid.uuid4().hex     # this gateway process, as ``open`` names it
 #: One writer of a waiting file at a time: a stopped turn's release runs on a thread the stop does not end, and
 #: the next turn's message must not be appended between its read and its rewrite.
 _waiting_lock = threading.Lock()
@@ -206,13 +209,24 @@ def release(home: Path, session_id: str, owners: Any, unsent: bool = False) -> N
                                     if entry["owner"] not in owners or (unsent and entry.get("sent"))])
 
 
-def _keep_sent(home: Path, session_id: str, entries: list[dict]) -> None:
+def _keep_sent(home: Path, session_id: str, entries: list[dict], by: str = "") -> None:
     """*entries* were sent and wait for their rows: on disk until those are there, also one that was let go (a stop)
-    while its send returned, and never sent again."""
+    while its send returned. *by*: the process whose turn of them is ``open``."""
     with _waiting_lock:
-        sent = {entry["owner"]: {**entry, "sent": True, "session": session_id} for entry in entries}
+        sent = {entry["owner"]: {**entry, "sent": True, "session": session_id, "open": by} for entry in entries}
         held = [sent.pop(entry["owner"], entry) for entry in waiting(home, session_id)]
         _rewrite(home, session_id, held + list(sent.values()))
+
+
+def _over(home: Path, session_id: str, own: str = "") -> None:
+    """The session's turn ended or was stopped: what this process sent in it, and its message *own* also when it was
+    refused before that, is not sent again. One of another process that this turn did not get to send stays open."""
+    def ends(entry: dict) -> bool:
+        return bool(entry.get("open")) and (entry["open"] == _PROCESS or entry["owner"] == own)
+    with _waiting_lock:
+        held = waiting(home, session_id)
+        if any(map(ends, held)):
+            _rewrite(home, session_id, [{**entry, "open": ""} if ends(entry) else entry for entry in held])
 
 
 #: The most bytes of pictures and clips one turn sends a pool computer: they travel in the turn's one line.
@@ -702,14 +716,14 @@ def _write_held(store: Any, home: Any, session_id: str, held: list) -> list:
     return new
 
 
-def _write_sent(store: Any, home: Path, session_id: str, held: list) -> list:
+def _write_sent(store: Any, home: Path, session_id: str, held: list, by: str = "") -> list:
     """A pool computer has the messages *held*. The waiting file says so before the store is asked for anything: the
     write can be held up, and `/new` must not call them unsent meanwhile. Then the rows, after those of the messages
     that were sent before and have none yet: no message gets ahead of an older one. The answer: as
-    ``_write_held``'s, of *held*. Blocking."""
+    ``_write_held``'s, of *held*. *by*: as ``_keep_sent``'s. Blocking."""
     due = held
     try:
-        _keep_sent(home, session_id, held)
+        _keep_sent(home, session_id, held, by)
         due = [entry for entry in waiting(home, session_id) if entry.get("sent")]
     except OSError:     # the file's fault is its own
         logger.exception("fabric session %s: its messages could not be marked as sent in %s", session_id, WAITING_DIR)
@@ -717,8 +731,9 @@ def _write_sent(store: Any, home: Path, session_id: str, held: list) -> list:
     return [entry for entry in held if entry["owner"] in new]
 
 
-def _write_late(store: Any, home: Path, session_id: str) -> int:
-    """The messages that were sent and wait for their rows get them, if the store can write now. The answer is how
+def _write_late(store: Any, home: Path, session_id: str, but: Any = ()) -> int:
+    """The messages that were sent and wait for their rows get them, if the store can write now (not *but*: this turn
+    sends those again, and a row of one it does not get to send would say that it was sent). The answer is how
     many messages the transcript has more by it: they are of this chat's turns, not of something else. Blocking."""
     from gateway.session_transcript import TranscriptReadError
 
@@ -728,7 +743,7 @@ def _write_late(store: Any, home: Path, session_id: str) -> int:
         except TranscriptReadError:     # the rows are written all the same
             return None
     try:
-        late = [entry for entry in waiting(home, session_id) if entry.get("sent")]
+        late = [entry for entry in waiting(home, session_id) if entry.get("sent") and entry["owner"] not in but]
         if not late:
             return 0
         before = count()
@@ -779,7 +794,7 @@ def _moved_here(store: Any, home: Path, session_id: str, own: dict, again: list[
             queued.append(earlier)
         waits = True
     row = {**own["row"], "display_metadata": {**own["row"]["display_metadata"], "gateway_input_owner": mark}}
-    moved = {**own, "row": row, "sent": True, "session": session_id, "queued": queued}
+    moved = {**own, "row": row, "sent": True, "session": session_id, "open": "", "queued": queued}
     gone = {entry["owner"] for entry in again}
     with _waiting_lock:
         _rewrite(home, session_id, [entry for entry in waiting(home, session_id) if entry["owner"] not in gone]
@@ -809,11 +824,12 @@ def _ran_now(store: Any, session_id: str, held: list, wrote: list, left_out: Any
 
 def _not_sent_yet(store: Any, home: Any, session_id: str, held: list, own: Optional[str]) -> list:
     """*held* without the messages whose mark the gateway's record holds; those wait no more. Nor with one that was
-    sent and waits for its row (``_write_late``). The turn's own message (mark *own*) stays: it is delivered now,
+    sent and waits for its row (``_write_late``), unless another process sent it and did not see its turn end. The turn's own message (mark *own*) stays: it is delivered now,
     and the computer is told its id whatever this record holds, as only the computer knows whether it ran (a turn
     with no id runs there unasked). Blocking."""
     from gateway.session_transcript import TranscriptReadError
-    held = [entry for entry in held if entry["owner"] == own or not entry.get("sent")]
+    held = [entry for entry in held if entry["owner"] == own or not entry.get("sent")
+            or entry.get("open") not in (None, "", _PROCESS)]
     try:
         sent = [entry for entry in held
                 if entry["owner"] != own and store.has_input_owner(session_id, entry["owner"], taken_back=True)]
@@ -868,7 +884,11 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     own = None
     recorded: dict[str, Any] = {"user_row_written": not message}
 
-    def sent() -> None:
+    def stopped() -> bool:
+        """The user's /stop or /new ended the run; a gateway that stops did not."""
+        return not still_current() and not getattr(runner, "_draining", False)
+
+    def sent(ended: bool = False) -> None:
         """The turn is out. The computer may hold the message from now on and answer it with a later one, so it
         is in this gateway's record now, as the message of a turn that runs here is from that turn's start: a
         gateway that is stopped or killed before the turn ends would have no row of it, and the chat would be
@@ -878,7 +898,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         if own is not None:     # before the write: also where it fails, a later writer of this row marks it
             _stamp_event(_mark(own))
         try:
-            wrote.extend(_write_sent(store, home, session_id, held))
+            wrote.extend(_write_sent(store, home, session_id, held, "" if ended or stopped() else _PROCESS))
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
             # It waits on until a row with its mark is seen: a stop may have ended the turn, and then no end of it
             # writes the row, and this process can end before the turn's end has written it.
@@ -893,14 +913,19 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         the store's retry queue is written if it can be. One try, the last before the turn's result is written: it is
         ``recorded``, by which that writer knows whether the row is its to write."""
         if recorded["user_row_written"]:
+            try:
+                _over(home, session_id)
+            except OSError:     # a restart sends them again, and the computer leaves them out
+                logger.exception("fabric session %s: the end of its turn is not noted in %s", session_id, WAITING_DIR)
             _write_late(store, home, session_id)
         else:
-            sent()
+            sent(ended=True)
 
     async def refused_own() -> None:
         """This turn's message was not sent and the chat is told so: it waits no more."""
         if own is not None:
             await asyncio.to_thread(release, home, session_id, {own["owner"]}, True)
+            await asyncio.to_thread(_over, home, session_id, own["owner"])
 
     def runs_here() -> bool:
         """The turn runs in the gateway, and writes the row of its message itself. What else waits, unsent or without
@@ -946,10 +971,11 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             if len(held) > (own is not None):
                 # A message an earlier kill left waiting whose row the record already has was sent before that
                 # kill (the row is written when the turn is out): the computer has it, and it is not sent twice.
-                # One that was sent and has no row yet gets it here, before this turn's.
-                spoken_then += await asyncio.to_thread(_write_late, store, home, session_id)
+                # One that was sent and has no row yet gets it here, before this turn's, or is sent again.
                 held[:] = await asyncio.to_thread(_not_sent_yet, store, home, session_id, held,
                                                   own["owner"] if own is not None else None)
+                spoken_then += await asyncio.to_thread(_write_late, store, home, session_id,
+                                                       {entry["owner"] for entry in held})
             recorded["user_row_written"] = not held
         result = await hosts.run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",
@@ -983,7 +1009,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     except asyncio.CancelledError:
         # The user's /stop or /new ends the wait this way (the run is no longer current): the message they
         # stopped is not kept for a later turn. A gateway that stops keeps it: its restart sends it.
-        if own is not None and not still_current() and not getattr(runner, "_draining", False):
+        if own is not None and stopped():
             await asyncio.shield(refused_own())     # a second stop does not end it
         raise
     reply = result["final_response"]
