@@ -227,7 +227,8 @@
   "actions": [
    "placement:LeaveAnswer",
    "placement:SelfRelease"
-  ]
+  ],
+  "finding": "The gateway releases too (`SessionHosts._give_back`, card t_3a822f53): the grant of a turn whose session process never started, so that was sent no turn. The model has no action for it: PlaceDown with no connection refuses the message and leaves `released` FALSE. To add: that step with `released` TRUE, allowed only where the placed file does not name the computer and the gateway has not heard it for the session, or sent it a turn, for 45 s."
  },
  "lease call: /session/renew": {
   "actions": [
@@ -765,8 +766,11 @@
    "placement:LeaveNobody"
   ]
  },
- "placed write: fabric/session/stub.py:SessionHosts.run -> self._process(home, profile, host, config, token)": {
+ "placed write: fabric/session/stub.py:SessionHosts._process_for -> self._process(home, profile, host, config, token)": {
   "none": "Wiring, not a write: it hands the connection's reader the functions that answer a session process. What those write is listed under their own names."
+ },
+ "placed write: fabric/session/stub.py:SessionHosts.run -> self._process_for(home, profile, host, config, token, grant)": {
+  "none": "Wiring, not a write: `_process` with the lease given back when no process started. What the connection's reader writes is listed under its own names."
  },
  "placed read: fabric/session/stub.py:SessionHosts.run -> asyncio.to_thread(was_placed, home)": {
   "actions": [

@@ -83,6 +83,10 @@ that never ran is not history (``gateway_only``). A message that something other
 transcript since (a cron delivery, ``send_message``, a webhook: ``host_pin.note_mirrored``) is history, and ends it.
 That is asked at the last step before a turn is sent (``_write_place``), under the lock such a write holds: the
 wait for the grant and the process start lie between the first look and the send.
+**A session process that does not start is said at once, and its lease goes back.** One that ends before its hello
+ends the wait for it, and the line says why (``NoBuild``: the computer has no build of this gateway's commit, which
+is normal for the minutes a deploy takes to reach it). It was sent no turn, so the lease the coordinator gave for
+the turn is released (``_give_back``), except where an earlier process of that computer may still have the session.
 
 **A turn the user stops** (the wait is cancelled, or the run is no longer current) sends ``stop`` to the computer.
 One that is stopped before it was sent is never sent: that is asked at the send itself, behind every wait, and
@@ -110,14 +114,17 @@ from typing import Any, Awaitable, Callable, Collection, Mapping, NamedTuple, Op
 import psutil
 
 from fabric.connector.ownership import FENCED, KEYED_OPS, ChatOwnership
+from fabric.contracts import wire
 from fabric.lease import STOP_AFTER_S, http_post, sleep_counting_clock
 from fabric.receiver.service import call
 from gateway import host_pin
 
 logger = logging.getLogger(__name__)
 
-GRANT_PATH = "/session/grant"
+GRANT_PATH, RELEASE_PATH = "/session/grant", "/session/release"
 HELLO_WAIT_S = 90.0
+#: How long the exit code of a connection that closed before the hello is waited for.
+EXIT_WAIT_S = 2.0
 #: How long a turn waits for ``host_pin.MIRROR_LOCK`` to write its place down before it is refused.
 PLACE_WAIT_S = 30.0
 LEAVE_WAIT_S = 90.0     # the far side waits 60 s for its rows to be copied before it gives the lease back
@@ -170,6 +177,15 @@ MIRRORED_UNKNOWN = ("The record of messages delivered into this chat outside a t
 
 class HostUnavailable(RuntimeError):
     """The session process on the pinned computer did not start, or its connection ended. ``str()`` is the line."""
+
+
+class NoBuild(HostUnavailable):
+    """The pinned computer has no linked environment for this gateway's commit, or no tool gate
+    (``kanban_loop_stub.NO_GENERATION``)."""
+
+    def __init__(self, host: str, commit: str) -> None:
+        super().__init__(f"{host} has no build of commit {commit[:12] or '(unknown)'}, which this gateway runs, or no "
+                         "tool gate, so the session process there did not start. Nothing ran.")
 
 
 class GrantRefused(host_pin.PinnedHostUnavailable):
@@ -557,6 +573,7 @@ class _Process:
                  on_end: Callable[[_Process], None]) -> None:
         self.host, self.proc, self._answer, self._on_end = host, proc, answer, on_end
         self.ready, self._write, self.refusal = threading.Event(), threading.Lock(), ""
+        self.commit, self.exit_code = "", None      # of a process that ended before its hello: why (``why_ended``)
         self.boot = ""      # the far process's own name, from its hello: a process started later has another
         # health: allow HX012 -- the reader answers on the gateway's loop, which binds the profile
         threading.Thread(target=self._read, name=f"fabric-session-{host}", daemon=True).start()
@@ -574,7 +591,21 @@ class _Process:
                 self.send({"answer": self._answer(self, json.loads(line))})
         except (OSError, ValueError) as error:
             logger.warning("fabric session process on %s: the connection broke: %s", self.host, error)
+        if not self.ready.is_set():
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.exit_code = self.proc.wait(EXIT_WAIT_S)
         self._on_end(self)
+        self.ready.set()    # it says no hello any more: whoever waits for one reads ``why_ended``
+
+    def why_ended(self) -> HostUnavailable:
+        """The line of a process that ended before its hello."""
+        from hermes_cli.kanban_loop_stub import NO_GENERATION
+        if self.exit_code == NO_GENERATION:
+            return NoBuild(self.host, self.commit)
+        how = "its connection closed" if self.exit_code is None else f"it ended with exit code {self.exit_code}"
+        if self.exit_code == 255:
+            how += " (ssh's own: no connection, or one that broke)"
+        return HostUnavailable(f"The session process on {self.host} did not start: {how}. Nothing ran.")
 
     @property
     def alive(self) -> bool:
@@ -900,10 +931,14 @@ class SessionHosts:
                  "coordinator": {"url": fabric["coordinator"]["url"], "token": token}}
         try:
             proc = self._spawn(self._ssh_argv(host, commit), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            process = _Process(host, proc, self._answer, self._ended)
-            process.send(start)
         except OSError as error:
             raise HostUnavailable(f"The session process on {host} could not be started. Nothing ran.") from error
+        process = _Process(host, proc, self._answer, self._ended)
+        process.commit = commit
+        try:
+            process.send(start)
+        except OSError:     # it ended before it read its start: its exit code, which the reader gets, says why
+            process.close()
         logger.info("fabric session process on %s: credential digests sent: %s", host,
                     sum(map(len, masks["sizes"].values())) if masks else "none, masking is off")
         return process
@@ -921,7 +956,49 @@ class SessionHosts:
         if process.refusal:
             self._processes.pop((str(home), host), None)
             raise HostUnavailable(f"The session process on {host} did not start: {process.refusal}. Nothing ran.")
+        if not process.boot:
+            process.close()
+            logger.warning("fabric session process on %s ended before its hello: exit code %s, commit %s", host,
+                           process.exit_code, process.commit)
+            raise process.why_ended()
         return process
+
+    async def _process_for(self, home: Path, profile: str, host: str, config: Mapping[str, Any], token: str,
+                           grant: Mapping[str, Any]) -> _Process:
+        """``_process`` for the turn *grant* was given for. When none started, nothing was sent: the lease goes back,
+        and a missing build is said with what the owner can do about it."""
+        try:
+            return await self._process(home, profile, host, config, token)
+        except HostUnavailable as failed:
+            session_id = grant["session_id"]
+            place = await asyncio.to_thread(self._place, home, session_id)
+            if place is None or place[1].lower() != host.lower():
+                await self._give_back(grant, config, token)
+            if not isinstance(failed, NoBuild):
+                raise
+            here = "`/host clear` runs the chat here" if place is None else (
+                f"`/host clear --force` runs the chat here once {place[1]} has been quiet for {STOP_AFTER_S:.0f} s, "
+                "without the last messages it wrote there")
+            raise HostUnavailable(f"{failed} {here}; or send the message again once the deploy has reached "
+                                  f"{host}.") from failed
+
+    async def _give_back(self, grant: Mapping[str, Any], config: Mapping[str, Any], token: str) -> None:
+        """Release the lease of a turn that was never sent, so that the chat can go to another computer at once.
+
+        The coordinator then asks nobody's quiet time, so it is asked here: a computer that was sent a turn of the
+        session, or heard for it, within ``STOP_AFTER_S`` may still have a process at work on it that this gateway
+        lost the connection to. Its lease, and one that cannot be given back, runs out by itself."""
+        session_id, host = grant["session_id"], grant["host"]
+        if self.quiet_s(session_id, host) < STOP_AFTER_S:
+            return
+        post = http_post(config["fabric"]["coordinator"]["url"], token)
+        try:
+            answer = await asyncio.to_thread(lambda: post(
+                RELEASE_PATH, {"v": wire.VERSION, "host": host, "grants": [dict(grant)]}))
+        except (OSError, ValueError) as error:
+            logger.warning("fabric session %s: its lease on %s was not given back: %s", session_id, host, error)
+            return
+        logger.info("fabric session %s: no process started on %s; its lease was given back: %s", session_id, host, answer)
 
     # ---- a move ----------------------------------------------------------------------------------------------------
 
@@ -1293,7 +1370,7 @@ class SessionHosts:
         finally:
             waits.cancel()     # the grant is in, or the turn is refused: it waits for that computer no more
         host, grant = placed["host"], placed["grant"]
-        process = await self._process(home, profile, host, config, token)
+        process = await self._process_for(home, profile, host, config, token, grant)
         if cancelled():     # stopped while the process started: nothing was sent, and nothing is sent now
             raise host_pin.PinWaitCancelled(f"stopped before the turn was sent to {host}")
         turn_id = uuid.uuid4().hex
