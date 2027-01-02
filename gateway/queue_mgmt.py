@@ -289,6 +289,19 @@ def _to_store(runner: Any, key: str, event: Any, reason: str) -> Optional[dict[s
     return call
 
 
+def _takes_over(runner: Any, event: Any, path: str) -> bool:
+    """*path* is written and the files it replaces go. False, and it goes itself, when *event* was dropped, joined into
+    another or stored by the stop during the write."""
+    if path not in event._followup_files:
+        kept(runner).queued.discard(path)
+        Path(path).unlink(missing_ok=True)
+        return False
+    # One that a release has named and not written yet is not there.
+    event._followup_files = tuple(p for p in event._followup_files if p != path and Path(p).exists())
+    stored_again(runner, event, path)
+    return True
+
+
 async def _save(runner: Any, key: str, event: Any, reason: str, call: Optional[dict[str, Any]]) -> None:
     text, since = (call["text"], call["now"]) if call else (event.text, getattr(event, "_hermes_kept_ts", None))
     path = str(spool_dir() / call["name"]) if call else ""
@@ -303,13 +316,8 @@ async def _save(runner: Any, key: str, event: Any, reason: str, call: Optional[d
         logger.error("queue_mgmt op=save_failed session=%s reason=%s: a hard kill would run the prompt as first typed",
                      key, reason)
         return
-    if path not in event._followup_files:  # dropped, joined into another or stored by the stop while it was written
-        kept(runner).queued.discard(path)
-        Path(path).unlink(missing_ok=True)
+    if not _takes_over(runner, event, path):
         return
-    # Those it replaces. One named by a release that has not written it yet is not there.
-    event._followup_files = tuple(p for p in event._followup_files if p != path and Path(p).exists())
-    stored_again(runner, event, path)
     if any(e is event for e in held_list(runner, key) or ()):
         return
     event._queue_saved = (EDITED, text, since)
