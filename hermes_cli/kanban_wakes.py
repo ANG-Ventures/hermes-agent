@@ -480,6 +480,11 @@ def _boom_hot(conn, profile):
         + " AND json_extract(detail,'$.gateway_profile')=?", (profile,))}
 
 
+def _has_dead_letter(conn, wake_id):
+    return conn.execute("SELECT 1 FROM owed_wakes, json_each(owed_wakes.detail, '$.dead_letters') "
+                        "WHERE owed_wakes.id=? LIMIT 1", (wake_id,)).fetchone() is not None
+
+
 def _boom_recipient(conn, task, entry):
     home = conn.execute("SELECT home_conversation_id FROM tasks WHERE id=?", (task,)).fetchone()
     if home and home[0]:
@@ -525,8 +530,11 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
             continue
         claim_data = detail.get('claim') or {}
         pending, dead = detail['handbacks'], detail['dead_letters']
-        if named and claim_data.get('redispatched_as') and not (pending or dead) and (task, event) in left:
-            continue   # the files have only the helper before a restart: the row is its successor's
+        if named and not (pending or dead) and (task, event) in left and (
+                claim_data.get('redispatched_as') or _has_dead_letter(conn, left[task, event][0])):
+            # The files have only the helper before a restart, and the row is its successor's. Or they lost the text of
+            # a dead letter with the mirror: nothing settles one, and the archive has its closed claim alone.
+            continue
         ref = ref or left.pop((task, event), None)
         sample = claim_data or next(iter(pending.values() or dead.values()), {})
         phase = claim_data.get('state', 'terminal')

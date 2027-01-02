@@ -447,6 +447,35 @@ def test_a_report_the_files_never_had_is_kept_when_the_import_mark_is_lost(reque
         assert (fresh.retries("t_other"), fresh.retries(board.tid), fresh.retries(tid)) == (1, 1, 1)
 
 
+def test_a_dead_letter_is_kept_when_the_archive_has_only_its_closed_claim(request):
+    """A dead letter does not hold its claim back from the archive, so after the loss of the mirror and of the import
+    mark the files name its event without its text. The report settled in the files before the loss stays settled."""
+    from tests.hermes_cli.kanban_records_board import switch
+
+    board = request.getfixturevalue("rig")
+    state = bw.BoomerangWakeState()
+    slugs = {"default": board.tid, "ops": _named_board("ops")}
+    for slug, tid in slugs.items():
+        for event, did in ((1, "dead"), (2, "settled")):
+            claim = _claim_on(board, slug, tid, event)
+            assert state.claim(claim["key"], claim)
+            report = dict(claim_key=claim["key"], parts=["turn"], turn=f"full read {slug}")
+            state.update_claim(claim["key"], state="terminal", outcome="approve", handback=(f"{slug}-{did}", report))
+        state.dead_letter(f"{slug}-dead", dict(state.handbacks()[f"{slug}-dead"], dead_at=1.0), left=[])
+    switch(board.home, owed_wakes="off")
+    for slug in slugs:
+        bw.BoomerangWakeState().drop_handback(f"{slug}-settled")
+    state.path.unlink()
+    assert bw.BoomerangWakeState().bump_retry("t_other") == 1
+    board.sql("DELETE FROM boomerang_imports")
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert {did: row["turn"] for did, row in fresh.dead_letters().items()} == {
+            "default-dead": "full read default", "ops-dead": "full read ops"}
+        assert fresh.handbacks() == {}
+
+
 def test_a_restarted_helpers_report_is_kept_when_the_files_have_only_its_predecessor(request):
     """The archive keeps the helper that a restart cut; its successor's report is only in the rows."""
     from tests.hermes_cli.kanban_records_board import switch
