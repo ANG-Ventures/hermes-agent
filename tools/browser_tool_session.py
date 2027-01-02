@@ -763,7 +763,7 @@ _SCREEN_ENV_KEYS = ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS")
 def _is_lease_cdp(cdp_url: str) -> bool:
     """t_ba46cfe3: ``cdp_url`` is the loopback port of THIS process's live identity lease. The page renders in the
     Studio's identity browser; agent-browser only has to reach the lease forwarder's port on the terminal host,
-    so no screen is needed there (a pool host with no worker desktop: mbp-2026, nas-fleet)."""
+    so no screen is needed there (a pool host with no worker desktop)."""
     from tools.browser_lease import is_lease_url
     return is_lease_url(cdp_url or "")
 

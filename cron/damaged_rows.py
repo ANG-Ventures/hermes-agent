@@ -21,6 +21,13 @@ logger = logging.getLogger(__name__)
 FILE_NAME = f"{runtime_state.DB_NAME}.damaged.json"  # that prefix: no profile export ships it (store_pair.scrub)
 MAX_JOBS = 500  # the entries kept longest go first
 MAX_BYTES = 64 * 1024  # of one text; the entry's "bytes" is its full size
+ESCAPED = 6  # the most one byte of text takes in the file: ``\udcff`` for one that is not UTF-8
+ENTRY_BYTES = 2048  # the rest of an entry: the id, a folder name of at most 255 bytes (escaped too), and about 130 more
+
+
+def _max_file_bytes() -> int:
+    """The largest file :func:`keep` writes; a larger one is not its own."""
+    return MAX_JOBS * (ESCAPED * MAX_BYTES + ENTRY_BYTES)
 
 
 def keep(conn: sqlite3.Connection, job_ids: Iterable[str]) -> None:
@@ -38,8 +45,8 @@ def keep(conn: sqlite3.Connection, job_ids: Iterable[str]) -> None:
     path = Path(database).with_name(FILE_NAME)
     now = datetime.now(timezone.utc).isoformat()
     try:
-        # Hermes never makes a link here; root would read and write wherever the folder's owner points it
-        kept = read_json_or_empty(path, follow_symlinks=False)
+        # the folder's owner can put a link, a FIFO or a huge file here, and root reads it with the database locked
+        kept = read_json_or_empty(path, follow_symlinks=False, max_bytes=_max_file_bytes())
         for job_id, text in damaged.items():
             raw = text if isinstance(text, bytes) else str(text).encode()
             kept.pop(job_id, None)  # to the end: the newest

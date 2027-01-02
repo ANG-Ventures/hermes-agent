@@ -308,7 +308,7 @@ async def test_an_uncounted_steer_spooled_for_a_restart_is_an_uncounted_turn(sou
     runner._draining, spooled = True, []
 
     async def spool(key, event, text, source, writers=None):
-        spooled.append((text, source.shared_session, source.shared_unproven, bool(writers)))
+        spooled.append((text, source.shared_session, source.shared_unproven, bool((writers or {}).get("_senders"))))
     runner._preserve_followup_across_restart = spool
     assert await runner._run_agent_drain_pending(_left_over(source)[1], adapter, COUNTED, KEY) == (None, None)
     assert spooled == [flags]

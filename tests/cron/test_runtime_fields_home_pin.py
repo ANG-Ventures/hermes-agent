@@ -2,7 +2,7 @@
 
 hermes-home's scripts/lib/cron_runtime_fields.py RUNTIME_FIELDS tells four git-side jobs.json classifiers (the
 runtime committer, home-reconcile-origin, deploy_live, recent-revert-lint) which per-job keys the scheduler owns. It
-is a copy, not an import: deploy_live runs standalone on ACE-AI and the lints run in hermes-home CI, and neither has
+is a copy, not an import: deploy_live runs standalone on a pool host and the lints run in hermes-home CI, and neither has
 this tree. hermes-home is private, so this CI cannot read the copy; HOME_PIN below is it, as of HOME_REF.
 
 A key added here that HOME_PIN does not list fails this test: the home classifiers would read the key as a definition
@@ -20,7 +20,7 @@ import re
 from cron import runtime_state
 
 HOME_FILE = "ANG-Ventures/hermes-home scripts/lib/cron_runtime_fields.py"
-HOME_REF = "9fb3909582d7d88b6ccf8c58942024f94ad9d7b3"   # hermes-home main: adds quota_hold_deadline
+HOME_REF = "b909f7a06cd661b71a83d7507f9919424a6e73e6"   # hermes-home main: adds manual_run_restore_at
 HOME_PIN = frozenset({
     "fire_claim", "run_claim", "pending_slot", "last_dispatch",
     "last_run_at", "next_run_at", "last_status", "last_error", "last_delivery_error",
@@ -36,6 +36,7 @@ HOME_PIN = frozenset({
     "canonical_completions",
     "last_outcome",
     "quota_hold_deadline",
+    "manual_run_restore_at",
 })
 HOME_REPEAT_COMPLETED = "repeat.completed"
 

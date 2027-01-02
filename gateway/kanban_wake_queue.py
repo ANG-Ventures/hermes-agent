@@ -69,6 +69,7 @@ _PASSABLE = frozenset({"commented", "edited", "attached", "mechanical_wake", "re
 HOUSEKEEPING_KINDS = frozenset({
     "heartbeat", "claim_extended",                                  # the worker that held the card still lives
     "loop_host_ended", "orphans_reaped", "worker_leftovers_reaped",  # processes of a run that is over
+    "loop_host_transcript_owed", "loop_host_transcript_tried", "loop_host_transcript",  # its session store, fetched later
     "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
     "allocation_wait",                                              # no host is free yet: the card stays ready
     "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
@@ -400,14 +401,14 @@ def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     from gateway import kanban_boomerang_wake as ah
 
     state = ah.BoomerangWakeState()
-    rows = ah._row_mode(state)   # they are on the board, also when the file is gone
-    if not event_ids or not (rows or state.path.exists()):
+    if not event_ids:
         return {}
-    if rows:   # the closed ones are read by event
-        claims = state.claims_of([ah.claim_key(board, task_id, i) for i in event_ids])
-    else:
-        with ah._LOCK:
-            claims = state._claims_of(state._read(shared=True))
+    if ah._row_mode(state):
+        return state.claim_outcomes(board, task_id, event_ids)
+    if not state.path.exists():
+        return {}
+    with ah._LOCK:
+        claims = state._claims_of(state._read(shared=True))
     owned = {i: claims.get(ah.claim_key(board, task_id, i)) for i in event_ids}
     return {i: claim.get("outcome") for i, claim in owned.items() if isinstance(claim, dict)}
 

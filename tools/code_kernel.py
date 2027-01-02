@@ -42,6 +42,7 @@ from agent.delegation_context import current_delegation_id, is_delegated_child_c
 from terminal_backends.loop_oom_order import command_prefix
 from tools.code_execution_rpc import RpcLog, dispatch_sandbox_call
 from tools.context import prompt_callback_accessors
+from tools.terminal_hints import process_limit_note
 from tools.terminal_tool_result import _cwd_fallback_note
 
 logger = logging.getLogger(__name__)
@@ -1214,6 +1215,12 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
     return result
 
 
+def _limit_note_fields(result: dict[str, Any]) -> dict[str, str]:
+    """The terminal tool's process-limit note, as the cell's hint, when its output or error shows a refused fork."""
+    note = process_limit_note(f"{result.get('output') or ''}\n{result.get('error') or ''}")
+    return {"hint": note} if note else {}
+
+
 def _cwd_fallback_fields(missing_cwd: str, *ran_in: Any) -> dict[str, str]:
     """The terminal tool's ``cwd_fallback`` notice for a cell whose expected directory is gone:
     without it a script's relative paths silently read and write somewhere else. It names the
@@ -1305,6 +1312,7 @@ def _run_cell(kernel: SessionKernel, key: tuple, code: str, *, task_id: str, chi
                 timeout=timeout, sandbox_tools=sandbox_tools, reused=reused,
                 state_reset=state_reset, lost_why=lost_why, exec_start=exec_start,
             )
+            result.update(_limit_note_fields(result))
             result.update(_cwd_fallback_fields(missing_cwd, payload.get("cwd"), child_cwd, staging_dir))
             return json.dumps(result, ensure_ascii=False)
         except Exception as exc:  # pragma: no cover - defensive parity with per-call

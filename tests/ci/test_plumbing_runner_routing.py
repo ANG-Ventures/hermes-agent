@@ -89,9 +89,9 @@ def test_plumbing_routed_job_is_hosted_unless_the_var_is_set(workflow, job_id, r
     assert "CI_RUNNER_LABELS" not in runs_on
 
 
-# Plumbing jobs too big for the ci-box pool (4g memory, 3g /_work tmpfs). The mirror sets
-# CI_BIG_PLUMBING_RUNNER to the 8g, disk-/_work ace-ai/ace-media pool (label `overflow`).
-# Measured in the runner image on ci-box (t_08dc2e4e): docs build 5.7 GiB peak / 2.2 GiB /_work,
+# Plumbing jobs too big for the small pool (4g memory, 3g /_work tmpfs). The mirror sets
+# CI_BIG_PLUMBING_RUNNER to the 8g, disk-/_work pool (label `overflow`).
+# Measured in the runner image on a CI host (t_08dc2e4e): docs build 5.7 GiB peak / 2.2 GiB /_work,
 # install.sh E2E 5.6 GiB /_work.
 BIG_PLUMBING = "CI_BIG_PLUMBING_RUNNER"
 BIG_JOBS = {("docs-site-checks.yml", "docs-site-checks"), ("bootstrap-installer.yml", "posix")}

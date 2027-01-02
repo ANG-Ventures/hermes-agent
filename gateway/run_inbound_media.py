@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from gateway import inbound_record
 from gateway.platforms.event import MessageEvent
 from hermes_constants import get_hermes_dir, get_hermes_home, get_routing_process_hermes_home, hermes_home_key
 from terminal_backends.credential_files import to_agent_visible_cache_path
@@ -137,6 +138,10 @@ def rehome_inbound_media(event: MessageEvent) -> None:
             continue
         rewritten[i] = str(dest)
         _render_attachment(event, raw, str(dest))
+    if getattr(event, "_made_of", None):    # a clip that was transcribed has left ``media_urls`` and still names its message
+        moved, lost = dict(zip(event.media_urls, rewritten)), {event.media_urls[i] for i in failed}
+        event._made_of = tuple(one._replace(files=tuple(moved.get(path, path) for path in one.files if path not in lost))
+                               for one in inbound_record.sent(event))
     event.media_urls = rewritten
     # Keep the parallel arrays aligned when a source cannot be used.
     if failed:

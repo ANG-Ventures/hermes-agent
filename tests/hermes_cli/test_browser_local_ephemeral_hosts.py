@@ -32,7 +32,7 @@ def test_listed_host_plans_itself_and_is_relay_joinable(tmp_path):
         assert kbd._relay_joinable([p], h, reg.local_ephemeral)
 
 
-def test_unlisted_host_keeps_ci_box(tmp_path):
+def test_unlisted_host_keeps_the_default_host(tmp_path):
     reg = _reg(tmp_path, ["ace-media"])
     p = _plan(reg, "ace-ai")
     assert p.host == "ci-box"
@@ -59,7 +59,7 @@ def test_never_joinable_studio_local_or_identity_or_plan_for_another_host(tmp_pa
                                    reg.local_ephemeral)
 
 
-def test_ci_box_worker_joins_its_own_ci_box_ephemeral(tmp_path):
+def test_default_host_worker_joins_its_own_ephemeral(tmp_path):
     """t_36b46ab2: a card PLACED on ci-box plans its ephemeral on ci-box (a browserd host) and the s7 join relays
     to it (dispatch_relay.py --host ci-box --source-host ci-box); it used to wait browser_join_off forever."""
     for local in ([], ["ace-ai"]):

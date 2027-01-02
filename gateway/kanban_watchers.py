@@ -119,53 +119,6 @@ def resolve_wake_identity(
     return next(iter(candidates))
 
 
-def resolve_wake_participant(
-    sub_user_id: Optional[str],
-    live_participants: Iterable[str],
-) -> Optional[str]:
-    """Pick the participant a kanban wake should be delivered as.
-
-    This is the *prevention* half of the phantom-session fix. #555 made an
-    identity-less ``kanban_notify_subs`` row RECOVERABLE (a later
-    ``add_notify_sub`` that carries the identity backfills it); it did not stop
-    the wake itself from opening a user-less session key in the meantime. Every
-    identity-less row still mints the bare key on its FIRST wake, before any
-    backfill can run.
-
-    So resolve at the point of harm instead: when the row names no participant
-    but the gateway's own live routing index shows exactly ONE per-user session
-    for that chat, wake as that participant — the key the human's own messages
-    already resolve to. One session for the channel, not two.
-
-    Rules, in order:
-
-    * ``sub_user_id`` set  -> always wins, untouched. The row's own identity is
-      authoritative; a second human subscribing in the same chat must never be
-      able to repoint the first one's lane.
-    * exactly one live participant -> adopt it. This is evidence, not a guess:
-      the gateway resolved that key from a real inbound message in this chat.
-    * zero participants -> ``None``. A cron / CLI / home-channel origin is
-      legitimately user-less and must keep delivering to the shared per-chat
-      session. Never fabricate an identity.
-    * two or more -> ``None``. A shared channel has no single right answer, and
-      picking one would route a system notification into some human's private
-      per-user session.
-
-    Pure and side-effect free so the decision is testable without a gateway;
-    the caller owns the evidence (``_live_chat_participants``) and the write.
-    """
-    identity = resolve_wake_identity(
-        sub_user_id,
-        None,
-        None,
-        (
-            _WakeRoutingIdentity(str(p or "").strip(), "", "")
-            for p in live_participants
-        ),
-    )
-    return identity.participant or None
-
-
 # Benign-decline buckets on a ``DispatchResult``: the dispatcher looked at the
 # board and chose NOT to spawn for a self-clearing reason (a concurrency cap is
 # saturated, a worker bounced off a provider rate-limit / quota wall, another
@@ -1885,6 +1838,7 @@ class GatewayKanbanWatchersMixin:
         *,
         profile: Optional[str] = None,
         creator_session_key: Optional[str] = None,
+        conversation=None,
     ) -> "tuple[Any, _WakeRoutingIdentity]":
         """Build the ``SessionSource`` a push wake is delivered as.
 
@@ -1903,9 +1857,10 @@ class GatewayKanbanWatchersMixin:
         """
         from gateway.session import SessionSource
 
-        if "_wake_key" in sub:
+        if conversation is not None or "_wake_key" in sub:
             from gateway.routing_identity import stored_wake_source
-            source = stored_wake_source(self.session_store, sub["_wake_key"], plat)
+            key = conversation.session_key if conversation is not None else sub["_wake_key"]
+            source = stored_wake_source(self.session_store, key, plat)
             return source, _WakeRoutingIdentity(source.user_id or "", source.user_id_alt or "", source.scope_id or "")
 
         if not profile:
@@ -1935,7 +1890,7 @@ class GatewayKanbanWatchersMixin:
         # gateway's own live routing index, before the key is ever built.
         # Refuses (leaves user_id None, delivering to the shared per-chat
         # session) unless exactly one per-user participant is known for this
-        # chat — see resolve_wake_participant. The subscription's own scope
+        # chat — see resolve_wake_identity. The subscription's own scope
         # falls back to the adapter/metadata scope (upstream's
         # _wake_scope_id) so Slack wakes key the workspace either way.
         identity = resolve_wake_identity(
@@ -1963,13 +1918,53 @@ class GatewayKanbanWatchersMixin:
         )
         return share_as_stored(self, source), identity
 
+    def _control_source(self, plat, adapter, sub, profile):
+        from gateway.routing_identity import StoredRouteGone
+        from gateway.session import SessionSource
+        from gateway.kanban_home_link import wake_mode
+        from hermes_cli import conversations
+
+        if wake_mode(self)[0] != "on":
+            return self._build_wake_source(plat, adapter, sub, profile=profile)
+        profile = profile or self._wake_route_profile(plat, sub)
+        owner = profile or self._active_profile_name() or "default"
+        source = SessionSource(platform=plat, profile=profile, **{
+            **sub, "scope_id": sub["scope_id"] or _wake_scope_id(adapter, sub),
+        })
+        key = self.session_store._generate_session_key(source)
+        cid = conversations.of_key(key, profile=owner)
+        if not cid:
+            from gateway.config import session_isolation_flags
+            group, thread = session_isolation_flags(self.session_store.config, plat)
+            shared = not group or (source.thread_id and not thread)
+            addressed = conversations.by_address(owner, conversations.address_of(source, shared=bool(shared)))
+            if addressed:
+                cid = addressed.conversation_id
+        if not cid:
+            # A merge removes the loser's address and key, but its session
+            # remains listed under the survivor. Never create a route here.
+            # After a /resume another chat runs that session: only the same chat is the survivor.
+            old = self.session_store.lookup_by_session_key(key)
+            if old:
+                candidate = conversations.of_session(old.session_id, profile=owner)
+                survivor = conversations.get(candidate) if candidate else None
+                asked = conversations.address_of(source, shared=True)
+                if (survivor and len(conversations.ids_for(candidate)) > 1
+                        and (survivor.platform, survivor.chat_id, survivor.thread_id)
+                        == (asked.platform, asked.chat_id, asked.thread_id)
+                        and asked.scope_id in ("", survivor.scope_id)):
+                    cid = candidate
+        chat = conversations.get(cid) if cid else None
+        if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
+            raise StoredRouteGone("no live conversation for control wake")
+        return self._build_wake_source(plat, adapter, sub, profile=profile, conversation=chat)
+
     async def _deliver_control_wake(self, params: dict) -> dict:
         """Run one cross-process wake (control-socket ``wake`` verb).
 
         ``params``: platform, chat_id, chat_type, text (required); thread_id,
         user_id, user_id_alt, scope_id, profile (optional). Routing is the
-        notifier's (``_build_wake_source``: live-routing identity fill,
-        phantom refusal), delivery is ``gateway.wake.deliver_wake``. Answers
+        notifier's (stored conversation in row mode), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
         """
         from gateway.control_address import AddressRefused, control_address
@@ -2007,7 +2002,7 @@ class GatewayKanbanWatchersMixin:
             }
         try:
             source, identity = await off_loop(
-                self, self._build_wake_source, plat, adapter, sub, profile=profile or None,
+                self, self._control_source, plat, adapter, sub, profile or None,
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
@@ -2720,8 +2715,8 @@ class GatewayKanbanWatchersMixin:
                         if kind in ("completed", "review_requested") and not d.get("files_elsewhere"):
                             try:
                                 _art_paths = await asyncio.to_thread(
-                                    self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None), task,
-                                )
+                                    self._kanban_artifact_paths, send_adapter, getattr(ev, "payload", None),
+                                    task if d.get("result_files", True) else None)
                             except Exception as art_exc:
                                 logger.debug(
                                     "kanban notifier: artifact scan for %s failed: %s",
@@ -2932,7 +2927,7 @@ class GatewayKanbanWatchersMixin:
                             # Put back so a later tick can retry. After too many failures,
                             # dropping the subscription is the terminal action.
                             if plan and (_target_gone or sub_fail_counts.get(sub_key, 0) + 1 >= MAX_SEND_FAILURES):
-                                await take_wakes(d)
+                                await take_wakes(d, giving_up=True)
                                 await finish_wakes(d, "dead", reason="passive send failed")
                             await _settle.delivery_failed(
                                 self, d, f"send failed for {sub['task_id']} on {platform_str}", exc,
@@ -3409,12 +3404,12 @@ class GatewayKanbanWatchersMixin:
 
     @staticmethod
     def _kanban_artifact_paths(adapter, event_payload: Optional[dict], task) -> list:
-        """Existing, delivery-safe artifact paths of a handoff: the payload
-        ``artifacts`` list, then paths in the summary, then the legacy
-        ``task.result``. Deduplicated; missing files are skipped."""
+        """Existing, delivery-safe artifact paths of a handoff: the payload ``artifacts`` list, then paths in the
+        summary, then the legacy ``task.result``. Deduplicated; missing files are skipped. A payload a chat member
+        typed (``deliver_files`` False) names none."""
         raw_paths: list[str] = []
         prose_paths: list[str] = []
-        if isinstance(event_payload, dict):
+        if isinstance(event_payload, dict) and event_payload.get("deliver_files") is not False:
             raw = event_payload.get("artifacts")
             if isinstance(raw, (list, tuple)):
                 raw_paths += [item for item in raw if isinstance(item, str)]

@@ -139,15 +139,15 @@ runs:
         "$bootstrap" -S "$_PM_ACTION/../../../scripts/ci/setup_toolchain.py" prepare \
           --toolchain "$_PM_TOOLCHAIN" --extras "$_PM_EXTRAS" --packages "$_PM_PACKAGES" --home "$RUNNER_TEMP/setup-pm"
 
-    # ZFS (nas-fleet, OpenZFS 2.3 block cloning) refuses to clone a file
+    # ZFS (OpenZFS 2.3 block cloning) refuses to clone a file
     # written a moment ago with EAGAIN until the pool commits, and uv clones
     # the wheels it has just unpacked into the cache: `Failed to clone ...
     # Resource temporarily unavailable (os error 11)` (t_793a6db7, t_7ba9f134).
     # Hardlink instead: the uv cache is per job under RUNNER_TEMP, so sharing
-    # inodes with it cannot leak into another job. Measured on nas-fleet with
+    # inodes with it cannot leak into another job. Measured on a ZFS host with
     # zfs_bclone_wait_dirty=0 (PM deps phase): default 0/3 green (os error 11),
-    # copy 3/3 median 11.7 s, hardlink 8/8 median 8.4 s. XFS hosts (ci-box,
-    # ace-ai, ace-media) keep uv's default clone.
+    # copy 3/3 median 11.7 s, hardlink 8/8 median 8.4 s. XFS hosts (the CI
+    # hosts) keep uv's default clone.
     - name: Link uv files instead of cloning them on ZFS
       if: runner.environment == 'self-hosted' && runner.os == 'Linux'
       shell: bash
@@ -181,14 +181,14 @@ runs:
         key: setup-pm-tools-v1-${{ steps.prepare.outputs.target }}-${{ inputs.toolchain }}${{ steps.prepare.outputs.extra-packages }}-${{ hashFiles('pm/**', '!pm/**/__pycache__/**', '.github/actions/setup-pm/**', 'scripts/ci/setup_toolchain.py') }}-${{ inputs.cache-suffix }}
 
     # HOST SEED (t_85cd80ac). On a self-hosted runner a GitHub-cache restore is
-    # slower than no cache at all: ci-box measured setup-pm p50 45 s with both
+    # slower than no cache at all: a CI host measured setup-pm p50 45 s with both
     # caches hit vs 32 s with both missed (~110 MB at 5.1 MB/s), and the entry
-    # version carries the absolute runner.temp path, so ci-box's 159 slots hit 5%.
+    # version carries the absolute runner.temp path, so the CI host's 159 slots hit 5%.
     # Self-hosted jobs therefore never restore tools or uv from GitHub; they copy
     # the host's read-only store (/ci-cache, bound by ci-runner-pool.sh) when it
     # exists, else take a plain miss. The store is relocatable and PM re-hashes
     # every entry (ensure explicit=True => verify), so a stale or partial seed
-    # only costs the downloads it lacks. Measured on ci-box /srv/ci XFS: copy
+    # only costs the downloads it lacks. Measured on a CI host's XFS: copy
     # 0.9 s + install 5.7-9.5 s vs 23.5 s cold. Any seed failure is a miss, never a red job.
     # The host publishes immutable generations (<target>/gen-*/{tools,provenance.json}) behind a
     # `current` symlink it switches by rename; resolve it ONCE and copy from that generation, so a

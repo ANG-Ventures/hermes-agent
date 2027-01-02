@@ -330,7 +330,7 @@
    "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_placed_worker_does_not_resolve_its_endpoint_to_this_machine_s_browser",
    "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_browser_cdp_names_the_missing_rail_and_its_fix",
    {
-    "id": "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only",
+    "id": "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_pool_host_ephemeral_with_the_lease_env_only",
     "existing": true
    }
   ],
@@ -354,7 +354,7 @@
     "removed": "lease_env (an empty env is passed)",
     "red": true,
     "failure": "AssertionError: assert {} == {'BROWSER_LEA... '1792050000'}",
-    "by": "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only",
+    "by": "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_pool_host_ephemeral_with_the_lease_env_only",
     "existing": true
    }
   ],

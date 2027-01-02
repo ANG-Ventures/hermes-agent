@@ -50,8 +50,8 @@ FOOTPRINT = {"ram_gb": 1.0, "threads": 1.0, "scratch_gb": 1.0, "gpu_mb": 0.0}
 JOB_CLASS = "kanban-helper"
 RECORD_TRIES = 8            # writes of the record, 2 to 16 s apart, while the board is busy or away
 LOG_NAME = "kanban-helpers.log"
-#: No helper runs at a commit without this one: a helper's credential limits (hermes-agent 3031, t_953f80fb).
-LIMITS_COMMIT = "4ab4e54a83ebd54df0604aafd7e9a4c0104e3166"
+#: No helper runs at a commit without this one: a helper's credential limits, its config's too (hermes-agent 3031 and 3054).
+LIMITS_COMMIT = "91bfb4d99202c43bfda52e78a6ecbf2a64742b5e"
 
 
 class NoHelper(Exception):
@@ -180,6 +180,22 @@ def _counts(commits: Iterable[str]) -> str:
     return ", ".join(f"{n} on {commit[:12]}" for commit, n in Counter(commits).most_common()) or "none"
 
 
+def _rebuilt(req: dict, logins: dict[int, loop.Login]) -> dict[int, loop.Login]:
+    """Of these lanes, by their place in the request, those a helper that is sent all of them can make the address and
+    headers of: the host has nothing else to make them from. Asked again without one that cannot, whose variables are
+    then not sent either."""
+    while logins:
+        env = {name: value for login in logins.values() for name, value in login.env.items()}
+        with loop.sent_home(req["profile"], logins.values()) as sent:
+            there = {n: loop.lane_login(_task(req, req["routes"][n]), (sent, env)) for n in logins}
+        good = {n: login for n, login in logins.items()
+                if (got := there[n]) and (got.url, got.headers) == (login.url, login.headers)}
+        if len(good) == len(logins):
+            break
+        logins = good
+    return logins
+
+
 def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
     """The routes of the request a pool host can log in to, and the active hosts of :func:`builds` that serve the
     first of them. Both from what the worker loops' own placement reads."""
@@ -191,13 +207,23 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
              if h.name in green and h.state == "active" and req["profile"] in h.profiles]
     if not hosts:
         raise NoHelper(f"no active pool host for {req['profile']} (ready hosts: {_counts(green.values())})")
+    logins = {n: login for n, route in enumerate(req["routes"]) if (login := loop.lane_login(_task(req, route)))}
+    doors = {n: klh._door_hosts(login.url) for n, login in logins.items()}
+    made: dict[tuple[int, ...], dict[int, loop.Login]] = {}       # the lanes that open on a host -> those it can make
+    on = {h.name: tuple(n for n, serves in doors.items() if serves is None or h.name in serves) for h in hosts}
+    for opens in on.values():
+        if opens not in made:
+            made[opens] = _rebuilt(req, {n: logins[n] for n in opens})
     routes = []
-    for route in req["routes"]:
-        url = loop.login_url(_task(req, route))
-        serves = klh._door_hosts(url) if url else frozenset()
-        here = [h for h in hosts if serves is None or h.name in serves]
+    for n, route in enumerate(req["routes"]):
+        here = [name for name, opens in on.items() if n in made[opens]]
+        refused = [name for name, opens in on.items() if n in opens and n not in made[opens]]
+        if refused:
+            line(Path(req["home"]), "route refused", event=req["event_id"], card=req["task_id"], provider=route["provider"],
+                 hosts=",".join(refused),
+                 reason=json.dumps("a pool host cannot make its address or headers from what a helper is sent"))
         if here:
-            routes.append({**route, "hosts": [h.name for h in here]})
+            routes.append({**route, "hosts": here})
     if not routes:
         raise NoHelper("no pool host can log in to any of the helper's model lanes")
     return routes, [h for h in hosts if h.name in routes[0]["hosts"]]
@@ -248,7 +274,8 @@ def _release(rid: str) -> None:
 def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     """The start line's content: the worker loop's, with the helper's route and chain in place of the profile's, and of
     the profile's ``.env`` only what logs in to those: a helper reads text people outside the fleet wrote. Its config
-    holds no other credential either, and it has no memory store."""
+    holds no other credential either and no MCP server (its tools are the host's and three board reads), and it has no
+    memory store."""
     from agent.redact_home_files import masks_for_loop
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
@@ -258,14 +285,14 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     first, *rest = routes
     rest = [r for r in rest if stub.host in r["hosts"]]
     over = {"fallback_providers": [{"provider": r["provider"], "model": r["model"]} for r in rest], "fallback_model": None,
-            "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False}}    # no key for its store is sent
-    secrets: dict[str, str] = {}
-    for route in (first, *rest):
-        secrets |= (loop.lane_login(_task(req, route)) or ("", {}))[1]
+            "memory": {"provider": "", "memory_enabled": False, "user_profile_enabled": False},    # no key for its store is sent
+            "mcp_servers": {}, "dashboard": {}}     # servers and a login page it does not run, with their credentials
+    logins = [login for route in (first, *rest) if (login := loop.lane_login(_task(req, route)))]
+    secrets = {name: value for login in logins for name, value in login.env.items()}
     registry = _usage_registry_path()
     return {"commit": stub.commit, "task": req["task_id"], "env": secrets | own,
             "secret_names": sorted(secrets.keys() - own.keys()), "masks": masks_for_loop(hermes_home_key(home)),
-            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, secrets.values())).decode(),
+            "profile": req["profile"], "home": base64.b64encode(loop.home_tar(home, over, logins)).decode(),
             "slots": slot_view(), "meta": model_meta_view(), "plugin_views": plugin_views_to_send(),
             "registry": registry.read_text(encoding="utf-8-sig") if registry.is_file() else "",
             "helper": {"goal": req["goal"], "model": first["model"], "provider": first["provider"],

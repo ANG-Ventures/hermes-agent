@@ -572,11 +572,18 @@ def _import(state, profile):
     from hermes_cli import conversations, kanban_wakes
     state.unimported, state.unlisted = set(), set()
     elsewhere: set[str] = set()     # deferred on another file than the one the board opens now
+    added = existing = 0
     for key, row in list(state.rows.items()):
         if row.get("wake_refs") and not row.get("has_legacy_wake"):
+            existing += 1
             continue
         try:
-            state.rows[key] = kanban_wakes.import_pending(row, profile)
+            imported = kanban_wakes.import_pending(row, profile)
+            if imported.pop("_import_added", False):
+                added += 1
+            elif imported.get("wake_refs"):
+                existing += 1
+            state.rows[key] = imported
         except conversations.ConversationStoreUnavailable:
             state.unimported.add(key)
             state.unlisted.add(key)
@@ -615,6 +622,7 @@ def _import(state, profile):
         except OSError:
             state.unsaved = True  # the board already owns the imported rows
     state.prepared = not state.unimported and not stored["unread"]
+    logger.info("pending import: added=%d existing=%d retry=%d", added, existing, len(state.unimported))
 
 
 def _ended_with_board(state, key, row) -> bool:

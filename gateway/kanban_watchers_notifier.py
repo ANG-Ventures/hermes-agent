@@ -533,8 +533,9 @@ def _claim_batch(conn, sub, how, wake, inside=None):
     return (*result, wake)
 
 
-async def take_wakes(d):
-    """Claim only at delivery, never while a batch waits behind other sends."""
+async def take_wakes(d, *, giving_up=False):
+    """Claim only at delivery, never while a batch waits behind other sends. ``giving_up``: to end the wakes with the
+    batch. One whose helper never started is left alone then: the owner's scan still delivers it."""
     plan = d.get("wake")
     if not plan:
         return
@@ -544,7 +545,8 @@ async def take_wakes(d):
         return
     held, waiting = {}, False
     if plan.get("recipient"):
-        held, waiting = await asyncio.to_thread(sub_op, d["board"], "notifier_wakes", sub, action="claim",
+        keep = {"reopen": False} if giving_up else {}
+        held, waiting = await asyncio.to_thread(sub_op, d["board"], "notifier_wakes", sub, action="claim", **keep,
                                                 recipient=plan["recipient"], event_ids=ids, boot_id=claimant_id())
     d["held"] = {int(i): ref for i, ref in held.items()}
     if plan["mode"] == "shadow":
@@ -717,8 +719,9 @@ def home_claim(items: list) -> dict:
             row: dict = {"i": i}
 
             def read(conn: Any, events: list, row: dict = row, task_id: str = item["task_id"]) -> None:
-                task = kb.get_task(conn, task_id)
-                row.update(events=[asdict(ev) for ev in events], task=asdict(task) if task else None)
+                task, result_files = _kbn().task_and_result_files(conn, task_id)
+                row.update(events=[asdict(ev) for ev in events], task=asdict(task) if task else None,
+                           result_files=result_files)
                 json.dumps(row)
 
             with boards.only(board, f"card {item['task_id']}"):
@@ -1148,7 +1151,7 @@ class _Collector:
             rows.append({"wake": got.get("wake"), "sub": {**item["sub"], "open_claim": got.get("claim")},
                          "old_cursor": got["old_cursor"],
                          "cursor": got["cursor"], "board": item["board"], "events": _readable_payloads(events),
-                         "task": task})
+                         "task": task, "result_files": got.get("result_files", True)})
         return kept, rows
 
     def _collect_at_home(self, pointer: Any) -> list[dict]:
@@ -1441,7 +1444,7 @@ class _Collector:
         sub = {**sub, "open_claim": _kbn().claim_text(old_cursor, cursor, how["stamp"])}
         events = _readable_payloads(events)
         try:
-            task = self.kb.get_task(conn, sub["task_id"])
+            task, result_files = _kbn().task_and_result_files(conn, sub["task_id"])
             extra, ask = self._local_inputs(slug, sub, events, task, auto=self.auto_on)
         except Exception:
             self._put_back(slug, sub, cursor, old_cursor, events)
@@ -1456,7 +1459,7 @@ class _Collector:
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
         return self._delivery({"wake": wake, "sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events,
-                               "task": task, "board": slug}, extra, facts)
+                               "task": task, "result_files": result_files, "board": slug}, extra, facts)
 
     def collect_board(self, ref: BoardRef) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
@@ -1856,7 +1859,8 @@ class _KanbanNotification:
             try:
                 await self.runner._deliver_kanban_artifacts(
                     adapter=adapter, chat_id=sub["chat_id"], metadata=metadata,
-                    event_payload=getattr(ev, "payload", None), task=self.task,
+                    event_payload=getattr(ev, "payload", None),
+                    task=self.task if self.d.get("result_files", True) else None,
                 )
             except Exception as art_exc:
                 logger.debug("kanban notifier: artifact delivery for %s failed: %s", self.task_id, art_exc)

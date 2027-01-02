@@ -1,7 +1,7 @@
 """t_bf2c4ade: a dead LOCAL claimer with no worker is released AT the launch bound.
 
 Measured on t_8b654880 (2026-11-09, run 66791): ``kanban admit`` claimed the card
-as ``mac-studio-m3u:4108`` (the CLI's own pid) and launched nothing. Inside the
+as ``<host>:4108`` (the CLI's own pid) and launched nothing. Inside the
 launch bound a manual ``reclaim`` was refused ``liveness_unprovable``, and that
 refusal extended the lease by a flat 120 s, which moved ``claim_expires`` BEFORE
 the bound. The TTL sweep then fired inside the bound and logged ``reclaim_deferred

@@ -13,6 +13,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
+from agent.fallback_notice import lane_name
 from agent.i18n import t
 from gateway.channel_pin import ignores_pick
 from gateway.config import Platform
@@ -525,11 +526,12 @@ class GatewayStatusCommandsMixin:
                 # record_notice=False: the runner's fallback notice is another turn's one-shot slot.
                 model, runtime = self._resolve_session_agent_runtime(
                     source=source, session_key=session_key, fallback=False, record_notice=False)
+                name = lane_name(runtime)
         except Exception:  # health: allow BLE001 -- /status is fail-open; the turn reports the error
             logger.debug("/status could not resolve the next turn's route", exc_info=True)
             return "", ""
-        # The agent records its runtime provider as the usage row's billing_provider.
-        return _clean_str(model), _clean_str(runtime.get("provider"))
+        # The usage row's billing_provider: the runtime provider, or a ``providers:`` entry's own name.
+        return _clean_str(model), _clean_str(name)
 
     async def _status_session_db_facts(self, session_id: str):
         """``(title, session_row, db_total_tokens, persisted_route)`` for /status; each fail-open.
