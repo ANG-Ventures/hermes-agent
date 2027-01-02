@@ -488,8 +488,11 @@ when it had not begun, and the reply says that it is not known whether it ran (`
 and a message that is typed again are new messages, and run. What this does not cover:
 
 - The computer is noted just after the send. A gateway killed in between does not know of it.
-- Messages joined into one turn are looked at one by one for a pool computer. The gateway cannot cut a
-  turn of its own, so there one that also holds something new runs whole.
+- Messages joined into one turn are looked at one by one for a pool computer, each with its own files
+  (`_files_apart`). When it cannot be told whose a piece of the text is (the words also stand in a
+  file's text, or `@file:` put text after them), the turn stays one delivery: the computer gets all of
+  it with a note of what was sent before, and the chat is not told. The gateway cannot cut a turn of
+  its own, so there one that also holds something new runs whole.
 
 The list comes from the two tables in `tests/fabric/test_accepted_input_rows.py`. Each case there
 that goes wrong is an expected failure with its number here, and the test fails when one is fixed, so

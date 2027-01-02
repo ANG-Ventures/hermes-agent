@@ -391,14 +391,88 @@ def _parts(session_id: str, one: inbound_record.Sent, what: str = "its text", ar
     return [{"id": _digest(f"{named}\ntext {version}"), "what": what}, *files]
 
 
-def _apart(message: str, words: list[str]) -> Optional[list[str]]:
-    """*message* cut into the text of each of the joined messages it is made of; None when it is not their *words* one
-    after the other. What stands before them (who writes, the channel's backlog) goes with the first."""
-    for between in ("\n", "\n\n"):
-        joined = between.join(words)
-        if all(words) and message.endswith(joined):
-            return [message[:len(message) - len(joined)] + words[0], *words[1:]]
-    return None
+#: How each adapter begins the text of a file it puts into a message, before the caption.
+_FILE_TEXT = "[Content of "
+
+
+def _said_at(text: str, words: list[str]) -> Optional[list[int]]:
+    """Where each of the *words*, in their order, stands in *text*: at its end, one after the other. A file's text can hold
+    the same words, so beside one each has to be found once. None when that cannot be told."""
+    for between in ("\n", "\n\n") if _FILE_TEXT not in text else ():
+        if text.endswith(joined := between.join(words)):
+            at = len(text) - len(joined)
+            return [at + len(between.join([*words[:number], ""])) for number in range(len(words))]
+    places = [text.find(one) for one in words]
+    ends = [place + len(one) for place, one in zip(places, words)]
+    once = all(text.count(one) == 1 and text[end:end + 1] in ("", "\n") for one, end in zip(words, ends))
+    return places if once and all(end < place for end, place in zip(ends, places[1:])) else None
+
+
+def _notes_apart(text: str, marks: dict[str, int], count: int) -> Optional[tuple[list[list[str]], str]]:
+    """The notes the preparation put before the words, by the message (of *count*) whose file each names, and the text
+    after them. *marks*: what names a file in *text* -> its message. A note ends with the paragraph that names its file;
+    what stands before it (a picture's description, a quote) goes with it. None when a paragraph names files of two."""
+    notes: list[list[str]] = [[] for _ in range(count)]
+    at, last = 0, None
+    for place, owner in sorted((text.find(mark), owner) for mark, owner in marks.items()):
+        if place < 0 or (place < at and owner != last):
+            return None
+        if place >= at:
+            end = text.find("\n\n", place)
+            end = len(text) if end < 0 else end
+            notes[owner].append(text[at:end])
+            at, last = end + 2, owner
+    return notes, text[at:]
+
+
+def _apart(text: str, words: list[str], marks: dict[str, int], files: set[int]) -> Optional[list[str]]:
+    """*text* cut into the text of each of the joined messages it is made of; None when it cannot be told whose a piece
+    is. *words*: what the sender of each wrote, "" only for one of those with *files*. *marks*: ``_notes_apart``. What
+    stands before the words (who writes, the channel's backlog) goes with the first of them; a file's text, with the one
+    message there that has a note of a file. An album has a caption that two items share once: it is of both."""
+    if not all(one or number in files for number, one in enumerate(words)) or (
+            found := _notes_apart(text, marks, len(words))) is None:
+        return None
+    cut, rest = found
+    noted = {number for number, its in enumerate(cut) if its}
+    first = {one: number for number, one in reversed(list(enumerate(words))) if one}
+    for spoken in ([number for number, one in enumerate(words) if one], sorted(first.values())):
+        if (places := _said_at(rest, [words[number] for number in spoken]) if spoken else []) is not None:
+            break
+    else:
+        return None
+    at, before = 0, -1
+    for number, place in zip([*spoken, len(words)], [*places, len(rest)]):
+        gap, its = rest[at:place], words[number] if number < len(words) else ""
+        if at == 0 and _FILE_TEXT not in gap:
+            cut[number if its else 0].append(gap + its)
+        else:
+            if gap.strip():
+                of = [one for one in noted if before < one <= number]
+                if len(of) != 1 or not (at == 0 or gap.lstrip().startswith(_FILE_TEXT)):
+                    return None
+                cut[of[0]].append(gap.strip("\n"))
+            if its:
+                cut[number].append(its)
+        at, before = place + len(its), number
+    for number, one in enumerate(words):
+        if one and number not in spoken:
+            cut[number].append(one)
+    return ["\n\n".join(filter(None, its)) for its in cut]
+
+
+def _files_apart(text: str, words: list[str], sent: Any, media: list[dict]) -> Optional[list[tuple[str, list[dict]]]]:
+    """The text (``_apart``) and the *media* of each of the joined messages *sent*. *text* names a file by what
+    ``stands`` for it. None when a file is of no message or of two, or the model is told nothing of one."""
+    owner = {str(path): number for number, one in enumerate(sent) for path in one.files}
+    given = {item["path"]: item.get("stands") for item in media}
+    if len(owner) != sum(len(one.files) for one in sent) or not given.keys() <= owner.keys():
+        return None
+    marks = {given.get(path) or path: number for path, number in owner.items() if given.get(path, "file")}
+    texts = _apart(text, words, marks, set(owner.values()))
+    if texts is None or any((mark in one) != (number == of) for mark, of in marks.items() for number, one in enumerate(texts)):
+        return None
+    return [(one, [item for item in media if owner[item["path"]] == number]) for number, one in enumerate(texts)]
 
 
 def _shown_media(text: str, media: list[dict]) -> str:
@@ -423,9 +497,9 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     """What is kept of a turn's message while it waits: the row the gateway's record gets when it is sent (the row
     a turn that runs here writes at its start, and the mark, ``owner``, by which every later writer knows it is
     written), and ``deliveries``, what the computer is sent: text, *media* (``_take_media``) and the names of what is
-    in them (``_parts`` of *persist*'s ``sent``). Messages that were joined into the turn are a delivery each where
-    the text can be cut, so the computer leaves out one it ran before; where it cannot, they are one delivery with
-    the names of all. A file the text names by its path goes with them (``_by_path``). None for a turn with no message
+    in them (``_parts`` of *persist*'s ``sent``). Messages that were joined into the turn are a delivery each, with
+    its own files, where the text can be cut (``_files_apart``), so one that was sent before is left out; where it cannot,
+    they are one delivery with the names of all. A file the text names by its path goes with them (``_by_path``). None for a turn with no message
     of its own. Row and text are masked as the agent of a turn that runs here masks them (the setting of the profile in
     scope: the chat's). Blocking."""
     media = list(media)
@@ -446,11 +520,11 @@ def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], per
     sending = {item["path"] for item in media}     # of no other file is the path kept: its name can hold a number
     parts = [[{name: value for name, value in part.items() if name != "path" or value in sending} for part in its]
              for its in parts]
-    texts = None
-    if len(sent) > 1 and not media and not any(one.files for one in sent):
-        texts = _apart(message, [inbound_record.row_content(one.words or "") for one in sent])
-    if texts:
-        deliveries = [_delivery(text, its) for text, its in zip(texts, parts)]
+    apart = None
+    if len(sent) > 1:
+        apart = _files_apart(told or "", [inbound_record.row_content(one.words or "") for one in sent], sent, media)
+    if apart:
+        deliveries = [_delivery(text, its, files) for (text, files), its in zip(apart, parts)]
     else:
         deliveries = [_delivery(told or "", [part for its in parts for part in its], media)]
     owner = _delivery("", [part for its in parts for part in its])["id"]

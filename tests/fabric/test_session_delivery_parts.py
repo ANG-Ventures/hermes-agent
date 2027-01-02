@@ -323,6 +323,80 @@ def test_a_text_that_cannot_be_cut_keeps_the_part_that_ran_and_says_so():
     assert new == [delivery["parts"][1]["id"]]
 
 
+def item(tmp_path, number, text, name="", inlined=None):
+    """A platform message, with a file of this name or none. *inlined*: the file's text, which its adapter put in."""
+    if not name:
+        return MessageEvent(text=text, source=DM, message_id=f"m{number}")
+    mime, kind = {"png": ("image/png", MessageType.PHOTO), "ogg": ("audio/ogg", MessageType.VOICE)}.get(
+        name[-3:], ("text/plain" if inlined else "application/pdf", MessageType.DOCUMENT))
+    event = MessageEvent(text=text, source=DM, message_id=f"m{number}", message_type=kind, media_types=[mime],
+                         media_urls=[document(tmp_path / "cache", f"doc_0123456789ab_{name}", name.encode())])
+    event.record_said(text)
+    if inlined:
+        event.text = "\n\n".join(filter(None, [f"[Content of {name}]:\n{inlined}", text]))
+        event.media_text_inlined = [True]
+    return event
+
+
+def prepared(monkeypatch, *events):
+    """The deliveries of *events* joined while a turn ran, with the text the gateway's own preparation makes of them: a
+    picture is described, a voice note is heard, a document is named."""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.run import GatewayRunner
+    from gateway.run_inbound_transcription import transcript_note
+
+    async def describe(**_asked):
+        return json.dumps({"success": True, "analysis": "A cat.\n\nIt sits on a mat."})
+    monkeypatch.setattr("tools.vision_tools.vision_analyze_tool", describe)
+    waiting = {}
+    for event in events:
+        merge_pending_message_event(waiting, "chat", event, merge_text=True)
+    joined, runner = waiting["chat"], GatewayRunner.__new__(GatewayRunner)
+    inbound_record.note_sent(joined)
+    of = {kind: [path for path, mime in zip(joined.media_urls, joined.media_types) if mime.startswith(kind)]
+          for kind in ("image", "audio")}
+    text = asyncio.run(runner._enrich_message_with_vision(joined.text, of["image"])) if of["image"] else joined.text
+    for path in of["audio"]:
+        text = runner._prepend_media_prefix(transcript_note("Hello.\n\nIt is me.", path), text)
+    text = runner._prepend_inbound_document_notes(joined, text)
+    return fabric_turn._entry("s", text, joined.message_id, {"sent": inbound_record.sent(joined)})["deliveries"]
+
+
+@pytest.mark.parametrize("messages", [
+    [("buy one ticket",), ("what is this?", "b.png")],
+    [("what is this?", "b.png"), ("buy one ticket",), ("", "c.png")],
+    [("", "b.ogg"), ("sum this up", "c.pdf"), ("buy one ticket",)],
+    [("buy one ticket",), ("sum this up", "c.txt", "a list\n\nof things"), ("and a coffee",)],
+    [("buy one ticket",), ("", "c.txt", "a list\n\nof things")],
+    [("", "c.txt", "a list"), ("buy one ticket",)],
+    [("the same", "b.png"), ("the same", "c.png")]],
+    ids=["a described picture", "pictures about a text", "a voice note and a document", "a file's text before its caption",
+         "a file's text at the end", "a file's text at the start", "one caption for two"])
+def test_each_joined_message_has_its_own_text_and_files(tmp_path, monkeypatch, messages):
+    """What the gateway says of a file stands before all of the words, and a file's own text before its caption."""
+    deliveries = prepared(monkeypatch, *(item(tmp_path, number, *one) for number, one in enumerate(messages, 1)))
+    alone = [prepared(monkeypatch, item(tmp_path, number, *one))[0] for number, one in enumerate(messages, 1)]
+
+    def shape(one):
+        text, files = one["message"], one.get("media", ())
+        for file in files:
+            text = text.replace(file["stands"], file["path"])
+        return one["id"], text, [file["path"] for file in files]
+    assert [shape(one) for one in deliveries] == [shape(one) for one in alone]
+
+
+@pytest.mark.parametrize("messages", [
+    [("yes", "b.pdf"), ("", "c.txt", "no\nyes")],
+    [("yes", "b.pdf"), ("go", "c.txt", "a list\nyes")],
+    [("look", "b.txt", "one"), ("", "c.txt", "two"), ("", "d.txt", "three")]],
+    ids=["a file ends with the words", "a file before a caption does", "two files' texts in a row"])
+def test_a_joined_turn_in_which_it_cannot_be_told_whose_a_text_is_stays_whole(tmp_path, monkeypatch, messages):
+    """No message is given another one's text: the turn is one delivery with the names of all, as before."""
+    [whole] = prepared(monkeypatch, *(item(tmp_path, number, *one) for number, one in enumerate(messages, 1)))
+    assert len(whole["parts"]) == sum(bool(one[0]) + (len(one) > 1) for one in messages)
+    assert len(whole["media"]) == sum(len(one) > 1 for one in messages)
+
+
 def test_a_join_keeps_each_messages_own_files_through_the_restart_spool_and_the_profiles_cache(tmp_path, monkeypatch):
     """Telegram notes each item as it came (its batch joins the files before it marks the join); a profile of its own
     moves them; a restart stores lists."""

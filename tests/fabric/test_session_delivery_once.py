@@ -13,12 +13,15 @@ import pytest
 
 from fabric.session import host as session_host
 from fabric.session import stub
-from gateway import fabric_turn, host_pin
+from gateway import fabric_turn, host_pin, inbound_record
 from gateway.inbound_record import Sent
+from gateway.platforms.base import merge_pending_message_event
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.run import GatewayRunner
 from run_agent import AIAgent
 from tests.fabric.handoff_rig import Computer, Stack
 from tests.fabric.test_placed_turn_record import answered, chat, killed_while_it_waits, sent_to, spoken_rows, users
-from tests.fabric.test_session_host import SID, Runner, grant
+from tests.fabric.test_session_host import ALICE, SID, Runner, grant
 from tests.fabric.test_session_host import Computer as FencedComputer
 from tests.fabric.test_session_placement_paths import persisted
 from tests.run_agent._run_agent_helpers import _mock_response
@@ -223,6 +226,53 @@ def test_messages_grouped_otherwise_after_a_move_run_only_where_they_were_sent(
         assert [what for _id, what in owed(tmp_path, session_id)] == [stub.DROPPED + "host-b"] * told
         where = fabric_turn.sent_where(tmp_path, session_id)
         assert sorted(where.values()) == ["host-b"] * len(before) + ["host-c"] * len(sent)
+    chat(tmp_path, monkeypatch, steps)
+
+
+def with_files(folder, turn, *messages):
+    """A turn of *messages*, each ``(text, file name or "")``, joined as the adapter joins what comes while a turn runs. The
+    model is given a picture itself; the text names a document by its path, as the gateway's preparation writes it."""
+    waiting, pictures = {}, []
+    for text, name in messages:
+        path, kind = str(folder / name), ("image/png", MessageType.PHOTO) if name.endswith(".png") else (
+            "application/pdf", MessageType.DOCUMENT)
+        if name:
+            (folder / name).write_bytes(name.encode())
+            pictures += [path] if name.endswith(".png") else []
+        merge_pending_message_event(waiting, "chat", MessageEvent(
+            text=text, source=ALICE, message_id=f"m {text or name}", message_type=kind[1] if name else MessageType.TEXT,
+            media_urls=[path] if name else [], media_types=[kind[0]] if name else []), merge_text=True)
+    event = waiting["chat"]
+    return turn(GatewayRunner._prepend_inbound_document_notes(event, event.text), [], message_id=event.message_id,
+                persist={"sent": inbound_record.sent(event)}, pictures=pictures)
+
+
+TICKET, PHOTO, PLAN = ("book a ticket", ""), ("what is this?", "b.png"), ("sum this up", "c.pdf")
+
+
+@pytest.mark.parametrize("before, again, sent", [
+    ([TICKET], [TICKET, PHOTO], [("what is this?", ["b.png"])]),
+    ([TICKET], [TICKET, PLAN], [("sum this up", ["c.pdf"])]),
+    ([TICKET], [TICKET, ("", "b.png")], [("", ["b.png"])]),
+    ([PHOTO], [PHOTO, TICKET], [("book a ticket", [])]),
+    ([PLAN], [PLAN, TICKET], [("book a ticket", [])]),
+    ([TICKET, PLAN], [PLAN, PHOTO, TICKET], [("what is this?", ["b.png"])])],
+    ids=["a new picture", "a new document", "a new picture with no words", "an old picture", "an old document",
+         "a new picture between two old ones"])
+def test_a_joined_message_with_a_file_is_left_out_after_a_move_like_any_other(tmp_path, monkeypatch, before, again, sent):
+    """Prism 0fc2145dcb5c, 67683b3c96d8: one file made all of the turn one delivery. The new computer was sent the old
+    message too, with a note not to do it again, and the chat was told nothing."""
+    async def steps(rig, store, key, session_id, turn):
+        await ran_on_host_b(rig, store, key, session_id, with_files(tmp_path, turn, *before))
+        following = with_files(tmp_path, turn, *again)
+        out = (await sent_to(rig, following, host="host-c"))["deliveries"]
+        assert [[item["name"] for item in one.get("media", ())] for one in out] == [files for _text, files in sent]
+        for one, (text, _files) in zip(out, sent, strict=True):
+            assert one["message"].endswith(text) and "Sent again" not in one["message"]
+            assert not [old for old, _name in before if old in one["message"]]
+        await async_wait_until(lambda: len(owed(tmp_path, session_id)) == 1, what="the line the chat is owed")
+        assert owed(tmp_path, session_id)[0][1] == stub.DROPPED + "host-b"
+        following.cancel()
     chat(tmp_path, monkeypatch, steps)
 
 
