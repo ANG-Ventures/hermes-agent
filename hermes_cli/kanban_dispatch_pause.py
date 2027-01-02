@@ -2,7 +2,8 @@
 
 ``hermes kanban dispatch-pause --reason R [--by WHO]`` writes the marker; ``hermes kanban dispatch-resume`` removes
 it. The gateway dispatcher reads it every tick through ``gateway.kanban_watchers_common._kanban_dispatch_allowed``
-(the same per-tick gate as the fleet ESTOP), so a pause or a resume applies on the next tick with no restart.
+(the same per-tick gate as the fleet ESTOP), and the standalone one (``kanban daemon --force``) reads the marker, so a
+pause or a resume applies on the next tick with no restart.
 
 Narrower than ``hermes pause`` (agent/estop.py), on purpose (t_86945556): running workers are left alone, and cron
 ticks and new gateway turns are untouched, so a containment pause never stops the watches that produce the signal.

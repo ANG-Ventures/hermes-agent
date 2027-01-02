@@ -7,6 +7,7 @@ than those, and the jobs that write the rest stay on the computer the board was 
     state/fleet-roles-runtime.json       each pool host's state (drained?)    fleet-host / fleet-pause, on a change
     var/placement/host-inventory.json    cores and threads as discovered      placement-collector, each collection
     state/loop-host-readiness.txt        the pool hosts that run a loop       loop-host-readiness, about every 9 min
+    state/fleet-pause/<host>/manifest.json, state/fwa/holds/<host>/*.json    the holds on a host, as fleet-pause writes them
     profiles/<worker>/                   what a loop is sent of a profile     the operator
 
 They keep one writer. The first home sends them to the board's home: once in the move, before the new home is asked
@@ -40,6 +41,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import tarfile
@@ -55,6 +57,8 @@ logger = logging.getLogger(__name__)
 
 ROLES_STATE = "state/" + roles_runtime.STATE_NAME
 FILES = ("fleet/fleet-roles.json", "var/placement/host-inventory.json", "state/loop-host-readiness.txt", ROLES_STATE)
+HOLDS = ("state/fleet-pause/*/manifest.json", "state/fwa/holds/*/*.json")       # what kanban_pause_hold reads
+_HOLD = re.compile(r"state/(?:fleet-pause/(?!\.)[^/]+/manifest|fwa/holds/(?!\.)[^/]+/(?!\.)[^/]+)\.json")
 STAMP = "home-files.json"           # <root>/kanban/: what this home was sent, and when it was last confirmed
 SENT = "home-files-sent.json"       # <root>/kanban/: this computer's last send to the board's home
 STALE_S = 300.0                     # a home not confirmed for this long places nothing
@@ -122,6 +126,11 @@ def _units(root: Path, *, profiles: bool) -> dict:
             units[rel] = {"digest": None}
             continue
         units[rel] = {"digest": _sha(data), "b64": base64.b64encode(data).decode()}
+    for path in (p for pattern in HOLDS for p in sorted(root.glob(pattern))):
+        with contextlib.suppress(FileNotFoundError):        # lifted just now
+            if _HOLD.fullmatch(rel := path.relative_to(root).as_posix()):
+                data = path.read_bytes()
+                units[rel] = {"digest": _sha(data), "b64": base64.b64encode(data).decode()}
     read_at, read = _profiles_read
     if profiles or time.monotonic() - read_at >= PROFILES_EVERY_S:
         read = {_PROFILE + name: _profile_unit(_profile_dir(name)) for name in _worker_profiles(root)}
@@ -294,14 +303,14 @@ def retired_names(profiles_dir: Path) -> set[str]:
     return {mark.parent.name.lower() for mark in Path(profiles_dir).glob(f"*/{RETIRED}") if retired(mark.parent)}
 
 
-def give_back(root: Path) -> list[str]:
+def give_back(root: Path, *, keep: bool = False) -> list[str]:
     """The board left this home: take back every profile the first home sent, so none of its ``.env`` stays on a
     computer that is no longer the board's home. Returns each ``.env`` that is still there: changed on this
-    computer, so it was not removed."""
+    computer, so it was not removed. ``keep``: remove nothing, only name them."""
     homes = [mark.parent for mark in sorted((root / "profiles").glob(f"*/{MARK}")) if not mark.parent.is_symlink()]
-    for home in homes:
+    for home in () if keep else homes:
         _retire_profile(root, home.name)
-    stamp = read_stamp(root)
+    stamp = {} if keep else read_stamp(root)
     if any(unit.startswith(_PROFILE) for unit in stamp.get("units") or {}):
         stamp["units"] = {unit: d for unit, d in stamp["units"].items() if not unit.startswith(_PROFILE)}
         _write(root / "kanban" / STAMP, (json.dumps(stamp, indent=2) + "\n").encode())
@@ -381,12 +390,30 @@ def _roles_state_lock(root: Path) -> Iterator[None]:
         os.close(fd)                    # releases it
 
 
+def _own_hold(root: Path, unit: str, sent: dict) -> str:
+    """Why the hold ``unit`` is not written over, or "": the file there is not what the last send wrote, so it was made or
+    changed here."""
+    path = root / unit
+    if not _HOLD.fullmatch(unit) or unit not in sent["content"] or not path.is_file() \
+            or _sha(path.read_bytes()) in (sent["digests"][unit], (read_stamp(root).get("units") or {}).get(unit)):
+        return ""
+    return f"{path} is a hold made or changed on this computer; it is not written over. Lift it here, or move the file away"
+
+
+def _lift_holds(root: Path, held: dict, now: dict) -> None:
+    """Remove the holds of ``held`` that the first home no longer has (``now``: its units); one changed here stays."""
+    for unit in (u for u in held if u not in now and _HOLD.fullmatch(u)):
+        with contextlib.suppress(FileNotFoundError):
+            if _sha((root / unit).read_bytes()) == held[unit]:
+                (root / unit).unlink()
+
+
 def _take_file(root: Path, unit: str, sent: dict, held: dict) -> str:
-    """Write or remove one of :data:`FILES` as it was sent; returns why not, or "". The drain state is judged and
+    """Write or remove one of :data:`FILES`, or a hold, as it was sent; returns why not, or "". The drain state is judged and
     written under its lock, so a drain made meanwhile is either seen here or written after this."""
     path, digest, content = root / unit, sent["digests"][unit], sent["content"].get(unit)
     with _roles_state_lock(root) if unit == ROLES_STATE else contextlib.nullcontext():
-        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else ""
+        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else _own_hold(root, unit, sent)
         if kept:
             return kept
         if digest is None:
@@ -404,10 +431,11 @@ def _take_file(root: Path, unit: str, sent: dict, held: dict) -> str:
 def check(root: Path, sent: dict) -> dict:
     """What :func:`take` would not write of ``sent`` on this home, with why; nothing is written."""
     files = {unit: f"{root / unit} is a directory where the first home has a file" for unit in sent["digests"]
-             if unit in FILES and (root / unit).is_dir()}
+             if (unit in FILES or _HOLD.fullmatch(unit)) and (root / unit).is_dir()}
+    holds = {unit: _own_hold(root, unit, sent) for unit in sent["digests"]}
     profiles = {unit: _take_profile(root, unit[len(_PROFILE):], content, "", dry=True)
                 for unit, content in sent["content"].items() if unit.startswith(_PROFILE)}
-    return {unit: why for unit, why in {ROLES_STATE: _drops_a_drain(root, sent), **profiles, **files}.items() if why}
+    return {unit: why for unit, why in {**holds, ROLES_STATE: _drops_a_drain(root, sent), **profiles, **files}.items() if why}
 
 
 def staged_path(root: Path, token: str) -> Path:
@@ -443,7 +471,7 @@ def take(root: Path, sent: dict, *, at: Optional[float] = None) -> dict:
     held, want = dict(stamp.get("units") or {}), {}
     for unit, digest in sent["digests"].items():
         content = sent["content"].get(unit)
-        if unit in FILES:
+        if unit in FILES or _HOLD.fullmatch(unit):
             why = _take_file(root, unit, sent, held)
         elif digest is None or not unit.startswith(_PROFILE):
             continue
@@ -458,6 +486,7 @@ def take(root: Path, sent: dict, *, at: Optional[float] = None) -> dict:
     for unit in held:
         if unit.startswith(_PROFILE) and unit not in sent["digests"]:
             _retire_profile(root, unit[len(_PROFILE):])
+    _lift_holds(root, held, sent["digests"])
     held = {unit: digest for unit, digest in held.items() if sent["digests"].get(unit)}
     stamp = {"from": sent.get("from") or "", "at": time.time() if at is None else at, "units": held, "want": want}
     _write(root / "kanban" / STAMP, (json.dumps(stamp, indent=2) + "\n").encode())

@@ -20,6 +20,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from agent import execution
 from hermes_cli import kanban_coordinator as kco
@@ -36,6 +37,7 @@ pytestmark = pytest.mark.platforms("posix")      # ssh, rsync and a /bin/sh stan
 
 REPO = Path(__file__).resolve().parents[2]
 REMOTE_CMD = f"{sys.executable} -m hermes_cli.main"
+BACKED_UP = "kanban:\n  home_backup_check: 'true'\n"        # a home that proves no backup is refused (kanban_move_fit)
 FAKE_SSH = """#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; -*) shift;; *) break;; esac; done
 home=$(cat "$FAKE_SSH_HOSTS/$1"); shift
@@ -66,6 +68,7 @@ def hosts(tmp_path, monkeypatch):
         if not root.exists():
             (root / "kanban").mkdir(parents=True)
             (root / "kanban" / "operator-token").write_text("synthetic-token")
+            (root / "config.yaml").write_text(BACKED_UP)
         (names / name).write_text(str(root))
         monkeypatch.setenv("HERMES_HOME", str(root))
         monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
@@ -122,7 +125,7 @@ def test_a_macos_root_is_rewritten_and_a_row_outside_it_is_left(tmp_path):
             ("/Users/alexgierczyk/.hermes/kanban/attachments/t_1/a%b_.txt",),
             ("/Users/alexgierczyk/.hermes-other/kanban/attachments/t_2/b.txt",),
             ("/tmp/elsewhere/c.txt",)])
-        assert kco._reanchor(conn, "/Users/alexgierczyk/.hermes", "/home/ace/.hermes") == (1, 2)
+        assert kco._reanchor(conn, "/home/ace/.hermes", [["/Users/alexgierczyk/.hermes", ""]]) == (1, 2)
         assert [r[0] for r in conn.execute("SELECT stored_path FROM task_attachments ORDER BY id")] == [
             "/home/ace/.hermes/kanban/attachments/t_1/a%b_.txt",
             "/Users/alexgierczyk/.hermes-other/kanban/attachments/t_2/b.txt", "/tmp/elsewhere/c.txt"]
@@ -868,7 +871,9 @@ def test_a_board_with_a_linear_checkpoint_is_writable_on_the_new_home(hosts, tmp
     Path(os.environ["FAKE_SSH_HOSTS"], "enrolled").write_text(str(home))
     (home / "kanban").mkdir(exist_ok=True)
     (home / "kanban" / "operator-token").write_text("synthetic-token")
-    (tmp_path / "b" / "config.yaml").write_bytes((home / "config.yaml").read_bytes())
+    config = yaml.safe_load((home / "config.yaml").read_text())
+    config.setdefault("kanban", {})["home_backup_check"] = "true"
+    (tmp_path / "b" / "config.yaml").write_text(yaml.safe_dump(config))
     kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD))
     b = hosts("b")
     with kbc.connect_closing() as conn:
@@ -1864,7 +1869,7 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
         (a / "config.yaml").write_text(f"kanban:\n  {setting}\n")
         with pytest.raises(kco.MoveRefused, match=f"nothing was changed.*{said}"):
             fitness.refuse_unfit(old, fitness.fit(a))
-    (a / "config.yaml").unlink()
+    (a / "config.yaml").write_text(BACKED_UP)
     fitness.refuse_unfit(old, {**fitness.fit(a), "guest_off": ""})     # where its placements are booked: test_kanban_home_files
     # the move asks both ends: b has no pool file, so the cards a places on h1 would wait there for ever
     with pytest.raises(kco.MoveRefused, match="not fit to be the board's home; nothing was changed.*name none there"):
@@ -1882,6 +1887,7 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
 @pytest.mark.slow_test(180, reason="two whole moves between homes, each several child processes; "
                                    "62 s measured on gpu-box at load 360")
 @needs_rsync
+@pytest.mark.slow_test(180, reason="four whole moves, each step a `hermes` process of its own; 59 to 95 s measured on a pool host at load 310")
 def test_the_board_comes_back_only_with_a_route_for_the_home_it_leaves(hosts):
     a = hosts("a")
     task = _card_with_file()

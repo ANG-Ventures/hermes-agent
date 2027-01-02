@@ -10688,7 +10688,7 @@ def run_daemon(
                             _rconn, note=f"kanban daemon load gate {load_gate.state}",
                         )
             with contextlib.closing(_kbc.connect()) as conn:
-                res = dispatch_once(conn, lock_wait_s=TICK_LOCK_WAIT_S,
+                res = dispatch_once(conn, lock_wait_s=TICK_LOCK_WAIT_S, may_dispatch=lambda: not _kdp.is_paused(),
                                     failure_limit=failure_limit, **caps, **gate_kwargs)
             if gate_ticks is not None:
                 # Placement 1b: publish kanban's reservations (no-op when
@@ -10718,7 +10718,7 @@ from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
 from hermes_cli.kanban_tick_steps import scope as _tick_scope, timed as _timed
 from hermes_cli import kanban_dispatch_start as _kds
-from hermes_cli import kanban_duet_credit as _duet
+from hermes_cli import kanban_dispatch_pause as _kdp, kanban_duet_credit as _duet
 from hermes_cli import kanban_dispatcher_gone as _kdg
 from hermes_cli.kanban_ready_turns import ReadyTurns, card_facts, claim_refusal, fallback_route_source, note_lane_route
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own

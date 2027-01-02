@@ -1109,7 +1109,16 @@ def clear_card(conn, task_id: str, operator: str) -> bool:
 
 def refuse_if_held(conn, task_id: str) -> None:
     """Layer 2: raise :class:`PauseHeld` for a card whose origin host is in a hold phase. Caller holds the txn;
-    the raise rolls it back, so nothing is written here (RC-P3-3: the caller records the refusal)."""
+    the raise rolls it back, so nothing is written here (RC-P3-3: the caller records the refusal).
+
+    First, for every claim that starts a worker: the board may have left this computer since ``conn`` was opened, and
+    the worker would start here and again on the new home. In the claim's transaction, so the last pack of a move
+    either sees the claim or comes before it (``kanban_coordinator._release_running``)."""
+    from hermes_cli.kanban_coordinator import refuse_if_away
+    from hermes_cli.kanban_db_connect import _main_db_file
+    db = _main_db_file(conn)
+    if db:
+        refuse_if_away(Path(db))
     if not enabled():
         return
     row = conn.execute("SELECT origin_host, status, body FROM tasks WHERE id = ?", (task_id,)).fetchone()

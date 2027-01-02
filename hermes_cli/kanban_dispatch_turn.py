@@ -104,7 +104,9 @@ def tick_lock(db_path: Path, wait_s: float,
     """The board's dispatch lock for one tick, waiting at most ``wait_s`` (0 = one try) with the turn held.
     Blocks the calling thread, so the gateway runs its tick off the event loop. ``may_dispatch`` is the pause
     gate the caller read before the tick; it is read again here, because a pause may have been set while this
-    board, or one before it in the same pass, waited."""
+    board, or one before it in the same pass, waited. So is where the board lives: the last pack of a board move holds
+    this lock (``kanban_move_guard.no_dispatch``), and a tick that gets it after that has a stale copy open."""
+    from hermes_cli.kanban_move_guard import closed
     start = time.monotonic()
     got = TickLock()
     with contextlib.closing(_Turn(db_path, wait_s)) as turn:
@@ -113,7 +115,7 @@ def tick_lock(db_path: Path, wait_s: float,
                 got.waited_s = time.monotonic() - start
                 if held:
                     turn.close()  # the turn is for waiting: admits queue on the board lock again
-                    got.held = may_dispatch is None or may_dispatch()
+                    got.held = (may_dispatch is None or may_dispatch()) and not closed(db_path)
                     got.paused = not got.held
                     yield got
                     return

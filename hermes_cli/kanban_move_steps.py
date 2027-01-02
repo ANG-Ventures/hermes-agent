@@ -21,10 +21,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
 import shlex
+import shutil
+import sqlite3
 import subprocess
 import time
 from contextvars import ContextVar
@@ -41,6 +44,8 @@ ASK_S = 300                # asking one end again over fresh connections: did it
 ASK_ONCE_S = 60            # one of those questions
 ASK_PAUSE_S = 5            # between two of them
 TELL_S = 120               # telling one computer where the board is now
+TICK_S = 240               # the last pack waits so long, board still open, for a dispatcher tick to hand the board back
+STUCK_S = TAKE_S + 2 * ASK_S      # no move is still at work so long after the old home was told that the new one is asked
 OPERATOR_TOKEN = "KANBAN_OPERATOR_TOKEN"
 WAITED = frozenset({"unpack", "settle"})      # steps of the new home that are waited for so long and no longer, also on this computer
 GATED = frozenset({"consent", "files-out", "pack"})      # asked of the home that gives the board: sent with the operator's token
@@ -152,6 +157,95 @@ def drop_on_disk(path: Path) -> None:
         _to_disk(path.parent)
 
 
+def keep_whole(files: dict, kept: Path) -> None:
+    """``{file: its place below kept}`` into the directory ``kept``, which is there with all of them or not at all. One
+    that is there already is left alone. The files stay where they are too (a hard link, or a copy from another disk)."""
+    if kept.is_dir():
+        return
+    part = kept.with_name(f"{kept.name}.part")
+    for source, place in files.items():
+        (part / place).parent.mkdir(parents=True, exist_ok=True)
+        (part / place).unlink(missing_ok=True)      # of a try that died here: nothing had left its place yet
+        try:
+            os.link(source, part / place)
+        except OSError:
+            shutil.copy2(source, part / place)
+            _to_disk(part / place)
+    part.mkdir(parents=True, exist_ok=True)
+    os.rename(part, kept)
+    _to_disk(kept.parent)
+
+
+# What a board's rows say about the computer they were written on, and whether the board changed after its last copy.
+
+CARRIED = ("kanban/attachments/", "kanban/boards/")      # below a home: the attachment files a move copies
+HASHED_ROWS = 50_000       # a table with more rows is told apart by its count and newest row: 12 s for a whole board, 5 s so
+
+
+def below(path: str, known: Sequence) -> Optional[str]:
+    """The place below the kanban home that ``path`` names, by the first of ``known`` (:func:`spellings`) it lies in."""
+    for there, rel in known:
+        if path.startswith(there.rstrip("/") + "/"):
+            return f"{rel}/{path[len(there.rstrip('/')) + 1:]}".lstrip("/")
+    return None
+
+
+def spellings(root: Path) -> list:
+    """``[directory, its place below the home]``, the deepest first: the home as it is named, and every directory of
+    the board's files by the path it resolves to. A row holds the resolved one, so a home or a board directory that is a
+    link (a big disk) is found in its rows only by this."""
+    known = [[str(root), ""]]
+    boards = root / "kanban" / "boards"
+    homes = [*sorted(boards.glob("*")), *sorted(boards.glob("_archived/*"))]
+    for place in (root, root / "kanban", root / "kanban" / "attachments", boards, *homes, *(b / "attachments" for b in homes)):
+        rel, real = str(place.relative_to(root)).removeprefix("."), str(place.resolve())
+        if place.is_dir() and below(real + "/", known) != rel + "/" * bool(rel):
+            known = sorted([*known, [real, rel]], key=lambda k: -len(k[0]))
+    return known
+
+
+def not_carried(root: Path, dbs: Sequence[Path], known: Sequence = ()) -> dict:
+    """``{"rows", "such_as"}`` of the attachment rows whose file a move does not copy: outside this home, or below it
+    where no board keeps files. On the new home they would open nothing. ``known``: the home's :func:`spellings`, when
+    ``root`` holds copies of its databases. Each row is named with its board: the numbers of two boards are alike."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    known, found = known or spellings(root), []
+    for db in dbs:
+        with contextlib.closing(connect_tracked(db)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            found += [f"{db.relative_to(root)}: {task} attachment {row}: {path}"
+                      for row, task, path in conn.execute("SELECT id, task_id, stored_path FROM task_attachments")
+                      if not (below(path or "", known) or "").startswith(CARRIED)]
+    return {"rows": len(found), "such_as": found[:3]}
+
+
+def prints(db: Path) -> dict:
+    """``{table: text}`` that an edit in place changes too, for every table with rows but SQLite's and Litestream's own
+    (its copy of this file writes there): the row count, the newest rowid and a hash of the content; of a table with more
+    than :data:`HASHED_ROWS` rows that is not the cards', a hash of its newest row."""
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    out = {}
+    with contextlib.closing(connect_tracked(db)) as conn:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")           # one state of the database for all tables
+        for name, sql in conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name").fetchall():
+            conn.text_factory = bytes       # text that is not UTF-8 is content like any other
+            if name.startswith(("sqlite_", "_litestream_")) or str(sql).upper().startswith("CREATE VIRTUAL"):
+                continue
+            table = '"' + name.replace('"', '""') + '"'
+            rows, newest = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], ""
+            with contextlib.suppress(sqlite3.OperationalError):     # a table WITHOUT ROWID has none
+                newest = conn.execute(f"SELECT MAX(rowid) FROM {table}").fetchone()[0]
+            digest = hashlib.blake2b(digest_size=8)
+            whole = name == "tasks" or rows <= HASHED_ROWS
+            if whole or newest != "":
+                for row in conn.execute(f"SELECT * FROM {table}" + ("" if whole else f" WHERE rowid = {newest}")):
+                    digest.update(repr(row).encode("utf-8", "surrogatepass"))
+            if rows:
+                out[name] = f"{rows}/{newest}/{digest.hexdigest()}"
+    return out
+
+
 class End:
     """One end of a move: this computer (``ssh`` empty) or one reached by ssh."""
 
@@ -195,30 +289,42 @@ def _flags(argv: tuple) -> dict:
     return out
 
 
-def _rsync(src: End, dst: End, src_dir: str, dst_dir: str, *, rules: tuple = (), staged: bool = False) -> None:
+def _openrsync(end: End) -> bool:
+    """Whether ``rsync`` there is macOS's own."""
+    with contextlib.suppress(*LOST):
+        ask = [*LINK, end.ssh, "rsync --version"] if end.ssh else ["rsync", "--version"]
+        return "openrsync" in _step(ask, f"{end.ssh or 'here'}: rsync --version", ASK_ONCE_S).stdout
+    return False
+
+
+def _rsync(src: End, dst: End, src_dir: str, dst_dir: str, *, rules: tuple = (), staged: bool = False, first: bool = False) -> None:
     """``src_dir``'s content into ``dst_dir``. Attachments are never deleted on the far side: a file is written once,
     and a home that had the board before may hold files the other never saw. A staging directory becomes the same as
-    the source, compared by content: two snapshots a second apart can have one size and one mtime."""
+    the source, compared by content: two snapshots a second apart can have one size and one mtime. ``first``: the board
+    is in use, and a file may vanish while it is read. GNU rsync answers 24 to that; macOS's own has no such answer and
+    says 23, as for any file it could not send. The last pass sends such a file or fails."""
     src.shell(f"mkdir -p {shlex.quote(src_dir)}")
     dst.shell(f"mkdir -p {shlex.quote(dst_dir)}")
     argv = ["rsync", "-a", "--copy-dirlinks", "-e", " ".join(LINK), *rules, *(["--delete", "--ignore-times"] if staged else []),
             src.at(src_dir + "/"), dst.at(dst_dir + "/")]
     done = _step(argv, f"rsync of {src_dir}", COPY_S)
-    if done.returncode not in (0, 24):      # 24: a file vanished while it was read; the final pass runs with no writer
+    vanished = done.returncode == 24 or done.returncode == 23 and first and (_openrsync(src) or _openrsync(End()))
+    if done.returncode and not vanished:
         raise MoveRefused(f"rsync of {src_dir} failed (rc {done.returncode}): {done.stderr.strip()[-600:]}")
 
 
-def _copy(src: End, dst: End, src_root: str, dst_root: str, token: str, kept: Sequence[str] = ()) -> None:
+def _copy(src: End, dst: End, src_root: str, dst_root: str, token: str, kept: Sequence[str] = (), *,
+          first: bool = False) -> None:
     """Everything waits in the move's staging directory for :func:`unpack`, so a move that is refused leaves nothing
     on the new home and writes over nothing there. An attachment the new home already has (it had the board before)
     is not sent again, nor are the archives the last pack ``kept`` from the first one."""
     from hermes_cli.kanban_coordinator import BOARD_ATTACHMENTS, BOARD_FILES, STAGING, _inbox
     inbox = str(_inbox(Path(dst_root), token))
-    _rsync(src, dst, f"{src_root}/kanban/attachments", f"{inbox}/attachments",
+    _rsync(src, dst, f"{src_root}/kanban/attachments", f"{inbox}/attachments", first=first,
            rules=(f"--compare-dest={dst_root}/kanban/attachments",))
-    _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards",
+    _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards", first=first,
            rules=(f"--compare-dest={dst_root}/kanban/boards", *BOARD_ATTACHMENTS))
-    _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards", rules=BOARD_FILES, staged=True)
+    _rsync(src, dst, f"{src_root}/kanban/boards", f"{inbox}/boards", rules=BOARD_FILES, staged=True, first=first)
     _rsync(src, dst, f"{src_root}/kanban/{STAGING}/out", f"{inbox}/db", staged=True,
            rules=tuple(f"--exclude=/{name}" for name in kept))      # an excluded file is not deleted there either
 
