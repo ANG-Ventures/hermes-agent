@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from session_rules.turns import MESSAGE_UID
+
 N_AGENTS = 200
 # The newest engine may still be alive (the hook's weak fallback, the active
 # engine registry) plus slack for a background maintenance connection.
@@ -98,16 +100,21 @@ def test_agent_build_and_evict_cycles_keep_lcm_db_handles_bounded(lcm_home):
 
 def test_the_hook_closes_the_engine_it_builds_for_a_session_without_one(lcm_home):
     (lcm_home / "config.yaml").write_text("context:\n  engine: lcm\n", encoding="utf-8")
+    from plugins.context_engine.lcm.db_bootstrap import join_background_integrity_scans
+
     _load_lcm_engine().shutdown()
     (hook,) = _lcm_post_llm_hooks()
     gc.collect()
+    join_background_integrity_scans(30)  # an index check has the file open too, for as long as it runs
     before = _open_handles_on(lcm_home / "lcm.db")
-    history = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    history = [{"role": "user", "content": "q", MESSAGE_UID: "q" * 32},
+               {"role": "assistant", "content": "a", MESSAGE_UID: "a" * 32}]
     gc.disable()  # closed by the hook, not by the collector
     try:
         for i in range(3):
             hook(conversation_history=history, session_id=f"no-engine-{i}", platform="")
         hook(conversation_history=history, session_id="", platform="")  # no id to store it under
+        join_background_integrity_scans(30)
         assert _open_handles_on(lcm_home / "lcm.db") == before
     finally:
         gc.enable()

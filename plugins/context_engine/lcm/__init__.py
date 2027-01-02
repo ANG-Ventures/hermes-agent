@@ -10,7 +10,9 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
+import weakref
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -433,33 +435,51 @@ def _forget_moved(moved, session_ids, budget_s: float, still_deleted) -> bool:
         return moved.forget(session_ids, budget_s, still_deleted)
 
 
+# One lock for each session that is being stored without an engine; it goes when the last turn end lets go of it.
+_TURN_END_LOCKS: weakref.WeakValueDictionary[tuple[str, str], threading.Lock] = weakref.WeakValueDictionary()
+_TURN_END_LOCKS_GUARD = threading.Lock()
+
+
+def _turn_end_lock(hermes_home: str, session_id: str) -> threading.Lock:
+    """Two turn ends of one session can overlap although its turns do not: the host leaves a hook that runs longer than
+    `plugins.hook_callback_timeout` behind, still running, and goes on with the session's next turn (t_58e9ec8c)."""
+    with _TURN_END_LOCKS_GUARD:
+        return _TURN_END_LOCKS.setdefault((hermes_home, session_id), threading.Lock())
+
+
 def _store_without_engine(session_id: str, history: list, hermes_home: str, *, platform: str, conversation_id: str) -> None:
     """Store a turn of a session that has no LCM engine, under its own id, with an engine that lives for this call only
-    (t_843e8f7c). Another agent's engine is never used for it: that mixed two chats (t_5bf22b96)."""
+    (t_843e8f7c). Another agent's engine is never used for it: that mixed two chats (t_5bf22b96). A message without a
+    host id is not stored: nothing tells whether an earlier turn end stored it, so it would be stored every turn."""
     from hermes_cli.config import load_config_readonly
 
     from .aux_session import _delegate_child
     from .config import LCMConfig, one_config_read
     from .engine import LCMEngine
-    from .host_uid import first_time
+    from .host_uid import first_time, is_projected_orphan, uids_of
 
     # The hook outlives the engine that registered it: LCM can be switched off by now. A delegate child is not stored.
     selected = (load_config_readonly().get("context") or {}).get("engine")
     if str(selected or "").strip() != "lcm" or _delegate_child() is not None:
         return
-    with one_config_read():
-        # By id: each turn compares the history anew, and after the built-in compressor has shortened it, a comparison by
-        # text finds no start and stores the whole of it again every turn.
-        # Not registered: another turn end of this session would take it, and find it closed.
-        engine = LCMEngine(config=replace(LCMConfig.from_env(), replay_identity="uid"), hermes_home=hermes_home,
-                           registers=False)
-    try:
-        if first_time(engine._store, "no engine", session_id):
-            logger.warning("LCM session=%s has no engine of its own: its turns are stored at their end only", session_id)
-        engine.on_session_start(session_id, platform=platform, conversation_id=conversation_id or None)
-        engine.ingest(history)
-    finally:
-        engine.shutdown()
+    with _turn_end_lock(hermes_home, session_id):
+        with one_config_read():
+            # By id: each turn compares the history anew, and after the built-in compressor has shortened it, a comparison
+            # by text finds no start and stores the whole of it again every turn.
+            # Not registered: another turn end of this session would take it, and find it closed.
+            engine = LCMEngine(config=replace(LCMConfig.from_env(), replay_identity="uid"), hermes_home=hermes_home,
+                               registers=False)
+        try:
+            if first_time(engine._store, "no engine", session_id):
+                logger.warning("LCM session=%s has no engine of its own: its turns are stored at their end only", session_id)
+            without_id = sum(not uids_of(msg) and not is_projected_orphan(msg) for msg in history)
+            if without_id and first_time(engine._store, "no engine, no ids", session_id):
+                logger.warning("LCM session=%s has no engine of its own, and %d of its %d messages have no host id: "
+                               "messages without one are not stored", session_id, without_id, len(history))
+            engine.on_session_start(session_id, platform=platform, conversation_id=conversation_id or None)
+            engine.ingest([msg for msg in history if uids_of(msg)])
+        finally:
+            engine.shutdown()
 
 
 @lru_cache(maxsize=1)
