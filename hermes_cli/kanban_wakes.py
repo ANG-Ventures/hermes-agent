@@ -503,6 +503,8 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
     # completed multi-board import resumes at the first unmarked board, before dispatch.
     conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
     if importing and not again and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
+        if budgets is not None:   # older code marked the board after its claims alone
+            _checkpoint(conn, profile, "budgets", budgets, seed=True)
         return
     if budgets is not None:
         _checkpoint(conn, profile, "budgets", budgets)
