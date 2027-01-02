@@ -89,6 +89,8 @@ def make_legacy(db: Path) -> None:
         conn.execute(f"DROP TABLE IF EXISTS {table}")
     conn.execute("DROP TRIGGER IF EXISTS trg_tasks_kind_fixed")
     conn.execute("DROP TRIGGER IF EXISTS trg_tasks_unit_insert")
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND sql LIKE '%task_waits%'").fetchall():
+        conn.execute(f"DROP TRIGGER {name}")
     conn.execute("DROP TRIGGER IF EXISTS tasks_review_handoff")   # reads task_runs.role; opening the board puts it back
     for group in (D2_COLUMNS, D3_COLUMNS):
         for table, names in group.items():
@@ -97,6 +99,15 @@ def make_legacy(db: Path) -> None:
     conn.execute("DROP TABLE IF EXISTS kanban_initialization")
     conn.commit()
     conn.close()
+
+
+def placed(conn: sqlite3.Connection, task_id: str) -> str:
+    """The card's text with its placement as the rows have it: their lines first, then the text without its own."""
+    from hermes_cli import kanban_db_attrs as attrs
+
+    body = conn.execute("SELECT body FROM tasks WHERE id=?", (task_id,)).fetchone()[0] or ""
+    rest = [ln for ln in body.splitlines() if not ln.startswith(("host:", "requires:", "reach:"))]
+    return "\n".join([*attrs.placement_lines(attrs.requirements(conn, task_id)).splitlines(), *rest])
 
 
 def missing(conn: sqlite3.Connection, tables: dict, added: dict) -> dict:

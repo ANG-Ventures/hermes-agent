@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli.kanban_records_board import placed
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_host_capabilities as khc
@@ -169,7 +170,7 @@ def _tick(conn):
 
 
 def _body(conn, tid):
-    return conn.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()[0]
+    return placed(conn, tid)
 
 
 def test_tick_leaves_t84_blocked_and_wakes_the_owner_once(kanban_home):

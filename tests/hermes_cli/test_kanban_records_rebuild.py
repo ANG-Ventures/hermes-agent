@@ -1445,7 +1445,7 @@ def test_the_printed_commands_restore_a_blocked_review_with_no_history_left(boar
         kb.edit_task(c, parent, body=f'Follow-up: {tid}')   # such a link could not be made again (Prism 32740f7b75ae)
     kb.link_tasks(c, other, tid, kind='derived-from')   # holds nothing
     before = kb.parent_links(c, tid)
-    c.execute("DELETE FROM task_events WHERE kind='blocked'")
+    c.executescript("DELETE FROM task_events WHERE kind='blocked'; DELETE FROM task_waits")   # a board from before the wait rows
     assert rebuild('--open-cards') == 0
     out, behind = capsys.readouterr().out, 'of these, still held by a parent'
     assert (behind in out) == bool(parents)
@@ -1494,7 +1494,7 @@ def test_a_blocked_review_with_a_pruned_block_event_is_listed(board, tmp_path, c
         assert kb.claim_review_task(c, tid)
     for card in (tid, working):
         assert kb.block_task(c, card, kind='needs_input', reason='x')
-    c.execute("DELETE FROM task_events WHERE kind IN ('blocked','claimed')")   # by age: the claim is older
+    c.executescript("DELETE FROM task_events WHERE kind IN ('blocked','claimed'); DELETE FROM task_waits")   # by age: the claim is older
     for _ in range(2):
         assert rebuild('--open-cards', '--apply') == 0
         out = capsys.readouterr().out
@@ -1551,7 +1551,7 @@ def test_a_builder_named_during_a_block_stands_when_the_block_event_is_pruned(bo
     assert kb.assign_task(c, tid, 'builder-a') and kb.assign_task(c, tid, 'builder-b')
     if how == 'woke':
         assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
-    c.execute("DELETE FROM task_events WHERE id=(SELECT max(id) FROM task_events WHERE kind='blocked')")
+    c.executescript("DELETE FROM task_events WHERE id=(SELECT max(id) FROM task_events WHERE kind='blocked'); DELETE FROM task_waits")
     if how.endswith('left'):
         c.execute("DELETE FROM task_events WHERE task_id=? AND kind!='assigned'", (tid,))
 

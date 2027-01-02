@@ -230,10 +230,13 @@ def _apply_single(
         )
     if title_val is None and body_val is None:
         return DecomposeOutcome(task.id, False, "decomposer returned fanout=false with no title/body")
-    with kbc.connect_closing(board=board) as conn:
-        ok = kb.specify_triage_task(
-            conn, task.id, title=title_val, body=body_val, assignee=assignee_val, author=author,
-        )
+    try:
+        with kbc.connect_closing(board=board) as conn:
+            ok = kb.specify_triage_task(
+                conn, task.id, title=title_val, body=body_val, assignee=assignee_val, author=author,
+            )
+    except ValueError as exc:   # the board refuses this text; the sweep goes on with the next card
+        return DecomposeOutcome(task.id, False, str(exc))
     if not ok:
         return DecomposeOutcome(task.id, False, "task moved out of triage before promotion")
     return DecomposeOutcome(task.id, True, "single task (no fanout)", fanout=False, new_title=title_val)

@@ -15,10 +15,8 @@ from gateway import kanban_owner_wake as ow
 from gateway.config import Platform
 from gateway.session import SessionSource
 from tests.gateway.test_kanban_owner_wake import CHAT, HUMAN, OTHER_CHAT, _blocked, _event, _tick, env
-from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
-from hermes_constants import get_hermes_home
 
 PR = "ANG-Ventures/hermes-home#21505"
 REASON = (
@@ -28,12 +26,6 @@ REASON = (
     "Why: it is the only landing blocker I know of besides CI.\n"
     "unblock_when: pr_merged:ANG-Ventures/hermes-home#21505")
 BUSY = "host cpu 93% busy (load1 56)"
-
-
-@pytest.fixture(autouse=True, params=["off", "on"])
-def waits_mode(request, env):  # health: allow F811 -- a pytest fixture
-    rec.switch(get_hermes_home(), waits=request.param)
-    return request.param
 
 
 @pytest.fixture
@@ -77,8 +69,8 @@ def test_block_on_an_operator_card_wakes_the_subscribed_session_when_the_host_is
 
 
 @pytest.mark.parametrize("why", [BUSY, None])
-def test_a_date_that_passes_under_a_start_hold_is_one_turn(env, gate, waits_mode, why):  # health: allow F811 -- a pytest fixture
-    """With waits on, the card goes back to its hold and asks for the release. With them off it starts."""
+def test_a_date_that_passes_under_a_start_hold_is_one_turn(env, gate, why):  # health: allow F811 -- a pytest fixture
+    """The card goes back to its hold and asks for the release."""
     gate["why"] = why
     due = int(time.time()) + 600
     tid = _operator_card(initial_status="blocked")
@@ -87,9 +79,9 @@ def test_a_date_that_passes_under_a_start_hold_is_one_turn(env, gate, waits_mode
     assert _tick(env) == []
     with kb.connect_closing() as conn:
         kb.wake_due_scheduled(conn, now=due)
-        assert kb.get_task(conn, tid).status == ("blocked" if waits_mode == "on" else "ready")
+        assert kb.get_task(conn, tid).status == "blocked"
     handled = _tick(env)
-    assert len(handled) == (waits_mode == "on")
+    assert len(handled) == 1
     assert all(tid in e.text and (why is None or "release the start hold" in e.text) for e in handled)
     assert len(_tick(env)) == len(handled), "one turn per date"
 

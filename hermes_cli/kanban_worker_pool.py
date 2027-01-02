@@ -1371,17 +1371,6 @@ def effective_pin(body: Optional[str], known_hosts: Iterable[str],
     return pin, ignored, False
 
 
-def note_dropped_studio_pin(card_id: str) -> None:
-    """One WARNING per card per 5 minutes for a dropped bare ``host: studio`` pin."""
-    now = time.monotonic()
-    key = f"studio-pin:{card_id}"
-    last = _ignored_pin_warned.get(key)
-    if last is None or now - last >= IGNORED_PIN_WARN_SECONDS:
-        _ignored_pin_warned[key] = now
-        _log.warning("kanban pool: card %s: bare `host: studio` dropped (no requires: reason the Studio serves); "
-                  "placed by FWA", card_id)
-
-
 def mint_studio_pin_note(body: Optional[str], fleet_dir: Path,
                          skills: Optional[Iterable[Any]] = None) -> Optional[str]:
     """``kanban create``'s line for a bare ``host: studio`` the dispatcher will drop (t_e604c0f9), else None. The

@@ -88,7 +88,7 @@ def test_gap_without_answers_is_refused_with_the_one_screen(operator):
             ksa.override(conn, tid, "studio-state", "reads the live board db")
     msg = str(e.value)
     assert "--elsewhere is required" in msg and "Pool hosts: ace-ai, ace-media, ci-box, nas-fleet" in msg
-    assert "requires: studio-state (the board)" in msg
+    assert "requires: studio-state" in msg
     assert "hermes kanban --board default create" in msg and "--idempotency-key studio-capgap:studio-state" in msg
     assert not ksa.ledger_path(operator).exists()
 

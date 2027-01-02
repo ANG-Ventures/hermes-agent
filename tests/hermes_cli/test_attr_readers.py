@@ -99,20 +99,6 @@ def test_a_body_row_from_an_example_is_not_a_no_pr_declaration(board, monkeypatc
         assert kanban_card_state._no_pr(board, tid) is declared
 
 
-def test_shadow_names_a_card_once(board, monkeypatch, caplog):
-    first, second = (kb.create_task(board, title=t, body='there is no PR yet\nSee src/a.py') for t in 'ab')
-    mode(monkeypatch, 'shadow')
-    for _ in range(3):
-        for tid in (first, second):
-            task = kb.get_task(board, tid)
-            survivor._no_pr(board, task, None)
-            base._task_scope(tid)
-            attrs.text_scope(task, [])
-    for tid in (first, second):
-        assert [r.getMessage() for r in caplog.records if tid in r.getMessage()] == [
-            f'records.attrs shadow: no_pr differs for {tid}', f'records.attrs shadow: scope_path differs for {tid}']
-
-
 @pytest.mark.parametrize('rollback', [False, True])
 def test_pending_terminal_resource_at_cutover(board, monkeypatch, rollback):
     from hermes_cli import kanban_attr_backfill

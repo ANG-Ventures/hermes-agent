@@ -425,7 +425,6 @@ def enforce_handoff(
     scope: Sequence[str],
     created_at: Optional[float],
     metadata: Optional[dict] = None,
-    scope_unread: Optional[str] = None,
 ) -> Optional[dict]:
     """Check every checkout in a worker's workspace; raise on a stale base.
 
@@ -433,8 +432,7 @@ def enforce_handoff(
     ``scratch`` and ``worktree`` workspaces are inspected: a ``dir:``
     workspace is a shared long-lived tree whose commits are not the card's.
     ``behind`` alone never refuses here -- the handoff freshness gate
-    updates a merely-behind PR on GitHub. ``scope_unread``: why the card's
-    scope could not be read; every checkout measured then fails.
+    updates a merely-behind PR on GitHub.
     """
     if not enabled() or not workspace_path or workspace_kind not in ("scratch", "worktree"):
         return None
@@ -446,10 +444,6 @@ def enforce_handoff(
     checked = [r for r in reports if not r.skipped]
     if not checked:
         return None
-    if scope_unread:
-        for r in checked:
-            r.failures.append(f"the card's declared scope cannot be read here ({scope_unread}), so these files were "
-                              "not checked against it; repair this Python environment (markdown-it-py)")
     failed = [r for r in checked if not r.ok]
     summary = {
         "checked": [

@@ -229,7 +229,8 @@ def test_backfill_requires_registry(board):
 
 
 def answer(c, author):
-    tid = kb.create_task(c, title='question', initial_status='blocked')
+    tid = kb.create_task(c, title='question')
+    assert kb.block_task(c, tid, kind='needs_input', reason='which one?\nunblock_when: ruling:which')
     kb.add_comment(c, tid, author, 'APOLLO RULED: proceed')
     return tid
 
@@ -311,6 +312,6 @@ def test_a_differing_answer_is_logged_once_per_block(board, caplog):
         return caplog.text.count('ruling differs')
 
     assert [logged(), logged()] == [1, 0]
-    assert kb.unblock_task(c, tid) and kb.block_task(c, tid, reason='again', kind='transient')
+    assert kb.unblock_task(c, tid) and kb.block_task(c, tid, reason='again\nunblock_when: ruling:which', kind='capability')
     kb.add_comment(c, tid, 'default', 'APOLLO RULED: proceed')
     assert [logged(), logged()] == [1, 0]

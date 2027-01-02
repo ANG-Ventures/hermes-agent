@@ -8,15 +8,12 @@ from tests.hermes_cli import kanban_records_board as rec
 from hermes_cli import kanban_db as kb, kanban_db_waits as waits
 
 PR = 'unblock_when: pr_merged:o/r#1'
-MODES = ['off', 'on']
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    home = rec.isolate(tmp_path, monkeypatch)
-    rec.switch(home, waits='on')
+    rec.isolate(tmp_path, monkeypatch)
     kb.init_db()
-    return home
 
 
 @pytest.fixture
@@ -27,6 +24,11 @@ def c(home):
 
 def held(c, **kw):
     return kb.create_task(c, title='held', assignee='worker', initial_status='blocked', **kw)
+
+
+def unwritten(c, tid):
+    """The card as a build with ``records.waits`` off left it: no wait row."""
+    c.execute('DELETE FROM task_waits WHERE task_id=?', (tid,))
 
 
 def tick(c, now=None):
@@ -54,26 +56,20 @@ def status(c, tid):
     return kb.get_task(c, tid).status
 
 
-@pytest.mark.parametrize('mode', MODES)
-@pytest.mark.parametrize('written', ['on', 'off'])   # the switch while the card was made and parked again
-def test_a_date_does_not_release_the_hold(c, home, mode, written):
-    """Live cards t_38910f5c and t_e0d6b443. Off starts the card on its date; on returns it to its hold."""
+@pytest.mark.parametrize('rows', [True, False])
+def test_a_date_does_not_release_the_hold(c, rows):
+    """Live cards t_38910f5c and t_e0d6b443: the date returns the card to its hold."""
     due = int(time.time()) + 600
-    rec.switch(home, waits=written)
     tid = held(c)
     assert kb.schedule_task(c, tid, wake_at=due)
     assert kb.set_schedule_wake(c, tid, wake_at=due + 60, actor='op') == (True, None)
-    rec.switch(home, waits=mode)
+    if not rows:
+        unwritten(c, tid)
     tick(c)
-    assert status(c, tid) == 'scheduled'
-    if mode == 'on':
-        assert kinds(c, tid) == ['start_hold', 'time']
+    assert (status(c, tid), kinds(c, tid)) == ('scheduled', ['start_hold', 'time'])
     tick(c, due + 60)
     said = [r[0] for r in c.execute("SELECT kind FROM task_events WHERE task_id=? ORDER BY id", (tid,))]
-    assert said.count('schedule_elapsed') == 1, 'the date is announced either way'
-    if mode == 'off':
-        assert status(c, tid) == 'ready'
-        return
+    assert said.count('schedule_elapsed') == 1
     for _ in range(2):
         tick(c, due + 120)
         assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
@@ -84,34 +80,28 @@ def test_a_date_does_not_release_the_hold(c, home, mode, written):
     assert (status(c, tid), kinds(c, tid)) == ('ready', [])
 
 
-@pytest.mark.parametrize('mode', MODES)
-def test_a_merge_named_by_a_new_reason_does_not_release_the_hold(c, home, monkeypatch, mode):
-    """Off starts the card when the PR merges."""
-    rec.switch(home, waits=mode)
+def test_a_merge_named_by_a_new_reason_does_not_release_the_hold(c, monkeypatch):
     tid = held(c)
     assert kb.block_task(c, tid, kind='capability', reason=PR)
     tick(c)
     merge(c, monkeypatch)
     tick(c)
-    if mode == 'off':
-        assert status(c, tid) == 'ready'
-    else:
-        assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
+    assert (status(c, tid), kinds(c, tid)) == ('blocked', ['start_hold'])
 
 
 @pytest.mark.parametrize('way', ['api', 'raw'])
-@pytest.mark.parametrize('switch', ['off', 'shadow'])
-def test_a_released_hold_does_not_come_back(c, home, way, switch):
+@pytest.mark.parametrize('rows', [True, False])
+def test_a_released_hold_does_not_come_back(c, way, rows):
     """Live cards t_9558630e, t_75aa14a0, t_91e6fea2 and t_de0f6886: released and parked again before a tick saw it."""
     tid = held(c)
-    rec.switch(home, waits=switch)
     if way == 'api':
         assert kb.unblock_task(c, tid)
     else:
         with sqlite3.connect(kb.kanban_db_path()) as raw:
             raw.execute("UPDATE tasks SET status='ready' WHERE id=?", (tid,))
     assert kb.block_task(c, tid, kind='capability', reason=PR)
-    rec.switch(home, waits='on')
+    if not rows:
+        unwritten(c, tid)
     tick(c)
     assert kinds(c, tid) == ['pr_merged']
     assert waits.reconcile(c, apply=False) == []
@@ -139,17 +129,15 @@ def test_a_reconcile_that_withdrew_the_hold_is_repaired(c):
 
 
 @pytest.mark.parametrize('moment', ['date', 'merge'])
-def test_a_repark_that_withdrew_the_hold_without_a_closer_did_not_release_it(c, home, monkeypatch, moment):
+def test_a_repark_that_withdrew_the_hold_without_a_closer_did_not_release_it(c, monkeypatch, moment):
     """How the code before t_b4c6350f closed the hold at shadow, whenever the card was parked again."""
     due = int(time.time()) + 600
-    rec.switch(home, waits='shadow')
     tid = held(c)
     if moment == 'date':
         assert kb.schedule_task(c, tid, wake_at=due)
     else:
         assert kb.block_task(c, tid, kind='capability', reason='land it', wait='pr_merged:o/r#1')
     c.execute("UPDATE task_waits SET state='withdrawn',closed_at=opened_at WHERE kind='start_hold'")
-    rec.switch(home, waits='on')
     if moment == 'merge':
         merge(c, monkeypatch)
     tick(c, due)
@@ -158,11 +146,10 @@ def test_a_repark_that_withdrew_the_hold_without_a_closer_did_not_release_it(c, 
 
 
 @pytest.mark.parametrize('release', ['merge', 'host', 'sweep'])
-def test_no_release_comes_before_the_first_repair(c, home, monkeypatch, release):
+def test_no_release_comes_before_the_first_repair(c, monkeypatch, release):
     """A card held while the switch was off has no row for its hold until it is repaired."""
-    rec.switch(home, waits='off')
     tid = held(c)
-    rec.switch(home, waits='on')
+    unwritten(c, tid)
     if release == 'host':
         assert kb.block_task(c, tid, kind='transient', reason='out of process slots')
         assert kb.requeue_host_transient_blocks(c, note='ok', now=int(time.time()) + 600) == []
@@ -203,11 +190,10 @@ def test_parents_still_release_a_hold_that_had_a_date(c):
 
 @pytest.mark.parametrize('assignee', ['worker', 'human:apollo'])
 @pytest.mark.parametrize('moment', ['date', 'merge', 'host'])
-@pytest.mark.parametrize('written', ['on', 'off'])   # the switch while the card was made and parked again
-def test_done_parents_released_the_hold_before_the_card_moves(c, home, monkeypatch, moment, assignee, written):
+@pytest.mark.parametrize('rows', [True, False])
+def test_done_parents_released_the_hold_before_the_card_moves(c, monkeypatch, moment, assignee, rows):
     """Prism 5a3961e75e40: a hold its parents released holds nothing back and asks the operator for nothing."""
     due = int(time.time()) + 600
-    rec.switch(home, waits=written)
     parent = kb.create_task(c, title='parent')
     tid = kb.create_task(c, title='held', assignee=assignee, initial_status='blocked', parents=[parent])
     if moment == 'date':
@@ -216,7 +202,8 @@ def test_done_parents_released_the_hold_before_the_card_moves(c, home, monkeypat
         assert kb.block_task(c, tid, kind='capability', reason=PR)
     else:
         assert kb.block_task(c, tid, kind='transient', reason='out of process slots')
-    rec.switch(home, waits='on')
+    if not rows:
+        unwritten(c, tid)
     assert kb.complete_task(c, parent, summary='done')
     if moment != 'date':
         tick(c)   # the tick repairs the waits after these two gates
@@ -250,7 +237,7 @@ def test_a_parent_opened_again_puts_the_hold_back(c):
 
 @pytest.mark.parametrize('assignee', ['worker', 'human:apollo'])
 @pytest.mark.parametrize('edge', ['blocks', 'after-merge', 'none'])
-def test_every_switch_gives_one_answer_for_a_hold_with_done_parents(c, home, caplog, edge, assignee):
+def test_every_switch_gives_one_answer_for_a_hold_with_done_parents(c, edge, assignee):
     """Live cards t_4b82d24a and t_d6ff3a71: the text called a hold sticky that its parents had released, then let the
     card go all the same. A person's card stays blocked because of its assignee, not because of the hold."""
     parent = kb.create_task(c, title='parent')
@@ -259,23 +246,12 @@ def test_every_switch_gives_one_answer_for_a_hold_with_done_parents(c, home, cap
         kb.link_tasks(c, parent, tid, kind=edge)
     kb.add_comment(c, tid, 'apollo', 'not before the other two land')
 
-    def sticky():
-        answers = set()
-        for mode in ('off', 'shadow', 'on'):
-            rec.switch(home, waits=mode)
-            assert waits.record_switch.mode('waits', fresh=True) == mode
-            answers.add(kb._has_sticky_block(c, tid))
-        return answers
-
-    assert sticky() == {True}
+    assert kb._has_sticky_block(c, tid)
     # complete_task promotes at once: read the answers between the parent's end and the tick.
     c.execute("UPDATE tasks SET status='done', completed_at=1 WHERE id=?", (parent,))
     if edge == 'after-merge':
         kb._append_event(c, tid, 'after_merge_released', {'parent': parent})
         c.execute("UPDATE task_links SET kind='derived-from' WHERE child_id=?", (tid,))
-    assert sticky() == {edge == 'none'}
-    rec.switch(home, waits='shadow')
-    assert waits.record_switch.mode('waits', fresh=True) == 'shadow'
+    assert kb._has_sticky_block(c, tid) == (edge == 'none')
     tick(c)
     assert status(c, tid) == ('ready' if edge != 'none' and assignee == 'worker' else 'blocked')
-    assert 'shadow difference' not in caplog.text

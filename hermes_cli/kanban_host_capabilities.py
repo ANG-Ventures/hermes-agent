@@ -663,6 +663,29 @@ def ssh_root_hits(body: Optional[str], cmap: CapabilityMap) -> List[Tuple[str, s
     return [(a, cmap.ssh_root[a]) for a in found]
 
 
+def ssh_root_refusal(body: Optional[str], skills: Iterable[str], requirements: Requirements,
+                     fleet_dir: Path) -> Optional[str]:
+    """Why a card whose text runs ``ssh <alias> ... sudo`` may not be stored, or None. Text places no card, so the
+    access has to be a ``requires`` row (or come with an attached skill); without it the card runs on a host that has
+    none. ``requires: none`` says the command is only quoted. No map, or a malformed one, refuses nothing (F11)."""
+    try:
+        cmap = load_map(fleet_dir)
+    except Exception:  # health: allow BLE001 -- as in kanban_requires_words: a broken map must not stop every create
+        return None
+    if cmap is None or not cmap.valid or requirements.none_declared:
+        return None
+    have = {cmap.canonical(w) for w in requirements.hard}
+    if cmap.index_error is None:
+        have |= {cmap.canonical(c) for s in skills or () if isinstance(s, str) for c in cmap.index.get(skill_key(s), ())}
+    missing = [(alias, cap) for alias, cap in ssh_root_hits(body, cmap) if cmap.canonical(cap) not in have]
+    if not missing:
+        return None
+    flags = " ".join(f"--requires {cap}" for cap in dict.fromkeys(cap for _, cap in missing))
+    return (f"the text runs sudo over ssh on {', '.join(alias for alias, _ in missing)}, and the card does not say it "
+            f"needs that access: add {flags}, so that it runs on a host that has it. "
+            "If the command is only quoted, add --requires none.")
+
+
 def served_ssh_root(ctx: Optional[CapabilityTick]) -> frozenset:
     """Aliases whose ssh-root access a pool capability carries this tick, so :func:`access_bound_cap`
     stops treating it as Studio-only: the capability is ENFORCED (a real hold, placed only on the hosts
@@ -707,8 +730,11 @@ def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap, *,
             for c in cmap.index.get(skill_key(s), ()):
                 reqs.append(Requirement(cap_of(c), HARD, SKILL, s))
     # ``ssh <alias> ... sudo`` on an alias a capability serves (t_79c2259b): HARD, like a declared word, because
-    # the work cannot run without that access. It is read from the command, so rows never replace it.
-    access = [Requirement(cap_of(cap), HARD, ACCESS, f"ssh-root:{alias}") for alias, cap in ssh_root_hits(body, cmap)]
+    # the work cannot run without that access. It is read from the command, so rows never replace it. A ``none`` row
+    # does: it says that the command is only quoted (:func:`ssh_root_refusal`).
+    quoted = requirements is not None and none
+    access = [Requirement(cap_of(cap), HARD, ACCESS, f"ssh-root:{alias}")
+              for alias, cap in (() if quoted else ssh_root_hits(body, cmap))]
     # Rows hold what a card declares. What its text implies (a skill it names, a ``sniff`` term) has no row: it follows
     # this tick's map, so it is read from the text with or without rows. Both must send a card that will use a browser
     # past a host without one (t_64d5f1e4).
@@ -814,14 +840,17 @@ def evaluate(body: Optional[str], skills: Iterable[str], ctx: Optional[Capabilit
             narrow = [r for r in reqs if r.strength == SOFT and r.cap in ctx.cmap.tool_gated
                       and any(r.cap in _host_caps(ctx, h) for h in ctx.pool_hosts)]
         reqs = [r for r in reqs if r.strength == HARD] + narrow
-    verdict = _evaluate(reqs, ctx, pin_host=pin_host, any_pin=any_pin)
+    # Root over ssh binds in ``warn`` too: with rows, portable() has no text rule left that keeps the card off a host
+    # without that access.
+    root = frozenset(map(ctx.cmap.canonical, ctx.cmap.ssh_root.values())) if requirements is not None else frozenset()
+    verdict = _evaluate(reqs, ctx, pin_host=pin_host, any_pin=any_pin, root=root)
     if narrow and not verdict.only:
-        verdict = _evaluate([r for r in reqs if r not in narrow], ctx, pin_host=pin_host, any_pin=any_pin)
+        verdict = _evaluate([r for r in reqs if r not in narrow], ctx, pin_host=pin_host, any_pin=any_pin, root=root)
     return verdict
 
 
 def _evaluate(reqs: List[Requirement], ctx: CapabilityTick, *, pin_host: Optional[str],
-              any_pin: bool) -> Verdict:
+              any_pin: bool, root: frozenset = frozenset()) -> Verdict:
     # An identity-only capability is never "satisfied by every pool host" for
     # an unpinned card: the Studio must not take it as portable overflow even
     # when the whole pool advertises it (spec v0.3 §3.4).
@@ -829,7 +858,7 @@ def _evaluate(reqs: List[Requirement], ctx: CapabilityTick, *, pin_host: Optiona
         not _satisfied(r.cap, ctx, pin_host)
         or (pin_host is None and (r.cap in ctx.cmap.identity_only
                                  or (r.cap in BROWSER_IDENTITY_CAPS and ctx.cmap.browser_remote))))]
-    enforced = [r for r in live if ctx.mode_of(r.cap) == ENFORCE]
+    enforced = [r for r in live if ctx.mode_of(r.cap) == ENFORCE or (r.strength == HARD and r.cap in root)]
     ignored: Tuple[Requirement, ...] = ()
     if ctx.body_mode == ADVISORY and pin_host is None:
         # A body-sniffed word whose capability no host may serve (identity-only,
@@ -849,7 +878,7 @@ def _evaluate(reqs: List[Requirement], ctx: CapabilityTick, *, pin_host: Optiona
                       and not any(r.cap in _host_caps(ctx, h) for h in ctx.pool_hosts))
         ignored += prose
         enforced = [r for r in enforced if r not in prose]
-    warned = [r for r in live if ctx.mode_of(r.cap) == WARN]
+    warned = [r for r in live if ctx.mode_of(r.cap) == WARN and not (r.strength == HARD and r.cap in root)]
     hard = _first([r for r in enforced if r.strength == HARD])
     soft = _first([r for r in enforced if r.strength == SOFT])
     # `host: any` overrides SOFT requirements (F12): they must not come back

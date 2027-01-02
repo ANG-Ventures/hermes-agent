@@ -6,7 +6,7 @@ import time
 import pytest
 
 from hermes_cli import kanban, kanban_db as kb, kanban_db_attrs as attrs
-from hermes_cli import kanban_db_waits as waits, kanban_parser, kanban_pr_gate
+from hermes_cli import kanban_db_waits as waits, kanban_parser
 from tests.hermes_cli import kanban_records_board as rec
 from tools import kanban_tools
 
@@ -54,55 +54,12 @@ def test_create(board, cli):
     assert [(a.name, a.value, a.source) for a in attrs.read_attrs(c, tid)] == [("requires", "docker", "flag")]
 
 
-@pytest.mark.parametrize("mode", ["shadow", "off"])
-@pytest.mark.parametrize("flag,value", [("--requires", "docker"), ("--host", "ci-a"), ("--reach", "ci-a")])
-def test_placement_gate(board, cli, mode, flag, value):
+def test_block(board, cli):
     home, c = board
-    rec.switch(home, attrs="on", placement=mode)
-    before = snapshot(c)
-    cli("create", "typed", flag, value, error="records.placement")
-    assert snapshot(c) == before
-
-
-@pytest.mark.parametrize("mode", ["on", "shadow"])
-def test_block(board, cli, mode):
-    home, c = board
-    rec.switch(home, waits=mode)
     tid = kb.create_task(c, title="park")
     cli("block", tid, "pending", "--wait", PR)
     wait, = waits.open_waits(c, tid)
     assert (wait.kind, wait.target) == ("pr_merged", "o/r#1")
-    if mode == "shadow":
-        assert kanban_pr_gate._gate_ref_text(wait.reason) == "o/r#1"
-
-
-@pytest.mark.parametrize("extra", [[PR, "--wait", "card_done:t_123"], ["pr_deployed:o/r#1"]])
-def test_shadow_refuses_lossy_inputs(board, cli, extra):
-    home, c = board
-    rec.switch(home, waits="shadow")
-    tid = kb.create_task(c, title="park")
-    before = snapshot(c)
-    cli("block", tid, "pending", "--wait", *extra, error="records.waits")
-    assert snapshot(c) == before
-
-
-@pytest.mark.parametrize("mode", ["shadow", "off"])
-@pytest.mark.parametrize("verb", ["schedule", "open", "close", "tool"])
-def test_wait_gate(board, cli, mode, verb):
-    home, c = board
-    tid = kb.create_task(c, title="park")
-    wid = waits.open_wait(c, tid, scope="review", kind="checks", target="o/r#1")
-    rec.switch(home, waits=mode)
-    before = snapshot(c)
-    at = str(int(time.time()) + 3600)
-    if verb == "tool":
-        data = json.loads(kanban_tools._handle_schedule(dict(task_id=tid, board="default", until=at, wait=[PR])))
-        assert "records.waits" in data.get("error", ""), data
-    else:
-        args = {"schedule": ["schedule", tid, "--at", at, "--wait", PR],
-                "open": ["waits", "open", tid, PR], "close": ["waits", "close", str(wid), "--reason", "x"]}
-        cli(*args[verb], error="records.waits")
-    assert snapshot(c) == before
 
 
 def test_timed_wake_honours_park_wait(board, cli):
@@ -145,16 +102,10 @@ def test_edit_and_manage(board, cli):
     assert attrs.requirements(c, tid).host is None
     cli("waits", "open", tid, "overlap:t_123")
     assert waits.open_waits(c, tid)[0].scope == "spawn"
-    rec.switch(home, attrs="off", placement="off", waits="off")
     assert "docker" in cli("attr", tid)
     assert "overlap" in cli("waits", tid)
     shown = cli("show", tid)
     assert "docker" in shown and "overlap" in shown
-    saved = snapshot(c)
-    cli("attr", "rm", tid, "requires", "docker", error="records.placement")
-    cli("edit", tid, "--repo", "a/b", error="records.attrs")
-    cli("attr", "set", tid, "scope", "src/c", error="records.attrs")
-    assert snapshot(c) == saved
 
 
 def test_studio_and_factory(board, cli, monkeypatch):
@@ -174,18 +125,6 @@ def test_tools_and_human_shape(board, monkeypatch):
     tid = kb.create_task(c, title="tools")
     args = dict(task_id=tid, board="default", reason="pending", kind="needs_input")
     assert "Need:" in json.loads(kanban_tools._handle_block(dict(args, wait=[PR, "ruling:q"])))['error']
-    before = snapshot(c)  # existing malformed-question refusal posts a comment
-    rec.switch(home, waits="off", attrs="on", placement="shadow")
-    assert "records.waits" in json.loads(kanban_tools._handle_block(dict(args, wait=[PR])))['error']
-    data = json.loads(kanban_tools._handle_create(dict(title="pin", assignee="coder", board="default",
-                                                       requires=["docker"], unhomed=True)))
-    assert "records.placement" in data.get("error", ""), data
-    assert snapshot(c) == before
-    rec.switch(home, waits="shadow")
-    assert "records.waits" in json.loads(kanban_tools._handle_block(
-        dict(args, wait=[PR], reason="unblock_when: card_done:t_12345678")))['error']
-    assert snapshot(c) == before
-    rec.switch(home, waits="on")
     result = json.loads(kanban_tools._handle_block(dict(args, wait=[PR, "pr_deployed:o/r#2"])))
     assert not result.get('error'), result
     assert [w.kind for w in waits.open_waits(c, tid)] == ['pr_merged', 'pr_deployed']

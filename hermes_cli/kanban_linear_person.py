@@ -43,6 +43,7 @@ REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
 # The last word of a hold's reason: only the person changed the text, and the board cannot take it (judge).
 UNTAKEN = "untaken"
 RELEASE_REFUSED = "linear_release_refused_text"
+REFUSE_SSH_ROOT = "linear_ssh_root"   # Linear's text needs root over ssh and the card does not say so
 LOST_RECORD = "linear_release_record_lost"   # only the board's side may be released: :func:`release_unrecorded`
 LOST_PERSON_EDITS = "linear_release_record_lost_person_edits"
 MISMATCH = "readback_mismatch"            # a hold: Linear took the send and does not show it, and no text says why
@@ -303,6 +304,8 @@ def takeable(conn: sqlite3.Connection, transport: Any, card: str, field: str, te
         if field == "body":
             kanban_close_on_main.check_body(text, "edit")
             kanban_studio_pin.prepare_body(text)
+            if kb.ssh_root_problem(conn, card, text):
+                return False
     except ValueError:
         return False
     return field not in {f for f, *_ in transport.refused_texts("card", card, {**state, field: text}, True)}
@@ -645,6 +648,16 @@ def release_unrecorded(transport: Any, card: str, rid: Optional[str], reason: st
                                   "of its values a person set. Edit the card to what should stand, then release it with "
                                   "--stands agent. Nothing changed")
     return transport.record_again(card, rid, held, reason)
+
+
+def refuse_body(conn: sqlite3.Connection, card: str, text: str, local: Optional[str], origin: bool) -> None:
+    """Refuse a ``linear-release --stands person`` whose Linear description ``text`` the card may not take over ``local``."""
+    if origin:
+        raise lo.LinearOutRefused(lo.REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
+                                  "'origin:' line; change that first line in Linear, then release again")
+    if text != local and (problem := kb.ssh_root_problem(conn, card, text)):
+        raise lo.LinearOutRefused(REFUSE_SSH_ROOT, f"refused: {card}'s Linear description cannot be taken: {problem} "
+                                  "Correct it in Linear or add the requirement to the card, then release again")
 
 
 def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, first: dict, stands: str) -> dict:

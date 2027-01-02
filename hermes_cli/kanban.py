@@ -1296,6 +1296,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 if (note := _krr.override_note(audit.get("retired", args.body), retired_ok, actor=_profile_author())):
                     kb.SqliteRecordStore(conn).add_comment(task_id, _profile_author(), note)
             task = kb.SqliteRecordStore(conn).get_task(task_id)
+            studio_derived = kb.studio_reason_added(conn, task_id)
             # Notice only when THIS call created the card and auto-added the
             # skill: an idempotent hit returns an older card whose created
             # event predates the watermark taken before the call.
@@ -1358,9 +1359,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 f"{d['id']} ({d['score']:.2f})" for d in dup_warning.get("duplicates", [])
             )
             print(f"\n⚠  similar card(s) created in the last 24h: {similar}", file=sys.stderr)
-        from hermes_cli.kanban_host_capabilities import declared_words
-        if ("studio-state" not in declared_words(getattr(args, "body", None))
-                and "studio-state" in declared_words(task.body)):
+        if studio_derived:
             print(f"placement: {task_id}: auto-derived requires: studio-state from CARD_NEEDS", file=sys.stderr)
         for warning in create_warnings(task).values():
             print(f"\n⚠  {task_id}: {warning}", file=sys.stderr)

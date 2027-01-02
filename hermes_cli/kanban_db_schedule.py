@@ -137,7 +137,7 @@ class NothingWakes(ValueError):
     """A park without a wake time and without an event gate."""
 
 
-def wait_input(wait, reason=None, *, block=False):
+def wait_input(wait, reason=None):
     """Build W1 opener data before changing status or ending a run."""
     from hermes_cli import kanban_db_waits as waits
 
@@ -145,9 +145,6 @@ def wait_input(wait, reason=None, *, block=False):
         return reason, {}
     if not isinstance(wait, (str, list)) or not wait:
         raise ValueError("expected --wait kind:target")
-    mode = waits.mode()
-    if mode != 'on' and not (block and mode == 'shadow'):
-        raise ValueError('--wait requires records.waits: on')
     specs = []
     for raw in [wait] if isinstance(wait, str) else wait:
         if not isinstance(raw, str) or len(raw.splitlines()) != 1:
@@ -156,14 +153,6 @@ def wait_input(wait, reason=None, *, block=False):
         if kind in waits._ONLY_SCOPE:
             raise ValueError('use waits open for a non-park wait')
         specs.append((kind, target))
-    if mode == 'shadow':
-        legacy = {'host_up', 'pr_merged', 'card_done', 'episode_closed', 'router_health',
-                  'ruling', 'event', 'obligation_resolved', 'placement_rule_cleared'}
-        kind, target = specs[0]
-        if (len(specs) != 1 or kind not in legacy or len(target.split()) != 1
-                or re.search(r'(?i)unblock_when[ \t]*:', reason or '')):
-            raise ValueError('records.waits: shadow supports one representable unblock_when line only')
-        reason = ((reason + '\n') if reason else '') + f'unblock_when: {kind}:{target}'
     return reason, {'waits': specs}
 
 
@@ -237,8 +226,6 @@ def find_unwoken_scheduled(
         if age >= int(threshold_seconds):
             out.append((tid, age))
     out.sort(key=lambda item: (-item[1], item[0]))
-    if waits.mode() != "on":
-        return out
     for tid, wake in conn.execute(
             "SELECT id, next_eligible_at FROM tasks WHERE status = 'scheduled' AND next_eligible_at <= ? "
             "ORDER BY next_eligible_at, id", (now - int(threshold_seconds),)).fetchall():
@@ -330,9 +317,9 @@ def schedule_task(
         wake_at = _kb.validate_wake_at(wake_at)
     with _kb.write_txn(conn):
         row = conn.execute("SELECT status, body, current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        if event is not None and (waits.mode() != 'on' or wake_at is not None):
-            raise ValueError('an event requires records.waits on and no deadline')
-        if wake_at is None and event is None and row and row['status'] == 'blocked' and waits.mode() == 'on':
+        if event is not None and wake_at is not None:
+            raise ValueError('an event takes no deadline')
+        if wake_at is None and event is None and row and row['status'] == 'blocked':
             waits.reconcile(conn, [task_id])
         if wake_at is None and event is None and not (row and has_event_gate(row["body"], conn, task_id)):
             raise NothingWakes("scheduled needs a wake time (--at or --now) or unblock_when: event:<name>")
@@ -349,7 +336,7 @@ def schedule_task(
             sql += " AND current_run_id = ?"
             params.append(int(expected_run_id))
         payload = {"reason": reason, "source_status": parked_from, "until": wake_at}
-        if wake_at is None and waits.mode() == 'on':
+        if wake_at is None:
             if not row or row['status'] not in ('todo', 'ready', 'running', 'blocked', 'review') or (
                     expected_run_id is not None and row['current_run_id'] != int(expected_run_id)):
                 return False

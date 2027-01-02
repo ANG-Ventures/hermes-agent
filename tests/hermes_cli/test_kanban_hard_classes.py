@@ -177,7 +177,7 @@ def test_fleet_ssh_soft_true_leaves_only_the_matrix(home):
 
 # -- AC-5 docker -----------------------------------------------------------------------
 
-DOCKER = "Bring the drill stack up: docker compose up -d, then run the e2e."
+DOCKER = "requires: docker (compose drill)\nBring the drill stack up: docker compose up -d, then run the e2e."
 
 
 def test_docker_waits_when_no_pool_host_advertises(home):
@@ -188,7 +188,7 @@ def test_docker_waits_when_no_pool_host_advertises(home):
         assert res.placement_waits[tid] == "requires_unsatisfied:docker"
         assert "spawned" not in _kinds(conn, tid)
         (comment,) = _comments(conn, tid)
-        assert comment.startswith("auto-pinned: docker (body ") and "host: studio" in comment
+        assert comment.startswith("auto-pinned: docker (requires: ") and "host: studio" in comment
 
 
 def test_docker_goes_only_to_the_advertising_host(home):
@@ -215,19 +215,6 @@ def test_docker_soft_true_no_advertiser_spawns_locally(home):
         tid = _card(conn, DOCKER)
         _res, spawned = _tick(conn)
         assert spawned == [(tid, "studio")]
-
-
-def test_docker_missing_from_sniff_routes_plain_portable(home):
-    """MUTATION (AC-5): delete docker from the sniff list -> plain portable to a
-    non-docker host, no auto-pin comment."""
-    def m(d):
-        d["capabilities"]["docker"]["sniff"] = []
-        d["hosts"]["ace-media"]["capabilities"].append("docker")
-    _map(home, m)
-    with kb.connect_closing() as conn:
-        tid = _card(conn, DOCKER)
-        _res, spawned = _tick(conn, spawn_limit=0)
-        assert spawned == [(tid, "ace-ai")] and _comments(conn, tid) == []
 
 
 def test_kanbanw_in_the_docker_group_fails_the_rootless_probe(home):
@@ -316,10 +303,10 @@ def test_host_any_overrides_a_soft_capability_restriction(home):
     requirement, so it is neither restricted to the advertising host nor held."""
     _map(home, lambda d: d["hosts"]["ace-media"]["capabilities"].append("docker"))
     with kb.connect_closing() as conn:
-        tid = _card(conn, "host: any\n" + DOCKER)
+        tid = _card(conn, "host: any\n" + DOCKER.split("\n")[1])
         (route, aff, out) = _route(conn, tid)
         assert route == ("portable", None) and tid not in out.get("only", {}) and tid not in aff
-        tid2 = _card(conn, "host: any\n" + DOCKER)
+        tid2 = _card(conn, "host: any\n" + DOCKER.split("\n")[1])
         _map(home, lambda d: d["hosts"]["ace-media"]["capabilities"].remove("docker"))
         (route2, _a, _o) = _route(conn, tid2)
         assert route2[0] != "wait"

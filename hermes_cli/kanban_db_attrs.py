@@ -384,20 +384,6 @@ def handback_scope(conn: sqlite3.Connection, task_id: str) -> list[str]:
     return [] if paths == {"any"} else sorted(paths)
 
 
-def text_scope(task, recorded: Optional[list[str]]) -> tuple[list[str], Optional[str]]:
-    """``(the paths the card's text allows, why it could not be read)``. ``recorded``: the rows' answer, in shadow."""
-    from hermes_cli import kanban_db as kb
-
-    try:
-        scope = kb.card_declared_scope(task.body)[0]
-    except Exception as exc:  # health: allow BLE001 -- whatever it is, the guard refuses the handback with it
-        _log.exception("the declared scope of %s cannot be read", task.id)
-        return [], f"{type(exc).__name__}: {exc}"
-    if recorded is not None and recorded != scope:
-        differs("scope_path", task.id)
-    return scope, None
-
-
 def requirements(conn: sqlite3.Connection, task_id: str) -> Requirements:
     return from_attrs(read_attrs(conn, task_id, "requires", "host", "reach"))
 

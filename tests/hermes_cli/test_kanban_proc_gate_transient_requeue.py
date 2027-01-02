@@ -153,6 +153,8 @@ def _blocked(conn, reason, kind="transient", age=600):
             "WHERE task_id = ? AND kind = 'blocked'",
             (age, tid),
         )
+        conn.execute("UPDATE task_status_audit SET changed_at = changed_at - ? WHERE task_id = ?", (age, tid))
+        conn.execute("UPDATE task_waits SET opened_at = opened_at - ? WHERE task_id = ?", (age, tid))
     return tid
 
 

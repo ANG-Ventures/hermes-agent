@@ -5558,8 +5558,7 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
         ).fetchone()[0]
 
     def legacy():
-        return _kwaits.answer('answered', task_id, lambda: _answered_after(conn, task_id, latest()),
-                              lambda: _answered_after(conn, task_id, _kwaits.question_event(conn, task_id)),
+        return _kwaits.answer('answered', task_id, lambda: _answered_after(conn, task_id, _kwaits.question_event(conn, task_id)),
                               hold=False)
 
     return _krec.answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
@@ -5659,23 +5658,6 @@ def _has_ruling(conn, task_id, n, *, typed):
     return False
 
 
-def _block_was_rekinded_no_open_parent(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when the latest block was a ``dependency`` ask re-kinded to
-    ``needs_input`` because no open parent existed: a time/external wait, not
-    a decision, so it must not page while ``blocked`` (a ``triage`` escalation
-    still pages)."""
-    row = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND kind IN (?, ?) "
-        "ORDER BY id DESC LIMIT 1",
-        (task_id, *_BLOCK_REASON_EVENTS),
-    ).fetchone()
-    try:
-        payload = json.loads(row["payload"]) if row and row["payload"] else {}
-    except (TypeError, ValueError):
-        return False
-    return isinstance(payload, dict) and payload.get("rekind_reason") == "no_open_parent"
-
-
 def _latest_block_reason(conn: sqlite3.Connection, task_id: str) -> str:
     row = conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind IN (?, ?) "
@@ -5708,12 +5690,6 @@ def needs_input_page_candidates(
     line naming a numeric Discord channel. Each item carries ``channel`` (origin channel id or None),
     ``session_id`` (home session, resolved to a chat when ``channel`` is None), ``woken_block_at``.
     """
-    def legacy():
-        return {tid: _latest_block_reason(conn, tid) for tid, status in conn.execute(
-            "SELECT id,status FROM tasks WHERE status IN ('blocked','triage') AND block_kind='needs_input'")
-            if not (status == 'blocked' and _block_was_rekinded_no_open_parent(conn, tid))
-            and not _ruled_since_block(conn, tid)}
-
     def answered(tid, eid):
         try:
             return _krec.answer("decisions", tid, "answered", lambda: _answered_after(conn, tid, eid),
@@ -5730,7 +5706,7 @@ def needs_input_page_candidates(
             f"AND {_kwaits.QUESTION_SQL} ORDER BY w.id")
             if not answered(tid, eid)}
 
-    questions = _kwaits.answer('questions', _kwaits.board_of(conn), legacy, typed_questions, hold={})
+    questions = _kwaits.answer('questions', 'board', typed_questions, hold={})
     rows = list(conn.execute(
         "SELECT id, title, body, priority, status, 'needs_input' AS block_kind, session_id FROM tasks "
         "WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(list(questions)),)
@@ -6096,18 +6072,6 @@ def factory_intake() -> str:
     return "open" if isinstance(value, str) and value.strip().lower() == "open" else "paused"
 
 
-def _read_attrs_for_kernel(mode, read):
-    if mode == "off":
-        return None
-    try:
-        return read()
-    except Exception as exc:
-        if mode == "on":
-            raise
-        _krec.failed("attrs", exc)
-        return None
-
-
 def check_factory_first(title: Optional[str], body: Optional[str], creator_task_id: Optional[str] = None) -> None:
     """Raise :class:`FactoryFirstError` when the card's only repos are factory repos and no fallback is stated.
     Never while ``kanban.factory_intake`` is not ``open`` (:func:`factory_intake`)."""
@@ -6122,24 +6086,14 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
     enabled, factory = _factory_first_cfg()
     if not enabled or not factory:
         return
-    mode = record_switch.mode("attrs")
-    rows = _read_attrs_for_kernel(mode, lambda: _attrs.attrs_from_body(body))
-    if rows is not None:
-        repos = {a.value for a in rows if a.name == "repo"}
-        # work_kind rows flatten lines and omit invalid tokens. Require one
-        # complete exempt declaration, not a subset assembled across lines.
-        exempt_kind = any(a.name == "work_kind" and a.value.replace("_", "-") in FACTORY_KIND_VALUES
-                          for a in rows) and _FACTORY_NONCODE_KIND_RE.search(body or "")
-        if exempt_kind or any(a.name == "factory_fallback" for a in rows):
-            repos = set()
-    if mode != "on":
-        legacy = body_repos(body)
-        if _FACTORY_NONCODE_KIND_RE.search(body or "") or any(
-                len(m[1].strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
-            legacy = set()
-        if rows is not None and (repos <= factory and bool(repos)) != (legacy <= factory and bool(legacy)):
-            _log.warning("records.attrs shadow: factory intake differs")
-        repos = legacy
+    rows = _attrs.attrs_from_body(body)
+    repos = {a.value for a in rows if a.name == "repo"}
+    # work_kind rows flatten lines and omit invalid tokens. Require one
+    # complete exempt declaration, not a subset assembled across lines.
+    exempt_kind = any(a.name == "work_kind" and a.value.replace("_", "-") in FACTORY_KIND_VALUES
+                      for a in rows) and _FACTORY_NONCODE_KIND_RE.search(body or "")
+    if exempt_kind or any(a.name == "factory_fallback" for a in rows):
+        repos = set()
     if not repos or not repos <= factory:
         return
     raise FactoryFirstError(
@@ -6553,8 +6507,7 @@ def card_records(table, parts, *, conn=None, check=False, reason=None, on=None, 
                 "AND NOT EXISTS (SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id "
                 "AND w.scope='park' AND w.state='open') "
                 "AND NOT (status='scheduled' AND COALESCE(next_eligible_at,0)>?) ORDER BY id",
-                # A timer wakes its card without an open row; no rows are kept while the switch is off.
-                (int(time.time()) if kwaits.mode() == 'on' else float('inf'),))]
+                (int(time.time()),))]   # a timer wakes its card without an open row
         if len(parts) == 1:
             try:
                 return kwaits.open_waits(conn, parts[0]) if table == 'waits' else kattrs.read_attrs(conn, parts[0])
@@ -6562,8 +6515,6 @@ def card_records(table, parts, *, conn=None, check=False, reason=None, on=None, 
                 return ()  # read-only show on a pre-records board
         if inherited_card():
             raise ValueError(f'kanban {table} writes are orchestrator-only')
-        if table == 'waits' and kwaits.mode() != 'on':
-            raise ValueError('wait changes require records.waits: on')
         with write_txn(conn):
             if table == 'waits' and len(parts) == 2 and parts[0] == 'close':
                 wid = int(parts[1])
@@ -6611,16 +6562,13 @@ def card_records(table, parts, *, conn=None, check=False, reason=None, on=None, 
 
 
 def card_flags(fields):
-    from hermes_cli import kanban_db_attrs as attrs, record_switch
+    from hermes_cli import kanban_db_attrs as attrs
 
     result = []
     for flag, name in CARD_FLAGS.items():
         values = fields.get(flag)
         if values is None:
             continue
-        switch = 'placement' if flag in ('requires', 'host', 'reach') else 'attrs'
-        if record_switch.mode(switch) != 'on':
-            raise ValueError(f'--{flag} requires records.{switch}: on')
         if isinstance(values, str):
             values = [values]
         if not isinstance(values, list) or not values or (flag == 'host' and len(values) != 1):
@@ -6631,6 +6579,32 @@ def card_flags(fields):
             value, _, reason = raw.partition('=') if flag == 'requires' else (raw, '', '')
             result.append((name, attrs._check(name, value), reason.strip() or None))
     return result
+
+
+def ssh_root_problem(conn, task_id, text=None):
+    """Why the card may not hold its text (or ``text``, an edit not yet made): it needs root over ssh, no row says so."""
+    from hermes_cli import kanban_db_attrs as attrs, kanban_host_capabilities as khc
+
+    body, skills = conn.execute('SELECT body, skills FROM tasks WHERE id=?', (task_id,)).fetchone()
+    new = body if text is None else text
+    if 'sudo' not in (new or '').lower():   # most bodies: spare them the map and the rows
+        return None
+    rows = attrs.read_attrs(conn, task_id, *attrs.PLACEMENT)
+    req = attrs.from_attrs(rows if text is None else attrs.after_edit(
+        rows, body, text, attrs.removed_by_hand(conn, task_id)))
+    return khc.ssh_root_refusal(new, _json_or(skills) or [], req, kanban_home() / 'fleet')
+
+
+def _refuse_ssh_root(conn, task_id, *, linear_issue=False):
+    """A new Linear issue is not refused, or it would be lost: its card starts held, and its text binds at dispatch."""
+    if not linear_issue and (problem := ssh_root_problem(conn, task_id)):
+        raise ValueError(problem)
+
+
+def studio_reason_added(conn, task_id) -> bool:
+    """Whether the card's Studio pin got its reason from the work the text names, not from its author."""
+    return any(_attrs._generated(row) and row.value == "studio-state"
+               for row in _attrs.read_attrs(conn, task_id, "requires"))
 
 
 def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None, creating=False, overrides=None):
@@ -7399,8 +7373,8 @@ def create_task(
                 for word, source, reason in pending_attrs:
                     _kri.attrs.set_attr(conn, task_id, 'requires', word, source=source, reason=reason)
                 if typed_attrs:
-                    apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id,
-                                     creating=True, overrides=flag_overrides)
+                    apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id, creating=True, overrides=flag_overrides)
+                _refuse_ssh_root(conn, task_id, linear_issue=_fixed_id is not None)
                 _krc.created(conn, task_id, condition, now)
                 bring_back_parents(conn, parents, parents_kind)
                 for pid in parents:
@@ -10291,31 +10265,8 @@ def _synthesize_ended_run(
 # Dependency resolution (todo -> ready)
 # ---------------------------------------------------------------------------
 def _latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    return _kwaits.answer('source', task_id, lambda: _legacy_latest_block_source(conn, task_id),
-                          lambda: _kwaits.block_source(conn, task_id), hold='explicit')
-
-
-def _legacy_latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    """Classify the task's active block as ``initial_status`` or ``explicit``.
-
-    The exact legacy reason is recognized so cards created before the source
-    tag was introduced receive the same dependency-release behavior.
-    """
-    row = conn.execute(
-        "SELECT kind, payload FROM task_events "
-        "WHERE task_id = ? AND kind IN ('blocked', 'unblocked') "
-        "ORDER BY id DESC LIMIT 1",
-        (task_id,),
-    ).fetchone()
-    if not row or row["kind"] != "blocked":
-        return None
-    try:
-        payload = json.loads(row["payload"]) if row["payload"] else {}
-    except (json.JSONDecodeError, TypeError):
-        payload = {}
-    if isinstance(payload, dict) and _kwaits.creation_hold(payload):
-        return "initial_status"
-    return "explicit"
+    """``initial_status`` for a creation hold, ``explicit`` for any other open park, None without one."""
+    return _kwaits.answer('source', task_id, lambda: _kwaits.block_source(conn, task_id), hold='explicit')
 
 
 def gating_parents(conn, child_id):
@@ -10343,36 +10294,7 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
             return source is not None
         return not _parents_release_hold(conn, task_id)
 
-    return _kwaits.answer('sticky', task_id, lambda: _legacy_has_sticky_block(conn, task_id), sticky, hold=True)
-
-
-def _legacy_has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when ``task_id`` has an active block event that only an operator
-    lifts, or the newest ``gave_up`` says the block must wait for one.
-
-    An explicit worker/operator block is always sticky. A creation-time hold is
-    sticky until its parents release it (:func:`_parents_release_hold`), which a
-    parentless one never sees: the same rule as the wait rows.
-
-    A breaker trip ``_record_task_failure`` stamped ``sticky`` — the clean-exit
-    protocol-violation budget or a systemic same-error wave — trips on a policy
-    independent of ``consecutive_failures``, so ``recompute_ready``'s counter
-    check cannot see it; without this the trip is promoted back to ``ready`` in
-    the same tick and the card respawns forever. A plain (unified-budget)
-    ``gave_up`` carries no marker and is judged by the counter, so raising
-    ``failure_limit`` or ``assign_task`` to a fresh profile still releases it; a
-    task with no such event at all (direct DB edit) auto-recovers.
-    """
-    source = _legacy_latest_block_source(conn, task_id)
-    if source is not None:
-        return source != "initial_status" or not _parents_release_hold(conn, task_id)
-    trip = conn.execute(
-        "SELECT payload FROM task_events "
-        "WHERE task_id = ? AND kind = 'gave_up' AND id > COALESCE("
-        "  (SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'unblocked'), 0) "
-        "ORDER BY id DESC LIMIT 1", (task_id, task_id),
-    ).fetchone()
-    return bool(trip) and bool(_json_dict(trip["payload"]).get("sticky"))
+    return _kwaits.answer('sticky', task_id, sticky, hold=True)
 
 
 def _latest_event(
@@ -10591,8 +10513,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None, 
     from hermes_cli import kanban_after_merge as _am
     _am.release_prless_closed_parents(conn)  # starts the tick’s landing read batch
     _restore_legacy_hold_releases(conn)
-    # Stale waits (raw re-parks too) are repaired before they decide, not after promotion. At shadow too: comparing a
-    # card with waits not yet written logs a difference that is none.
+    # Stale waits (raw re-parks too) are repaired before they decide, not after promotion.
     judged = not repair_waits or _kwaits.repair_tick(conn)
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status " + ("IN ('todo', 'blocked')" if judged else "= 'todo'"))   # a todo card has no park
@@ -11363,8 +11284,7 @@ def _open_review_run(
     (t_be5633d4: a pause made operator review verbs refuse, 2026-10-18 05:58).
     """
     if spawns and not operator_claim:
-        gate = review_spawn_filter()
-        if gate and not conn.execute('SELECT 1 FROM tasks WHERE id=?' + gate, (task_id,)).fetchone():
+        if not conn.execute('SELECT 1 FROM tasks WHERE id=?' + review_spawn_filter(), (task_id,)).fetchone():
             return None
         from hermes_cli.kanban_pause_hold import refuse_if_held
         refuse_if_held(conn, task_id)
@@ -12674,11 +12594,8 @@ def _enforce_branch_base(
     """
     from hermes_cli import kanban_branch_base as _bb
 
-    # A records failure must not enter the guard's best-effort catch. Nor may a body that cannot be read (no markdown-it
-    # in this Python): it would pass as unrestricted, so the guard refuses the checkouts it would have measured.
-    mode = record_switch.mode("attrs")
-    scope = _read_attrs_for_kernel(mode, lambda: _attrs.handback_scope(conn, task.id))
-    scope, unread = (scope, None) if mode == "on" else _attrs.text_scope(task, scope)
+    # A records failure must not enter the guard's best-effort catch.
+    scope = _attrs.handback_scope(conn, task.id)
     try:
         checked = _bb.enforce_handoff(
             task.id,
@@ -12687,12 +12604,10 @@ def _enforce_branch_base(
             scope=scope,
             created_at=task.created_at,
             metadata=metadata,
-            scope_unread=unread,
         )
     except _bb.StaleBaseError as err:
         failures = {r.repo: r.failures for r in err.reports}
-        # a merged PR shows what landed, not that it was in a scope nobody could read
-        merged = None if unread else _merged_survivor_prs(metadata, survivor_pr)
+        merged = _merged_survivor_prs(metadata, survivor_pr)
         untied: list = []
         if merged:
             prs = [(head, merge_sha) for _, head, merge_sha in merged]
@@ -14216,6 +14131,8 @@ def edit_task(
         if typed_attrs:
             apply_card_flags(conn, task_id, typed_attrs, overrides=flag_overrides)
             changed_fields.append('attrs')
+        if body is not None or typed_attrs:
+            _refuse_ssh_root(conn, task_id)
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
         if result is None:
@@ -15285,7 +15202,7 @@ def block_task(
         )
 
     from hermes_cli.kanban_db_schedule import wait_input
-    reason, declared = wait_input(wait, reason, block=True)
+    reason, declared = wait_input(wait, reason)
     if declared and kind == "dependency":
         raise BlockRefused("dependency goes to todo; cannot add park waits")
     if until is not None and kind != "deferred":
@@ -15307,7 +15224,7 @@ def block_task(
             return False
         if expected_run_id is not None and cur_row["current_run_id"] != expected_run_id:
             return False
-        if declared and _kwaits.mode() == 'on':
+        if declared:
             _kwaits.add_text_waits(declared, reason, cur_row['body'], deferred=kind == 'deferred')
         if (not declared and kind is None and cur_row["status"] in ('running', 'ready', 'review')
                 and not re.search(r"(?m)^unblock_when:\s*\S+:\S+", reason or "")):
@@ -15779,7 +15696,7 @@ def is_review_hold_assignee(assignee: Optional[str]) -> bool:
 
 
 def _open_review_wait(conn, task_id, *kinds):
-    return _kwaits.mode() == 'on' and any(
+    return any(
         w.kind in kinds for w in _kwaits.open_waits(conn, task_id, scope='review'))
 
 
@@ -15794,15 +15711,23 @@ def review_on_hold(conn, task_id, lane):
 
 
 def review_spawn_filter():
-    """Shared by dispatch, telemetry and the final claim under the board lock."""
-    if _kwaits.mode() != 'on':
+    """Shared by dispatch, telemetry and the final claim under the board lock.
+
+    The assignee of a review may claim it. The exception is a card handed back to the review hold before ruling
+    t_79ee9922-review-claim: it kept its worker as assignee, who reviews it only when the verdict is his.
+    """
+    hold = (configured_review_hold_assignee() or '').replace("'", "''")
+    if not hold:
         return ''
-    return """ AND EXISTS (
+    return f""" AND (NOT EXISTS (
+        SELECT 1 FROM review_cycles c WHERE c.task_id=tasks.id AND c.closed_at IS NULL
+        AND c.implementer=tasks.assignee AND c.reviewer='{hold}')
+        OR EXISTS (
         SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id AND w.scope='review' AND w.state='open'
         AND w.kind='verdict' AND w.on_actor=tasks.assignee)
         AND NOT EXISTS (
         SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id AND w.scope='review' AND w.state='open'
-        AND w.kind!='verdict') """
+        AND w.kind!='verdict')) """
 
 
 @_home_session_guarded("assign")
@@ -16440,20 +16365,15 @@ def _request_review_txn(
             )
         if reviewer_error is not None:
             return _ret(False, reviewer_error)
-        # Keep the lane in the review event (including for delayed delivery),
-        # not in tasks.assignee. A factory card already on the lane stays there.
-        routed_prs = (metadata or {}).get('auto_routed_open_prs')
-        keep_worker = (routed_prs and _kwaits.mode() == 'on' and is_review_hold_assignee(reviewer)
-                       and is_worker_assignee(trow['assignee']) and trow['assignee'] != reviewer)
-        assignee_sql = ", assignee = ?" if reviewer is not None and not keep_worker else ""
+        assignee_sql = ", assignee = ?" if reviewer is not None else ""
         params: tuple[Any, ...]
         if expected_run_id is None:
-            params = (reviewer, task_id) if assignee_sql else (task_id,)
+            params = (reviewer, task_id) if reviewer is not None else (task_id,)
             run_guard = ""
         else:
             params = (
                 (reviewer, task_id, int(expected_run_id))
-                if assignee_sql
+                if reviewer is not None
                 else (task_id, int(expected_run_id))
             )
             run_guard = " AND current_run_id = ?"
@@ -16508,7 +16428,8 @@ def _request_review_txn(
                 if not _neg.draft_note_fits(cmds):
                     _insert_comment(conn, task_id, "kanban", _neg.draft_note_comment(cmds), int(time.time()))
         _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
-        if keep_worker:
+        routed_prs = (metadata or {}).get('auto_routed_open_prs')
+        if routed_prs and is_review_hold_assignee(reviewer):
             # PR records may still be off. T2b preserves a checks turn only
             # with a target; the routed references came from the open-PR read.
             turn = _kwaits.card_turn(conn, task_id)
@@ -17256,18 +17177,19 @@ def _review_handoff_implementer(conn: sqlite3.Connection, task_id: str) -> Optio
         requested = _latest_event(conn, task_id, "review_requested")
         return _nonblank_str(_json_dict(_row_get(requested, "payload")).get("implementer"))
 
-    if _kwaits.mode() == 'on':
-        task = get_task(conn, task_id)
+    def recorded():
         cycle = _last_cycle(conn, task_id)
-        if (task and task.status == 'review' and is_worker_assignee(task.assignee)
-                and not is_review_hold_assignee(task.assignee) and cycle and cycle['closed_at'] is None
-                and is_review_hold_assignee(cycle['reviewer'])):
-            # A retained owner is not a reviewer. Never redirect a send-back
+        known = _nonblank_str(_row_get(cycle, "implementer"))
+        task = get_task(conn, task_id)
+        if (task and task.status == 'review' and is_worker_assignee(task.assignee) and task.assignee != known
+                and not is_review_hold_assignee(task.assignee)
+                and cycle and cycle['closed_at'] is None and is_review_hold_assignee(cycle['reviewer'])):
+            # A worker who kept his card on the review hold is not a reviewer. Never redirect a send-back
             # to another worker on conflicting provenance.
-            return task.assignee if task.assignee == cycle['implementer'] else None
+            return None
+        return known
 
-    return _review_answer(task_id, "implementer", legacy,
-                          lambda: _nonblank_str(_row_get(_last_cycle(conn, task_id), "implementer")))
+    return _review_answer(task_id, "implementer", legacy, recorded)
 
 
 def _implementer_or(conn, task_id, named):
@@ -17414,8 +17336,7 @@ def request_sendback(
                 return False, "task changed during sendback"
             if is_worker_assignee(implementer):
                 _set_no_worker_locked(conn, task_id, False, source="sendback")
-            if _kwaits.mode() == 'on':
-                _kwaits.close_waits(conn, task_id, scope='review', state='released')
+            _kwaits.close_waits(conn, task_id, scope='review', state='released')
             _append_event(
                 conn, task_id, SENDBACK_EVENT_KIND,
                 {**record, "delivery": "requeued", "status": new_status,
@@ -17923,17 +17844,16 @@ def unblock_task(
             if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='scheduled' AND next_eligible_at<=?",
                                 (task_id, scheduled_due)).fetchone():
                 return False
-            if _kwaits.mode() == 'on' and (held := _kwaits.held_past_date(conn, task_id)):
+            if held := _kwaits.held_past_date(conn, task_id):
                 if held == 'start_hold':   # back to its hold; the event wakes its owner
                     conn.execute("UPDATE tasks SET status='blocked', block_kind=NULL, next_eligible_at=NULL WHERE id=?",
                                  (task_id,))
                     _append_event(conn, task_id, "blocked", _kwaits.PAST_DATE)
                 return held == 'start_hold'
         if expect_host_wait is not None:
-            if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked' or not _kwaits.recheck(conn, [task_id]):
+            if _task_status(conn, task_id) != 'blocked' or not _kwaits.recheck(conn, [task_id]):
                 return False
-            current = _kwaits.answer('host_check', task_id, lambda: None,
-                                     lambda: _kwaits.host_wait(conn, task_id), hold=None)
+            current = _kwaits.answer('host_check', task_id, lambda: _kwaits.host_wait(conn, task_id), hold=None)
             if not current or current.id != expect_host_wait:
                 return False
         if expect_card_text is not None:
@@ -18007,8 +17927,6 @@ def unblock_task(
 # Transient blocks for anything else (time gates, a lander, a judge error)
 # are NOT host conditions and stay put: requeueing those every healthy tick
 # would just walk them into the recurrence breaker.
-HOST_TRANSIENT_REASON_RE = _kwaits.HOST_TRANSIENT_REASON_RE
-
 HOST_TRANSIENT_MIN_BLOCKED_SECONDS = 120
 
 
@@ -18023,38 +17941,13 @@ def requeue_host_transient_blocks(
 
     The CALLER decides the host has recovered (the dispatcher's load gate is
     admitting); this only selects which blocked cards that recovery clears:
-    ``status='blocked'``, ``block_kind='transient'``, latest ``blocked`` event
-    older than ``min_blocked_seconds`` whose reason matches
-    :data:`HOST_TRANSIENT_REASON_RE`. Each goes through :func:`unblock_task`
+    ``status='blocked'``, ``block_kind='transient'``, whose only park wait is a
+    ``host_load`` older than ``min_blocked_seconds``. Each goes through :func:`unblock_task`
     with a comment naming ``note`` in the same transaction, so the respawned
     worker reads why it is running again.
     """
     now = int(time.time()) if now is None else int(now)
     wait_ids = {}
-
-    def legacy():
-        wait_ids.clear()  # shadow returns the legacy candidates without a typed CAS
-        found = {}
-        rows = conn.execute(
-            "SELECT t.id AS id, "
-            "(SELECT e.payload FROM task_events e WHERE e.task_id = t.id "
-            " AND e.kind = 'blocked' ORDER BY e.id DESC LIMIT 1) AS payload, "
-            "(SELECT e.created_at FROM task_events e WHERE e.task_id = t.id "
-            " AND e.kind = 'blocked' ORDER BY e.id DESC LIMIT 1) AS blocked_at "
-            "FROM tasks t WHERE t.status = 'blocked' AND t.block_kind = 'transient'"
-        ).fetchall()
-        for row in rows:
-            if row["blocked_at"] is None or now - int(row["blocked_at"]) < min_blocked_seconds:
-                continue
-            try:
-                payload = json.loads(row["payload"]) if row["payload"] else {}
-            except (json.JSONDecodeError, TypeError):
-                payload = {}
-            reason = str((payload or {}).get("reason") or "") if isinstance(payload, dict) else ""
-            if not HOST_TRANSIENT_REASON_RE.search(reason):
-                continue
-            found[row['id']] = reason
-        return found
 
     def typed():
         found = {}
@@ -18066,15 +17959,15 @@ def requeue_host_transient_blocks(
         return found
 
     out: list[str] = []
-    candidates = _kwaits.answer('host_load', _kwaits.board_of(conn), legacy, typed, hold={})
+    candidates = _kwaits.answer('host_load', 'board', typed, hold={})
     for task_id, reason in candidates.items():
         body = (
             f"auto-requeue: host recovered ({note}). This card was blocked "
             f"kind=transient for a host condition: {reason[:300]}"
         )
-        guard = {'expect_host_wait': wait_ids[task_id]} if task_id in wait_ids else {}
         with _krec.one_card(conn, task_id, "host recovered"):
-            if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None), **guard):
+            if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None),
+                            expect_host_wait=wait_ids[task_id]):
                 out.append(task_id)
     return out
 
@@ -18247,6 +18140,7 @@ def specify_triage_task(
             return False
         if "body" in changed_fields:
             sync_body(conn, task_id, body, old)
+            _refuse_ssh_root(conn, task_id)
         if changed_fields and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(
@@ -23193,16 +23087,11 @@ def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
 
 
 def inferred_scope_warning(body: Optional[str]) -> Optional[str]:
-    """Create-time warning when prose paths silently became the handback scope."""
+    """Create-time warning when a card names paths in prose only: they are no handback scope."""
     scope, source = card_declared_scope(body)
     if source != "inferred" or not scope:
         return None
-    if record_switch.mode("attrs") == "on":
-        return "prose paths do not restrict handback; declare a `## Declared file scope` block or `scope: any`"
-    return (
-        "this card's handback will be limited to: " + ", ".join(scope)
-        + " (unless none of them is in the repo); add a `## Declared file scope` block or `scope: any`"
-    )
+    return "prose paths do not restrict handback; declare a `## Declared file scope` block or `scope: any`"
 
 
 def _changed_files_from_value(value: Any) -> set[str]:

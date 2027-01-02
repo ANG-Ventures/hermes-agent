@@ -3966,8 +3966,8 @@ def _preserve(conn, task_id, metadata=None, *, cleanup=False, workspace=None,
                 return _record(conn, task_id, merged, previous)
             if loose:
                 raise SurvivorUnavailable(
-                    "survivor_unavailable: workspace holds files outside any repository that "
-                    f"no inferred survivor vouches for; {_ext.HINT}"
+                    "survivor_unavailable: workspace holds files outside any repository that no inferred survivor vouches "
+                    f"for; {_ext.HINT}. No PR by design and the result is attached: complete with metadata no_pr: true"
                 )
             raise SurvivorUnavailable(
                 "survivor_unavailable: empty patch despite claimed code changes and no "

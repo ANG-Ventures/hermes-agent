@@ -175,16 +175,6 @@ def test_body_need_card_starts_on_a_pool_host_with_the_advisory_recorded(home, m
         assert len(got) == 1 and 'kind="capability"' in got[0] and "studio_tree" in got[0]
 
 
-def test_kill_switch_restores_the_body_hold(home, monkeypatch):
-    _cfg(monkeypatch, prose=False)
-    with kb.connect_closing() as conn:
-        tid = _card(conn, VAULT)
-        res, spawned = _tick(conn)
-        assert spawned == []
-        assert res.placement_waits[tid] == "studio_affinity:studio_needs(vault)"
-        assert _advisory_comments(conn, tid) == []
-
-
 def test_advisory_comment_is_posted_once(home, monkeypatch):
     _cfg(monkeypatch)
     with kb.connect_closing() as conn:
@@ -321,15 +311,6 @@ def test_card_needing_an_away_hosts_cap_lands_on_a_free_host_in_one_tick(home, m
         assert [a["need"] for a in _events(conn, tid, "allocation")[-1]["advisory"]] == ["studio_launchd"]
 
 
-def test_present_covering_host_is_preferred(home, monkeypatch):
-    _cfg(monkeypatch)
-    with kb.connect_closing() as conn:
-        tid = _card(conn, LAUNCHD)
-        _res, spawned = _tick_on(conn, _away_plan(mbp_answers=True))
-        assert spawned == [(tid, "mbp-2026")]
-        assert not _events(conn, tid, "allocation")[-1].get("advisory") and _advisory_comments(conn, tid) == []
-
-
 def test_a_full_covering_host_leaves_the_card_the_others(home, monkeypatch):
     _cfg(monkeypatch)
     plan = _away_plan(mbp_answers=True)
@@ -379,11 +360,3 @@ def test_card_needing_a_draining_hosts_cap_lands_on_an_active_host(home, monkeyp
         res, spawned = _tick_on(conn, _draining_plan("draining"))
         assert spawned == [(tid, "ace-ai")]
         assert tid not in (res.placement_waits or {})
-
-
-def test_active_covering_host_is_preferred_after_the_drain_rule(home, monkeypatch):
-    _cfg(monkeypatch)
-    with kb.connect_closing() as conn:
-        tid = _card(conn, LAUNCHD_QUOTED)
-        _res, spawned = _tick_on(conn, _draining_plan("active"))
-        assert spawned == [(tid, "mbp-2026")]

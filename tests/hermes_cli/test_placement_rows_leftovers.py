@@ -1,20 +1,18 @@
 """What was left of the placement rows before records.placement goes on (t_b006a719)."""
-import json
 import re
-import time
 from types import SimpleNamespace
 
 import pytest
 
 from hermes_cli import kanban, kanban_attr_backfill as backfill, kanban_db as kb, kanban_db_attrs as attrs
-from hermes_cli import kanban_db_dispatch as dispatch, kanban_parser, kanban_pause_hold as pause, kanban_records as records
+from hermes_cli import kanban_parser, kanban_records as records
 from hermes_cli import kanban_placement_block as blocks, kanban_placement_failfast as failfast
 from hermes_cli import kanban_requires_words as words, kanban_studio_browser_pin as guard
 from hermes_cli import kanban_worker_hosts as hosts, kanban_worker_pool as pool
 from tests.hermes_cli import test_placement_rows_follow_edits as follow, test_reroute_rows as reroute
-from tests.hermes_cli.test_dispatch_from_rows import _plan, card
+from tests.hermes_cli.test_dispatch_from_rows import card
 from tests.hermes_cli.test_kanban_placement_block import _placed_block
-from tests.hermes_cli.test_placement_rows_follow_edits import BROWSER, STUDIO_WORK, diffs, need, text, to_body
+from tests.hermes_cli.test_placement_rows_follow_edits import BROWSER, STUDIO_WORK, need, text, to_body
 
 board, home, studio_card, cfg = follow.board, follow.home, follow.studio_card, reroute.cfg
 
@@ -230,34 +228,6 @@ def test_a_line_removed_by_hand_stays_removed_when_the_flag_beside_it_goes(board
 
 
 # --- 6: shadow compares what the pause gate leaves ------------------------------------------------
-
-@pytest.mark.parametrize("rows_say_so_too", [False, True])
-def test_shadow_tells_a_start_the_resume_pin_makes_a_wait(board, monkeypatch, rows_say_so_too):
-    """Prism b2b8b4b2f4f4: 16 minutes after the resume the text's Studio pin beats the owed pin to ci-a and the card
-    starts here; without a pin row it waits for ci-a."""
-    conn, modes = board
-    monkeypatch.setattr(pause, "enabled", lambda: True)
-    monkeypatch.setattr(dispatch, "_studio_deny_unrouted", lambda *a, **kw: None)
-    tid = card(conn, "host: studio\nwork")
-    conn.execute("UPDATE tasks SET origin_host='ci-a' WHERE id=?", (tid,))
-    if not rows_say_so_too:
-        attrs.remove_attr(conn, tid, "host")
-    manifest = pause.root() / "ci-a" / "manifest.json"
-    manifest.parent.mkdir(parents=True)
-    manifest.write_text(json.dumps({
-        "schema": 2, "id": "p1", "host": "ci-a", "phase": "resumed", "resumed_at": int(time.time()) - 16 * 60,
-        "units": [{"lane": "kanban", "id": tid, "resume": {"new_run_id": None}}]}))
-
-    def waits(mode, dry):
-        modes["placement"] = mode
-        return dispatch.dispatch_once(conn, dry_run=dry, reconcile_orphans=False,
-                                      spawn_fn=lambda *a, **kw: None).placement_waits.get(tid)
-
-    assert waits("off", True) is None
-    assert waits("on", True) == (None if rows_say_so_too else "pool_unavailable")
-    assert waits("shadow", False) is None
-    assert diffs(conn, tid) == (0 if rows_say_so_too else 1)
-
 
 # --- 7, 9: the undo a re-route names ---------------------------------------------------------------
 

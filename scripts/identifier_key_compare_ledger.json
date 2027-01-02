@@ -57,6 +57,11 @@
   }
  ],
  "sites": {
+  "hermes_cli/kanban_db_waits.py::pr_outcome::fold::repo::cause = resolver.failure_causes.get((ref.repo.lower(), ref.number))": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
+   "where": "hermes_cli/kanban_db_waits.py:1082 pr_outcome"
+  },
   "hermes_cli/kanban_worktree_port.py::read_overrides::fold::slug::out[slug.lower()] = (val.get(\"*\"), {h.lower(): p for h, p in val.items() if h != \"*\"})": {
    "verdict": "kept",
    "why": "GitHub owner/repository names are case-insensitive; mirror override keys intentionally share GitHub identity semantics.",
@@ -382,16 +387,6 @@
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
    "where": "hermes_cli/kanban_pr_gate.py:1027 _Resolver.resolve"
   },
-  "hermes_cli/kanban_pr_gate.py::_body_corroborates::fold::slug::return any(named.lower() == slug.lower() for named in corroborated)": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_pr_gate.py:702 _body_corroborates"
-  },
-  "hermes_cli/kanban_pr_gate.py::_body_corroborates::fold::slug::return any(named.lower() == slug.lower() for named in mentions)": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_pr_gate.py:706 _body_corroborates"
-  },
   "hermes_cli/kanban_pr_gate.py::_prefetch_deploys::fold::repo::key = (ref.repo.lower(), ref.number)": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
@@ -416,36 +411,6 @@
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
    "where": "hermes_cli/kanban_pr_gate.py:1370 prefetch_pr_gate_states"
-  },
-  "hermes_cli/kanban_pr_gate.py::reevaluate_pr_gates::fold::repo::(unresolved_ref.repo.lower(), unresolved_ref.number)": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_pr_gate.py:1531 reevaluate_pr_gates"
-  },
-  "hermes_cli/kanban_pr_gate.py::reevaluate_pr_gates::fold::repo::by_ref = {(r.repo.lower(), r.number): e for r, e in resolved}": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_pr_gate.py:1598 reevaluate_pr_gates"
-  },
-  "hermes_cli/kanban_pr_gate.py::reevaluate_pr_gates::fold::repo::deploy_keys = {(r.repo.lower(), r.number) for r, t in deploy_checks if t}": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_pr_gate.py:1559 reevaluate_pr_gates"
-  },
-  "hermes_cli/kanban_pr_gate.py::reevaluate_pr_gates::fold::repo::entry = by_ref.get((ref.repo.lower(), ref.number))": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_pr_gate.py:1602 reevaluate_pr_gates"
-  },
-  "hermes_cli/kanban_pr_gate.py::reevaluate_pr_gates::fold::repo::if (r.repo.lower(), r.number) in deploy_keys": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_pr_gate.py:1562 reevaluate_pr_gates"
-  },
-  "hermes_cli/kanban_pr_gate.py::repo_exists::fold::slug::key = slug.lower()": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
-   "where": "hermes_cli/kanban_pr_gate.py:823 repo_exists"
   },
   "hermes_cli/kanban_pr_owner.py::_refs::fold::repo::return [(r.repo.lower(), r.number) for r in _prg.parse_pr_refs(text, default_repo=None)": {
    "verdict": "kept",

@@ -122,7 +122,7 @@ def test_never_enrolled_board_config_less_claims_as_main(tmp_path, monkeypatch, 
     gated, gated_sql = traced(lambda conn, tid: kb.gated_claim(conn, tid, kb.claim_task))
     assert bare is not None and gated is not None and gated.status == bare.status == "running"
     extra = [s for s in gated_sql if "sqlite_master" in s]
-    assert len(extra) == 1 and len(gated_sql) == len(bare_sql) + 1, (len(bare_sql), len(gated_sql), extra)
+    assert len(extra) == sum("sqlite_master" in s for s in bare_sql) + 1 and len(gated_sql) == len(bare_sql) + 1, (len(bare_sql), len(gated_sql), extra)
     assert "hermes_cli.kanban_linear_out" not in sys.modules
     assert "hermes_cli.kanban_linear_transport" not in sys.modules
     assert cli("claim", _created(cli("create", "via cli", "--assignee", "lane-a")))["exit"] == 0

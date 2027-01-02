@@ -105,7 +105,6 @@ def _due(conn, tid):
 
 def _host_trouble(conn, tid):
     assert kb.block_task(conn, tid, kind="transient", reason="host process gate: fork failed, EAGAIN")
-    conn.execute("UPDATE task_events SET created_at = 1 WHERE task_id = ? AND kind = 'blocked'", (tid,))
 
 
 def _host_lost(conn, tid):
@@ -216,7 +215,7 @@ PASSES = {
     "workspace refusal": (_reviewer_died, _refuse_workspaces, "review"),
     "promotion": (_waits_for_parent, lambda c, cards: kb.recompute_ready(c), "review"),
     "timed wake": (_due, lambda c, cards: schedule.wake_due_scheduled(c), "review"),
-    "host recovered": (_host_trouble, lambda c, cards: kb.requeue_host_transient_blocks(c, note="ok"), "review"),
+    "host recovered": (_host_trouble, lambda c, cards: kb.requeue_host_transient_blocks(c, note="ok", now=int(time.time()) + 600), "review"),
     "unknown host pin": (_ready, _park_unknown, "blocked"),
     "missing skill": (lambda c, t: (_ready(c, t), c.execute("UPDATE tasks SET skills = '[\"no-such\"]' WHERE id = ?", (t,))), _skills, "blocked"),
     "failed start": (_ready, _starts(RuntimeError("no start")), "blocked"),

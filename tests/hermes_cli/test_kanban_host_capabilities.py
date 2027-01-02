@@ -168,70 +168,7 @@ def test_named_skill_in_body_is_case_insensitive(home, fleet, monkeypatch):
 
 # -- 3: body sniff, one comment, survives a restart ------------------------------
 
-def test_body_sniff_pins_and_comments(home, fleet, monkeypatch):
-    _mode(monkeypatch)
-    with kb.connect_closing() as conn:
-        tid = _card(conn, body="add these to the cart on :9222")
-        res, spawned = _tick(conn)
-        assert spawned == []
-        assert res.placement_affinity[tid]["rule"] == "requires:browser-session"
-        assert res.placement_affinity[tid]["matched_by"] == "body"
-        got = _comments(conn, tid)
-        assert len(got) == 1 and got[0].startswith(
-            'auto-pinned: browser-session (body ":9222")'), got
-        assert "host: any" in got[0]
-        _tick(conn)
-        assert len(_comments(conn, tid)) == 1
-    # Simulated dispatcher restart: a fresh connection, no in-process state.
-    import importlib
-    importlib.reload(khc)
-    monkeypatch.setattr(kbd, "_default_spawn", lambda *a, **k: (_ for _ in ()).throw(RuntimeError()))
-    with kb.connect_closing() as conn:
-        _tick(conn)
-        assert len(_comments(conn, tid)) == 1
-        assert len([e for e in _events(conn, tid, "placement_affinity") if not e.get("cleared")]) == 1
-
-
 # -- 4: overrides and the rule order (F3) ----------------------------------------
-
-@pytest.mark.parametrize("cap,body", [
-    ("browser-session", "add these to the cart on :9222"),
-    # The live case (t_2a81d813): studio-state carries ``"soft": false`` in the map.
-    ("studio-state", "scripts/fleet-merge.sh must refuse when queue detection is unreadable"),
-])
-@pytest.mark.parametrize("override", ["host: any", "requires: none", ""])
-def test_held_body_sniff_rechecked_next_tick(home, fleet, monkeypatch, override, cap, body):
-    _mode(monkeypatch)
-    held = f"studio_affinity:requires:{cap}"
-    with kb.connect_closing() as conn:
-        tid = _card(conn, body=body)
-        res, spawned = _tick(conn)
-        assert spawned == []
-        assert res.placement_waits[tid] == held
-        from hermes_cli import kanban_placement_view as pv
-        assert not any("body edited" in line for line in pv.format_task(pv.task_block(conn, tid)))
-        kb.edit_task(conn, tid, body=override + "\n" + body)
-        # Before the next routing tick the view says the hold predates the edit.
-        view = pv.format_task(pv.task_block(conn, tid))
-        assert any(line.startswith(f"  held: {held}") for line in view), view
-        assert any("body edited after this hold" in line for line in view), view
-    # Reopen the DB to exclude in-memory routing state from the proof.
-    with kb.connect_closing() as conn:
-        res, spawned = _tick(conn)
-        if override:
-            assert spawned == [(tid, "ace-ai")]
-            assert tid not in res.placement_waits
-            assert _events(conn, tid, "placement_affinity")[-1] == {"cleared": True}
-            released = _comments(conn, tid, prefix="auto-pin released:")
-            assert len(released) == 1
-            assert "current body and skills" in released[0]
-            # A later tick must not repeat the release confirmation.
-            _tick(conn)
-            assert _comments(conn, tid, prefix="auto-pin released:") == released
-        else:
-            assert spawned == []
-            assert res.placement_waits[tid] == held
-
 
 def test_body_sniff_overridden_by_host_any(home, fleet, monkeypatch):
     _mode(monkeypatch)
@@ -386,14 +323,10 @@ def test_malformed_map_degrades_to_warn(home, fleet, monkeypatch):
         # A requirement only the map derives (attached wave skill) is warn now.
         browser = _card(conn, body="restock the shelf", skills=[WAVE])
         plain = _card(conn, body="Fix the flaky test in tests/foo.py")
-        # #1877's own body rule is today's behaviour and stays live while the
-        # map cannot be trusted (the conservative direction).
-        legacy = _card(conn, body="attach to the signed-in browser")
         res, spawned = _tick(conn)
         # Pool not refused: both spill (the browser card is NOT pinned; warn only).
         assert sorted(spawned) == sorted([(browser, "ace-ai"), (plain, "ace-ai")])
         assert browser not in res.placement_affinity
-        assert res.placement_waits[legacy] == "studio_affinity:studio_body"
         assert res.placement_caps["_map_error"].startswith(khc.MAP_FILE)
         inv = _events(conn, browser, khc.MAP_INVALID_EVENT)
         assert len(inv) == 1 and inv[0]["mode"] == "warn"
@@ -501,61 +434,6 @@ def test_attached_skill_lookup_is_case_insensitive(home, fleet, monkeypatch):
             (route, out) = _route(conn, tid)
             assert route[0] == "local" and route[1].startswith("studio_affinity:requires:"), skills
             assert out[tid]["matched_by"] == "skill" and out[tid]["strength"] == "hard", skills
-
-
-def test_warn_observation_never_shadows_a_binding_and_clears_when_off(home, fleet, monkeypatch):
-    # Prism 415306946489 + 08dfcc4dc097: bind -> warn -> latest affinity is the
-    # binding; layer off -> the warn observation is cleared.
-    _mode(monkeypatch, "warn")
-    with kb.connect_closing() as conn:
-        # Legacy #1877 body rule binds it; the attached wave skill is warn-only.
-        tid = _card(conn, body="attach to the signed-in browser", skills=[WAVE])
-        res, _ = _tick(conn)
-        assert res.placement_affinity[tid]["rule"] == "studio_body"
-        assert res.placement_caps[tid]["warn"]["rule"] == "requires:browser-session"
-        _tick(conn)
-        aff = _events(conn, tid, "placement_affinity")
-        assert len(aff) == 1 and aff[-1]["rule"] == "studio_body"          # binding is latest, once
-        warn = _events(conn, tid, khc.WARN_EVENT)
-        assert len(warn) == 1 and warn[0]["mode"] == "warn"
-        _mode(monkeypatch, "off")
-        _tick(conn)
-        _tick(conn)
-        assert _events(conn, tid, khc.WARN_EVENT)[1:] == [{"cleared": True}]
-        assert _events(conn, tid, "placement_affinity")[-1]["rule"] == "studio_body"
-
-
-def test_overridden_soft_unknown_posts_no_stays_local_comment(home, fleet, monkeypatch):
-    # Prism 027ec54981dd: an index row with a misspelt capability, named in the
-    # body (SOFT), on a ``host: any`` card: the card spills, so no comment may
-    # say it stays on the Studio.
-    doc = _index(fleet)
-    doc["skills"]["typo-skill"] = ["browser_sesion"]
-    doc["source_hash"] = khc.index_hash(doc["skills"])
-    (fleet / khc.INDEX_FILE).write_text(json.dumps(doc), encoding="utf-8")
-    _mode(monkeypatch)
-    with kb.connect_closing() as conn:
-        tid = _card(conn, body="host: any\nload `typo-skill` first")
-        res, spawned = _tick(conn)
-        assert spawned == [(tid, "ace-ai")]
-        assert _comments(conn, tid) == [] and "unknown" not in res.placement_caps.get(tid, {})
-        held = _card(conn, body="load `typo-skill` first")          # unpinned: it IS held
-        res, _ = _tick(conn)
-        assert res.placement_waits[held] == "studio_affinity:requires:unknown:browser_sesion"
-        assert len(_comments(conn, held)) == 1
-
-
-def test_unplanned_dry_run_drops_legacy_body_binding_while_enforcing(home, fleet, monkeypatch):
-    # Prism 6b270fae4947: with a valid enforcing map the planned path does not
-    # apply #1877's body list; the no-plan dry run must not show it either.
-    _mode(monkeypatch, "enforce", capabilities_enforce=["screen"])
-    with kb.connect_closing() as conn:
-        tid = _card(conn, body="attach to the signed-in browser")
-        assert _route(conn, tid)[0] == ("portable", None)
-        dry = kbd.dispatch_once(conn, dry_run=True, max_spawn=8, spillover=None,
-                                reconcile_orphans=False)
-        assert tid not in dry.placement_affinity
-        assert dry.placement_caps[tid]["warn"]["rule"] == "requires:browser-session"
 
 
 def test_requires_line_trailing_note_is_not_a_word(home, fleet, monkeypatch):

@@ -251,19 +251,12 @@ def job_for_row(conn, row, *, affinity_targets: Optional[Mapping[str, str]] = No
         prio = None
     targets = {h.lower() for h in (affinity_targets or {}).values() if h}
     try:
-        body = row["body"]
-    except (IndexError, KeyError):
-        body = None
-    try:
         profile = row["assignee"] or None
     except (IndexError, KeyError):
         profile = None
-    # A card may override the kanban class footprint with a body line
-    # ``footprint: ram_gb=8 threads=4`` (allocation 2.3); a malformed one is
-    # refused by the scorer, never read as the default.
     return placement.Job(affinity=next(iter(targets)) if len(targets) == 1 else None,
                          continuity=previous_host(conn, row["id"]), priority=job_priority(prio),
-                         footprint=placement.footprint_from_text(body), profile=profile)
+                         profile=profile)
 
 
 def _add(acc: Dict[str, placement.Footprint], key: str, fp: placement.Footprint) -> None:

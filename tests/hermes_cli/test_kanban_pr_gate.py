@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_waits as waits
 from hermes_cli import kanban_pr_gate as prg
 
 
@@ -58,67 +60,6 @@ def _clear_pr_cache() -> None:
     prg.clear_cache()
     yield
     prg.clear_cache()
-
-
-# Captured at import, BEFORE the autouse hermeticity fixture can replace the
-# module attribute. Tests that need the genuine implementation (its redirect
-# and failure handling) call this and fake ``subprocess.run`` instead.
-#
-# ``getattr`` with a default rather than a plain attribute read: the RED-PROVE
-# arm swaps in the PRE-FIX source, which has no ``repo_exists`` at all. A hard
-# read there fails COLLECTION (rc=2), which proves only that a symbol is
-# missing — not that the guard's behaviour is absent. Degrading to None keeps
-# the module importable so the pre-fix arm fails on real assertions.
-_real_repo_exists = getattr(prg, "repo_exists", None)
-
-# Repos the hermetic oracle below considers to exist. Deliberately a small
-# fixed set: a test that wants a different answer overrides ``_repo_exists``
-# explicitly, so no test can depend on the ambient network.
-_EXISTING_REPOS = frozenset(
-    {
-        "ang-ventures/hermes-agent",
-        "ang-ventures/hermes-home",
-        "kyzcreig/ace-media-homelab",
-        "nousresearch/hermes-agent",
-        "o/r",
-        "b/one",
-        "b/two",
-        "src/utils",
-        # `10/10` is a REAL GitHub repository, and card bodies say "rated
-        # 10/10" constantly. It is in this set ON PURPOSE: it is the case
-        # existence CANNOT reject, so the numeric-segment filter is the only
-        # thing standing between that prose and a live lookup. Remove it and
-        # the filter becomes untestable (and its mutant survives).
-        "10/10",
-        # The NAME-segment twin of the case above, and in this set for the
-        # same reason. `10/10` and `13/13` (both real, both live in card
-        # bodies) have a numeric OWNER, so an owner-only filter still rejects
-        # them and the name half of the check looks like dead weight. It is
-        # not: a GitHub repo name may be all digits under a word owner, so
-        # `level/3` is a REALIZABLE collision even though measurement found
-        # none today -- 2466 card bodies across 76 boards yield 75 distinct
-        # `word/NUMBER` tokens and 0 of them are real repos. This entry is the
-        # hypothetical made concrete so the name half is gated by a test
-        # rather than by that sweep.
-        "level/3",
-    }
-)
-
-
-@pytest.fixture(autouse=True)
-def _hermetic_repo_exists(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Never let ``_body_repo_choice`` shell out to a live ``gh`` in tests.
-
-    :func:`prg.repo_exists` is a REAL network call, so leaving it live makes
-    every body-leg assertion depend on GitHub reachability and on ``gh`` being
-    on PATH — the suite passed with ``gh`` present and produced six failures
-    without it. Stubbing it here rather than per-test means a newly added test
-    inherits hermeticity instead of having to remember it.
-    """
-    monkeypatch.setattr(
-        prg, "repo_exists", lambda slug: slug.lower() in _EXISTING_REPOS,
-        raising=False,
-    )
 
 
 # Default merge time is AFTER any block a test can create: a PR that merged
@@ -198,469 +139,9 @@ def test_parse_pr_refs_ignores_non_string() -> None:
     assert prg.parse_pr_refs("", default_repo="o/r") == []
 
 
-def test_repo_context_prefers_single_workspace_remote(tmp_path: Path) -> None:
-    repo = tmp_path / "wt"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "remote", "add", "origin", "git@github.com:o/r.git"],
-        cwd=repo, check=True,
-    )
-    assert prg.repo_context(workspace_path=str(repo), body=None) == "o/r"
-
-
-def test_repo_context_falls_back_to_body_mention(tmp_path: Path) -> None:
-    assert prg.repo_context(
-        workspace_path=str(tmp_path / "missing"),
-        body="land it on ANG-Ventures/hermes-agent first",
-    ) == "ANG-Ventures/hermes-agent"
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        # Reviewer round-3 case 1: two-segment source path before the repo.
-        (
-            "BUILD: edit hermes_cli/kanban.py. "
-            "Fork-first ANG-Ventures/hermes-agent. Merge PR #808."
-        ),
-        # Reviewer round-3 case 2: nested test path before the repo.
-        (
-            "Tests in tests/hermes_cli/test_x.py; "
-            "repo ANG-Ventures/hermes-agent; merge #808."
-        ),
-        # THIS card's own body: a GLOB path, whose extension a suffix
-        # denylist never sees because ``*`` truncates the match.
-        (
-            "BUILD: in the kanban dispatcher tick (hermes-agent, "
-            "hermes_cli/kanban*.py - find the tick that runs "
-            "recompute_ready). Fork-first ANG-Ventures/hermes-agent."
-        ),
-        # Underscored module dir with no extension at all.
-        (
-            "patch hermes_cli/kanban_db then land on "
-            "ANG-Ventures/hermes-agent; merge #808."
-        ),
-    ],
-)
-def test_repo_context_ignores_source_paths_before_body_repo(
-    tmp_path: Path, body: str
-) -> None:
-    """A GitHub *owner* never contains ``_`` or ``.``; a module path does.
-
-    The discriminator must be a positive property of the slug, not a
-    denylist of file extensions: ``hermes_cli/kanban*.py`` truncates to
-    ``hermes_cli/kanban`` (no suffix to deny) and ``hermes_cli/kanban_db``
-    never had one.
-    """
-    assert prg.repo_context(
-        workspace_path=str(tmp_path / "missing"), body=body
-    ) == "ANG-Ventures/hermes-agent"
-
-
-def test_repo_context_is_none_when_body_has_two_plausible_slugs(
-    tmp_path: Path,
-) -> None:
-    """``src/utils`` is a *legal* repo slug, so it cannot be ruled out.
-
-    Two uncorroborated candidates is the same fail-safe as two disagreeing
-    remotes: take no action rather than query a coin-flip repo.
-    """
-    assert prg.repo_context(
-        workspace_path=str(tmp_path / "missing"),
-        body="see src/utils then repo ANG-Ventures/hermes-agent merge #5",
-    ) is None
-
-
-def test_repo_context_prefers_the_corroborated_slug(tmp_path: Path) -> None:
-    """A slug also seen in a PR URL / qualified ref wins over a bare one."""
-    assert prg.repo_context(
-        workspace_path=str(tmp_path / "missing"),
-        body=(
-            "see src/utils then merge "
-            "https://github.com/ANG-Ventures/hermes-agent/pull/808 "
-            "and also #809"
-        ),
-    ) == "ANG-Ventures/hermes-agent"
-    assert prg.repo_context(
-        workspace_path=str(tmp_path / "missing"),
-        body="see src/utils then merge ANG-Ventures/hermes-agent#808 and #809",
-    ) == "ANG-Ventures/hermes-agent"
-
-
-def test_repo_context_is_none_when_remotes_disagree_and_body_is_silent(
-    tmp_path: Path,
-) -> None:
-    """Fail-safe: never GUESS which of two remotes a bare ``#N`` means.
-
-    The hermes-agent checkout has ``origin`` = NousResearch and ``fork`` =
-    ANG-Ventures, so a bare ``#787`` is genuinely ambiguous. Returning None
-    makes the re-evaluator take no action rather than unblock on a coin flip.
-    """
-    repo = tmp_path / "wt"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "remote", "add", "origin", "git@github.com:a/one.git"],
-        cwd=repo, check=True,
-    )
-    subprocess.run(
-        ["git", "remote", "add", "fork", "git@github.com:b/two.git"],
-        cwd=repo, check=True,
-    )
-    assert prg.repo_context(workspace_path=str(repo), body=None) is None
-    # ... but an explicit body mention disambiguates it.
-    assert prg.repo_context(
-        workspace_path=str(repo), body="PR is on b/two"
-    ) == "b/two"
-
-
-def test_repo_context_refuses_a_walk_up_to_an_enclosing_repo(
-    tmp_path: Path,
-) -> None:
-    """A ``scratch`` workspace must NEVER inherit its parent repo's remotes.
-
-    ``git -C <dir>`` walks UP to the first enclosing repository, so a
-    workspace with no ``.git`` of its own answers for whatever repo happens
-    to contain it. Every scratch-kind card lives under ``~/.hermes``, which is
-    itself a checkout with both remotes on ``ANG-Ventures/hermes-home`` — so
-    the walk-up returned ONE consistent slug and the ambiguity fail-safe
-    (which only triggers on DISAGREEING remotes) could not see it. On
-    2026-09-21 that unblocked card ``t_cb701eee`` two seconds after a verifier
-    blocked it, on merge evidence from a repository the card never touched.
-
-    The guard is toplevel-identity, not ``.git`` presence, so a git worktree
-    (whose ``.git`` is a file, and whose toplevel IS itself) still resolves.
-    """
-    outer = tmp_path / "outer"
-    outer.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=outer, check=True)
-    subprocess.run(
-        ["git", "remote", "add", "origin", "git@github.com:ANG-Ventures/hermes-home.git"],
-        cwd=outer, check=True,
-    )
-    scratch = outer / "kanban" / "boards" / "b" / "workspaces" / "t_x"
-    scratch.mkdir(parents=True)
-
-    # Precondition: git really does answer for the enclosing repo here.
-    walked = subprocess.run(
-        ["git", "-C", str(scratch), "rev-parse", "--show-toplevel"],
-        stdout=subprocess.PIPE, text=True, check=True,
-    ).stdout.strip()
-    assert Path(walked).resolve() == outer.resolve()
-
-    assert prg._remotes_for(str(scratch)) == set()
-    assert prg.repo_context(workspace_path=str(scratch), body=None) is None
-    # ...and the fallback still yields the card's OWN repo when it names one.
-    assert prg.repo_context(
-        workspace_path=str(scratch),
-        body="PRs are Kyzcreig/ace-media-homelab#160 and #159",
-    ) == "Kyzcreig/ace-media-homelab"
-
-
-def test_repo_context_still_resolves_a_real_checkout_toplevel(
-    tmp_path: Path,
-) -> None:
-    """Do not regress the feature: a genuine checkout still answers.
-
-    This is why the fix is a toplevel check and not "stop trusting remotes".
-    """
-    repo = tmp_path / "wt"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "remote", "add", "origin", "git@github.com:o/r.git"],
-        cwd=repo, check=True,
-    )
-    assert prg._remotes_for(str(repo)) == {"o/r"}
-    assert prg.repo_context(workspace_path=str(repo), body=None) == "o/r"
-
-
-def test_repo_context_resolves_a_linked_worktree_whose_dot_git_is_a_file(
-    tmp_path: Path,
-) -> None:
-    """The discriminator is toplevel IDENTITY, not ``.git`` presence.
-
-    ``git init`` leaves a ``.git`` DIRECTORY, on which "is toplevel" and "has
-    .git" behave identically — so the sibling test above cannot actually
-    exercise the claim its docstring makes. A LINKED worktree can: its ``.git``
-    is a FILE, and it is still its own toplevel. This is the live shape of
-    ``<repo>/.worktrees/<task-id>``, which is how most ``worktree``-kind cards
-    are laid out, so a ``.git``-presence implementation would silently stop
-    resolving them.
-    """
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=origin, check=True)
-    subprocess.run(
-        ["git", "remote", "add", "origin", "git@github.com:o/r.git"],
-        cwd=origin, check=True,
-    )
-    subprocess.run(
-        ["git", "-c", "user.email=t@t", "-c", "user.name=t",
-         "commit", "-q", "--allow-empty", "-m", "init"],
-        cwd=origin, check=True,
-    )
-    wt = tmp_path / "worktrees" / "t_x"
-    subprocess.run(
-        ["git", "worktree", "add", "-q", str(wt), "-b", "wt/t_x"],
-        cwd=origin, check=True,
-    )
-
-    assert (wt / ".git").is_file(), "precondition: a linked worktree's .git is a FILE"
-    assert prg._is_repo_toplevel(str(wt)) is True
-    assert prg._remotes_for(str(wt)) == {"o/r"}
-    assert prg.repo_context(workspace_path=str(wt), body=None) == "o/r"
-
-
-def test_repo_context_is_none_when_workspace_and_body_disagree(
-    tmp_path: Path,
-) -> None:
-    """Defense in depth: a workspace answer the body contradicts is not used.
-
-    Even with the toplevel guard, a card whose workspace is a real checkout of
-    repo B while its body names repo A has two incompatible answers. Unblocking
-    is a state transition that reverts a human decision; a coin flip between
-    two named repos is not evidence enough for it.
-    """
-    repo = tmp_path / "wt"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "remote", "add", "origin", "git@github.com:ANG-Ventures/hermes-home.git"],
-        cwd=repo, check=True,
-    )
-    assert prg.repo_context(
-        workspace_path=str(repo),
-        body="PRs are Kyzcreig/ace-media-homelab#160 and #159",
-    ) is None
-    # A body that AGREES (or names nothing) leaves the workspace answer intact.
-    assert prg.repo_context(
-        workspace_path=str(repo),
-        body="see ANG-Ventures/hermes-home#160",
-    ) == "ANG-Ventures/hermes-home"
-    assert prg.repo_context(
-        workspace_path=str(repo), body="no repo named here",
-    ) == "ANG-Ventures/hermes-home"
-
-
-def test_repo_context_rejects_a_valid_toplevel_the_body_never_names(
-    tmp_path: Path,
-) -> None:
-    """The ``dir``-at-toplevel member of the class — zero walk-up required.
-
-    The toplevel guard keys on workspace GEOMETRY, so it cannot see this: a
-    ``dir``-kind card whose workspace IS a checkout root, just not of the
-    card's repository. Four live cards point at ``~/.hermes`` itself, whose
-    remotes both read ``ANG-Ventures/hermes-home``; the geometry is perfect and
-    the answer is still for a repo the card never touched.
-
-    The body below is the real ``t_cb701eee`` shape and the reason the earlier
-    PR-refs-only cross-check was a no-op on the very incident it cited: the
-    card names its repo in PROSE and its PR as a BARE ``#160`` — no PR URL, no
-    qualified ``owner/repo#N``. Trust therefore has to key on card IDENTITY
-    (does the body name this repo at all?), not on PR-attached refs.
-    """
-    ws = tmp_path / "unrelated-checkout"
-    ws.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
-    for remote in ("origin", "gh"):
-        subprocess.run(
-            ["git", "remote", "add", remote,
-             "git@github.com:ANG-Ventures/hermes-home.git"],
-            cwd=ws, check=True,
-        )
-    body = (
-        "The code half is done and open as PR #160 (branch "
-        "daedalus/t_f69cb5f8-grab-policy-check on Kyzcreig/ace-media-homelab). "
-        "This card cannot start until that PR is MERGED."
-    )
-
-    # Geometry is clean, and the earlier cross-check had nothing to fire on.
-    assert prg._is_repo_toplevel(str(ws)) is True
-    assert prg._remotes_for(str(ws)) == {"ANG-Ventures/hermes-home"}
-    assert prg._corroborated_repos(body) == []
-
-    assert prg.repo_context(workspace_path=str(ws), body=body) is None
-    assert prg.parse_pr_refs(
-        "QA VERDICT: BLOCKED/HOLD - PR #160 is OPEN",
-        default_repo=prg.repo_context(workspace_path=str(ws), body=body),
-    ) == []
-
-
-def test_repo_context_keeps_resolving_when_the_body_names_no_repo(
-    tmp_path: Path,
-) -> None:
-    """Corroboration costs a resolution, it never redirects one.
-
-    Silence is corroboration: a card whose body names no repository at all is
-    the legitimate case bare-``#N`` resolution exists for (live: the worktree
-    card ``t_8e1f2cf3``), and it still resolves.
-
-    The asymmetry is deliberate and is the whole safety argument. Slash-bearing
-    prose that ``_body_repo_mentions`` cannot distinguish from a slug
-    (``try/except``, ``30/31``) is treated as a non-matching mention, so it
-    DECLINES the resolution — it can never redirect one at a different repo.
-    Losing a resolution costs one card an auto-unblock a human can do; taking a
-    wrong one reverted a verifier's block on 2026-09-21.
-
-    Measured, so the cost is a number and not a hope: across all 48
-    gate-candidate blocked cards on all 65 board DBs this rule dropped exactly
-    the 4 ``dir``-at-``~/.hermes`` cards it is aimed at and cost ZERO genuine
-    resolutions — 11 of 11 survived, including three whose bodies carry exactly
-    this noise alongside their real slug (``enqueue/merge`` + ``escalated/ERROR``
-    with ``ANG-Ventures/hermes-agent``; ``ref/sha`` with ``Kyzcreig/fleetreview``).
-    """
-    repo = tmp_path / "wt"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(
-        ["git", "remote", "add", "origin", "git@github.com:o/r.git"],
-        cwd=repo, check=True,
-    )
-    # No mention at all -> resolves.
-    assert prg.repo_context(
-        workspace_path=str(repo), body="no repository is named anywhere here",
-    ) == "o/r"
-    # The real slug alongside slash noise -> still resolves. This is the live
-    # shape of t_e4d5cfae and t_a3bd65e8, and is why the rule MATCHES rather
-    # than counts mentions.
-    assert prg.repo_context(
-        workspace_path=str(repo),
-        body="wrap it in try/except; o/r is the repo; 30/31 runs green",
-    ) == "o/r"
-    # Noise only, real slug absent -> declines. Fail-safe, never a redirect.
-    assert prg.repo_context(
-        workspace_path=str(repo),
-        body="wrap it in try/except, 30/31 runs green",
-    ) is None
-
-
 # ---------------------------------------------------------------------------
 # The BODY leg (t_e36cd2b3): ranking a lone prose token as the default repo
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        # The live shape: card t_edb301c0 on board hermes-fork. "before/after."
-        # is the body's ONLY slash token, so it was the single candidate and
-        # was RANKED as the repo for a bare #683.
-        "Also worth checking upstream (NousResearch) for the same gap "
-        "before/after. Land the fix then merge #683.",
-        # Prose that sits next to the strongest possible repo cue. A lexical
-        # discriminator cannot reject this; existence can.
-        "the repo is fine; wrap the call in try/except then merge #12",
-        # Numeric prose. `10/10` is a REAL GitHub repository, so this case is
-        # rejected on the numeric-segment filter BEFORE the existence check —
-        # existence alone would admit it.
-        "Ace already rated these 10/10 in the survey; merge #7 when green",
-        "30/31 runs green after the patch; then land #44",
-        # The NAME-segment case. `level/3` is stubbed as a REAL repository in
-        # `_EXISTING_REPOS`, so existence cannot reject it and the owner half
-        # of the numeric filter does not apply -- only the name half does.
-        # Without this case an owner-only filter passes the whole suite.
-        "back to level/3 on the retry ladder; then merge #51",
-    ],
-)
-def test_body_repo_choice_refuses_prose_that_merely_contains_a_slash(
-    body: str,
-) -> None:
-    """A lone slash-bearing prose token is not a repository.
-
-    This is the BODY-leg twin of the walk-up defect ``_is_repo_toplevel``
-    closed: a single candidate was taken as certainty, so the gate resolved a
-    bare ``#N`` against a repo derived from English. Live on ``t_edb301c0``,
-    which was the only surviving bare-``#N`` resolution on the fleet.
-
-    The discriminator is EXISTENCE, not vocabulary, because real repo names
-    and English word pairs are lexically identical. Measured over all 76
-    boards: of the 522 bodies that reach this branch the best lexical cue kept
-    10 of 22 real repos and still admitted 14 prose tokens, while existence
-    keeps 18 of 18 and admits 0 of 412.
-    """
-    assert prg._body_repo_choice(body) is None
-    assert prg.repo_context(workspace_path=None, body=body) is None
-
-
-def test_body_repo_choice_still_resolves_a_real_single_mention() -> None:
-    """Do not regress the feature #808/#833 shipped.
-
-    A body naming exactly one real repository and no competing noise still
-    resolves, so the legitimate bare-``#N`` case keeps working.
-    """
-    body = "land it on ANG-Ventures/hermes-agent first, then merge #808"
-    assert prg._body_repo_choice(body) == "ANG-Ventures/hermes-agent"
-    assert prg.parse_pr_refs(
-        "merge #808 then unblock",
-        default_repo=prg._body_repo_choice(body),
-    ) == [prg.PrRef(repo="ANG-Ventures/hermes-agent", number=808)]
-
-
-def test_body_repo_choice_declines_when_the_existence_oracle_fails() -> None:
-    """A failed lookup declines the resolution; it never guesses one.
-
-    ``repo_exists`` is fail-SAFE in the restrictive direction (no ``gh``, no
-    network, timeout, 404 all read as False), matching ``query_pr``'s None.
-    """
-    assert prg._body_repo_choice(
-        "land it on ANG-Ventures/hermes-agent then merge #808",
-        exists_fn=lambda _slug: False,
-    ) is None
-
-
-def test_repo_exists_rejects_a_redirected_full_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A 200 is not enough — GitHub redirects renamed and numeric paths.
-
-    ``gh api repos/14/14`` answers 200 with ``paglia201/paglia201``, so a bare
-    returncode check re-admits the prose token ``14/14`` as a repository.
-
-    ``_real_repo_exists`` is the unstubbed function: the autouse hermeticity
-    fixture replaces ``prg.repo_exists``, and these two tests are the ones that
-    must exercise the real implementation (with ``subprocess.run`` faked, so
-    still no network).
-    """
-    calls: list[list[str]] = []
-
-    assert _real_repo_exists is not None, "source has no repo_exists"
-
-    class _Proc:
-        def __init__(self, stdout: str, returncode: int = 0) -> None:
-            self.stdout = stdout
-            self.returncode = returncode
-
-    def fake_run(cmd, **_kwargs):
-        calls.append(cmd)
-        return _Proc("paglia201/paglia201\n")
-
-    monkeypatch.setattr(prg.subprocess, "run", fake_run)
-    prg.clear_cache()
-    assert _real_repo_exists("14/14") is False
-    assert calls and calls[0][:3] == ["gh", "api", "repos/14/14"]
-
-    monkeypatch.setattr(
-        prg.subprocess, "run",
-        lambda cmd, **kw: _Proc("ANG-Ventures/hermes-agent\n"),
-    )
-    prg.clear_cache()
-    assert _real_repo_exists("ANG-Ventures/hermes-agent") is True
-
-
-def test_repo_exists_is_false_when_gh_is_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No ``gh`` on PATH must decline, not raise and not resolve."""
-    assert _real_repo_exists is not None, "source has no repo_exists"
-
-    def boom(*_args, **_kwargs):
-        raise FileNotFoundError("gh")
-
-    monkeypatch.setattr(prg.subprocess, "run", boom)
-    prg.clear_cache()
-    assert _real_repo_exists("ANG-Ventures/hermes-agent") is False
 
 
 def test_bare_refs_resolve_against_the_reasons_own_qualified_repo() -> None:
@@ -805,7 +286,11 @@ def test_gate_does_not_fire_twice_for_the_same_card_and_pr_set(
 # ---------------------------------------------------------------------------
 
 
-def _blocked_card(conn, *, reason: str, kind: str = "needs_input", body=None):
+def _blocked_card(conn, *, reason: str, kind: str = "needs_input", body=None, declare: bool = True):
+    """A card parked on every ``owner/repo#n`` of ``reason``, each declared the way a worker declares it."""
+    if declare and "unblock_when" not in reason:
+        refs = dict.fromkeys(re.findall(r"[\w.-]+/[\w.-]+#\d+", reason))
+        reason += "".join(f"\nunblock_when: pr_merged:{ref}" for ref in refs)
     tid = kb.create_task(conn, title="gated card", body=body)
     kb.claim_task(conn, tid)
     assert kb.block_task(
@@ -877,7 +362,7 @@ def test_pr_merged_before_the_block_is_history_not_a_gate(
     with kb.connect() as conn:
         tid = _blocked_card(
             conn,
-            kind="needs_input",
+            kind="needs_input", declare=False,
             reason=(
                 "Waiting on t_082e7650 (per-tick pool spawn budget fix). The "
                 "deployed o/r#953 lets whole bursts through, so resume once "
@@ -889,7 +374,7 @@ def test_pr_merged_before_the_block_is_history_not_a_gate(
             conn,
             query_fn=_stub({("o/r", 953): _merged(at=_BEFORE_ANY_BLOCK)}),
         )
-        assert [o.action for o in outcomes] == ["history_only"]
+        assert outcomes == []
         assert kb.get_task(conn, tid).status == "blocked"
         assert _gate_events(conn, tid) == 0
         assert conn.execute(
@@ -950,7 +435,7 @@ def test_pr_already_resolved_for_this_card_is_not_resolved_again(
         assert kb.get_task(conn, tid).status == "blocked"
         prg.clear_cache()
         second = prg.reevaluate_pr_gates(conn, query_fn=unknown_time)
-        assert [o.action for o in second] == ["history_only"]
+        assert second == []   # the second block declares no wait on it
         assert kb.get_task(conn, tid).status == "blocked"
         assert _gate_events(conn, tid) == 1
 
@@ -1018,8 +503,9 @@ def test_closed_unmerged_advisory_is_keyed_to_the_current_pr_set(
                 conn,
                 tid,
                 "blocked",
-                {"reason": "replacement gate is o/r#10", "kind": "needs_input"},
+                {"reason": "unblock_when: pr_merged:o/r#10", "kind": "needs_input"},
             )
+            waits.reconcile(conn, [tid])
         prg.reevaluate_pr_gates(conn, query_fn=_stub({("o/r", 10): _closed()}))
 
         comments = [
@@ -1090,18 +576,6 @@ def test_block_with_no_pr_reference_is_never_touched(kanban_home: Path) -> None:
         assert kb.get_task(conn, tid).status == "blocked"
 
 
-def test_transient_block_kind_is_out_of_scope(kanban_home: Path) -> None:
-    with kb.connect() as conn:
-        tid = _blocked_card(
-            conn, reason="merge o/r#7 then unblock me", kind="transient",
-        )
-        outcomes = prg.reevaluate_pr_gates(
-            conn, query_fn=_stub({("o/r", 7): _merged()}),
-        )
-        assert outcomes == []
-        assert kb.get_task(conn, tid).status == "blocked"
-
-
 def test_capability_block_kind_is_in_scope(kanban_home: Path) -> None:
     with kb.connect() as conn:
         tid = _blocked_card(
@@ -1138,20 +612,6 @@ def test_bare_number_without_repo_context_is_left_alone(kanban_home: Path) -> No
         assert outcomes == []
         assert calls == []
         assert kb.get_task(conn, tid).status == "blocked"
-
-
-def test_bare_number_resolves_against_the_card_body(kanban_home: Path) -> None:
-    with kb.connect() as conn:
-        tid = _blocked_card(
-            conn,
-            reason="merge PR #787 then unblock me",
-            body="work lands on ANG-Ventures/hermes-agent",
-        )
-        prg.reevaluate_pr_gates(
-            conn,
-            query_fn=_stub({("ANG-Ventures/hermes-agent", 787): _merged()}),
-        )
-        assert kb.get_task(conn, tid).status == "ready"
 
 
 # ---------------------------------------------------------------------------
@@ -1305,7 +765,7 @@ def test_dispatch_tick_resolves_a_satisfied_gate(
 
     with kb.connect() as conn:
         tid = _blocked_card(
-            conn, reason="merge https://github.com/o/r/pull/7 then unblock me",
+            conn, reason="merge o/r#7 then unblock me",
         )
 
     with kb.connect() as conn:
@@ -1494,7 +954,7 @@ def test_dispatch_tick_runs_no_subprocess_under_dispatch_lock(
         )
         kb.claim_task(conn, tid)
         assert kb.block_task(
-            conn, tid, reason="merge PR #7 then unblock me", kind="needs_input",
+            conn, tid, reason="unblock_when: pr_merged:o/r#7", kind="needs_input",
             expected_run_id=kb.get_task(conn, tid).current_run_id,
         )
 
@@ -1502,8 +962,7 @@ def test_dispatch_tick_runs_no_subprocess_under_dispatch_lock(
         result = kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: None)
 
     assert under_lock == [], f"subprocess ran under the dispatch lock: {under_lock}"
-    # The bare #7 still resolved against the workspace remote, so the gate
-    # actually fired — this is not a vacuous green from a skipped card.
+    # The gate actually fired — this is not a vacuous green from a skipped card.
     assert result.gate_auto_resolved == [tid]
 
 
@@ -2026,9 +1485,6 @@ def test_dispatch_once_propagates_a_sandbox_escape_instead_of_absorbing_it(
 # tree's HEAD.
 
 _HOME_SHA = "a01d7ff2" + "0" * 32
-_AGENT_SHA = "b02e8ee3" + "0" * 32
-
-
 class _DeployOracle:
     """Stub ``deploy_fn``: ``(tree, sha) -> bool`` from a mutable set."""
 
@@ -2099,32 +1555,6 @@ def test_merged_but_not_deployed_holds_and_comments_once(kanban_home: Path) -> N
         outcomes = prg.reevaluate_pr_gates(conn, query_fn=query, deploy_fn=oracle)
         assert [o.action for o in outcomes] == ["unblocked"]
         assert kb.get_task(conn, tid).status == "ready"
-
-
-def test_awaiting_deploy_names_what_triggered_the_gate(kanban_home: Path) -> None:
-    """C5 #47: every mapped ref stays gated (fail-safe), but the refusal says why."""
-    query = _stub({("ANG-Ventures/hermes-home", 605): _merged(_HOME_SHA)})
-    with kb.connect() as conn:
-        tid = _blocked_card(
-            conn,
-            reason="needs ANG-Ventures/hermes-home#605, see /Users/ace/.hermes/x.md",
-        )
-        outcomes = prg.reevaluate_pr_gates(
-            conn, query_fn=query, deploy_fn=_DeployOracle(),
-        )
-        assert [o.action for o in outcomes] == ["awaiting_deploy"]
-        comment = _comments(conn, tid)[0]
-    assert (
-        "Deploy-gated because the block reason names deploy tree "
-        "/Users/ace/.hermes;" in comment
-    )
-    assert prg._deploy_trigger("merge first, then deploy", None) == (
-        "the block reason states a deploy gate"
-    )
-    assert prg._deploy_trigger("merge o/r#7", "lives in ~/.hermes") == (
-        "the card body names deploy tree ~/.hermes"
-    )
-    assert prg._deploy_trigger("merge o/r#7", None) is None
 
 
 def test_runtime_tree_is_checked_against_a_real_git_checkout(
@@ -2448,9 +1878,6 @@ def test_t213f5d63_replay_through_dispatch_spawns_nothing(
     first, third-of-kind and fourth blocks were each auto-unblocked by the gate
     and respawned. Now: 0 spawns, 0 gate_auto_resolved, card stays blocked.
     """
-    monkeypatch.setattr(
-        prg, "repo_exists", lambda slug: slug.lower() == _PCV.lower(),
-    )
     gh_calls: list = []
 
     def fake_run(argv, **kwargs):
@@ -2518,7 +1945,7 @@ def test_t213f5d63_replay_through_dispatch_spawns_nothing(
         # t_20b94ef5) may classify it as context: held silently OR with one
         # "awaiting deploy" comment. Never more than one; never unblocked.
         assert len(held) <= 1, _comments(conn, tid)
-    assert gh_calls  # the gate really evaluated the merged PR
+    assert not gh_calls   # no block declares the pull request, so nobody asks about it
 
 
 def test_prefetch_deploys_stops_at_its_wall_budget(monkeypatch):
@@ -2623,51 +2050,3 @@ def test_pr_merged_predicate_unblocks_on_its_merge_only(kanban_home: Path) -> No
         )
         assert [(o.action, o.prs) for o in done] == [("unblocked", ("o/r#8",))]
         assert kb.get_task(conn, tid).status == "ready"
-
-
-def test_gate_ref_text_truth_table() -> None:
-    assert prg._gate_ref_text("merge o/r#1") == "merge o/r#1"
-    assert prg._gate_ref_text("o/r#1\nunblock_when: ruling:x") is None
-    assert prg._gate_ref_text("o/r#1\nunblock_when: card_done:t_1") is None
-    assert prg._gate_ref_text("unblock_when: pr_merged:o/r#2") == "o/r#2"
-    # The last predicate wins, as in hermes-home scripts/lib/unblock_when.py.
-    assert prg._gate_ref_text(
-        "unblock_when: pr_merged:o/r#2\nunblock_when: ruling:y") is None
-    assert prg._gate_ref_text("`unblock_when: pr_merged:o/r#3`") == "o/r#3"
-
-
-def test_prose_unblock_when_mention_does_not_hide_the_predicate(
-    kanban_home: Path,
-) -> None:
-    # Prism b19e1766fad2: a later prose "unblock_when:" with no kind:arg
-    # after it must not override the real predicate above it.
-    reason = (
-        "unblock_when: pr_merged:o/r#8\n"
-        "Why: the old worker did not emit an unblock_when: field."
-    )
-    assert prg._gate_ref_text(reason) == "o/r#8"
-    with kb.connect() as conn:
-        tid = _blocked_card(conn, reason=reason)
-        done = prg.reevaluate_pr_gates(
-            conn, query_fn=_stub({("o/r", 8): _merged()}),
-        )
-        assert [(o.action, o.prs) for o in done] == [("unblocked", ("o/r#8",))]
-        assert kb.get_task(conn, tid).status == "ready"
-
-
-def test_bare_line_start_unblock_when_overrides_an_earlier_predicate(
-    kanban_home: Path,
-) -> None:
-    # Prism b19e1766fad2 r2 (hermes-home grammar, Prism ed7411c110b4): a
-    # bare `unblock_when:` that starts its line is a declaration. It wins as
-    # the latest and is invalid, so the superseded PR gate stays off.
-    reason = "unblock_when: pr_merged:o/r#8\nunblock_when:"
-    assert prg._gate_ref_text(reason) is None
-    assert prg._gate_ref_text(
-        "unblock_when: pr_merged:o/r#8\n**unblock_when:** see thread") is None
-    with kb.connect() as conn:
-        tid = _blocked_card(conn, reason=reason)
-        prg.reevaluate_pr_gates(
-            conn, query_fn=_stub({("o/r", 8): _merged()}),
-        )
-        assert kb.get_task(conn, tid).status == "blocked"

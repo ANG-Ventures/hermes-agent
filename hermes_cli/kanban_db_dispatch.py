@@ -26,7 +26,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 from agent.route_reasons import failover_phrase
-from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, kanban_placement_shadow, record_switch
+from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_headroom as _khr, kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli import kanban_studio_allowlist as _ksallow
@@ -5331,26 +5331,12 @@ class _PlacementRow(dict):
 
 
 def _placement_inputs(conn, rows):
-    mode = record_switch.mode("placement")
-    if mode == "off":
-        return mode, {}, {}
+    """``(requirements per card, cards that wait because their rows cannot be read)``."""
     try:
-        batch = _attrs.batch_requirements(conn, (r["id"] for r in rows))
+        return _attrs.batch_requirements(conn, (r["id"] for r in rows)), {}
     except (sqlite3.Error, _krec.RecordsUnreadable, ValueError, TypeError) as exc:
         _kb._log.warning("kanban placement: attrs_unreadable (%s)", type(exc).__name__)
-        return mode, {}, {r["id"]: ("wait", "attrs_unreadable") for r in rows}
-    return mode, batch, {}
-
-
-def _placement_diff(conn, tid, body, rows):
-    if body != rows:  # no event lookup on agreement; asked every tick, so the write lock is taken only to write
-        pair = json.dumps([body, rows], separators=(",", ":"))
-        told, today = conn.execute("SELECT MAX(json_extract(payload,'$.pair')=?), SUM(created_at>?) FROM task_events WHERE "
-                                   "task_id=? AND kind='placement_diff'", (pair, int(time.time()) - 86400, tid)).fetchone()
-        if not told and (today or 0) < _attrs.PLACEMENT_DIFFS_PER_DAY:
-            with _kb.write_txn(conn):
-                _kb._append_event(conn, tid, "placement_diff", {"pair": pair})
-            _kb._log.warning("kanban placement_diff %s %s", tid, pair)
+        return {}, {r["id"]: ("wait", "attrs_unreadable") for r in rows}
 
 
 def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
@@ -5830,16 +5816,9 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # An attached skill needs a capability the Studio serves (identity-only docker included): its
         # `host: studio` pin is justified, in this check and in portable() alike (Prism f5bbe97bc028).
         studio_reasons = None
-    pin, ignored, pin_dropped = _kwp.effective_pin(row["body"], plan.config.hosts or (),
+    pin, ignored, _dropped = _kwp.effective_pin(row["body"], plan.config.hosts or (),
                                                    getattr(plan.config, "pin_aliases", None), studio_reasons,
                                                    requirements=req)
-    if pin_dropped and req is None:
-        _kwp.note_dropped_studio_pin(row["id"])
-        from hermes_cli.kanban_studio_pin import note_drop
-        try:
-            note_drop(conn, row["id"], studio_reasons)
-        except Exception as exc:  # a placement notice must never stop routing this tick
-            _kb._log.warning("kanban: placement notice for %s not written: %s", row["id"], exc)
     # A worktree card whose repo has a mirror on pool hosts (t_6d9e7d90): the
     # spawn clones it there. ``worktree_out[id]`` = (repo, mirror, hosts).
     wt_hosts = None
@@ -7403,16 +7382,11 @@ def _dispatch_once_locked(
     # tick would then see no origin. Every route entry below skips the ids in ``_pause_held``.
     from hermes_cli import kanban_pause_hold as _kph
     _pause_cache: dict = {}
-    _mode, _batch, _unreadable = _placement_inputs(conn, ready_rows)
+    _batch, _unreadable = _placement_inputs(conn, ready_rows)
     _originals = ready_rows
     _views = {r["id"]: _PlacementRow(r, _batch[r["id"]]) for r in ready_rows} if _batch else {}
-    _typed = list(_views.values())
-    if _mode == "on":
-        ready_rows = _typed
+    ready_rows = list(_views.values())
     _pause_held = _kph.held_routes(ready_rows, _pause_cache, conn)
-    # The shadow preview asks the hold about the rows' pin: the text's pin may hold a card they would release.
-    _shadow_cache, _shadow, _shadow_routes = dict(_pause_cache), [], {}
-    _shadow_held = _kph.held_routes(_typed, _shadow_cache, conn) if _mode == "shadow" and not dry_run else {}
     # One route per row (KWLB D-11): with a pool plan, ONE stable sort puts
     # remote pins first, then non-portable cards (first claim on the local
     # budget), then portable ones; the ORDER BY holds inside each class.
@@ -7469,18 +7443,6 @@ def _dispatch_once_locked(
                                          studio_on=_studio_on, studio_out=_studio_why,
                                          advisory_out=_prose_adv)
                      for r in ready_rows}
-        if _mode == "shadow" and not dry_run and _typed:
-            from copy import copy
-            preview = copy(spillover)
-            preview.continuation_dry_run = True
-            for original, candidate in zip(ready_rows, _typed):
-                theirs = candidate, {}, {}, {}  # its rules, limits and ports, as ``tell`` takes them
-                _shadow_routes[candidate["id"]] = _route_row(
-                    conn, candidate, preview, _eff_default, _native, _linked, _lineage, caps=_caps,
-                    caps_out=theirs[2], binds=_binds, held=_shadow_held, worktree_out=theirs[3], board=board,
-                    carry_out={}, rules_out=theirs[1], pause_cache=dict(_pause_cache),
-                    carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
-                _shadow.append(((original, row_rules, _caps_out, _worktree_ports), theirs))
         result.route_ms += (time.monotonic() - _route_t0) * 1000.0
         _kts.add("route/route_rows", (time.monotonic() - _route_t0) * 1000.0)
         result.carry_scan_ms += _carry_budget.spent_s * 1000.0
@@ -7531,35 +7493,17 @@ def _dispatch_once_locked(
             _held = _studio_deny_unrouted(conn, r, _deny_ctx, "ready", default_assignee)
             if _held is not None:
                 row_route[r["id"]] = ("wait", _held)
-        if _mode == "shadow" and not dry_run and _typed:
-            _fleet = []
-            pins = {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed}
-            other = _shadow_routes = _unplanned_routes(conn, _typed, pins)
-            for candidate in _typed:
-                tid = candidate["id"]
-                if tid not in _shadow_held and candidate["origin_host"] and _resolves_unplanned:
-                    other[tid] = _kcont_unplanned.origin_route(
-                        conn, candidate, _unplanned_pool, config=_root_kanban_cfg(), states={}, dry_run=True,
-                        caps=_capability_tick(_unplanned_pool)) or ("local", None)
-                if tid not in _shadow_held and other.get(tid, ("local", None))[0] == "local":
-                    why = _studio_deny_unrouted(conn, candidate, _deny_ctx, "ready", default_assignee)
-                    if why is not None:
-                        other[tid] = ("wait", why)
-                _shadow.append(((candidate, {}, {}, {}),) * 2)
     # Fleet pause hold, layer 1 (t_133d6efd, spec §5.8), after BOTH branches: pre-route holds win, then resume pins.
     row_route.update(_pause_held)
     _kph.gate_rows(conn, ready_rows, result, row_route, dry_run, _pause_cache, lane="ready",
                    planned=spillover is not None, entry=entry,
                    pool=spillover.config if spillover is not None else None, caps=_caps)
-    kanban_placement_shadow.tell(conn, _typed, _shadow, _shadow_routes, _shadow_held, _shadow_cache, row_route, result,
-                                 spillover, _caps, default_assignee)
     # Browser Sandboxes resolution gate (t_42728faf): after every route is known, before any spawn.
-    if _mode == "on":
-        # Browser resources, collision scopes and ReadyTurns must see the real card.
-        originals = {r["id"]: r for r in _originals}
-        ready_rows = [originals[r["id"]] for r in ready_rows]
-        row_route.update(_unreadable)
-        result.placement_waits.update({tid: why for tid, (_, why) in _unreadable.items()})
+    # Browser resources, collision scopes and ReadyTurns must see the real card.
+    originals = {r["id"]: r for r in _originals}
+    ready_rows = [originals[r["id"]] for r in ready_rows]
+    row_route.update(_unreadable)
+    result.placement_waits.update({tid: why for tid, (_, why) in _unreadable.items()})
     _browser_gate(conn, ready_rows, result, row_route, dry_run, default_assignee)
     # Worktree operator pins (t_fbe8a067), the last writer of row_route before the door and the spawn loop, plan or
     # no plan: a pin that leaves out the Studio never spawns there. _route_row already applied it on a planned
@@ -7571,7 +7515,7 @@ def _dispatch_once_locked(
             _rt = row_route.get(r["id"], ("local", None))
             row_route[r["id"]] = _pinned_route(r, _rt, _pins, _worktree_ports.get(r["id"]), _caps_out,
                                                planned=spillover is not None)
-    if _mode == "on" and _unreadable:
+    if _unreadable:
         ready_rows = _originals  # publish the wait, never an unclassified start
     # Publish before pressure-gated spawn budgets can hide hot-host demand.
     from hermes_cli import kanban_priority as _priority
@@ -7640,8 +7584,7 @@ def _dispatch_once_locked(
     if not dry_run and not _admit and _door.enabled():
         try:
             _waiting = _priority.waiting_by_host(
-                [_views.get(r["id"], r) if _mode == "on" else r
-                 for r in [*ready_rows, *review_rows] if r["id"] not in _door_prev], spillover,
+                [_views.get(r["id"], r) for r in [*ready_rows, *review_rows] if r["id"] not in _door_prev], spillover,
                 routes=row_route, local_host="local", board=board,
                 default_assignee=default_assignee, conn=conn, caps=_caps,
                 cap_only=_caps_out.get("only"), worktree_ports=_worktree_ports,
@@ -8644,7 +8587,7 @@ def _dispatch_once_locked(
         _cap_only = _caps_out.get("only", {}).get(row["id"])
         # A browser join is cut for the host _browser_gate saw (the Studio for a portable row): remote-first would
         # move it and the lease refuses BROWSER_JOIN_HOST_MOVED every tick, so a joined row keeps that host.
-        _input = _views[row["id"]] if _mode == "on" else row
+        _input = _views[row["id"]]
         _any_host = force_host == ADMIT_ANY  # an ordinary unpinned take: every gate stands, never a local spawn
         _forced_remote = force_host not in (None, _FORCE_LOCAL, ADMIT_ANY)
         if _forced_remote or _any_host or (force_host is None and (route in ("pin", "origin") or (

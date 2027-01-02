@@ -1624,9 +1624,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         with _txn(conn):
             local = (cap._state(conn, "card", card) or {}).get("body")   # in here: an agent's edit until now is in it
             origin = origin_in_linear(found["body"], local)
-            if stands == "person" and origin:
-                raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
-                                       "'origin:' line; change that first line in Linear, then release again")
+            if stands == "person":
+                person.refuse_body(conn, card, found["body"], local, origin)
             if first.get("ack_issue") and not first.get("ack_observed"):
                 raise LinearOutRefused("linear_conflict_unstable", "missing issue state at release")
             baseline = _text_values(live, local, remote=True)

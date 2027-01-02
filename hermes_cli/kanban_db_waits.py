@@ -25,53 +25,13 @@ HOST_TRANSIENT_REASON_RE = re.compile(
 _log = logging.getLogger(__name__)
 
 
-_told: dict[tuple, object] = {}   # what this process last logged per question and card (with its board, for a whole board)
-
-
-def _differs(key, old, new):
-    """Whether shadow has something new to say: each difference is logged when it appears or changes, not every tick."""
-    if old == new:
-        _told.pop(key, None)
-        return False
-    if _told.get(key) == (old, new):
-        return False
-    _told[key] = (old, new)
-    return True
-
-
-def board_of(conn):
-    """The board file: the readers of one process walk many boards."""
-    return conn.execute('PRAGMA database_list').fetchone()[2]
-
-
-def _new_differences(question, board, old, new):
-    """The cards whose answers differ in a new way. A card that agrees again, or is no longer asked, starts afresh."""
-    told = {key[2] for key in list(_told) if key[:2] == (question, board)}
-    return [card for card in sorted(told | old.keys() | new.keys())
-            if _differs((question, board, card), old.get(card), new.get(card))]
-
-
-def answer(question, task_id, legacy, typed, *, hold):
-    """Never consult the event fallback on a failed authoritative read. A question about a whole board answers with a
-    dict by card and gives ``board_of`` for ``task_id``."""
-    switch = mode()
-    if switch == 'off':
-        return legacy()
+def answer(question, task_id, typed, *, hold):
+    """The rows' answer, or ``hold`` when they cannot be read: never the card's text or its events."""
     try:
-        result = typed()
+        return typed()
     except (records.RecordsUnreadable, sqlite3.Error) as exc:
-        _log.warning('waits %s %s %s unreadable: %s', switch, question, task_id, exc)
-        return hold if switch == 'on' else legacy()
-    if switch == 'on':
-        return result
-    old = legacy()
-    if isinstance(old, dict):
-        cards = _new_differences(question, task_id, old, result)
-    else:
-        cards = [task_id] if _differs((question, task_id), old, result) else []
-    if cards:
-        _log.warning('waits shadow difference: %s %s', question, ' '.join(cards))
-    return old
+        _log.warning('waits %s %s unreadable: %s', question, task_id, exc)
+        return hold
 
 
 def park(conn, task_id):
@@ -111,32 +71,15 @@ def question_event(conn, task_id):
 
 
 def carried(conn, task_id):
-    """``(waits, ids)``: the declared waits that a new wake date keeps, and the rows that hold them. In every mode: once
-    the switch is on again, only the date's own event says what the card waits on. Repaired first: after an undo only
-    the park's own event names them. ``off`` leaves the rows as they were, and only ``on`` can refuse the date."""
-    switch = mode()
-    keep, waits = switch != 'off', []
-    conn.execute('SAVEPOINT carried_waits')
-    try:
-        reconcile(conn, [task_id])
-        waits = [w for w in park(conn, task_id) if w.source == 'declared' and w.kind != 'time']
-    except Exception as exc:  # health: allow BLE001 -- while the rows decide nothing they cannot refuse a new date
-        keep = False
-        if switch == 'on':
-            raise
-        records.failed('waits', exc, switch)
-    finally:
-        if not keep:
-            conn.execute('ROLLBACK TO carried_waits')
-        conn.execute('RELEASE carried_waits')
-    held = {wid for wid, in conn.execute('SELECT id FROM task_waits WHERE task_id=?', (task_id,))} if waits else ()
-    return [(w.kind, w.target) for w in waits], [w.id for w in waits if w.id in held]
+    """``(waits, ids)``: the declared waits that a new wake date keeps, and the rows that hold them. Repaired first: after
+    an undo only the park's own event names them."""
+    reconcile(conn, [task_id])
+    waits = [w for w in park(conn, task_id) if w.source == 'declared' and w.kind != 'time']
+    return [(w.kind, w.target) for w in waits], [w.id for w in waits]
 
 
 def pruned_resume(conn, task_id):
     """The phase the card's park resumes in, when retention took the event that says so. Else None: ask the event."""
-    if mode() != 'on':
-        return None
     opened = [w for w in park(conn, task_id) if w.resume_status and w.opened_event_id is not None]
     wait = max(opened, key=lambda w: w.opened_event_id, default=None)
     if wait is None or conn.execute('SELECT 1 FROM task_events WHERE id=?', (wait.opened_event_id,)).fetchone():
@@ -650,6 +593,16 @@ def _review_prs(conn, args):
 
 
 def _approved(conn, task_id, repo, number):
+    try:
+        return _approval(conn, task_id, repo, number)
+    except sqlite3.Error as exc:
+        if record_switch.write_mode("reviews") == "on":
+            raise
+        records.failed("reviews", exc)   # the break-glass: a verb goes on without the record, and nothing lands by it
+        return False
+
+
+def _approval(conn, task_id, repo, number):
     from hermes_cli import kanban_records_reviews as reviews
 
     # D1 clears the head when an approval is invalidated by its own comment.
@@ -701,7 +654,7 @@ def _holds_turn(current, spec):
     # During handoff both waits must survive until the caller closes checks by id.
     # Approval, evidence and a change of PR still advance the projection.
     kind, target, _ = spec
-    return kind == 'verdict' and mode() == 'on' and any(
+    return kind == 'verdict' and any(
         w.kind == 'checks' and w.target and (not target or w.target == target) for w in current)
 
 
@@ -800,7 +753,7 @@ def _repair_reviews(conn, candidates, apply):
 
 
 def _overlap_targets(data):
-    """The cards a hold names; () for a hold without usable targets, which stays on the event fallback."""
+    """The cards a hold names; () for a hold without usable targets, which holds nothing."""
     hits = data.get('overlaps')
     ids = [hit.get('id') if isinstance(hit, dict) else None for hit in hits] if isinstance(hits, list) else []
     return ids if all(isinstance(tid, str) and tid for tid in ids) else ()
@@ -817,41 +770,36 @@ def open_overlap(conn, task_id, event_id, data):
                   due_at=int(data['hold_until']), event_id=event_id, source='event')
 
 
-def spawn_deadline(conn, task_id, rows, now, kinds, writable):
-    """Trust projected holds even after pruning. Only import unrepresented events (until Z1)."""
-    from . import kanban_overlap as overlap
+def _newest_overlap(conn, task_id):
+    """The rows of the card's newest hold, while nobody released it and its time did not end. A withdrawn hold decided
+    nothing: the card left ready, and the hold counts again if the card is back before its end."""
+    return conn.execute("SELECT id, target, due_at, opened_event_id, state FROM task_waits WHERE task_id=?1 AND "
+                        "scope='spawn' AND kind='overlap' AND state IN ('open','withdrawn') AND opened_event_id="
+                        "(SELECT MAX(opened_event_id) FROM task_waits WHERE task_id=?1 AND scope='spawn' "
+                        "AND kind='overlap')", (task_id,)).fetchall()
+
+
+def spawn_deadline(conn, task_id, now, writable):
+    """When the card's overlap hold ends, or None. The rows alone decide, also after their event is pruned."""
     from .kanban_db_connect import write_txn
 
-    active = [r for r in rows if r.kind == 'overlap']
-    current = active[-1] if active else None
-    if current and not isinstance(current.due_at, int):
+    held = _newest_overlap(conn, task_id)
+    if any(not isinstance(due, int) for _, _, due, _, _ in held):
         raise records.RecordsUnreadable('overlap wait missing deadline')
-    projected = (current.opened_event_id or 0, current.due_at) if current else None
-    event = {}
-    until = overlap.overlap_hold_until(conn, task_id, kinds, projected=projected, detail=event)
-    if event and until is not None and until > now:
-        if _represented(conn, task_id, event['event_id']):
-            return None
-        if writable and _overlap_targets(event['data']):
-            with write_txn(conn, allow_nested=True):
-                # Do not resurrect a hold released while we waited for the writer.
-                latest = {}
-                if overlap.overlap_hold_until(conn, task_id, kinds, detail=latest) != until or latest != event:
-                    raise records.RecordsUnreadable('overlap changed during backfill')
-                if _represented(conn, task_id, event['event_id']):
-                    return None
-                open_overlap(conn, task_id, event['event_id'], event['data'])
-        return until
-    if current and writable and (until is None or until <= now):
-        close_waits(conn, task_id, ids=[r.id for r in active], state='released' if until is None else 'satisfied')
-    return until if until is not None and until > now else None
-
-
-def _represented(conn, task_id, event_id):
-    # Even a closed wait supersedes older holds left behind by event pruning. A withdrawn one decided nothing: the
-    # card left ready, and the hold counts again if it is back before its end.
-    return conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' AND kind='overlap' "
-                        "AND state!='withdrawn' AND opened_event_id>=? LIMIT 1", (task_id, event_id)).fetchone()
+    until = max((due for _, _, due, _, _ in held), default=0)
+    live = [row for row in held if row[4] == 'open']
+    if until <= now:
+        if live and writable:
+            close_waits(conn, task_id, ids=[row[0] for row in live], state='satisfied')
+        return None
+    if not live and writable:
+        with write_txn(conn, allow_nested=True):
+            if _newest_overlap(conn, task_id) != held:   # released while we waited for the writer
+                raise records.RecordsUnreadable('overlap changed during the check')
+            for target, due, event_id in dict.fromkeys((row[1], row[2], row[3]) for row in held):
+                open_wait(conn, task_id, scope='spawn', kind='overlap', target=target, due_at=due, event_id=event_id,
+                          source='event')
+    return until
 
 
 def sync_spawn(conn, task_id, rows, hold):
@@ -871,23 +819,6 @@ def sync_spawn(conn, task_id, rows, hold):
             open_wait(conn, task_id, scope='spawn', source='trigger', **hold)
 
 
-def _project(conn, fn, *args):
-    switch = mode()
-    if switch == 'off':
-        return
-    if switch == 'on':
-        fn(conn, *args)
-        return
-    conn.execute('SAVEPOINT shadow_waits')
-    try:
-        fn(conn, *args)
-    except Exception as exc:  # health: allow BLE001 -- a failed shadow must not reject the board write
-        conn.execute('ROLLBACK TO shadow_waits')
-        records.failed('waits', exc)
-    finally:
-        conn.execute('RELEASE shadow_waits')
-
-
 # unblock_task owns its IMMEDIATE transaction. Check the gate's evidence inside
 # that transaction, before the ordinary exit projection releases all park rows.
 _pr_release = ContextVar('pr_release', default=None)
@@ -903,15 +834,17 @@ def pr_release(conn, task_id, expected):
 
 
 def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
-    if kind == 'attachment_read':
-        return      # an audit row: reading a file neither satisfies nor moves a wait (t_4948f32a)
+    from .kanban_db_capability_gap import EVENT_KIND
+
+    if kind in ('attachment_read', EVENT_KIND):
+        return      # an audit row: neither a read nor a gap report satisfies or moves a wait (t_4948f32a)
     release = _pr_release.get()
     if release and release[:2] == (conn, task_id) and kind == 'unblocked':
         expected = release[2]
-        if mode() != 'on' or open_waits(conn, task_id) != expected:
+        if open_waits(conn, task_id) != expected:
             raise WaitRefused('waits changed during PR gate evaluation')
         close_waits(conn, task_id, state='satisfied', ids=[w.id for w in expected], closed_by='pr_gate')
-    _project(conn, _event, task_id, kind, payload, event_id, run_id, landing)
+    _event(conn, task_id, kind, payload, event_id, run_id, landing)
 
 
 def _can_move_turn(conn, comment_id):
@@ -931,12 +864,10 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             and not isinstance(data['hold_until'], bool)):
         open_overlap(conn, task_id, event_id, data)
     elif kind in kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS:
-        # Requeue can precede the first guard after cutover. Persist the release
-        # even if the requeue event itself is pruned before the hold event.
-        event = {}
-        until = overlap.overlap_hold_until(conn, task_id, (), detail=event)
-        if until and until > time.time() and not _represented(conn, task_id, event['event_id']):
-            open_overlap(conn, task_id, event['event_id'], event['data'])
+        # Also a hold withdrawn while the card was away from ready: the operator decided to run it.
+        conn.execute("UPDATE task_waits SET state='released', closed_at=? WHERE task_id=? AND scope='spawn' "
+                     "AND kind='overlap' AND state='withdrawn' AND opened_event_id=(SELECT MAX(opened_event_id) FROM "
+                     "task_waits WHERE task_id=? AND scope='spawn' AND kind='overlap')", (int(time.time()), task_id, task_id))
         close_waits(conn, task_id, scope='spawn', kind='overlap', state='released')
     elif kind == 'respawn_guarded' and data.get('reason') == 'pr_owner_busy' and data.get('owner'):
         sync_spawn(conn, task_id, open_waits(conn, task_id, scope='spawn'),
@@ -958,8 +889,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             close_waits(conn, task_id, ids=automatic, state='released', closed_by='assigned')
     if kind != 'commented' or _can_move_turn(conn, data.get('comment_id')):
         _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
-                reroute=(kind == 'assigned' and data.get('assignee') != data.get('from')) or kind == 'review_requested' or (
-                    kind == 'completion_routed_to_review' and mode() != 'on'),
+                reroute=(kind == 'assigned' and data.get('assignee') != data.get('from')) or kind == 'review_requested',
                 event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status != 'ready':
         close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
@@ -1033,6 +963,16 @@ def _current(conn, task_id, audit):
     return sticky or (None, None, {}, None, None)
 
 
+def _keep_deploys(specs, waits, eid):
+    """``specs`` with the deploy waits this park has on record. The card's body told them from a merge when the park was
+    made; an edit that takes the deploy tree out must not release the card before the deployment."""
+    deploys = {target for _, name, origin, _, _, target, _, writer, closer, _, opener, _ in waits
+               if name == 'pr_deployed' and origin == eid and writer in ('event', 'backfill') and opener == _PR_WRITER
+               and closer != 'wait_reconcile'}
+    return list(dict.fromkeys(('pr_deployed', target, due) if name == 'pr_merged' and target in deploys
+                              else (name, target, due) for name, target, due in specs))
+
+
 def _left(conn, task_id, origin, opened):
     """Whether the card left its parks after the event ``origin`` (or, without one, the second ``opened``)."""
     for kind, payload in conn.execute(
@@ -1096,7 +1036,7 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     if status == 'triage':
         specs = _triage_specs(kind, data, at) if eid else []
     else:
-        specs = _specs(kind, data, body, at) if eid else _UNKNOWN
+        specs = _keep_deploys(_specs(kind, data, body, at), waits, eid) if eid else _UNKNOWN
     hold, holds = None, ()
     if status in PARKED:
         specs, hold, holds = _with_hold(conn, task_id, specs, eid, waits)
@@ -1171,15 +1111,14 @@ def reconcile(conn, candidates=None, *, apply=True):
 
 
 def pending_repairs(conn):
-    return [] if mode() == 'off' else reconcile(conn, apply=False)
+    return reconcile(conn, apply=False)
 
 
 def repair_tick(conn):
-    """The dispatcher's repair of the board's waits. A failure is logged and never stops the tick. False: the switch is
-    ``on`` and the rows could not be judged, so no card may move on what they say."""
+    """The dispatcher's repair of the board's waits. A failure is logged and never stops the tick. False: the rows could
+    not be judged, so no card may move on what they say."""
     from hermes_cli.kanban_db_connect import write_txn
 
-    switch = mode()
     try:
         cards = pending_repairs(conn)
         if cards:
@@ -1187,20 +1126,14 @@ def repair_tick(conn):
                 on_tick(conn, cards)
         return True
     except Exception as exc:  # health: allow BLE001 -- a projection fault cannot stop promotions; it is logged
-        records.failed('waits', exc, switch)
-        if switch == 'on':
-            return False
-        # A long-lived connection can still carry the previous on-mode trigger.
-        # SQLite resolves its table even for unrelated status updates.
-        from hermes_cli import kanban_lifecycle_guards
-        kanban_lifecycle_guards.install(conn)
-        return True
+        records.failed('waits', exc, 'on')
+        return False
 
 
 def recheck(conn, task_ids):
-    """In ``on``, repair these parked cards inside the caller's transaction before their waits decide: a raw re-park
+    """Repair these parked cards inside the caller's transaction before their waits decide: a raw re-park
     has no row until the next tick. False: they could not be judged."""
-    if mode() != 'on' or not task_ids:
+    if not task_ids:
         return True
     conn.execute('SAVEPOINT recheck_waits')
     try:
@@ -1233,7 +1166,7 @@ def held_past_date(conn, task_id):
 
 
 def on_tick(conn, candidates):
-    _project(conn, reconcile, candidates)
+    reconcile(conn, candidates)
 
 
 def _as_written(target, reason):
@@ -1292,7 +1225,7 @@ def _met_beside_timer(conn, tid, rows, satisfied):
     return [row.id for row in rows if row.id in satisfied and (row.kind == 'pr_merged' or last)]
 
 
-def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, warned):
+def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, warned):
     from hermes_cli import kanban_db as kb, kanban_pr_gate as gate
 
     names = tuple(dict.fromkeys(map(str, refs.values())))
@@ -1315,7 +1248,7 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
 
     if kb._task_status(conn, tid) == 'scheduled':
         done = _met_beside_timer(conn, tid, rows, satisfied)
-        if done and apply:
+        if done:
             with kb.write_txn(conn):
                 done = _met_beside_timer(conn, tid, rows, satisfied)   # a new date can have come before the lock
                 close_waits(conn, tid, ids=done, state='satisfied', closed_by='pr_gate')
@@ -1323,13 +1256,11 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
             return gate.GateOutcome(tid, 'held', names, 'every declared PR wait is satisfied; the timer wakes the card')
     elif len(satisfied) == len(rows):
         detail = gate._satisfied_sentence(list(entries.items()))
-        if not apply:
-            return gate.GateOutcome(tid, 'unblocked', names, detail)
         with pr_release(conn, tid, rows):
             return gate._apply_satisfied(conn, tid, names, detail)
     # A merge is permanent. A deploy can roll back before the last sibling clears.
     satisfied = [row.id for row in rows if row.id in satisfied and row.kind == 'pr_merged']
-    if satisfied and apply:
+    if satisfied:
         with kb.write_txn(conn):
             if open_waits(conn, tid) == rows and kb._task_status(conn, tid) == 'blocked':
                 close_waits(conn, tid, ids=satisfied, state='satisfied', closed_by='pr_gate')
@@ -1337,39 +1268,29 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
         if resolver.budget_exhausted:
             return gate.GateOutcome(tid, 'budget_exhausted', names, 'lookup budget spent this tick; deferred')
         for ref in missing:
-            if apply and ref not in warned:
-                gate._log.warning('kanban PR-gate: could not resolve PR state for %s (%s); taking no action', tid, ref)
+            if ref not in warned:
+                cause = resolver.failure_causes.get((ref.repo.lower(), ref.number))
+                gate._log.warning('kanban PR-gate: could not resolve PR state for %s (%s)%s; taking no action', tid, ref,
+                                  f': {cause}' if cause else '')
                 warned.add(ref)
         return gate.GateOutcome(tid, 'lookup_failed', names, 'PR state lookup failed')
 
-    return _wait_hold(conn, tid, names, entries, pending, apply)
+    return _wait_hold(conn, tid, names, entries, pending)
 
 
-def _wait_hold(conn, tid, names, entries, pending, apply):
+def _wait_hold(conn, tid, names, entries, pending):
     from hermes_cli import kanban_pr_gate as gate
 
     closed = [(r, e) for r, e in entries.items() if e.state == 'CLOSED']
     if closed:
         detail = gate._closed_sentence(closed)
-        if apply and not gate._already_flagged_closed(conn, tid, (r for r, _ in closed)):
+        if not gate._already_flagged_closed(conn, tid, (r for r, _ in closed)):
             gate._safe_comment(conn, tid, detail)
         return gate.GateOutcome(tid, 'closed_unmerged', names, detail)
     if pending:
         detail = gate._awaiting_deploy_sentence(pending)
         marker = gate._deploy_marker((tree or gate._UNVERIFIABLE_TREE, e.sha) for _, e, tree in pending)
-        if apply and not gate._has_comment_marker(conn, tid, marker):
+        if not gate._has_comment_marker(conn, tid, marker):
             gate._safe_comment(conn, tid, detail)
         return gate.GateOutcome(tid, 'awaiting_deploy', names, detail)
     return gate.GateOutcome(tid, 'held', names, 'at least one wait is still open')
-
-
-def compare_pr_outcomes(conn, cards, outcomes, resolver, prefetched, deploy_fn):
-    from hermes_cli import kanban_pr_gate as gate
-
-    # Only a release changes the board. The ways to hold differ by name (history_only against held) and are no finding.
-    old = {o.task_id: o.action for o in outcomes}
-    new = {tid: pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, False, set()).action
-           for tid, (rows, refs) in cards.items()}
-    was, now = ({tid: action for tid, action in o.items() if action == 'unblocked'} for o in (old, new))
-    for tid in _new_differences('pr_gate', board_of(conn), was, now):
-        gate._log.warning('kanban PR-gate shadow %s: text=%s waits=%s', tid, old.get(tid), new.get(tid))

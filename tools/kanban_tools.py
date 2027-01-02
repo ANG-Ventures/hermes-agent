@@ -1327,7 +1327,7 @@ def _handle_block(args: dict, **kw) -> str:
         if args.get("wait") is not None:
             from hermes_cli.kanban_db_schedule import wait_input
             try:
-                wait_input(args["wait"], reason, block=True)
+                wait_input(args["wait"], reason)
             except ValueError as exc:
                 return tool_error(str(exc))  # switch refusals must not post a comment
         ask_refusal = kanban_human_ask.refusal(kind, reason, args.get("wait"))

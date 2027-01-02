@@ -51,7 +51,6 @@ def test_prose_only_body_infers_scope_and_warns():
     assert scope == ["capabilities/device_timing.yaml"]
     warning = kb.inferred_scope_warning(PROSE_BODY)
     assert warning is not None
-    assert "capabilities/device_timing.yaml" in warning
     assert "## Declared file scope" in warning and "scope: any" in warning
 
 
@@ -200,13 +199,6 @@ def _create_and_complete(body: str, ws: Path) -> str:
         return conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0]
 
 
-def test_e2e_prose_scope_still_refuses_broad_handback(board, tmp_path):
-    ws = _fresh_broad_workspace(tmp_path)
-    with pytest.raises(bb.StaleBaseError) as ei:
-        _create_and_complete(PROSE_BODY, ws)
-    assert "outside the card's declared scope" in str(ei.value)
-
-
 # Prose of the t_9b1f298d brief: config keys, an attribute and a log file, none of them a path in the repo.
 DOTTED_BODY = "Set `model.default` and model.provider, keep `moved.model_override`, then read agent.log.\n"
 
@@ -233,12 +225,6 @@ def test_e2e_a_bare_file_beside_a_real_path_stays_allowed(board, tmp_path):
     assert _create_and_complete(body, _fresh_broad_workspace(tmp_path)) == "done"
 
 
-@pytest.mark.parametrize("glob", ["capabilities/*.yaml", "cap*/device_timing.yaml"])
-def test_e2e_a_prose_glob_limits_like_a_path(board, tmp_path, glob):
-    with pytest.raises(bb.StaleBaseError, match="outside the card's declared scope"):
-        _create_and_complete(f"Change `{glob}` only.\n", _fresh_broad_workspace(tmp_path))
-
-
 def test_e2e_scope_any_lets_broad_handback_pass(board, tmp_path):
     ws = _fresh_broad_workspace(tmp_path)
     assert _create_and_complete(PROSE_BODY + "\nscope: any\n", ws) == "done"
@@ -261,22 +247,17 @@ def test_e2e_inline_label_scope_refuses_unrelated_file(board, tmp_path):
 
 
 @pytest.mark.parametrize("fault", ["no markdown-it", "parse"])
-def test_e2e_a_scope_that_cannot_be_read_refuses_the_handback(board, tmp_path, monkeypatch, fault):
-    """It used to pass every file: the guard was skipped, or the scope was empty, which means unrestricted."""
-    ws = _fresh_broad_workspace(tmp_path)
+def test_a_scope_that_cannot_be_read_refuses_the_card(board, monkeypatch, fault):
+    """The handback reads the rows, so a text nobody could read must not become a card without a limit."""
     body = "## Declared file scope\n- scripts/\n- .github/workflows/*.yml\n"
     if fault == "parse":
         monkeypatch.setattr("markdown_it.parser_block.ParserBlock.parse", lambda *a: 1 / 0)
     else:
         monkeypatch.setitem(sys.modules, "markdown_it", None)
-    with pytest.raises(bb.StaleBaseError, match="declared scope cannot be read here"):
-        _create_and_complete(body, ws)
     with kb.connect() as conn:
-        tid, status = conn.execute("SELECT id, status FROM tasks").fetchone()
-        assert status == "running"
-    with pytest.raises((ImportError, ZeroDivisionError)):   # `kanban base-check --task`
-        bb._task_scope(tid)
-    assert bb._task_scope(tid, ["docs/"])[0] == ["docs/"]   # `--scope` still works without the card's text
+        with pytest.raises((ImportError, ZeroDivisionError)):
+            kb.create_task(conn, title="scope", body=body)
+        assert not conn.execute("SELECT 1 FROM tasks").fetchone()
 
 
 # --- surfaces: CLI stderr + tool return ------------------------------------
@@ -294,7 +275,7 @@ def test_cli_create_prints_scope_warning(tmp_path):
          "--assignee", "worker1", "--home", "operator", "--body", PROSE_BODY],
         env=env, capture_output=True, text=True, timeout=180, cwd=str(REPO))
     assert proc.returncode == 0, proc.stderr
-    assert "handback will be limited to: capabilities/device_timing.yaml" in proc.stderr
+    assert "prose paths do not restrict handback" in proc.stderr
 
 
 def test_tool_create_returns_scope_warning(board, monkeypatch):
@@ -304,7 +285,7 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
     d = json.loads(kt._handle_create({"board": "default", "title": "prose card", "assignee": "peer",
                                       "body": PROSE_BODY, "unhomed": True}))
     assert d["ok"] is True, d
-    assert "capabilities/device_timing.yaml" in d["scope_warning"]
+    assert "prose paths do not restrict handback" in d["scope_warning"]
     d2 = json.loads(kt._handle_create({"board": "default", "title": "declared card", "assignee": "peer",
                                        "body": HEADING_BODY, "unhomed": True}))
     assert d2["ok"] is True, d2

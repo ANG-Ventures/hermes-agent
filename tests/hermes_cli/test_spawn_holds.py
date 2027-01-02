@@ -70,54 +70,6 @@ def test_hold_of_a_card_minted_behind_a_parent(board, caplog, mode):
         requeue(c, child)
 
 
-@pytest.mark.parametrize('hits', [None, [], ['t_1'], [{'score': 9}], 'text'])
-def test_hold_without_targets_takes_no_writer(board, hits):
-    c, t, _, _ = board
-    with kb.write_txn(c):
-        kb._append_event(c, t, overlap.OVERLAP_EVENT, {'hold_until': int(time.time()) + 600, 'overlaps': hits})
-    trace = []
-    c.set_trace_callback(trace.append)
-    assert guard(c, t) == 'overlap_hold'
-    c.set_trace_callback(None)
-    assert not [sql for sql in trace if sql.upper().startswith(('BEGIN', 'SAVEPOINT'))]
-
-
-def test_pruning_released_hold_does_not_revive_older_event(board):
-    c, t, other, home = board
-    rec.switch(home, waits='off')
-    hold(c, t, other)
-    assert not spawn(c, t)
-    rec.switch(home, waits='on')
-    hold(c, t, other)
-    row, = spawn(c, t)
-    requeue(c, t)
-    c.execute('DELETE FROM task_events WHERE task_id=? AND id>=?', (t, row.opened_event_id))
-    assert guard(c, t) is None
-    assert not spawn(c, t)
-
-
-def test_cutover_newest_hold_not_older_released_row(board):
-    c, t, other, home = board
-    hold(c, t, other)
-    requeue(c, t)
-    rec.switch(home, waits='off')
-    hold(c, t, other)
-    event = c.execute('SELECT max(id) FROM task_events WHERE task_id=? AND kind=?',
-                      (t, overlap.OVERLAP_EVENT)).fetchone()[0]
-    kb._append_event(c, t, overlap.OVERLAP_EVENT, {'newer': other})
-    assert guard(c, t) == 'overlap_hold' and not spawn(c, t)
-    rec.switch(home, waits='on')
-    c.execute('PRAGMA query_only=ON')
-    assert guard(c, t) == 'overlap_hold' and not spawn(c, t)
-    c.execute('PRAGMA query_only=OFF')
-    assert guard(c, t) == 'overlap_hold'
-    row, = spawn(c, t)
-    assert row.opened_event_id == event
-    requeue(c, t)
-    c.execute("DELETE FROM task_events WHERE kind='requeued'")
-    assert guard(c, t) is None
-
-
 @pytest.mark.parametrize('outcome,reason', [('rate_limited', 'rate_limit_cooldown'),
                                             ('spawn_failed', 'infrastructure_cooldown')])
 def test_cooldown(board, monkeypatch, outcome, reason):
@@ -157,18 +109,6 @@ def test_block_releases_cooldown(board):
     assert not spawn(c, t)
 
 
-@pytest.mark.parametrize('mode', ['shadow', 'on'])
-@pytest.mark.parametrize('hits', [['legacy'], [{'score': 9}]])
-def test_legacy_overlap_without_target(board, mode, hits):
-    c, t, _, home = board
-    rec.switch(home, waits='off')
-    kb._append_event(c, t, overlap.OVERLAP_EVENT,
-                     {'hold_until': int(time.time()) + 300, 'overlaps': hits})
-    rec.switch(home, waits=mode)
-    assert guard(c, t) == 'overlap_hold'
-    assert not spawn(c, t)
-
-
 def test_requeue_before_backfill(board):
     c, t, other, home = board
     rec.switch(home, waits='off')
@@ -204,16 +144,3 @@ def test_refused_reclaim_keeps_one_owner_wait(board, monkeypatch, initially_fres
     monkeypatch.setattr(kb, 'reclaim_task', lambda *a, **k: True)
     assert kb.dispatch_once(c, spawn_fn=lambda *a, **k: 4242).spawned
     assert not spawn(c, t)
-
-
-def test_shadow_difference_and_failed_read(board, caplog):
-    c, t, other, home = board
-    rec.switch(home, waits='shadow')
-    hold(c, t, other)
-    c.execute('DELETE FROM task_events WHERE kind=?', (overlap.OVERLAP_EVENT,))
-    assert guard(c, t) is None
-    assert 'overlap' in caplog.text and spawn(c, t)
-    c.execute('DROP TABLE task_waits')
-    assert guard(c, t) is None
-    rec.switch(home, waits='on')
-    assert guard(c, t) is not None

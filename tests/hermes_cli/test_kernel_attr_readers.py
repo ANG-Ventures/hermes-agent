@@ -37,15 +37,12 @@ def test_handback_uses_only_active_rows(board, monkeypatch):
     assert len(seen) == 3
 
 
-def test_shadow_reports_scope_without_changing_it(kanban_home, monkeypatch, caplog):
-    (kanban_home / "config.yaml").write_text("records: {attrs: shadow}\n")
-    with kb.connect() as conn:
-        tid = kb.create_task(conn, title="scope", body="Compare src/old.py", assignee="builder")
-        seen = []
-        monkeypatch.setattr(base, "enforce_handoff", lambda _, **kw: seen.append(kw["scope"]))
-        kb._enforce_branch_base(conn, kb.get_task(conn, tid), {})
-        assert seen == [["src/old.py"]]
-        assert "scope_path differs" in caplog.text
+def test_a_guard_that_crashes_does_not_end_the_handback(board, monkeypatch, caplog):
+    def broken(*args, **kwargs):
+        raise RuntimeError("cannot measure")
+    monkeypatch.setattr(base, "enforce_handoff", broken)
+    kb._enforce_branch_base(board, kb.get_task(board, kb.create_task(board, title="scope", assignee="builder")), {})
+    assert "branch-base guard skipped" in caplog.text
 
 
 def test_factory_reads_attributes_before_insert(board, monkeypatch):
@@ -154,7 +151,7 @@ def test_unreadable_releases_hold_only_the_cards_that_need_them(board, all_assig
         kb.gating_parents(board, child)
     board.set_authorizer(None)
     kb._kbd.dispatch_once(board, spawn_fn=lambda task, *a, **kw: spawned.append(task.id))
-    assert spawned == [due, child]
+    assert spawned == [due, *([] if held == "blocked" else [child])]   # a card created blocked waits for a person
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow"])
@@ -179,21 +176,6 @@ def test_only_a_board_relink_voids_a_legacy_release(board, kanban_home, mode, ac
     assert kb.get_task(board, child).status == status
 
 
-def _unparsable(monkeypatch):
-    def broken(body):
-        raise RuntimeError("cannot parse")
-    monkeypatch.setattr(kb, "card_declared_scope", broken)
-
-
-@pytest.mark.parametrize("mode", ["off", "shadow"])
-def test_a_scope_parser_that_raises_does_not_end_a_handback_without_a_checkout(kanban_home, monkeypatch, mode):
-    (kanban_home / "config.yaml").write_text(f"records: {{attrs: '{mode}'}}\n")
-    with kb.connect() as conn:
-        task = kb.get_task(conn, kb.create_task(conn, title="scope", body="Compare src/old.py", assignee="builder"))
-        _unparsable(monkeypatch)
-        assert kb._enforce_branch_base(conn, task, {}) is None
-
-
 def test_scope_check_refuses_until_declared_scopes_have_rows(kanban_home, capsys):
     cfg = kanban_home / "config.yaml"
     kb.create_board("second")
@@ -202,6 +184,7 @@ def test_scope_check_refuses_until_declared_scopes_have_rows(kanban_home, capsys
     with kb.connect_closing(board="second") as conn:
         ids = {name: kb.create_task(conn, title=name, body=body, assignee="builder") for name, body in bodies.items()}
         conn.execute("UPDATE tasks SET status='done' WHERE id=?", (ids["closed"],))
+        conn.execute("DELETE FROM task_attrs")   # as a board from before the rows
     path = kb.kanban_db_path(board="second")
     rc, said = verb(capsys, "records", "scope-check", "--list-prose")
     assert rc == 1

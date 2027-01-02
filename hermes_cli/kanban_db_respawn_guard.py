@@ -197,8 +197,7 @@ def check_respawn_guard(
                 waits.sync_spawn(conn, task_id, rows, hold)
             except (sqlite3.Error, ValueError) as exc:
                 _log.warning("spawn wait update failed for %s: %s", task_id, exc)
-                if waits.mode() == "on":
-                    return "waits_unreadable"
+                return "waits_unreadable"
         return reason
 
     if reason:
@@ -497,34 +496,25 @@ _STAMPING_OUTCOMES = frozenset({"spawn_failed", "timed_out", "gave_up", "provide
 
 
 def _spawn_check(conn, task_id, lane, detail, now):
-    from . import kanban_db_waits as waits, kanban_overlap as overlap
+    from . import kanban_db_waits as waits
 
-    mode = waits.mode() if lane == "ready" else "off"
-    kinds = _kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS
-    until = None
-    if lane == "ready" and mode != "on":
-        until = overlap.overlap_hold_until(conn, task_id, kinds)
-    rows = ()
-    writable = False
-    if mode != "off":
-        try:
-            rows = waits.open_waits(conn, task_id, scope="spawn")
-            writable = not conn.execute("PRAGMA query_only").fetchone()[0]
-            deadline = waits.spawn_deadline(conn, task_id, rows, now, kinds, writable)
-            if mode == "on":
-                until = deadline
-            elif deadline != (until if until and until > now else None):
-                _log.warning("shadow overlap %s: event=%s wait=%s", task_id, until, deadline)
-        except (sqlite3.Error, waits.records.RecordsUnreadable, ValueError) as exc:
-            _log.warning("%s spawn waits unreadable for %s: %s", mode, task_id, exc)
-            if mode == "on":
-                return "waits_unreadable", (), False
-            writable = False
-    if until is not None and now < until:
+    if lane != "ready":
+        return None, (), False
+    try:
+        rows = waits.open_waits(conn, task_id, scope="spawn")
+        writable = not conn.execute("PRAGMA query_only").fetchone()[0]
+        until = waits.spawn_deadline(conn, task_id, now, writable)
+    except (sqlite3.Error, waits.records.RecordsUnreadable, ValueError) as exc:
+        _log.warning("spawn waits unreadable for %s: %s", task_id, exc)
+        return "waits_unreadable", (), False
+    # One that an operator opened by hand has no event, and mostly no end: it holds until he closes it.
+    if until is None and any(r.kind == "overlap" and r.opened_event_id is None
+                             and (r.due_at is None or r.due_at > now) for r in rows):
+        return "overlap_hold", rows, writable
+    if until is not None:
         if detail is not None:
             detail["eligible_at"] = until
         return "overlap_hold", rows, writable
-
     return None, rows, writable
 
 

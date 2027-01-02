@@ -811,9 +811,6 @@ NOT_A_CARD_REFUSAL = {
     "rows: _unplanned_routes": "its own sites are read from its source (_decision_sites)",
     "route: _unplanned_routes": "its own sites are read from its source (_decision_sites)",
     "route: _kha.unplanned_pin": "its own sites are read from its source (_decision_sites)",
-    "rows: zip": "the shadow comparison (records.placement: shadow): it logs a difference and routes nothing",
-    "rows: kanban_placement_shadow.tell": "the shadow comparison past the pause gate: its dry gate writes only the "
-                                          "rows' own routes, and it logs a difference",
     "rows: _kha.log_unplanned_pins": "logs how many cards wait; it reads the routes and changes none",
     "rows: _capabilities_unplanned": "dry-run preview only",
     "rows: studio_affinity_unplanned": "dry-run preview only",
@@ -905,6 +902,7 @@ def _site_triggers():
     tick refuses and admit spawns."""
     from hermes_cli import kanban_budget as kbudget
     from hermes_cli import kanban_continuation as kcont
+    from hermes_cli import kanban_db_waits as waits
     from hermes_cli import kanban_pause_hold as kph
     from hermes_cli import kanban_provider_health as kph_health
     from hermes_cli import model_policy, model_registry
@@ -915,6 +913,11 @@ def _site_triggers():
         with kb.connect_closing() as conn:
             for tid in ctx["tids"]:
                 conn.execute(sql, (*args, tid))
+
+    def body(text, ctx):
+        with kb.connect_closing() as conn:
+            for tid in ctx["tids"]:
+                assert kb.edit_task(conn, tid, body=text)
 
     def budget(m, ctx):
         m.setattr(kbudget, "evaluate_board_budget", lambda *a, **k: True)
@@ -931,6 +934,7 @@ def _site_triggers():
         with kb.connect_closing() as conn:
             rid = kb.create_task(conn, title="review", assignee="alpha", priority=5)
             conn.execute("UPDATE tasks SET status='review' WHERE id=?", (rid,))
+            waits.reconcile(conn, [rid])
         ctx["kanban_cfg"] = {"max_spawn": 1}
         return "studio", "twin", "total:max_spawn"
 
@@ -990,12 +994,12 @@ def _site_triggers():
         return "studio", "twin", "attrs_unreadable"
 
     def no_plan_pin(m, ctx):
-        upd("UPDATE tasks SET body='host: ace-ai' WHERE id=?", ctx)
+        body("host: ace-ai", ctx)
         ctx["plan"] = None
         return "studio", "twin", "pool_unavailable"
 
     def no_plan_unknown_pin(m, ctx):
-        upd("UPDATE tasks SET body='host: nosuch-box' WHERE id=?", ctx)
+        body("host: nosuch-box", ctx)
         ctx["plan"] = None
         return "studio", "twin", "pin_unknown_host:nosuch-box"
 
@@ -1120,7 +1124,7 @@ def _site_triggers():
 
     def fwa_pin_held(m, ctx):
         # A `host:` pin to a host a live fwa kanban hold closes: the destination fence waits it before take().
-        upd("UPDATE tasks SET body='host: ace-ai' WHERE id=?", ctx)
+        body("host: ace-ai", ctx)
         _fwa_hold("ace-ai")
         ctx["measure_remote_fn"] = _remote()
         return "ace-ai", "twin", "pause_hold \\(ace-ai:fwa:.*stage=destination\\)"
@@ -1324,7 +1328,7 @@ def _site_triggers():
         # A card pinned to ace-ai, ace-ai with no free slot (band hot) while the
         # pool as a whole has room: the tick's take refuses pin_host_full and no
         # last resort applies; admit's forced take skips band/slots and places it.
-        upd("UPDATE tasks SET body='host: ace-ai' WHERE id=?", ctx)
+        body("host: ace-ai", ctx)
         real = ka._dispatcher_plan
 
         def full():

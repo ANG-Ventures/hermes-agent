@@ -53,19 +53,10 @@ def test_a_card_its_reach_line_leaves_no_loop_host_says_so_for_each_host(held):
     """t_20b71f34, 2026-12-27: ``reach: studio``, 46 minutes with the same words."""
     reach = {"ci-box": {"studio": 255}, "ace-ai": {}, "mac-1": {"studio": 0}}
     with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it\nreach: studio\n")
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it\nreach: studio\n",
+                             typed_attrs=kb.card_flags({"reach": ["studio"]}))
         res, spawned = _held_dispatch(conn, _plan(reach=reach, reach_aliases=("studio",)))
     no_route = "no proven ssh route to studio (the card's `reach:` line)"
     assert spawned == [] and res.placement_waits[tid] == (
         f"no_loop_host (ace-ai: {no_route}; ci-box: {no_route}; "
         "mac-1: the card can use it, but it is not ready for worker loops)")
-
-
-def test_with_the_old_narrowing_back_the_wait_names_the_word_and_what_it_asks_for(held):
-    (held / "config.yaml").write_text(
-        "kanban:\n  worker_loop_default: host\n  placement:\n    prose_pins_advisory: false\n", encoding="utf-8")
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="c", assignee="alpha", body=BODY)
-        res, spawned = _held_dispatch(conn, _plan())
-    assert spawned == []
-    assert "ci-box: lacks studio_launchd (the card's text says \"launchctl\")" in res.placement_waits[tid]

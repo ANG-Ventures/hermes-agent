@@ -2023,24 +2023,19 @@ def prose_pins_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kbd, "_root_kanban_cfg", lambda: {"placement": {"prose_pins_advisory": False}})
 
 
-def test_body_bound_card_runs_locally_when_the_studio_has_room(kanban_home, prose_pins_off):
-    with kb.connect_closing() as conn:
-        (cdp,) = _make(conn, 1, body="attach CDP to :9222 on the Studio")
-        res, spawned = _tick(conn, spillover=_plan(free=2, band="spilling"), spawn_limit=1)
-    assert spawned == [(cdp, None)] and res.placed == []
-    assert res.placement_affinity[cdp]["matched_by"] == "body::9222"
-
-
-def test_wait_cleared_without_a_claim_makes_the_next_wait_a_new_episode(kanban_home, prose_pins_off):
+def test_wait_cleared_without_a_claim_makes_the_next_wait_a_new_episode(kanban_home):
     """A bound card waits, then a tick evaluates it with no wait but it does
     not spawn (per-profile cap), then it waits again for the same reason:
     three episodes, three events (Prism 1ccf2233 / 5a51e524 on #1877)."""
     with kb.connect_closing() as conn:
-        (cdp,) = _make(conn, 1, body="signed-in browser work")
-        spill = lambda: _plan(free=2, band="spilling")  # noqa: E731
+        (cdp,) = _make(conn, 1, skills=["mac-only"])
+
+        def spill():
+            plan = _plan(free=2, band="spilling")
+            plan.config = dataclasses.replace(plan.config, studio_bound_skills=("mac-only",))
+            return plan
         _tick(conn, spillover=spill(), spawn_limit=0, spawn_paused="spilling")
-        assert [e["reason"] for e in _events(conn, cdp, "allocation_wait")] == [
-            "studio_affinity:studio_body"]
+        (bound,) = [e["reason"] for e in _events(conn, cdp, "allocation_wait")]
         # Room on the Studio, but the assignee is at its per-profile cap: the
         # card is evaluated with NO wait reason and still not claimed.
         (busy,) = _make(conn, 1)
@@ -2059,8 +2054,7 @@ def test_wait_cleared_without_a_claim_makes_the_next_wait_a_new_episode(kanban_h
         _tick(conn, spillover=spill(), spawn_limit=0, spawn_paused="spilling")
         waits = _events(conn, cdp, "allocation_wait")
         assert [w.get("reason", "cleared") for w in waits] == [
-            "studio_affinity:studio_body", "per_profile_cap (alpha 1/1)",
-            "studio_affinity:studio_body"]
+            bound, "per_profile_cap (alpha 1/1)", bound]
         # Repeating the same wait writes nothing new.
         _tick(conn, spillover=spill(), spawn_limit=0, spawn_paused="spilling")
         assert len(_events(conn, cdp, "allocation_wait")) == 3
@@ -2142,27 +2136,6 @@ def test_route_row_affinity_branch_is_reached_on_a_live_tick(kanban_home, prose_
         assert kbd._route_row(conn, rows[pinned], plan, None, {}, {}, affinity_out=out) == (
             "wait", "not_portable:workspace_kind")
         assert pinned not in out
-
-
-def test_dry_run_shows_affinity_without_a_pool_plan_or_events(kanban_home, prose_pins_off):
-    with kb.connect_closing() as conn:
-        (cdp,) = _make(conn, 1, body="signed-in browser task")
-        res = kbd.dispatch_once(conn, dry_run=True, max_spawn=8, spillover=None,
-                                reconcile_orphans=False)
-        assert res.placement_affinity[cdp] == {"host": "mac-studio", "rule": "studio_body",
-                                               "matched_by": "body:signed-in browser"}
-        assert _events(conn, cdp, "placement_affinity") == []
-
-
-def test_dry_run_prose_host_line_is_not_a_pin(kanban_home, prose_pins_off):
-    """A ``host: example.com`` header is prose, not a pin: affinity still shows."""
-    with kb.connect_closing() as conn:
-        (cdp,) = _make(conn, 1, body="host: example.com\nattach CDP :9222")
-        (pinned,) = _make(conn, 1, body="host:any\nattach CDP :9222")
-        res = kbd.dispatch_once(conn, dry_run=True, max_spawn=8, spillover=None,
-                                reconcile_orphans=False)
-    assert res.placement_affinity[cdp]["rule"] == "studio_body"
-    assert pinned not in res.placement_affinity
 
 
 # -- Remote-target affinity from skill manifests (card t_9eeb9c40) ----------

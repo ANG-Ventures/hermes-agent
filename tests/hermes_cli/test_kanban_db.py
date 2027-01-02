@@ -878,10 +878,10 @@ def test_recompute_ready_honours_dispatcher_failure_limit(kanban_home):
         # with failures below the configured limit must still recover.
         t = kb.create_task(conn, title="lenient", assignee="a")
         conn.execute(
-            "UPDATE tasks SET status='blocked', consecutive_failures=? "
-            "WHERE id=?",
+            "UPDATE tasks SET status='blocked', consecutive_failures=? WHERE id=?",
             (kb.DEFAULT_FAILURE_LIMIT, t),
         )
+        kb._append_event(conn, t, "gave_up", {"effective_limit": kb.DEFAULT_FAILURE_LIMIT})
         conn.commit()
         # Default-limit call would stick it (failures >= default).
         assert kb.recompute_ready(conn) == 0
@@ -899,10 +899,10 @@ def test_recompute_ready_honours_dispatcher_failure_limit(kanban_home):
         # stricter limit must stay blocked even though it's below default.
         t2 = kb.create_task(conn, title="strict", assignee="a")
         conn.execute(
-            "UPDATE tasks SET status='blocked', consecutive_failures=1 "
-            "WHERE id=?",
+            "UPDATE tasks SET status='blocked', consecutive_failures=1 WHERE id=?",
             (t2,),
         )
+        kb._append_event(conn, t2, "gave_up", {"effective_limit": 1})
         conn.commit()
         # Default-limit (2) would recover it (1 < 2).
         # Stricter config limit (1) must keep it blocked (1 >= 1).

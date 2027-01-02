@@ -7,6 +7,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, record_switch
 from hermes_cli import kanban_db_attrs as attrs
+from hermes_cli import kanban_host_capabilities as khc
 from hermes_cli import kanban_records as records
 from tests.hermes_cli import test_kanban_linear_in as inbound
 from tests.hermes_cli import test_kanban_linear_out as outbound, test_kanban_placement_block as placement
@@ -85,6 +86,24 @@ def test_conflict(held):
     assert lo.flush(conn, tid, transport, comments=coord).reason == "person_edit"
     lo.clear_conflict(conn, tid, transport, stands="person")
     assert pairs(conn, tid) == [("host", "ci-a")]
+
+
+def test_conflict_with_undeclared_root(held, monkeypatch):
+    """Linear's text goes through the ssh check of an edit; a refusal keeps the card and the hold."""
+    conn, transport, coord, _, tid, rid = held
+    cmap = khc.CapabilityMap(capabilities=("nas-admin",), ssh_root={"nas-truenas": "nas-admin"})
+    monkeypatch.setattr(khc, "load_map", lambda _: cmap)
+    text = "Run: ssh nas-truenas 'sudo -n id'"
+    transport.store[rid]["state"]["body"] = text
+    kb.edit_task(conn, tid, priority=9)
+    assert lo.flush(conn, tid, transport, comments=coord).reason == "person_edit"
+    before = kb.get_task(conn, tid).body
+    with pytest.raises(lo.LinearOutRefused, match="--requires nas-admin"):
+        lo.clear_conflict(conn, tid, transport, stands="person")
+    assert kb.get_task(conn, tid).body == before and lo.card_state(conn, tid) == lo.CONFLICT
+    attrs.set_attr(conn, tid, "requires", "nas-admin", source="flag")
+    lo.clear_conflict(conn, tid, transport, stands="person")
+    assert kb.get_task(conn, tid).body.endswith(text)
 
 
 def test_rebuild(board, tmp_path):

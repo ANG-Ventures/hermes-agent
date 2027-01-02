@@ -87,7 +87,9 @@ def _tick(conn, plan, *, spawn_limit=4, board=None):
 
 
 def _cards(conn, body, n=1):
-    return [kb.create_task(conn, title=f"card {i}", assignee="alpha", body=body) for i in range(n)]
+    # The pool of these tests is an object, not a file create could read the reach words from: declare it as a flag.
+    flags = kb.card_flags({"reach": ["ace-media"]} if "reach: ace-media" in body else {})
+    return [kb.create_task(conn, title=f"card {i}", assignee="alpha", body=body, typed_attrs=flags) for i in range(n)]
 
 
 def _placements(conn, tid):

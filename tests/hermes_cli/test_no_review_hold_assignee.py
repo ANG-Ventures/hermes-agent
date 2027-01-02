@@ -44,7 +44,7 @@ def parked(c, kind='checks', assignee='worker', actor=None):
 def test_handback_and_sendback(c):
     tid = handback(c)
     task = kb.get_task(c, tid)
-    assert (task.status, task.assignee) == ('review', 'worker')
+    assert (task.status, task.assignee) == ('review', HOLD)
     assert waits.card_turn(c, tid).kind == 'checks'
     assert kb._last_cycle(c, tid)['implementer'] == 'worker'
     coverage = dict(lenses=dict.fromkeys(('contract', 'execution', 'mutation'), 'done'),
@@ -66,13 +66,10 @@ def test_sendback_checks_cycle_and_releases_declared_verdict(c):
     assert waits.card_turn(c, tid) is None
 
 
-def test_factory_and_legacy(c, monkeypatch):
+def test_factory(c, monkeypatch):
     monkeypatch.setattr(profiles, 'profile_exists', lambda name: name == 'worker')
     tid = kb.create_task(c, title='factory', assignee=HOLD)
     assert kb.get_task(c, tid).assignee == HOLD
-    for mode in ('off', 'shadow'):
-        monkeypatch.setattr(waits, 'mode', lambda: mode)
-        assert kb.get_task(c, handback(c)).assignee == HOLD
 
 
 def test_without_pr_records(c, monkeypatch):
