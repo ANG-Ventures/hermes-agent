@@ -245,15 +245,18 @@ class SessionTranscriptMixin(SessionStoreHost):
         with self._get_transcript_drain_lock():
             return self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
 
-    def append_input_once(self, session_id: str, message: dict[str, Any], *, now: bool = True) -> tuple[bool, bool]:
+    def append_input_once(self, session_id: str, message: dict[str, Any], *,
+                          spooled: Optional[dict[str, bool]] = None) -> tuple[bool, bool]:
         """The one way an accepted input (a row with an ``input_mark``) gets into the record: ``append_to_transcript``
         comes here with each, whoever calls it. Whether the row is in the store now (one taken out of the
         conversation since counts, unless the message is ``OF_ITS_TURN``), and whether this call added it. One that
         waits in the retry queue or its spool already is not added again. Nothing is raised for a database that cannot be read or written: the row joins the
         queue, in its place before what follows it, and the queue looks for the mark again before it writes
-        (``write_transcript_row``). *now* False: it only joins the queue, whose writes fail at present."""
+        (``write_transcript_row``). *spooled* (``spooled_inputs``): the writes fail at present, so it only joins the
+        queue, unless it is one of these."""
         owner = input_mark(message)
         assert owner
+        now = spooled is None
         if message.get(TAKEN_BACK):
             return self.take_back_inputs(session_id, [owner]), False
         with self._get_transcript_drain_lock():
@@ -261,7 +264,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             if self._input_written(session_id, owner, undone):
                 return True, False
             current = self._follow_reroutes(session_id)
-            if not self._input_waits(current, owner):
+            if not self._input_waits(current, owner, spooled):
                 return self._append_to_transcript_serialized(current, message, now=now), True
             if now:
                 if pending := self._dirty_transcripts.get(current):
@@ -334,22 +337,36 @@ class SessionTranscriptMixin(SessionStoreHost):
                 raise error.__cause__      # no later look works either: the queue is diverted, as for a write
             raise
 
-    def session_deleted(self, session_id: str) -> bool:
-        """Whether the store that the session's rows go to has no such session, so that no row of it can be written.
-        False when that cannot be read."""
+    def takes_no_row(self, session_id: str, ended: bool) -> str:
+        """Why no row of the session can ever be written, or "": a compression ended it and it has no live child; or,
+        for one no chat is in any more (*ended*), the store its rows go to has no such session. Also "" when that
+        cannot be read."""
         try:
             current = self._follow_reroutes(session_id)
             store = self._persistence_for_session_id(current)
-            return store is not None and store.sessions.get(current) is None
-        except Exception:   # health: allow BLE001 -- whatever the read raised: not known to be deleted
+            row = store.sessions.get(current) if store is not None else None
+            if store is not None and row is None:
+                return "no longer exists" if ended else ""
+            if row is not None and row.end_reason == "compression" and not self._live_compression_child(current):
+                return "was ended by a compression and has no live continuation"
+        except Exception:   # health: allow BLE001 -- whatever the read raised: not known to take none
             logger.debug("Session %s could not be looked up", session_id, exc_info=True)
-            return False
+        return ""
 
-    def _input_waits(self, session_id: str, owner: str) -> bool:
-        from gateway.shutdown_flush import transcript_spool_names
+    def spooled_inputs(self) -> dict[str, bool]:
+        """The marks of the accepted inputs that wait in the spool on disk, and of each whether it is taken back there."""
+        from gateway.shutdown_flush import spooled_transcript
+        marks: dict[str, bool] = {}
+        for row in spooled_transcript():
+            if mark := input_mark(row):
+                marks[mark] = marks.get(mark, False) or bool(row.get(TAKEN_BACK))
+        return marks
+
+    def _input_waits(self, session_id: str, owner: str, spooled: Optional[dict[str, bool]] = None) -> bool:
         with self._transcript_retry_lock:
             pending = list(self._dirty_transcripts.get(session_id, ()))
-        return any(input_mark(message) == owner for message in pending) or transcript_spool_names(owner)
+        return (any(input_mark(message) == owner for message in pending)
+                or owner in (self.spooled_inputs() if spooled is None else spooled))
 
     def _placing_home(self, session_id: str) -> Optional[Path]:
         """The home of the profile the session is of, when its chats can be placed (``placement.sessions:

@@ -26,7 +26,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Optional
 from gateway import host_pin
 from hermes_dir_acl import make_user_dir
 from persistence.core.errors import PersistenceError
@@ -605,39 +605,29 @@ def spool_dropped_transcript_message(  # noqa: atomic-write-on-loop loop-conditi
         return None
 
 
-def transcript_spool_names(owner: str) -> bool:
-    """Whether a spooled transcript message is the accepted input *owner* (``gateway_input_owner``, unique). Only a
-    look: nothing is created, and a spool that cannot be read names nobody, as a row the database can take does
-    not wait for it."""
-    return any(True for _ in _spooled_with(owner))
-
-
-def spooled_transcript(session_id: str) -> list[dict[str, Any]]:
-    """The transcript messages of *session_id* in the spool, in drop order. A look, as ``transcript_spool_names``."""
-    found = [(_spool_sort_key(payload, name), payload["data"]["message"]) for name, payload in _spooled_with(session_id)
-             if payload.get("session_key") == session_id and isinstance((payload.get("data") or {}).get("message"), dict)]
-    return [message for _key, message in sorted(found, key=lambda entry: entry[0])]
-
-
-def _spooled_with(text: str) -> Iterator[tuple[str, dict[str, Any]]]:
-    """``(file name, payload)`` of each spooled transcript message that holds *text* anywhere."""
+def spooled_transcript(session_id: Optional[str] = None) -> list[dict[str, Any]]:
+    """The transcript messages of *session_id* in the spool, or of all sessions, in drop order. Only a look: nothing is
+    created, and a spool that cannot be read has none, as a row the database can take does not wait for it."""
     from hermes_constants import get_hermes_home
     fence_spool_lane()
     try:
         files = list((get_hermes_home() / "pending_messages").glob("pending-*.json"))
     except OSError as exc:
         logger.warning("The transcript spool cannot be read: %s", exc)
-        return
+        return []
+    found = []
     for path in files:
         if path in _REPLAYED_UNREMOVABLE:
             continue
         try:
-            held = path.read_text(encoding="utf-8-sig")
-            payload = json.loads(held) if text in held else None
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):   # gone since the listing, or no payload
             continue
-        if isinstance(payload, dict) and payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
-            yield path.name, payload
+        if (isinstance(payload, dict) and payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON
+                and session_id in (None, payload.get("session_key")) and isinstance(payload.get("data"), dict)
+                and isinstance(payload["data"].get("message"), dict)):
+            found.append((_spool_sort_key(payload, path.name), payload["data"]["message"]))
+    return [message for _key, message in sorted(found, key=lambda entry: entry[0])]
 
 
 def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = False) -> tuple[int, int]:
