@@ -24,6 +24,7 @@ toward the slow path, which then does the authoritative parse).
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import zipimport
@@ -37,6 +38,7 @@ __all__ = [
     "is_container_startup_environment",
     "is_desktop_ssh_backend_argv",
     "is_global_fast_version_argv",
+    "leading_sys_path_entries",
     "normalize_hermes_home_env",
     "print_fast_version_info",
     "project_root_str",
@@ -113,6 +115,17 @@ def ensure_project_root_on_path() -> None:
     sys.path[:] = [entry for entry in sys.path
                    if not entry or os.path.normcase(_realpath_or_self(entry)) != normalized_root]
     sys.path.insert(0, project_root)
+
+
+def leading_sys_path_entries(cwd: str) -> list[tuple[str, str]]:
+    """``(label, entry)`` for the entry Hermes was imported from and for every entry now ahead of it.
+
+    A plugin may put a folder ahead of the root, and that folder then wins every later import. One
+    behind the root shadows nothing, so it is left out.
+    """
+    roots = (START_SYS_PATH0, project_root_str())
+    ahead = itertools.takewhile(lambda entry: entry not in roots, sys.path)
+    return [("sys.path[0]", START_SYS_PATH0 or cwd), *(("sys.path entry", entry) for entry in ahead)]
 
 
 def is_global_fast_version_argv(argv: list[str]) -> bool:

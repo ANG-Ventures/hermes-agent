@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -679,7 +680,34 @@ def test_hermes_chat_prints_the_whole_startup_failure_report(tmp_path, monkeypat
     assert "the gateway exited with status 3 before it could serve" in lines[0]
     assert "Your message was not sent." in lines[0]
     assert "  RuntimeError: no module named boom" in lines
-    assert lines[-1] == f"Full log: tail -n 200 '{log}'"  # alone on its line, so it can be copied
+    assert lines[-1] == f"Full log: tail -n 200 {log}"  # alone on its line, so it can be copied
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_the_log_command_hermes_chat_prints_runs_as_printed(tmp_path, monkeypatch, capsys):
+    """The command was cut at the terminal width, and an apostrophe in the home's path ended its quote."""
+    from types import SimpleNamespace
+    from hermes_cli import gateway_runtime_start as start
+    from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
+    from hermes_cli.gateway_client import GatewayUnavailableError
+
+    home = tmp_path / "Pat O'Neil" / ("long folder name " * 5).strip()
+    log = start.stdio_log_path(home)
+    log.parent.mkdir(parents=True)
+    log.write_text("RuntimeError: no module named boom\n", encoding="utf-8")
+    monkeypatch.setenv("COLUMNS", "80")
+
+    def refused():
+        raise GatewayUnavailableError(
+            f"Gateway could not start: {start.startup_failure_report(home, 0, 3)}", "inaccessible", "runtime_exited")
+    host = SimpleNamespace(agent=None, finalize_preloaded_skills=lambda: None, _install_tool_callbacks=lambda: None,
+                           _ensure_runtime_credentials=lambda: True, _session_db=object(),
+                           _ensure_gateway_session=refused, _single_query_mode=True)
+    assert CLIAgentSetupMixin._init_agent(host) is False
+    out = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().out)
+    command = next(line for line in out.splitlines() if line.startswith("Full log: ")).removeprefix("Full log: ")
+    shown = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=30)
+    assert shown.stdout == "RuntimeError: no module named boom\n", (command, shown.stderr)
 
 
 
