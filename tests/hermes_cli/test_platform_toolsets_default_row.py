@@ -63,6 +63,22 @@ def test_saving_a_platform_keeps_the_default_row_and_its_mcp_choice():
     assert _get_platform_tools(saved, "slack") == set(star)
 
 
+@pytest.mark.parametrize("star", [[], ["vision", "no_mcp"]])
+def test_saving_a_platform_keeps_the_default_rows_mcp_lock(star):
+    """Enabling one toolset must not bring every MCP server along, on the first save or a later one."""
+    config = {"platform_toolsets": {"slack": ["terminal"], "*": star}, "mcp_servers": {"github": {"command": "npx"}}}
+    _save_platform_tools(config, "telegram", {"web"})
+    assert _get_platform_tools(config, "telegram") == {"web"}
+    _save_platform_tools(config, "telegram", {"web", "vision"})
+    assert _get_platform_tools(config, "telegram") == {"web", "vision"}
+    _save_platform_tools(config, "telegram", set())
+    _save_platform_tools(config, "telegram", {"web"})
+    assert _get_platform_tools(config, "telegram") == {"web"}
+    # A platform whose own row already has the servers keeps them.
+    _save_platform_tools(config, "slack", {"web"})
+    assert _get_platform_tools(config, "slack") == {"web", "github"}
+
+
 def test_validator_checks_default_row_names_like_a_row():
     def warnings(rows):
         return validate_platform_toolsets(rows, saved_toolset_resolver({}))

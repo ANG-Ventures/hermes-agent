@@ -15,7 +15,7 @@ from hermes_cli.nous_subscription import (
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS_REGISTRY
 from hermes_cli.toolset_scope import (
     _TOOLSET_PLATFORM_RESTRICTIONS, toolset_allowed_for_platform as _toolset_allowed_for_platform)
-from hermes_cli.toolset_validation import parse_platform_toolsets_value
+from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value
 # Re-exports: keep ``hermes_cli.tools_config.X`` callers and test patch targets resolving.
 from hermes_cli.tools_config_cua import (
     _post_setup_no_window_flags, _cua_driver_cmd, _cua_version_summary, _resolved_cua_driver_cmd, _cua_driver_env,
@@ -393,6 +393,11 @@ def toolsets_partially_stripped(config: dict, enabled_toolsets: set[str]) -> dic
     return report
 
 
+def _row_shuts_off_mcp(row: Optional[list]) -> bool:
+    """A saved list that gives no MCP server at all: an empty one, or one with the ``no_mcp`` sentinel."""
+    return row is not None and (not row or "no_mcp" in row)
+
+
 def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[str]):
     """Save the selected toolset keys for a platform to config."""
     config.setdefault("platform_toolsets", {})
@@ -409,7 +414,13 @@ def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[
     # would name no server, which means every enabled one.
     _row_key, existing_toolsets = _saved_platform_row(config, platform)
     preserved_entries = {str(e) for e in existing_toolsets or [] if str(e) not in drop}
-    config["platform_toolsets"][platform] = sorted(enabled_toolset_keys | preserved_entries)
+    new_row = enabled_toolset_keys | preserved_entries
+    # A "*" row that shuts MCP off is a lock, so ticking a toolset must not lift it: a non-empty list needs the
+    # sentinel for that. Only while this platform is shut off too; a row that already has servers keeps them.
+    _star_key, default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)
+    if new_row and _row_shuts_off_mcp(default_row) and _row_shuts_off_mcp(existing_toolsets):
+        new_row.add("no_mcp")
+    config["platform_toolsets"][platform] = sorted(new_row)
     # Record which plugin toolsets this platform "knows" (distinguishes "new plugin, default enabled" from
     # "user disabled it"). _cfg_section normalizes a present-but-null key that setdefault alone would not replace.
     if plugin_keys:
