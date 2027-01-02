@@ -480,7 +480,9 @@ def _project(job, rows):
         waiting = [r for r in waiting if r.due_at != stamp]
     if not waiting:
         return
-    row = next((r for r in waiting if r.cause in ('manual', 'requeue', 'replay')), waiting[0])
+    # A run-now asked for over a waiting re-fire has two such rows. The fields, written with them, name the one in front.
+    asked, front = [r for r in waiting if r.cause in ('manual', 'requeue', 'replay')], scheduled_instant(job.get('next_run_at'))
+    row = next((r for r in asked if r.due_at == front), (asked or waiting)[0])
     # Dispatch and spread delay eligibility, never the nominal cron instant.
     at = row.not_before if row.hold_reason == 'quota' and row.not_before else row.due_at
     if scheduled_instant(job.get('next_run_at')) != at:
