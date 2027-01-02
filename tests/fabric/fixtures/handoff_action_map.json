@@ -226,9 +226,9 @@
  "lease call: /session/release": {
   "actions": [
    "placement:LeaveAnswer",
+   "placement:PlaceDown",
    "placement:SelfRelease"
-  ],
-  "finding": "The gateway releases too (`SessionHosts._give_back`, card t_3a822f53): the grant of a turn whose session process never started, so that was sent no turn. The model has no action for it: PlaceDown with no connection refuses the message and leaves `released` FALSE. To add: that step with `released` TRUE, allowed only where the placed file does not name the computer and the gateway has not heard it for the session, or sent it a turn, for 45 s."
+  ]
  },
  "lease call: /session/renew": {
   "actions": [
