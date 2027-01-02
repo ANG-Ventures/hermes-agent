@@ -59,5 +59,25 @@ def host_form(args: argparse.Namespace) -> Optional[str]:
                 None)
 
 
+def stays_here(args: argparse.Namespace) -> Optional[tuple[str, str]]:
+    """``(form, why)`` of a call that ``kanban_coordinator`` does not send to the board's home although it sends its
+    verb: this form works on a path, a login or a computer that is another one there. None: the call is sent."""
+    action = getattr(args, "kanban_action", None)
+    if action == "claim" and not getattr(args, "review", False):
+        return "claim", "makes the card's workspace directory on the computer it runs on"
+    if action == "boards":
+        sub = getattr(args, "boards_action", None) or "list"
+        if sub in {"export", "import"}:
+            return f"boards {sub}", "reads or writes an archive on the computer it runs on"
+        if getattr(args, "default_workdir", None) or (sub == "set-default-workdir" and getattr(args, "path", None)):
+            return f"boards {sub}", "names a directory of the computer the board's dispatcher runs on"
+    if action == "records" and getattr(args, "records_verb", None) == "rebuild":
+        return "records rebuild", "reads GitHub for every card, for longer than a call from here may take,"
+    if (action == "resource" and getattr(args, "resource_action", None) == "add"
+            and args.host.strip().lower() in {"local", "localhost"}):
+        return "resource add --host local", "would name the board's home, not this computer (pass its fleet host name),"
+    return None
+
+
 def host_form_refusal(form: str) -> str:
     return f"⛔ /kanban {form} is admin-only here: it uses files or processes on the machine running Hermes."

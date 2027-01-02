@@ -32,6 +32,7 @@ from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_verb_input as kvi
+from hermes_cli.kanban_host_forms import stays_here
 
 pytestmark = pytest.mark.platforms("posix")      # a /bin/sh stand-in for ssh, a FIFO
 
@@ -127,6 +128,15 @@ def _run_here(argv: list) -> bool:
     return False
 
 
+def _stays(path: tuple, parser: argparse.ArgumentParser, card: str) -> bool:
+    """Whether no call of this verb or sub-verb is sent to the board's home."""
+    forms = []
+    for _name, argv in _calls_with(path, parser, card, "x"):
+        with contextlib.suppress(SystemExit, argparse.ArgumentError), contextlib.redirect_stderr(io.StringIO()):
+            forms.append(stays_here(_parse().parse_args(argv)))
+    return bool(forms) and all(forms)
+
+
 def _card() -> str:
     with kbc.connect_closing() as conn:
         return kb.create_task(conn, title="walked", assignee="alpha")
@@ -159,6 +169,8 @@ def test_every_option_that_reads_an_input_is_in_calls(hosts, tmp_path, monkeypat
     parsers = [(path, parser) for path, parser in _verbs(_parse()) if path[0] == verb]
     assert parsers
     for path, parser in parsers:
+        if _stays(path, parser, card):      # a form that is not sent reads what it names where it runs
+            continue
         declared |= {(a.option_strings or [a.dest])[-1] for a in parser._actions if "stdin" in f"{a.help} {a.metavar}"}
         files |= {a.option_strings[-1] for a in parser._actions if a.option_strings and "PATH" in str(a.metavar)}
         reads |= {name for name, argv in _calls_with(path, parser, card, "-") if _run_here(argv)}
@@ -184,7 +196,8 @@ def test_a_verb_that_is_not_sent_reads_nothing(hosts, monkeypatch, capsys):
     kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
     monkeypatch.setattr(sys, "stdin", _Probe())
     for path, parser in _verbs(_parse()):
-        if path[0] in kco.FORWARDED_VERBS | kco.LOCAL_VERBS | {"coordinator"}:
+        if path[0] in kco.FORWARDED_VERBS | kco.LOCAL_VERBS | kco.ASKING_VERBS | {"coordinator"} or (
+                tuple(path[:2]) == ("comment-archive", "whole")):      # runs here on two files: it opens no board
             continue
         for _name, argv in _calls_with(path, parser, "t_00000000", "-"):
             with contextlib.suppress(argparse.ArgumentError, SystemExit):

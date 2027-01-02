@@ -149,15 +149,28 @@ def chat_row(chat) -> dict:
                                        "thread_id": chat.thread_id})}
 
 
+# On the board's home, for a forwarded call: the session it names, as its caller's session store has it
+# (``kanban_coordinator._named_homes``): ``{session: {"row": row or None, "chat": the id of its conversation or None} |
+# {"error": why}}``. ``row`` None: the caller's computer does not have the session, so it is looked for here.
+forwarded_rows: dict[str, dict] = {}
+
+
 def read_session_row(session_id: str, home: Optional[Path] = None) -> Optional[dict]:
     """Blocking, READ-ONLY state.db lookup (FleetReview #987); worker thread only.
 
     ``home`` is the profile home to read, the active one when None. Returns ``None`` when the read worked and no
     such session exists. A failed read raises :class:`SessionLookupError`, so a locked state.db never looks like
     no home."""
+    if (sent := forwarded_rows.get(session_id)) is not None:
+        if "error" in sent:
+            raise SessionLookupError(sent["error"])
+        if sent["row"] is not None:
+            return sent["row"]
     try:
         from persistence_assembly import open_persistence_reader, profile_scope
 
+        if sent is not None and not ((home or profile_scope().profile_dir) / "state.db").exists():
+            return None         # the caller's computer does not have it, and no session was ever made on this one
         with open_persistence_reader(home or profile_scope().profile_dir) as store:
             record = store.sessions.get(session_id)
             return None if record is None else record.as_session_row()

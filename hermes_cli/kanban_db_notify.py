@@ -1695,6 +1695,7 @@ def _conversation_of(session_id: str, *, create: bool, calling: bool) -> Optiona
     here (``create``), unless ``records.conversations`` is off. *calling*: the session is the caller's own, so when two
     chats run it, it is the one that calls, not the one that resumed it last. Raises ``ConversationStoreUnavailable`` and
     ``SessionsUnreadable``."""
+    from gateway.kanban_home_route import forwarded_rows
     from gateway.session_policy import SURFACES
     from session_keys import profile_from_session_key
     from hermes_cli import conversations, record_switch
@@ -1703,6 +1704,8 @@ def _conversation_of(session_id: str, *, create: bool, calling: bool) -> Optiona
     try:
         if calling and (chat := caller_chat(session_id)):
             return chat[0]
+        if sent := forwarded_rows.get(session_id, {}).get("chat"):      # a session of the computer the call came from
+            return sent
         if found := conversations.of_session(session_id):
             return found
     except conversations.ConversationConflict as exc:   # two chats have run it: its row names the one that has it now

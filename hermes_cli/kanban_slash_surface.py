@@ -93,8 +93,11 @@ def forwarded_slash(rest: str, *, surface: Optional[str], session_id: Optional[s
         FORWARDED_GATEWAY_SLASH.reset(gateway)
 
 
-def forwarded_slash_created(rest: str, *, surface: Optional[str], **kw) -> list:
-    """:func:`forwarded_slash` as ``[text, id of the card a create made or None]`` (reader ``slash-created``)."""
+def forwarded_slash_created(rest: str, *, surface: Optional[str], homes: Optional[dict] = None, **kw) -> list:
+    """:func:`forwarded_slash` as ``[text, id of the card a create made or None]`` (reader ``slash-created``).
+    ``homes``: the chat of the session ``rest`` names (``kanban_coordinator._named_homes``)."""
     from functools import partial
+    from gateway import kanban_home_route
+    kanban_home_route.forwarded_rows = homes or {}
     from hermes_cli.kanban_output import with_created
     return with_created(partial(forwarded_slash, rest, surface=surface, **kw))
