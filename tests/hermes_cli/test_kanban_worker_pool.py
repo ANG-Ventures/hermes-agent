@@ -241,6 +241,47 @@ def test_a_host_whose_state_no_file_has_is_dropped(tmp_path):
     assert cfg.pool_hosts == () and any("ace-ai" in w and "host dropped" in w for w in cfg.warnings)
 
 
+def _pool_change(tmp_path, change):
+    """A pool of two hosts that ``change`` altered through fleet-host: the tracked file stays, the state file has it."""
+    fleet = tmp_path / "fleet"
+    hosts = ("ace-ai", "ci-box")
+    _write_pool(fleet, roles={"schema": 1, "hosts": {h: {"roles": {"kanban-worker": {}}, "state": "active"} for h in hosts}},
+                sidecar={"schema": 1, "ssh_user": "ace", "ssh_identity": "/k/worker", "priority": list(hosts), "profiles": ["alpha"],
+                         "hosts": {h: {"enabled": True, "absence": "required"} for h in hosts}})
+    path = fleet / kwp.SIDECAR_FILE
+    base = json.loads(path.read_text(encoding="utf-8"))
+    now = json.loads(json.dumps(base))
+    change(now)
+    state = tmp_path / "state" / "kanban-pool-runtime.json"
+    state.parent.mkdir(exist_ok=True)
+    state.write_text(json.dumps({"schema": 1, "base": base, "now": now}), encoding="utf-8")
+    return fleet, path, state
+
+
+def test_reader_takes_a_pool_change_from_the_state_file(tmp_path):
+    fleet, path, _ = _pool_change(tmp_path, lambda d: d["hosts"]["ace-ai"].update(enabled=False))
+    cfg = kwp.read_pool(fleet)
+    assert [h.name for h in cfg.pool_hosts] == ["ci-box"] and cfg.disabled == ("ace-ai",)
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())          # a BOM is taken here as before
+    assert kwp.read_pool(fleet).disabled == ("ace-ai",)
+    fleet, *_ = _pool_change(tmp_path, lambda d: d.update(priority=["ci-box", "ace-ai"]))
+    assert [h.name for h in kwp.read_pool(fleet).pool_hosts] == ["ci-box", "ace-ai"]
+
+
+@pytest.mark.parametrize("damage", ["", "{", "[]", '{"schema": 1, "base": {}, "now": {}}'])
+def test_an_unreadable_pool_state_file_refuses_the_pool(tmp_path, damage):
+    fleet, _, state = _pool_change(tmp_path, lambda d: d["hosts"]["ace-ai"].update(enabled=False))
+    state.write_text(damage, encoding="utf-8")
+    cfg = kwp.read_pool(fleet)
+    assert cfg.refused == "unreadable" and not cfg.pool_hosts and "kanban-pool-runtime.json" in cfg.warnings[0]
+
+
+def test_the_resource_registry_has_a_host_only_the_state_file_added(tmp_path):
+    from hermes_cli import kanban_resources as kr
+    fleet, *_ = _pool_change(tmp_path, lambda d: d["hosts"].update({"new-box": {"enabled": True, "absence": "required"}}))
+    assert "new-box" in kr.fleet_hosts(fleet)
+
+
 def test_reader_envelope_errors_still_refuse_the_file(tmp_path):
     _write_pool(tmp_path, roles={"schema": 2, "hosts": {}})
     assert kwp.read_pool(tmp_path).refused == "roles"

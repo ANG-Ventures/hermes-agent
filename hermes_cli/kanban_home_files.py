@@ -5,6 +5,7 @@ than those, and the jobs that write the rest stay on the computer the board was 
 
     fleet/fleet-roles.json               each pool host's roles               fleet-host, on a change
     state/fleet-roles-runtime.json       each pool host's state (drained?)    fleet-host / fleet-pause, on a change
+    state/kanban-pool-runtime.json       what was changed on the pool         fleet-host, on a change
     var/placement/host-inventory.json    cores and threads as discovered      placement-collector, each collection
     state/loop-host-readiness.txt        the pool hosts that run a loop       loop-host-readiness, about every 9 min
     profiles/<worker>/                   what a loop is sent of a profile     the operator
@@ -54,7 +55,9 @@ from hermes_cli.fleet_placement import roles_runtime
 logger = logging.getLogger(__name__)
 
 ROLES_STATE = "state/" + roles_runtime.STATE_NAME
-FILES = ("fleet/fleet-roles.json", "var/placement/host-inventory.json", "state/loop-host-readiness.txt", ROLES_STATE)
+POOL_STATE = "state/" + roles_runtime.POOL_STATE_NAME
+FILES = ("fleet/fleet-roles.json", "var/placement/host-inventory.json", "state/loop-host-readiness.txt", ROLES_STATE,
+         POOL_STATE)
 STAMP = "home-files.json"           # <root>/kanban/: what this home was sent, and when it was last confirmed
 SENT = "home-files-sent.json"       # <root>/kanban/: this computer's last send to the board's home
 STALE_S = 300.0                     # a home not confirmed for this long places nothing
@@ -363,10 +366,27 @@ def _drops_a_drain(root: Path, sent: dict) -> str:
             "the host on the first home as well, or move this file away") if lost else ""
 
 
+def _own_pool_change(root: Path, sent: dict) -> str:
+    """Why this home's ``POOL_STATE`` is neither replaced nor removed, or "": no send wrote it, so a command run on this
+    computer did, and a host it disabled would take cards again."""
+    path = root / POOL_STATE
+    if POOL_STATE not in sent["digests"]:
+        return ""
+    try:
+        if _sha(path.read_bytes()) in (sent["digests"][POOL_STATE], (read_stamp(root).get("units") or {}).get(POOL_STATE)):
+            return ""
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"{path} cannot be read, so it is not written over: {type(exc).__name__}: {exc}"
+    return (f"{path} has a pool change made on this computer; it is not written over. Make the change on the first home "
+            "as well, then move this file away")
+
+
 @contextlib.contextmanager
-def _roles_state_lock(root: Path) -> Iterator[None]:
-    """The lock that every writer of ``ROLES_STATE`` holds (hermes-home ``roles_runtime.store``: a drain, a resume)."""
-    path = roles_runtime.state_path(root / FILES[0]).with_suffix(".lock")
+def _state_lock(root: Path, unit: str) -> Iterator[None]:
+    """The lock that every writer of the state file ``unit`` holds (hermes-home ``roles_runtime.store``, ``store_pool``)."""
+    path = (root / unit).with_suffix(".lock")
     try:
         import fcntl
     except ImportError:                 # native Windows: no fleet-host runs there
@@ -385,8 +405,9 @@ def _take_file(root: Path, unit: str, sent: dict, held: dict) -> str:
     """Write or remove one of :data:`FILES` as it was sent; returns why not, or "". The drain state is judged and
     written under its lock, so a drain made meanwhile is either seen here or written after this."""
     path, digest, content = root / unit, sent["digests"][unit], sent["content"].get(unit)
-    with _roles_state_lock(root) if unit == ROLES_STATE else contextlib.nullcontext():
-        kept = _drops_a_drain(root, sent) if unit == ROLES_STATE else ""
+    keeps = {ROLES_STATE: _drops_a_drain, POOL_STATE: _own_pool_change}.get(unit)
+    with _state_lock(root, unit) if keeps else contextlib.nullcontext():
+        kept = keeps(root, sent) if keeps else ""
         if kept:
             return kept
         if digest is None:
@@ -407,7 +428,7 @@ def check(root: Path, sent: dict) -> dict:
              if unit in FILES and (root / unit).is_dir()}
     profiles = {unit: _take_profile(root, unit[len(_PROFILE):], content, "", dry=True)
                 for unit, content in sent["content"].items() if unit.startswith(_PROFILE)}
-    return {unit: why for unit, why in {ROLES_STATE: _drops_a_drain(root, sent), **profiles, **files}.items() if why}
+    return {unit: why for unit, why in {ROLES_STATE: _drops_a_drain(root, sent), POOL_STATE: _own_pool_change(root, sent), **profiles, **files}.items() if why}
 
 
 def staged_path(root: Path, token: str) -> Path:
@@ -522,8 +543,9 @@ def fault(root: Path) -> str:
     if stamp.get("want"):
         return (f"{guest}, and it waits for {sender} to send " +
                 "; ".join(f"{unit} ({why})" for unit, why in sorted(stamp["want"].items())))
-    if (stamp.get("units") or {}).get(ROLES_STATE) and not (root / ROLES_STATE).is_file():
-        return f"{guest}, and {root / ROLES_STATE}, which says what hosts are drained, is gone; {sender} sends it again"
+    for unit, says in ((ROLES_STATE, "what hosts are drained"), (POOL_STATE, "what hosts are disabled")):
+        if (stamp.get("units") or {}).get(unit) and not (root / unit).is_file():
+            return f"{guest}, and {root / unit}, which says {says}, is gone; {sender} sends it again"
     if abs(age) > STALE_S:       # a stamp from a clock since set back is no fresher than one that old
         at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(stamp.get("at") or 0)))    # no age: one log line
         return (f"{guest}, and {sender} last confirmed the files its dispatcher reads at {at}, over "

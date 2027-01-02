@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SCHEDULE: manual   (library: every reader and writer of fleet/fleet-roles.json; operator CLI scripts/fleet-roles-state.py)
+# SCHEDULE: manual   (library: every reader and writer of fleet/fleet-roles.json and fleet/kanban-pool.json; operator CLI scripts/fleet-roles-state.py)
 # help-flag-lint: n/a library with no __main__ block: running the file does nothing
 """roles_runtime -- the runtime half of fleet/fleet-roles.json, out of the tracked file (t_3c48b620).
 
@@ -30,6 +30,18 @@ MIXED VERSIONS, for one release:
   no state file            load() takes the tracked fields and says so once on stderr.
 Delete `mirror`, `_pick` and the tracked fallback together, once the mirror has been off for one release: the card that
 cuts fleet/ to the release (t_25558caa) does that.
+
+THE WORKER POOL, fleet/kanban-pool.json (t_dbee58ca), has no runtime fields: a command and a PR change the same ones.
+    fleet/kanban-pool.json             tracked: the reviewed pool. A PR changes it.
+    state/kanban-pool-runtime.json     {"base", "now"}: the tracked pool a command read, and the pool as it left it
+
+    load_pool(path), overlay_pool(path, tracked)    the pool every reader uses: what changed from base to now, put on the
+                               tracked file as it is. FileNotFoundError: no tracked file. ValueError, also for a present
+                               state file that is damaged: the pool is refused, a disabled host never reads as enabled.
+    store_pool(path, doc)      write load_pool's document after a change. The caller holds the fleet-host lock.
+No state file = mirror on: commands write the tracked file, as before this. `fleet-roles-state.py pool-mirror off` makes it.
+Both changed the same value: the PR wins, except that a host a command removed stays out until `fleet-host add`, and a row
+both added is enabled only when both say so. settle_pool(path): every 2 min (kanban-pool-refusal-watch) a PR is taken in.
 """
 from __future__ import annotations
 
@@ -43,11 +55,12 @@ from pathlib import Path
 FIELDS = ("state", "last_change")
 ROLES_NAME = "fleet-roles.json"
 STATE_NAME = "fleet-roles-runtime.json"
+POOL_STATE_NAME = "kanban-pool-runtime.json"
 _SAID: set = set()
 
 
-def state_path(roles_path) -> Path:
-    return Path(os.path.abspath(roles_path)).parent.parent / "state" / STATE_NAME
+def state_path(roles_path, name: str = STATE_NAME) -> Path:
+    return Path(os.path.abspath(roles_path)).parent.parent / "state" / name
 
 
 def _rows(doc) -> dict:
@@ -279,3 +292,132 @@ def import_tracked(roles_path, apply: bool = False) -> dict:
             _write(state_path(roles_path), {**(state or {"schema": 1, "mirror": True}), "hosts": {**have, **take}})
     return {"rows": len(tracked), "with_fields": len(found), "imported": len(take),
             "not_active": sorted(h for h, f in found.items() if _out(f))}
+
+
+# ── fleet/kanban-pool.json ────────────────────────────────────────────────────────────────────────
+class Pool(dict):
+    """load_pool()'s document. `tracked` is the file it was made from, the base of a later store_pool()."""
+    tracked: dict | None = None
+
+
+def _pool_shape(doc) -> bool:
+    return isinstance(doc, dict) and isinstance(doc.get("hosts"), dict) and len(_there(doc)) == len(doc["hosts"])
+
+
+def read_pool_state(pool_path) -> dict | None:
+    """The state document, None when there is none (mirror on). ValueError when it is not one."""
+    p = state_path(pool_path, POOL_STATE_NAME)
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise ValueError(f"{p}: {exc}") from None
+    if not isinstance(doc, dict) or doc.get("schema") != 1 or not all(_pool_shape(doc.get(k)) for k in ("base", "now")):
+        raise ValueError(f"{p}: not a kanban-pool state document")
+    return doc
+
+
+def _merge_list(b: list, n: list, t: list) -> list:
+    """`t` without what n took out of b, with what n added. The order is t's, or n's when only n changed it."""
+    both = [x for x in b if x in n and x in t]
+    moved = [[x for x in new if x in both] != both for new in (n, t)]
+    first, then = (n, t) if moved == [True, False] else (t, n)
+    keep = [x for x in t if x in n or x not in b] + [x for x in n if x not in b]
+    return list(dict.fromkeys(x for x in (*first, *then) if x in keep))
+
+
+def _merge(b: dict, n: dict, t: dict) -> dict:
+    """Key by key: n's value where t still has b's, else t's."""
+    out = {}
+    for k in dict.fromkeys([*t, *n]):
+        bv, nv, tv = ((d[k],) if k in d else None for d in (b, n, t))
+        got = nv if tv == bv else tv
+        if got and nv and bv and tv != bv and all(isinstance(v[0], list) for v in (bv, nv, tv)):
+            got = (_merge_list(bv[0], nv[0], tv[0]),)
+        if got:
+            out[k] = got[0]
+    return out
+
+
+def _merge_row(b: dict | None, n: dict | None, t: dict | None) -> dict | None:
+    if t == b or n == b:
+        return n if t == b else t
+    if n is None or t is None:                  # one side removed the host, the other changed its row
+        return None
+    row = _merge(b or {}, n, t)
+    if b is None and False in (n.get("enabled"), t.get("enabled")):
+        row["enabled"] = False
+    return row
+
+
+def _join_pool(tracked: dict, state: dict | None) -> dict:
+    if not _pool_shape(tracked):
+        return tracked                          # not a pool: the caller's validator names it, as before
+    out = tracked
+    if state is not None:
+        b, n, hosts = state["base"], state["now"], tracked["hosts"]
+        rows = {h: _merge_row(b["hosts"].get(h), n["hosts"].get(h), hosts.get(h)) for h in dict.fromkeys([*hosts, *n["hosts"]])}
+        out = n if tracked == b else {**_merge(b, n, tracked), "hosts": {h: r for h, r in rows.items() if r is not None}}
+    pool = Pool(json.loads(json.dumps(out)))    # its own copy: a writer changes it in place, `tracked` stays as read
+    pool.tracked = tracked
+    return pool
+
+
+def overlay_pool(pool_path, tracked: dict) -> dict:
+    """load_pool() for a tracked document the caller already holds."""
+    return _join_pool(tracked, read_pool_state(pool_path))
+
+
+def load_pool(pool_path) -> dict:
+    return overlay_pool(pool_path, json.loads(Path(pool_path).read_text(encoding="utf-8")))
+
+
+def _write_pool_state(pool_path, base: dict, now: dict) -> None:
+    if not (_pool_shape(base) and _pool_shape(now)):
+        raise ValueError(f"{pool_path}: not a kanban-pool document; nothing written")
+    sp = state_path(pool_path, POOL_STATE_NAME)
+    with _lib("file_lock").file_lock(sp.with_suffix(".lock")):
+        _write(sp, {"schema": 1, "base": base, "now": now})
+        _lib("fsmini").fsync_dir(sp.parent, full=True)
+
+
+def store_pool(pool_path, doc: dict, was: dict | None = None) -> None:
+    """Write `doc`, a load_pool() document after a change, or a plain copy of one with the document it was made from as
+    `was`. A PR that lands between that read and this write is kept: base is the tracked file as it was read."""
+    if read_pool_state(pool_path) is None:
+        _write(Path(pool_path), doc)
+        return
+    base = getattr(doc, "tracked", None) or getattr(was, "tracked", None)
+    if base is None:                            # a first pool: with a state file there, its tracked file must be too
+        base = json.loads(Path(pool_path).read_text(encoding="utf-8"))
+    _write_pool_state(pool_path, base, doc)
+
+
+def settle_pool(pool_path) -> None:
+    """Make the tracked file as it is now the base, when a PR changed it. Until then a second PR that sets a value back
+    to what it was at the base reads as no change, and the command's value stays. The caller holds the fleet-host lock."""
+    state = read_pool_state(pool_path)
+    if state is not None:
+        pool = load_pool(pool_path)
+        if pool.tracked != state["base"]:
+            _write_pool_state(pool_path, pool.tracked, pool)
+
+
+def set_pool_mirror(pool_path, on: bool, committed: str | None = None) -> None:
+    """off: what the tracked file has over the `committed` text goes to the state file, then that text comes back.
+    on: the undo. A kill between the two steps leaves the same pool, and the same command finishes it."""
+    pool_path = Path(pool_path)
+    if on:
+        _write(pool_path, load_pool(pool_path))
+        state_path(pool_path, POOL_STATE_NAME).unlink(missing_ok=True)
+        return
+    text, base = pool_path.read_text(encoding="utf-8"), json.loads(committed)
+    if read_pool_state(pool_path) is None:
+        _write_pool_state(pool_path, base, json.loads(text))
+    elif overlay_pool(pool_path, base) != load_pool(pool_path):
+        raise ValueError(f"{pool_path} has changes that are neither committed nor in the state file; nothing written. "
+                         "Run pool-mirror on first, or restore it from git")
+    if text != committed:
+        _lib("write_if_changed").write_if_changed(pool_path, committed.encode(), mode=pool_path.stat().st_mode & 0o777,
+                                                  fsync=True)

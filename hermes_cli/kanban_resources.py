@@ -29,6 +29,7 @@ from typing import Any, Callable, Optional
 
 from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
 from hermes_cli import allocation_policy as _ap
+from hermes_cli.fleet_placement import roles_runtime
 
 _log = logging.getLogger(__name__)
 
@@ -139,6 +140,8 @@ def fleet_hosts(fleet_dir: Optional[Path] = None) -> frozenset[str]:
             path = _ap.policy_path(fleet_dir)   # the pre-rename name when only it exists, counted
         try:
             doc = json.loads(path.read_text(encoding="utf-8-sig"))
+            if fname == "kanban-pool.json":
+                doc = roles_runtime.overlay_pool(path, doc)     # with the hosts fleet-host added or removed
         except (OSError, ValueError):
             continue
         if not isinstance(doc, dict):

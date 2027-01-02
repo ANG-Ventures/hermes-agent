@@ -44,12 +44,13 @@ def _fleet_as_sent(root: Path, token: str) -> Iterator[Path]:
                 (fleet / held.name).symlink_to(held)
         if unit in sent["content"]:
             (fleet / ROLES_FILE).write_bytes(base64.b64decode(sent["content"][unit]["b64"]))
-        state = Path(tmp) / khf.ROLES_STATE         # read beside fleet/; a drained host must not read as active here
-        state.parent.mkdir()
-        if khf.ROLES_STATE in sent["content"]:
-            state.write_bytes(base64.b64decode(sent["content"][khf.ROLES_STATE]["b64"]))
-        elif khf.ROLES_STATE not in sent["digests"] and (root / khf.ROLES_STATE).exists():
-            state.symlink_to(root / khf.ROLES_STATE)
+        (Path(tmp) / "state").mkdir()
+        for unit in (khf.ROLES_STATE, khf.POOL_STATE):  # read beside fleet/; a drained or disabled host must read so here
+            state = Path(tmp) / unit
+            if unit in sent["content"]:
+                state.write_bytes(base64.b64decode(sent["content"][unit]["b64"]))
+            elif unit not in sent["digests"] and (root / unit).exists():
+                state.symlink_to(root / unit)
         for held in (root / "profiles").glob("*"):
             if not khf.retired(held):       # sent again: its settings are the staged ones
                 (profiles / held.name).symlink_to(held)

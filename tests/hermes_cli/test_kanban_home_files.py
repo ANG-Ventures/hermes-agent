@@ -189,6 +189,34 @@ def test_a_drain_made_while_the_files_are_taken_is_not_lost(homes, monkeypatch, 
     assert [(h.name, h.state) for h in _pool(moved).pool_hosts] == [("ace-ai", "draining")]
 
 
+def test_a_host_disabled_on_the_first_home_is_disabled_on_the_moved_one(homes):
+    first, moved, use = homes
+    off = {**SIDECAR, "hosts": {"ace-ai": {"enabled": False, "absence": "required"}}}
+    (first / khf.POOL_STATE).write_text(json.dumps({"schema": 1, "base": SIDECAR, "now": off}), encoding="utf-8")
+    sent = khf.bundle(use(first))
+    use(moved)
+    khf.stage(moved, "tok", sent)
+    with fitness._fleet_as_sent(moved, "tok") as fleet:             # and so the move's fitness check reads it
+        assert json.loads((fleet.parent / khf.POOL_STATE).read_text(encoding="utf-8"))["now"] == off
+    assert khf.take(moved, sent)["want"] == {}
+    assert _pool(moved).disabled == ("ace-ai",) and not _pool(moved).pool_hosts
+    (moved / khf.POOL_STATE).unlink()
+    assert khf.POOL_STATE in khf.fault(moved)
+    khf.take(moved, sent)
+    (first / khf.POOL_STATE).unlink()                                # the mirror is on again there
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {} and not (moved / khf.POOL_STATE).exists()
+
+
+def test_a_pool_change_made_on_the_moved_home_is_not_written_over(homes):
+    first, moved, use = homes
+    own = json.dumps({"schema": 1, "base": SIDECAR, "now": {**SIDECAR, "hosts": {"ace-ai": {"enabled": False, "absence": "required"}}}})
+    khf._write(moved / khf.POOL_STATE, own.encode())
+    sent = khf.bundle(use(first))
+    use(moved)
+    assert khf.POOL_STATE in khf.check(moved, sent) and khf.POOL_STATE in khf.take(moved, sent)["want"]
+    assert (moved / khf.POOL_STATE).read_text(encoding="utf-8") == own
+
+
 def test_a_drain_state_gone_from_the_moved_home_is_not_confirmed_and_is_sent_again(homes):
     """Prism 70903b123a87: the sender's digest still matched the stamp, and the tracked row read as active."""
     first, moved, use = homes
