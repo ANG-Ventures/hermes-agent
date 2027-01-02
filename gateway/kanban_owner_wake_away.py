@@ -252,8 +252,32 @@ def home_scan(state: dict, now: float) -> dict:
 _HELD = frozenset({"cursors", "pending", "comment_floor"})
 
 
+def _whole_cards(pending: dict) -> dict:
+    """*pending* without the cards and events that lack what a tick reads of each: one such card would end the tick
+    for every other card."""
+    whole = {}
+    for key, card in pending.items():
+        if (isinstance(card, dict) and isinstance(card.get("items"), list)
+                and all(isinstance(card.get(name), str) for name in ("board", "task_id"))):
+            items = [i for i in card["items"] if isinstance(i, dict) and isinstance(i.get("event_id"), int)
+                     and all(isinstance(i.get(name), str) for name in ("kind", "trigger"))]
+            if items or not card["items"]:
+                whole[key] = {**card, "items": items}
+    return whole
+
+
+def _both_held(under: dict, over: dict) -> dict:
+    """The held cards of two copies. Of a card in both, the events of both; *over* counts for an event in both."""
+    held = {**under, **over}
+    for key in under.keys() & over.keys():
+        items = {i["event_id"]: i for card in (under[key], over[key]) for i in card["items"]}
+        held[key] = {**over[key], "items": [items[event_id] for event_id in sorted(items)]}
+    return held
+
+
 def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
-    """The parts of *saved* that can be read, and the names of the others."""
+    """The parts of *saved* that can be read, and the names of the others. ``pending`` can be in both: the cards that
+    can be read are kept, and it is named for the others."""
     # An empty list would read as "nothing held" and replace the held wakes without an error.
     bad = {part for part in ("cursors", "reached", "owed", "pending") if not isinstance(saved.get(part, {}), dict)}
     for part in saved.keys() - bad:
@@ -264,7 +288,12 @@ def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
         except (ValueError, TypeError, AttributeError, OverflowError):
             bad.add(part)
     good = {part: value for part, value in saved.items() if part not in bad}
-    if bad and not {"owed", "pending"} <= good.keys():
+    if isinstance(good.get("pending"), dict):
+        whole = _whole_cards(good["pending"])
+        if whole != good["pending"]:
+            good["pending"] = whole
+            bad.add("pending")
+    if bad and (bad & {"owed", "pending"} or not {"owed", "pending"} <= good.keys()):
         good.pop("reached", None)   # it is past the rows in ``owed`` and ``pending``, which would be lost without them
     return good, bad
 
@@ -298,8 +327,8 @@ def restore_checkpoint(state: WakeState, saved: dict) -> None:
         good.pop("reached", None)
         places = (mine["cursors"], good.get("cursors", {}))
         good["cursors"] = {slug: min(int(p[slug]) for p in places if slug in p) for slug in {**places[0], **places[1]}}
-        held = (good.get("pending", {}), mine["pending"])   # the last one counts for a card that both hold
-        good["pending"] = {**held[0], **held[1]} if mine["cursors"] else {**held[1], **held[0]}
+        held = (good.get("pending", {}), mine["pending"])
+        good["pending"] = _both_held(*(held if mine["cursors"] else held[::-1]))
     # Not its ``owed`` and ``reached``: they belong to its own position.
     state._restore({**{part: mine[part] for part in bad - {"owed", "reached"} if part in mine}, **good})
     if bad:
