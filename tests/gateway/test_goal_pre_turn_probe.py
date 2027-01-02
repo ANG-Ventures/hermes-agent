@@ -61,6 +61,8 @@ class Rig:
         runner._restored_source = lambda e: e.origin
         runner._delivery_adapter_for = lambda s: self.adapter
         runner._run_in_executor_with_context = asyncio.to_thread
+        self.allowed = True
+        runner._is_user_authorized_for_source = lambda source: self.allowed
 
         async def _nothing(*a, **k):
             return None
@@ -82,6 +84,10 @@ class Rig:
     async def _handle(self, event):
         self.received.append(event)
         event._goal_execution_started = True
+
+    def in_dm(self):
+        self.source.chat_type = "dm"
+        self.key = self.entry.session_key = build_session_key(self.source)
 
     def configure(self, goals_block=None, **probe):
         block = {"mode": "on", "command": f"{sys.executable} {self.stub}", **probe}
@@ -820,3 +826,48 @@ async def test_a_silent_recheck_turn_leaves_the_quiet_schedule_where_it_was(rig)
     (event,) = await _next_scheduled(rig)  # still a turn of the schedule: silent, it goes on to the next entry
     await rig.turn_ends("", event=event, effect="none")
     assert rig.wait_left() == 30 and rig.goal.probe.step == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held_by", ["pause", "revoked sender"])
+@pytest.mark.parametrize("since", ["before the probe", "during the probe"])
+async def test_a_held_wake_starts_no_turn_and_stays_due(rig, held_by, since):
+    """The wake is an internal event, which the inbound emergency stop and allowlist let through."""
+    from agent import estop
+
+    def hold():
+        if held_by == "pause":
+            estop.engage()
+        else:
+            rig.allowed = False
+
+    rig.in_dm()
+    rig.configure({"checkin_minutes": 0})
+    goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 1800)
+    rig.pass_time(31)
+    if since == "before the probe":
+        hold()
+        assert await rig.scan() == [] and rig.asked == []
+    else:
+        rig.runs(f"while not (home / 'go').exists(): time.sleep(0.01)\nprint({json.dumps({'verdict': 'nothing'})!r})")
+        await rig.runner._goal_idle_wake_scan()
+        hold()
+        (rig.home / "go").touch()
+        await rig.settle()
+        assert rig.received == []
+    estop.disengage()
+    rig.allowed = True
+    assert len(await rig.scan()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("let_in_by", ["a role", "the channel"])
+async def test_a_sender_the_saved_session_cannot_vouch_for_keeps_its_wakes(rig, monkeypatch, let_in_by):
+    """A role grant is not saved with the session, and a shared channel's session can have no sender at all."""
+    if let_in_by == "a role":
+        rig.in_dm()
+        monkeypatch.setenv("DISCORD_ALLOWED_ROLES", "42")
+    rig.allowed = False
+    _park(30)
+    rig.pass_time(31)
+    assert len(await rig.scan()) == 1

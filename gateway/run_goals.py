@@ -352,7 +352,7 @@ class GatewayGoalsMixin:
                 await self._run_in_executor_with_context(mgr.abandon_fire)
 
     def _revived_sender_authorized(self, source: Any, kind: str, session_id: str) -> bool:
-        """Whether the sender who saved this heartbeat or /loop may still start turns. Its internal
+        """Whether the sender who saved this heartbeat, /loop or /goal may still start turns. Its internal
         turn bypasses the inbound allowlist, so a sender the operator has since removed is re-checked
         here with the same rule an ordinary message meets; a refusal is logged once per session."""
         if self._is_user_authorized_for_source(source):
@@ -363,6 +363,12 @@ class GatewayGoalsMixin:
             logger.warning("%s for session %s not fired: its sender is no longer authorized on %s",
                            kind, session_id, getattr(getattr(source, "platform", None), "value", "?"))
         return False
+
+    def _goal_dm_allowed(self, source: Any, session_id: str) -> bool:
+        """Whether a goal may still wake this direct message. A saved source does not record that a role let its
+        sender in, so with a role allowlist configured a refusal proves nothing and the goal keeps waking."""
+        return self._live_allowed_roles(source, self._adapter_profile_for_source(source)) or (  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+            self._revived_sender_authorized(source, "goal", session_id))
 
     @staticmethod
     def _prime_revived_route(adapter: Any, source: Any) -> None:
@@ -1446,6 +1452,7 @@ class GatewayGoalsMixin:
             return  # busy: the running turn's own post-turn judge owns the next step
         if getattr(entry, "user_stopped_at", None) is not None or self._stop_latched(quick_key):
             return  # /stop latched: only a human turn resumes automatic work
+        from agent.estop import check_paused, is_engaged
         max_turns = self._goal_max_turns_from_config()
         probe = self._goal_probe(session_id, source)
 
@@ -1474,6 +1481,7 @@ class GatewayGoalsMixin:
                 or self._queue_depth(key, adapter=adapter) > 0
                 or getattr(entry, "user_stopped_at", None) is not None
                 or self._stop_latched(key)
+                or is_engaged()
             )
 
         def _still_active() -> bool:
@@ -1494,6 +1502,13 @@ class GatewayGoalsMixin:
             await scopes.enter_async_context(prefetched_profile_scopes(
                 [self._profile_scope_key_for_source(source)]))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             scopes.enter_context(self._profile_scope_for_source(source))
+            # The wake is an internal event: it skips the inbound emergency stop and allowlist, so both are checked
+            # here, before the probe runs or the wake is claimed. Nothing claimed = still due later.
+            if check_paused("goal", logger):
+                return
+            if source.chat_type == "dm" and not await self._authorize_source_prepared(  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+                    source, lambda: self._goal_dm_allowed(source, session_id)):
+                return
             # The goal lock is held through admission, so a gateway /goal pause|clear cannot complete
             # while the adapter prepares the event (Discord awaits get_chat_info before claiming).
             async with self._goal_session_lock(session_id):
