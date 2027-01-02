@@ -30,6 +30,8 @@ API_SETTINGS_PREFIX = "gateway.api.settings.v1."
 #: Meta key prefix of a session's queue hold (a sorted JSON list of request ids).
 QUEUE_HOLD_PREFIX = "gateway.queue_hold.v1."
 HOLD_RELEASE_PREFIX = "gateway.queue_hold_release.v1."
+HOLD_EARNED_PREFIX = "gateway.queue_hold_earned.v1."
+QUEUE_RUN_PREFIX = "gateway.queue_run.v1."
 #: Meta key prefixes of the media and spillover retirement candidates.
 MEDIA_PREFIX = "gateway.media.retired.v1."
 SPILLOVER_PREFIX = "gateway.spillover.retired.v1."
@@ -223,6 +225,7 @@ def release_hold(authority: dict[str, Any], session_id: Any) -> bool:
     """Clear the session's queue hold; True when one was held."""
     sid = str(_bound_id(session_id))
     authority["meta"].pop(HOLD_RELEASE_PREFIX + sid, None)
+    authority["meta"].pop(HOLD_EARNED_PREFIX + sid, None)
     return authority["meta"].pop(QUEUE_HOLD_PREFIX + sid, None) is not None
 
 

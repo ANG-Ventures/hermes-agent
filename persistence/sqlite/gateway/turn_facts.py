@@ -45,9 +45,10 @@ read_failures = 0
 
 #: What every queue read joins. All name the same columns, so a lost one fails them all and they agree on the order: a
 #: claim checks the head and the batch in separate reads, and two orders would refuse the same batch forever.
-_FACTS = "(SELECT admission_id, author_kind, coalesce_key, rank FROM admission_facts)"
+_FACTS = "(SELECT admission_id, author_kind, coalesce_key, rank, created_at AS admitted_at FROM admission_facts)"
 #: What stands in for it while it cannot be read: no row has facts, as with the switch off.
-_NO_FACTS = "(SELECT NULL AS admission_id, NULL AS author_kind, NULL AS coalesce_key, NULL AS rank WHERE 0)"
+_NO_FACTS = ("(SELECT NULL AS admission_id, NULL AS author_kind, NULL AS coalesce_key, NULL AS rank, "
+             "NULL AS admitted_at WHERE 0)")
 
 
 def with_facts(read):

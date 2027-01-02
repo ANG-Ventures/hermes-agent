@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
-from persistence.authority.admissions import AdmissionRecord, AdmissionResult, AdmissionWait, SteerEvidence, wait_view
+from persistence.authority.admissions import AdmissionRecord, AdmissionResult, AdmissionWait, QueueRelease, SteerEvidence, wait_view
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal, PermanentStoreError
 from session_rules.api_payloads import compacted_api_payload
@@ -71,7 +71,8 @@ class AdmissionReadsMixin:
         pending = bool(pending_only)
         selected = rows.session_rows(self._committed(), session_id)
         facts = self._tables().get("admission_facts", {})
-        return [replace(rows.record(r), **{name: facts.get(r["admission_id"], {}).get(name) for name in ("author_kind", "rank")})
+        return [replace(rows.record(r), **{name: facts.get(r["admission_id"], {}).get(name) for name in ("author_kind", "rank")},
+                        admitted_at=facts.get(r["admission_id"], {}).get("created_at"))
                 for r in selected if not pending or r["status"] in _PENDING]
 
     def get(self, *, admission_id: str) -> AdmissionRecord | None:
@@ -83,6 +84,10 @@ class AdmissionReadsMixin:
 
     def hold_releaser(self, *, session_id: str) -> str | None:
         return self._committed()["meta"].get(rows.HOLD_RELEASE_PREFIX + str(rows._bound_id(session_id)))
+
+    def queue_release(self, *, session_id: str) -> QueueRelease:
+        meta, sid = self._committed()["meta"], str(rows._bound_id(session_id))
+        return QueueRelease(meta.get(rows.HOLD_EARNED_PREFIX + sid), meta.get(rows.QUEUE_RUN_PREFIX + sid))
 
     def wait(self, *, admission_id: str) -> AdmissionWait | None:
         authority = self._committed()

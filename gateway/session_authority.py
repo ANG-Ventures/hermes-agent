@@ -160,10 +160,12 @@ class LiveSession:
     background_wait: threading.Event | None = None
     # This owner's view of the request ids a person's Stop held (``session_queue_hold``, stored with the
     # admissions): no head among them is claimed until a Resume or new input; ``hold_version`` counts lifts and reads,
-    # ``hold_stops`` the Stops (a release begun before one never lifts it), ``hold_successors`` in-flight replacements.
+    # ``hold_stops`` the Stops (a release begun before one never lifts it), ``hold_successors`` in-flight replacements,
+    # ``passed_stops`` the Stops the last turn claimed past the hold had seen: one since then outranks its release.
     held_requests: set = field(default_factory=set)
     hold_version: int = 0
     hold_stops: int = 0
+    passed_stops: int = 0
     hold_successors: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -1605,12 +1607,9 @@ class SessionAuthority:
             pending = [admission_row(row) for row in await store.aio.admissions.list(session_id=ref.session_id)]
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
-            first = session_queue_hold.next_queued(pending)
-            if await session_queue_hold.drain_holds_head(self, ref, live, first):
-                fresh = session_queue_hold.fresh_chat_input(self, live, pending)
-                if fresh is None:
-                    return 'held', first
-                first = fresh
+            blocked, first = await session_queue_hold.next_claimable(self, ref, live, pending)
+            if blocked is not None:
+                return blocked, first
             from gateway.config import Platform
             if live.source.platform == Platform.LOCAL:
                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
@@ -1874,11 +1873,11 @@ class SessionAuthority:
                 await asyncio.sleep(backoff)
                 continue
             backoff, disk_backoff, disk_full_warned = 0.0, 0.0, False
-            if row == 'held':
+            if row in ('held', 'owed'):
                 # Decided in the step the drain exits in: a Resume that landed while a held claim was
                 # being returned found this drain still running (``_schedule`` only set ``rescan``).
                 # A message stored since that claim's read may be one that passes the hold: read again.
-                if session_queue_hold.holds_head(live, first) and not live.rescan:
+                if (row == 'owed' or session_queue_hold.holds_head(live, first)) and not live.rescan:
                     return None
                 continue
             if row != 'classic_busy':
@@ -2014,6 +2013,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
         from persistence import StoreUnavailable
         raise StoreUnavailable('the session store has no storage interface handle')
     store_key = persistence.scope.hermes_home_key
+    await session_queue_hold.begin_ledger(runner)
     epoch = await persistence.aio.runtime.begin_epoch(instance_id=instance_id)
     from gateway.session_prompt_restore import reconcile_owner_prompts
     await asyncio.to_thread(reconcile_owner_prompts, persistence, epoch)  # no earlier owner's consent survives

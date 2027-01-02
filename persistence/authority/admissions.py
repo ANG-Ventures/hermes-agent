@@ -40,6 +40,7 @@ __all__ = [
     "CarrierRewind",
     "ClaimedAdmission",
     "GateRefusal",
+    "QueueRelease",
     "QueuedFold",
     "QueuedReplacement",
     "QueuedRow",
@@ -122,7 +123,7 @@ ANY_HEAD = AnyHead.ANY_HEAD
 class AdmissionRecord:
     """One admission row: the ``session_admissions`` columns without ``payload_json``, ``payload_digest`` and ``lineage_json``, with ``payload`` decoded. A retired row is its terminal tombstone, read the same way.
 
-    ``author_kind`` and ``rank`` are the row's stored facts, the rest of its place in :func:`claim_order`. Only ``list`` reads them, since only a whole queue has an order; every other verb leaves them ``None``, as for a row admitted without facts."""
+    ``author_kind`` and ``rank`` are the row's stored facts, the rest of its place in :func:`claim_order`, and ``admitted_at`` is when they were stored. Only ``list`` reads them, since only a whole queue has an order; every other verb leaves them ``None``, as for a row admitted without facts."""
 
     seq: int
     admission_id: str
@@ -137,6 +138,7 @@ class AdmissionRecord:
     generation: int | None
     author_kind: str | None = field(default=None, kw_only=True)
     rank: float | None = field(default=None, kw_only=True)
+    admitted_at: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         # The stored intent and status are CHECK-constrained sets: built from a row they become their enums (equal to the
@@ -158,6 +160,14 @@ class ClaimedAdmission(AdmissionRecord):
     queued_owner_epoch: int | None
     batch: tuple[ClaimedAdmission, ...] = ()
     turn_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QueueRelease:
+    """What is stored about letting a session's saved rows run (``queue_release``). ``earned``: the turn whose complete answer is to release the hold (``earn_queue_release``). ``asked_at``: when a person last let a chat's queue run (``release_queue_hold`` with ``asked``)."""
+
+    earned: str | None = None
+    asked_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -608,8 +618,12 @@ class AdmissionRepository(Protocol):
         """Add ``request_ids`` to the session's durable queue hold (a person's Stop): :meth:`claim` refuses ``queue_held`` for a head or sibling it names, across owner restarts, until :meth:`release_queue_hold` or an ``admit`` with ``resumes_hold``. Forgets the hold's releaser. Order: each id (``invalid_params``), epoch, session (``not_found``). Returns the whole hold."""
         ...
 
-    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
-        """Clear the session's queue hold (a person's Resume) and its releaser; epoch first. With ``turn`` (an admission id) only while that admission is the releaser. True when a hold was cleared."""
+    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None, asked: bool = False) -> bool:
+        """Clear the session's queue hold (a person's Resume) and its releaser; epoch first. With ``turn`` (an admission id) only while that admission is the releaser or earned the release. ``asked`` keeps the time (``queue_release().asked_at``), also when nothing was held. True when a hold was cleared."""
+        ...
+
+    def earn_queue_release(self, *, epoch: int, session_id: str, turn: str) -> bool:
+        """Store that ``turn``, the hold's releaser, earned the release (``queue_release().earned``): it stays across restarts and later turns until a :meth:`hold_queue` or a release. Epoch first. False when ``turn`` is not the releaser (a Stop came after it)."""
         ...
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
@@ -700,6 +714,10 @@ class AdmissionRepository(Protocol):
 
     def hold_releaser(self, *, session_id: str) -> str | None:
         """The admission whose completed turn is to release the session's queue hold (``claim``'s ``past_hold``), across restarts; ``None`` after a later :meth:`hold_queue` or a release."""
+        ...
+
+    def queue_release(self, *, session_id: str) -> QueueRelease:
+        """What is stored about letting the session's saved rows run (:class:`QueueRelease`)."""
         ...
 
     def steer_evidence(self, *, admission_id: str) -> SteerEvidence | None:

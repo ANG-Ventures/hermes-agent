@@ -18,7 +18,8 @@ decision too: for desktop, new input lifts the hold in its admission's commit st
 the row (a duplicate's receipt never does) and no ``unknown`` turn fences the FIFO, and a drain exits
 on a hold only if the hold still names the head in the step it exits in, so a Resume that lands
 mid-claim is never lost. In messaging, fresh human input passes stopped people without lifting
-their hold; only successful settlement of that turn releases them.
+their hold; only successful settlement of that turn releases them, once no reply is owed to the chat
+(``session_settlement_recovery.replies_before``).
 
 The hold is durable (``AdmissionRepository.hold_queue``): it outlives the owner, so a restart keeps
 the queue paused until that Resume or new input. ``held_requests`` is this owner's view of it. The
@@ -39,6 +40,7 @@ is enqueued: a Stop holds it through the row it replaces, and the Stop's write s
 committed; a replacement whose write runs after the Stop's inherits the stored hold in its own
 admission write. A refused replacement was never held: its id stays out of the view and the store.
 """
+import asyncio
 from contextlib import contextmanager
 from dataclasses import asdict
 from functools import partial
@@ -178,20 +180,59 @@ async def drain_holds_head(authority, ref, live, first):
     would refuse ``queue_held``."""
     if first is not None and not live.hold_version:
         await restore(authority, ref, live)
-        if live.held_requests:
-            from gateway.session_settlement_recovery import finish_release
-            await finish_release(authority, live, ref)
     return holds_head(live, first)
+
+
+async def next_claimable(authority, ref, live, pending):
+    """``(None, row)``: the row the drain's claim takes, None with nothing queued. Else why it takes none, and the row:
+    ``'held'`` (a Stop holds it) or ``'owed'`` (it waits for a reply the chat is owed, ``replies_before``)."""
+    from gateway.session_settlement_recovery import earned_release, release_hold_of, replies_before, wait_for_replies
+    first = next_queued(pending)
+    if await drain_holds_head(authority, ref, live, first):
+        # A Stop since the releasing turn's claim outranks it, also while that Stop is not stored yet.
+        if (live.hold_stops == live.passed_stops
+                and (turn := await earned_release(authority, ref)) is not None):
+            if await replies_before(authority, ref, live, first):
+                wait_for_replies(authority, ref, live, first)
+            else:
+                await release_hold_of(authority, live, ref, turn)
+        if holds_head(live, first):
+            if (fresh := fresh_chat_input(authority, live, pending)) is None:
+                return 'held', first
+            first = fresh
+    if first is not None and saved_chat(authority, live) and await replies_before(authority, ref, live, first):
+        wait_for_replies(authority, ref, live, first)
+        return 'owed', first
+    return None, first
+
+
+async def begin_ledger(runner):
+    """Before a gateway on the saved queue uses the delivery ledger: one that is gone is made again, and remembered as
+    such (``delivery_ledger.whole_since``), so the messages saved before that do not pass for owed nothing."""
+    from gateway.delivery_ledger import ledger_enabled, whole_since
+    if getattr(runner, 'chat_queue_in_process', False) is True:
+        return
+    try:
+        if await asyncio.to_thread(ledger_enabled):
+            await asyncio.to_thread(whole_since)
+    except Exception:  # health: allow BLE001 -- not swallowed: logged, and every claim asks again
+        import logging
+        logging.getLogger(__name__).warning('The delivery ledger cannot be read at start', exc_info=True)
+
+
+def saved_chat(authority, live):
+    """A messaging chat whose queue is this FIFO: never a desktop/API session, nor one on the in-process queue."""
+    from gateway.run_busy import chat_queue_in_process
+    from gateway.config import Platform
+    return (live.source.platform not in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK)
+            and not chat_queue_in_process(authority.runner, live.source))
 
 
 def fresh_chat_input(authority, live, pending):
     """The fresh person's message that may pass a stopped chat. Never a desktop/API input or wake: a row that is
     neither held nor such a message (a wake, a bot's message) keeps its place behind the held rows, and runs after
     them once this turn released the hold. The store's claim checks the same row again (``passes_hold``)."""
-    from gateway.run_busy import chat_queue_in_process
-    from gateway.config import Platform
-    if (live.source.platform in (Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK, Platform.MSGRAPH_WEBHOOK)
-            or chat_queue_in_process(authority.runner, live.source)):
+    if not saved_chat(authority, live):
         return None
     for row in sorted(pending, key=queue_order):
         if row['status'] != 'queued' or is_held(live, row['request_id']):
@@ -289,8 +330,10 @@ async def resume_queue(connection, ref, params):
     from gateway.session_runtime_workers import tracked_write
     authority = connection.authority
     authority.authorize(connection.actor, ref, 'session:control')
-    stops = authority.sessions[ref.session_id].hold_stops  # captured before the write is enqueued
+    live = authority.sessions[ref.session_id]
+    stops = live.hold_stops  # captured before the write is enqueued
+    asked = live.source is not None and saved_chat(authority, live)  # only such a chat waits for owed replies
     await tracked_write(authority, partial(authority_persistence(authority).admissions.release_queue_hold,
-                                           epoch=authority.epoch, session_id=ref.session_id),
+                                           epoch=authority.epoch, session_id=ref.session_id, asked=asked),
                         lambda stored: release(authority, ref, stops=stops, stored=stored), ordered=True)
     return asdict(authority._handle(ref))

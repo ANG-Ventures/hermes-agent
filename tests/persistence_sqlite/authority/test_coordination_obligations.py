@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 from typing import Any, Callable
 
 import pytest
@@ -125,6 +126,7 @@ LEDGER_READS: dict[str, Callable[[Any], Any]] = {
     "list_owned_failed_obligations": lambda c: c.list_owned_failed_obligations(owner=LIVE),
     "list_session_obligations": lambda c: c.list_session_obligations(session_key="k"),
     "list_obligation_owners": lambda c: c.list_obligation_owners(),
+    "obligations_since": lambda c: c.obligations_since(),
     "list_runtime_retry_candidates": lambda c: c.list_runtime_retry_candidates("telegram", owner=LIVE),
 }
 
@@ -178,6 +180,33 @@ def test_pending_obligation_sessions_probe_creates_no_table_and_keeps_handle_wai
     assert coord.list_pending_obligation_sessions() == {}
     assert (writes, reads) == ([], [])
     assert "delivery_obligations" not in dump(store_for(scope_a), TABLES)
+
+
+def test_a_sessions_obligations_are_read_without_the_writer_and_an_older_table_is_completed_first(backend, scope_a):
+    path = store_for(scope_a)
+    seed_rows(path, [], table=False)
+    with sqlite3.connect(path, isolation_level=None) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")  # a claim asks this: a held writer must not stall it
+        assert backend.open(scope_a).coordination.list_session_obligations(session_key="k") == ()
+        blocker.execute("ROLLBACK")
+    assert "delivery_obligations" not in dump(path, TABLES)
+    seed_rows(path, [ob("a", session_key="k", state="failed")])
+    with sqlite3.connect(path) as older:
+        older.execute("ALTER TABLE delivery_obligations DROP COLUMN retry_after")
+    [row] = backend.open(scope_a).coordination.list_session_obligations(session_key="k")
+    assert (row.obligation_id, row.state, row.retry_after) == ("a", "failed", None)
+
+
+def test_a_lost_table_is_made_again_and_the_time_is_kept(backend, scope_a):
+    path = store_for(scope_a)
+    seed_rows(path, [ob("a", session_key="k")])
+    assert backend.open(scope_a).coordination.obligations_since() == 0.0
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE delivery_obligations")
+    before = time.time()
+    since = backend.open(scope_a).coordination.obligations_since()
+    assert before <= since <= time.time() and "delivery_obligations" in dump(path, TABLES)
+    assert backend.open(scope_a).coordination.obligations_since() == since
 
 
 def test_the_table_step_runs_once_per_writer_connection_outside_any_transaction(backend, scope_a, monkeypatch):

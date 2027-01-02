@@ -15,7 +15,8 @@ from persistence.sqlite._last_active import _recompute_effective_last_active_for
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
 from persistence.sqlite._state.readpool import _LONG_READ_FDS, _fd_headroom_ok
 from persistence.core.canonical import canonical_json as _json
-from persistence.sqlite.authority._queue_hold import HOLD_RELEASE_PREFIX, QUEUE_HOLD_PREFIX
+from persistence.sqlite.authority._queue_hold import (
+    HOLD_EARNED_PREFIX, HOLD_RELEASE_PREFIX, QUEUE_HOLD_PREFIX, QUEUE_RUN_PREFIX)
 from persistence.sqlite.conversation._store.messages_sql import _RESET_COUNTERS_SQL
 from sqlite_support import _on_disk_journal_mode, apply_database_pragmas
 
@@ -476,7 +477,8 @@ def retire_routes(conn, session_ids, *, expiring=(), swept=False):
         _mark_retired(conn, RETIRED_PREFIX + sid, expires=sid in expiring, own=True,
                       **({} if swept or sid in expiring else {'deleted': True}))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.api.settings.v1.' + sid,))
-        conn.executemany('DELETE FROM state_meta WHERE key=?', [(QUEUE_HOLD_PREFIX + sid,), (HOLD_RELEASE_PREFIX + sid,)])
+        conn.executemany('DELETE FROM state_meta WHERE key=?', [(prefix + sid,) for prefix in (
+            QUEUE_HOLD_PREFIX, HOLD_RELEASE_PREFIX, HOLD_EARNED_PREFIX, QUEUE_RUN_PREFIX)])
         conn.execute('DELETE FROM state_meta WHERE key=?', ('codex.persistent_turn.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.prompts.v1.' + sid,))

@@ -28,8 +28,8 @@ from ..gateway.turn_facts import (
     begin, best_effort, discard, end_turn, hold_overtaking, note_admission, open_turn, queue_head, queued_rows,
     set_places, with_facts)
 from ._admission_owner import authorize_admission, close_discarded_turn
-from ._queue_hold import (add_held, drop_releaser, held_requests, inherit_hold, release_hold, releaser, resume_hold,
-                          set_releaser)
+from ._queue_hold import (add_held, asked_at, drop_releaser, earned, held_requests, inherit_hold, note_asked,
+                          release_hold, releaser, resume_hold, set_earned, set_releaser)
 from ._runtime import (
     STOP_CAUSE_PREFIX,
     WAIT_PREFIX,
@@ -62,12 +62,14 @@ __all__ = [
     "cancel_session_input",
     "claim_session_input",
     "clear_session_wait",
+    "earn_session_queue_release",
     "find_session_admission",
     "get_session_admission",
     "hold_session_queue",
     "latest_session_admission",
     "list_session_admissions",
     "queue_hold",
+    "queue_release",
     "read_session_stop_cause",
     "read_session_wait",
     "record_session_stop_cause",
@@ -233,7 +235,7 @@ def list_session_admissions(holder, *, session_id: str, pending_only: bool = Tru
         # bound the (target, status, seq) index, so every probe scanned the session's history.
         pending = "AND a.status IN ('queued','started','unknown') " if pending_only else ""
         return [_row(row) for row in with_facts(lambda facts: conn.execute(
-            f"SELECT a.*, f.author_kind, f.rank FROM session_admissions a LEFT JOIN {facts} f USING(admission_id) "
+            f"SELECT a.*, f.author_kind, f.rank, f.admitted_at FROM session_admissions a LEFT JOIN {facts} f USING(admission_id) "
             f"WHERE a.target_session_id=? {pending}ORDER BY a.seq", (session_id,)).fetchall())]
 
 
@@ -370,12 +372,25 @@ def hold_session_queue(holder, *, epoch: int, session_id: str, request_ids) -> f
     return holder._execute_write(write)
 
 
-def release_session_queue_hold(holder, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
+def release_session_queue_hold(holder, *, epoch: int, session_id: str, turn: str | None = None,
+                               asked: bool = False) -> bool:
     def write(conn):
         _epoch(conn, epoch)
-        if turn is not None and releaser(conn, session_id) != turn:
+        if turn is not None and turn not in (releaser(conn, session_id), earned(conn, session_id)):
             return False
+        if asked:
+            note_asked(conn, session_id)
         return release_hold(conn, session_id)
+    return holder._execute_write(write)
+
+
+def earn_session_queue_release(holder, *, epoch: int, session_id: str, turn: str) -> bool:
+    def write(conn):
+        _epoch(conn, epoch)
+        if releaser(conn, session_id) != turn:
+            return False
+        set_earned(conn, session_id, turn)
+        return True
     return holder._execute_write(write)
 
 
@@ -387,6 +402,11 @@ def queue_hold(holder, *, session_id: str) -> frozenset[str]:
 def hold_releaser(holder, *, session_id: str) -> str | None:
     with holder._read_ctx() as conn:
         return releaser(conn, session_id)
+
+
+def queue_release(holder, *, session_id: str) -> tuple[str | None, float | None]:
+    with holder._read_ctx() as conn:
+        return earned(conn, session_id), asked_at(conn, session_id)
 
 
 def return_session_claim(holder, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch,

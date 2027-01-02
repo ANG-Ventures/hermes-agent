@@ -76,11 +76,21 @@ LOST_CHAT_TURN_NOTICE = (
     "not be run again. It may have partly run: check what it did before you send it again. The "
     "conversation is not paused, so your next message runs normally."
 )
-# The turn finished, but its reply was given up: its tries are spent or it is a day old. Messages a /stop held
-# were waiting for it.
+# The turn finished, but its reply was given up: its tries are spent or it is a day old. Queued messages were
+# waiting for it.
 LOST_REPLY_NOTICE = (
     "Hermes finished your last message but could not deliver the reply, and has stopped trying. The messages "
     "you queued behind it run now. Ask again if you still need that reply."
+)
+# The same reply is still being tried, and the queued messages have waited for it longer than a person expects.
+LATE_REPLY_NOTICE = (
+    "Hermes finished your last message but has not been able to deliver the reply yet. It keeps trying, and the "
+    "messages you queued behind it wait for it. /queue run runs them now, /queue clear drops them."
+)
+# The record of sent replies cannot be read, or was lost: whether a reply is still owed is not known.
+UNKNOWN_REPLY_NOTICE = (
+    "Hermes cannot read its record of the replies it sent here, so it does not know whether your last reply arrived. "
+    "The messages you queued wait. /queue run runs them now, /queue clear drops them."
 )
 
 

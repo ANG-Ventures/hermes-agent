@@ -136,8 +136,8 @@ async def test_fresh_turn_precedes_stopped_person(monkeypatch, end):
         monkeypatch.setattr(runner, '_handle_message', answer)
         await authority._run_claimed(ref, live, row)
         success = end in ('completed', 'mixed')
-        assert store.queue_hold(session_id=owner) == (set() if success else held)
         following, _ = await authority._claim_next(ref, live)
+        assert store.queue_hold(session_id=owner) == (set() if success else held)
         if success:
             assert following['request_id'] == 'B'
         else:
@@ -227,9 +227,9 @@ async def test_an_unheld_row_in_between_waits_behind_the_held_one(monkeypatch, b
             execution_result.get()['result'] = {'completed': True, 'messages': [], 'final_response': ''}
         monkeypatch.setattr(runner, '_handle_message', answer)
         await authority._run_claimed(ref, live, row)
-        assert not store.queue_hold(session_id=owner)
-        from gateway.session_queue_hold import in_claim_order
-        assert [r.request_id for r in in_claim_order(store.list(session_id=owner))] == ['B', 'between']
+        following, _ = await authority._claim_next(ref, live)
+        assert following['request_id'] == 'B' and not store.queue_hold(session_id=owner)
+        assert [r.request_id for r in store.list(session_id=owner) if r.status == 'queued'] == ['between']
 
 
 @pytest.mark.asyncio

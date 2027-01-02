@@ -787,6 +787,10 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         """One read: every obligation of ``session_key`` in any state, oldest ``created_at`` first."""
         ...
 
+    def obligations_since(self) -> float:
+        """Since when the obligations table is whole. One read while it exists. A table that is missing is created in one write, which keeps that time: a reply saved earlier is not in it. 0.0 for a table that was never missing."""
+        ...
+
     def list_pending_obligation_sessions(self) -> dict[str, float]:
         """One non-creating read: each ``session_key`` with obligations in ``pending``, ``attempting`` or ``failed``, mapped to the newest one's ``created_at``, or an empty dict when the obligations table does not exist yet."""
         ...

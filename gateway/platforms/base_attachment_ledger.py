@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, unquote
 
+from gateway.delivery_ledger import sending_ended
 from gateway.obligation_resend import TEARDOWN
 from gateway.platforms.base_delivery_ledger import USER_STOP, run_to_end
 from gateway.platforms.docker_media_paths import send_pinned_media
@@ -149,12 +150,14 @@ class _OwedAttachments:
 
     @staticmethod
     async def _mark(mark: Callable[[str], None], ids: list[str]) -> None:
-        if not ids:
-            return
-        try:
-            await asyncio.to_thread(lambda: [mark(oid) for oid in ids])
-        except Exception:
-            logger.debug("delivery ledger update failed", exc_info=True)
+        def each() -> None:
+            for oid in ids:
+                try:
+                    mark(oid)
+                except Exception:  # one row's failed write leaves the others theirs
+                    logger.debug("delivery ledger update failed", exc_info=True)
+        if ids:
+            await asyncio.to_thread(each)
 
 
 @contextlib.asynccontextmanager
@@ -175,6 +178,7 @@ async def owing_attachments(adapter: Any, event: Any, session_key: str, extracte
             await run_to_end(owed.settle())
         raise
     finally:
+        sending_ended(*(owed._ids or {}).values())
         _owed.reset(token)
 
 

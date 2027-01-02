@@ -370,3 +370,32 @@ def test_a_cut_turn_hands_its_release_to_its_continuation(backend, scope_a, stop
     assert release(epoch=epoch, session_id=SESSION, turn=record.admission_id) is not stopped
     assert store.admissions.queue_hold(session_id=SESSION) == ({"held"} if stopped else frozenset())
     assert store.admissions.hold_releaser(session_id=SESSION) is None
+
+
+def test_an_earned_release_outlives_a_restart_and_a_later_turn_until_a_stop(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    _chat_input(store, epoch, "held")
+    store.admissions.hold_queue(epoch=epoch, session_id=SESSION, request_ids=["held"])
+    fresh = _chat_input(store, epoch, "fresh")
+    earn = store.admissions.earn_queue_release
+    assert earn(epoch=epoch, session_id=SESSION, turn=fresh.admission_id) is False  # it is not the releaser yet
+    claimed = store.admissions.claim(epoch=epoch, session_id=SESSION, head=fresh.admission_id, past_hold=True)
+    assert earn(epoch=epoch, session_id=SESSION, turn=fresh.admission_id) is True
+    store.admissions.settle(epoch=epoch, admission_id=fresh.admission_id, generation=claimed.generation,
+                            outcome="completed", result={})
+    epoch = store.runtime.begin_epoch(instance_id="next")
+    later = _chat_input(store, epoch, "later")
+    store.admissions.claim(epoch=epoch, session_id=SESSION, head=later.admission_id, past_hold=True)
+    # CONTRACT: the later turn is the releaser now, and the release already earned stands.
+    assert store.admissions.hold_releaser(session_id=SESSION) == later.admission_id
+    assert store.admissions.queue_release(session_id=SESSION).earned == fresh.admission_id
+    store.admissions.hold_queue(epoch=epoch, session_id=SESSION, request_ids=["held"])
+    release = store.admissions.release_queue_hold
+    assert store.admissions.queue_release(session_id=SESSION).earned is None
+    assert release(epoch=epoch, session_id=SESSION, turn=fresh.admission_id) is False
+    # CONTRACT: only a release a person asked for in a chat stores when, also with nothing held.
+    assert release(epoch=epoch, session_id=SESSION) is True
+    assert store.admissions.queue_release(session_id=SESSION).asked_at is None
+    assert release(epoch=epoch, session_id=SESSION, asked=True) is False
+    assert store.admissions.queue_release(session_id=SESSION).asked_at > 0
