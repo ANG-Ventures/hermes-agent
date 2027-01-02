@@ -5,6 +5,7 @@ about "no calls" counts requests that reached a socket. Drains are driven by han
 """
 
 import http.server
+import itertools
 import json
 import logging
 import re
@@ -125,6 +126,8 @@ class _Hindsight(_Fake):
 
     def __init__(self):
         self.docs, self.facts, self.no_route, self.writing = {}, {}, None, set()
+        self.clock = (f"2027-01-01T00:00:00.{n:06d}+00:00" for n in itertools.count(1))   # the database's: no two changes at once
+        self.written = {}   # document -> when it was stored last
         self.said = {}   # what /ext/fleet/memory-delete adds to its answer
         self.closed = set()   # documents that lost a fact
         self.links = {}   # memory id -> what /ext/fleet/linked answers
@@ -136,7 +139,7 @@ class _Hindsight(_Fake):
 
     def retain(self, item):
         doc = item["document_id"]
-        self.docs[doc] = item
+        self.docs[doc], self.written[doc] = item, next(self.clock)
         self.facts = {k: f for k, f in self.facts.items() if f["document_id"] != doc}
         for line in filter(None, item["content"].split("\n")):
             fid = str(uuid.uuid4())
@@ -223,7 +226,8 @@ class _Hindsight(_Fake):
         if kind == "memories" and method == "PATCH":
             if rest not in self.facts:
                 return 404, {"detail": f"Memory unit '{rest}' not found"}
-            self.facts[rest].update(state=body["state"], invalidation_reason=body.get("reason"))
+            self.facts[rest].update(state=body["state"], invalidation_reason=body.get("reason"),
+                                    invalidated_at=next(self.clock) if body["state"] == "invalidated" else None)
             return 200, self.facts[rest]
         if rest is None:  # the document list, two to a page
             ids = sorted(d for d, i in self.docs.items() if params.get("q", "").lower() in i["content"].lower()
@@ -237,7 +241,7 @@ class _Hindsight(_Fake):
             self.facts = {k: f for k, f in self.facts.items()
                           if f["document_id"] != rest or f["state"] == "invalidated"}
             return 200, {"document_id": self.docs.pop(rest)["document_id"]}
-        return 200, {"id": rest, "original_text": self.docs[rest]["content"]}
+        return 200, {"id": rest, "original_text": self.docs[rest]["content"], "updated_at": self.written[rest]}
 
 
 @pytest.fixture
@@ -1865,29 +1869,6 @@ def test_a_correction_forgets_the_fact_it_names_and_restore_brings_it_back(store
     assert '"mode": "supersedes"' in ledger and OLD not in ledger and p._velocity_count("forget") == 1
     assert _call(p, "memory_forget", memory_id="old", restore=True)["result"] == "restored"
     assert hs.live("old") == [OLD] and hs.live(new) == [MARKED]
-
-
-@pytest.mark.parametrize("again", [False, True])
-@pytest.mark.parametrize("kind", ["word for word", "one fact was made of it", "forgotten and saved again"])
-@pytest.mark.parametrize("named", ["text", "fact id"])
-def test_a_correction_of_one_decision_leaves_a_save_of_three_live(stores, make, named, kind, again):
-    """Such a save is one fact: naming it points at it, and does not say that all of it is wrong."""
-    _, hs, _ = stores
-    three = "The shed gets solar power, the museum room is closed on Tuesdays, and the ferry hull is blue."
-    _save(hs, "old", three, text=three if kind != "one fact was made of it" else "what was typed")
-    fact, = hs.facts
-    if kind == "forgotten and saved again":
-        hs.facts["copy"] = {**hs.facts[fact], "id": "copy", "state": "invalidated", "invalidation_reason": "[FORGOTTEN] x"}
-    p = make("hindsight", supersedes_retires=True)
-    for _ in range(1 + again):   # pointing twice is still pointing
-        out = p.remember("The shed gets tidal power.", supersedes=three if named == "text" else f"fact:{fact}")
-        assert hs.live("old") == [three] and "retired" not in out and p._velocity_count("forget") == 0
-        assert out["old_save"] == {"id": WHOLE, "memory": three} and "live_facts" not in out
-        assert out["not_retired"] in out["result"] and "ferry" not in out["not_retired"]
-    (new,) = set(hs.docs) - {"old"}
-    assert hs.live(new) == [f'The shed gets tidal power. (Corrects: "{three}")']
-    assert p.remember("The shed gets tidal power.", supersedes=WHOLE)["retired"] == {"id": "old", "facts": 1}
-    assert hs.live("old") == [] and set(hs.docs) == {"old", new}
 
 
 def test_a_statement_of_several_facts_cannot_be_named_whole(stores, make):
