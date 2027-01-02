@@ -380,7 +380,11 @@ def _handoff(authority, store, ref, row, group):
                                     routing_metadata=adapter and adapter._final_delivery_metadata(source, {}))
         # As live settlement judges it: an answer the model did not finish is sent, but it completed nothing.
         last = next((m for m in reversed(history) if m['role'] == 'assistant'), {})
-        return 'reply' if last.get('finish_reason') == 'stop' else 'partial reply'
+        if last.get('finish_reason') != 'stop':
+            return 'partial reply'
+        # It was answered before the cut, and no turn continues it: a hold it was to release is earned now.
+        store.admissions.earn_queue_release(epoch=authority.epoch, session_id=ref.session_id, turn=row['admission_id'])
+        return 'reply'
     # The cap stops a turn that is replayed at every boot and gets nowhere. One killed before it stored its question
     # asked no model and did nothing, and a holder has no other copy of it: it is tried longer, not for ever.
     # A newer message that interrupted it finds its question in the transcript, but only once it is stored.
@@ -429,11 +433,6 @@ async def settle_unattended_unknown(authority, ref) -> bool:
                 if action in ('reply', 'partial reply'):
                     # Native recovery runs after the normal startup ledger sweep.
                     await authority.runner._redeliver_pending_obligations()
-                if action == 'reply':
-                    # It was answered before the cut: a hold it was to release ends here, as no turn continues it. Boot's
-                    # own sweep may be sending that reply still: then the call above found nothing to claim.
-                    from gateway.session_settlement_recovery import release_once_sent
-                    await release_once_sent(authority, authority.sessions[ref.session_id], ref, row['admission_id'])
                 settled = True
                 continue
             # The single notice is scheduled from the shielded commit callback, with the committed

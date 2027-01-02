@@ -443,15 +443,20 @@ class DeliveryObligationVerbs:
                           owner_pid, owner_started_at, last_error, adapter_profile, updated_at, error_kind, retry_after) in rows
                      if adapter_profile == expected_profile and owner_pid == pid and owner_started_at == started)
 
-    # Every obligation of one conversation, oldest first.
+    # Every obligation of one conversation, oldest first. Every claim of a chat's message reads this, so it does not
+    # create the table: that takes the writer, and a held writer would stall the claim for ``LEDGER_PATIENCE_S``.
     def list_session_obligations(self, *, session_key: str) -> tuple[SessionObligation, ...]:
         def _read(conn):
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(delivery_obligations)")}
+            if "retry_after" not in columns:
+                return None if columns else ()  # None: an older build's table, which gets its missing columns first
             return conn.execute(
                 """SELECT obligation_id, platform, state, owner_pid, owner_started_at, attempts, created_at, updated_at,
                           last_error, error_kind, retry_after
                    FROM delivery_obligations WHERE session_key=? ORDER BY created_at, rowid""", (session_key,)).fetchall()
         with translated():
-            rows = self._obligation_read(_read)
+            if (rows := self._ledger_read(_read)) is None:
+                rows = self._obligation_read(_read)
         return tuple(SessionObligation(oid, platform, state, RecordedOwner(pid=pid, started_at=started), *rest)
                      for oid, platform, state, pid, started, *rest in rows)
 

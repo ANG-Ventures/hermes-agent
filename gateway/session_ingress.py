@@ -151,10 +151,20 @@ async def reply_sent(authority, event):
 
 
 def _owe(authority, route, sender, source, released):
+    from gateway import session_settlement_recovery as recovery
     owed, reply = _registry(authority, 'replies_owed'), (released, sender, source)
     owed.setdefault(route, []).append(reply)
 
+    def late():  # its chat's next messages wait for it without a time limit: say so, once there are any
+        nonlocal timer
+        timer = loop.call_later(recovery._LATE_AFTER_S, late)
+        if not released.is_set():
+            recovery.tell_reply_late(authority, route)
+    loop = asyncio.get_running_loop()
+    timer = loop.call_later(recovery._LATE_AFTER_S, late)
+
     def ended(_task):
+        timer.cancel()
         released.set()
         if reply in (replies := owed.get(route, [])):
             replies.remove(reply)

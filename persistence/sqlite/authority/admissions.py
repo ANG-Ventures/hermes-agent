@@ -22,6 +22,7 @@ from persistence.authority.admissions import (
     ClaimedAdmission,
     QueuedFold,
     QueuedReplacement,
+    QueueRelease,
     SteerEvidence,
     SteerTransfers,
     TranscriptRewrite,
@@ -43,7 +44,7 @@ if TYPE_CHECKING:
 
 __all__ = ["SQLiteAdmissionRepository"]
 
-_FACT_FIELDS = ("author_kind", "rank")  # joined by ``list`` alone
+_FACT_FIELDS = ("author_kind", "rank", "admitted_at")  # joined by ``list`` alone
 _RECORD_FIELDS = tuple(f.name for f in fields(AdmissionRecord) if f.name not in _FACT_FIELDS)
 
 
@@ -149,6 +150,10 @@ class SQLiteAdmissionRepository:
     def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
         with refused():
             return store.release_session_queue_hold(self._store.holder(), epoch=epoch, session_id=session_id, turn=turn)
+
+    def earn_queue_release(self, *, epoch: int, session_id: str, turn: str) -> bool:
+        with refused():
+            return store.earn_session_queue_release(self._store.holder(), epoch=epoch, session_id=session_id, turn=turn)
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         with refused():
@@ -260,6 +265,10 @@ class SQLiteAdmissionRepository:
     def hold_releaser(self, *, session_id: str) -> str | None:
         with refused():
             return store.hold_releaser(self._store.holder(), session_id=session_id)
+
+    def queue_release(self, *, session_id: str) -> QueueRelease:
+        with refused():
+            return QueueRelease(*store.queue_release(self._store.holder(), session_id=session_id))
 
     def wait(self, *, admission_id: str) -> AdmissionWait | None:
         with refused():

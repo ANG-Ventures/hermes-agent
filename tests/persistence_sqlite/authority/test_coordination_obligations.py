@@ -180,6 +180,21 @@ def test_pending_obligation_sessions_probe_creates_no_table_and_keeps_handle_wai
     assert "delivery_obligations" not in dump(store_for(scope_a), TABLES)
 
 
+def test_a_sessions_obligations_are_read_without_the_writer_and_an_older_table_is_completed_first(backend, scope_a):
+    path = store_for(scope_a)
+    seed_rows(path, [], table=False)
+    with sqlite3.connect(path, isolation_level=None) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")  # a claim asks this: a held writer must not stall it
+        assert backend.open(scope_a).coordination.list_session_obligations(session_key="k") == ()
+        blocker.execute("ROLLBACK")
+    assert "delivery_obligations" not in dump(path, TABLES)
+    seed_rows(path, [ob("a", session_key="k", state="failed")])
+    with sqlite3.connect(path) as older:
+        older.execute("ALTER TABLE delivery_obligations DROP COLUMN retry_after")
+    [row] = backend.open(scope_a).coordination.list_session_obligations(session_key="k")
+    assert (row.obligation_id, row.state, row.retry_after) == ("a", "failed", None)
+
+
 def test_the_table_step_runs_once_per_writer_connection_outside_any_transaction(backend, scope_a, monkeypatch):
     """As main's gateway/delivery_ledger.py ran ``_initialize_schema`` on connect, before any transaction."""
     seed_rows(store_for(scope_a), [], table=False)

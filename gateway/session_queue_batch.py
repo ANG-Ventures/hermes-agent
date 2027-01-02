@@ -276,9 +276,7 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
         if row:
             authority.claimed[claimed.admission_id] = claimed
             if prepared is not None and 'past_hold' in prepared:
-                row['past_hold'] = prepared['past_hold']
-            elif continued:
-                row['past_hold'] = 0  # the cut turn's Stop was an earlier process's: any Stop here is newer
+                live.passed_stops = prepared['past_hold']
         if row and resumes and not batch:
             row.update(payload=prepared['payload'], resumed_writer=prepared.get('resumed_writer'))
         if row and batch:
@@ -288,20 +286,16 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
                        submission_ids=prepared['submission_ids'])
         return authority._stamp_claim(ref, live, row)
     followers = (prepared or {}).get('batch_ids', ())
-    continued = []  # this claim continues a cut turn that was to release the hold
 
     def claim():
         from gateway.session_unattended_unknown import recovery_parent
         parent = recovery_parent(store, prepared)
         cause = 'resume' if parent else turn_cause(store, batch or ([prepared] if prepared else []))
-        claimed = store.admissions.claim(
+        return store.admissions.claim(
             epoch=authority.epoch, session_id=ref.session_id, gate=authority.gate_refusal(), head=head,
             **({'past_hold': True} if prepared and 'past_hold' in prepared else {}),
             **({'resume_of': parent} if parent else {}),
             **({'batch': followers} if followers else {}), **({'turn_cause': cause} if cause else {}))
-        if claimed and parent and store.admissions.hold_releaser(session_id=ref.session_id) == claimed.admission_id:
-            continued.append(claimed.admission_id)
-        return claimed
     try:
         return await tracked_write(authority, claim, then=stamp, runner=store.aio.call)
     except AuthorityRefusal as exc:

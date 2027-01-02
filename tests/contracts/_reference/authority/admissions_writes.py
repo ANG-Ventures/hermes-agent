@@ -5,6 +5,7 @@ Each verb is one ``AuthorityState.transaction``: the authority state and the sib
 
 from __future__ import annotations
 
+import time
 from typing import Any, Callable, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import (
@@ -244,16 +245,30 @@ class AdmissionWritesMixin:
         with state.transaction() as staged:
             state.require_epoch(staged.authority, epoch)
             rows.require_session(staged.scope, session_id)
-            staged.authority["meta"].pop(rows.HOLD_RELEASE_PREFIX + str(rows._bound_id(session_id)), None)
+            for prefix in (rows.HOLD_RELEASE_PREFIX, rows.HOLD_EARNED_PREFIX):
+                staged.authority["meta"].pop(prefix + str(rows._bound_id(session_id)), None)
             return rows.add_held(staged.authority, session_id, request_ids)
 
     def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
         state = self._state()
         with state.transaction() as staged:
             state.require_epoch(staged.authority, epoch)
-            if turn is not None and staged.authority["meta"].get(rows.HOLD_RELEASE_PREFIX + str(rows._bound_id(session_id))) != turn:
+            meta, sid = staged.authority["meta"], str(rows._bound_id(session_id))
+            if turn is None:
+                meta[rows.QUEUE_RUN_PREFIX + sid] = time.time()
+            elif turn not in (meta.get(rows.HOLD_RELEASE_PREFIX + sid), meta.get(rows.HOLD_EARNED_PREFIX + sid)):
                 return False
             return rows.release_hold(staged.authority, session_id)
+
+    def earn_queue_release(self, *, epoch: int, session_id: str, turn: str) -> bool:
+        state = self._state()
+        with state.transaction() as staged:
+            state.require_epoch(staged.authority, epoch)
+            meta, sid = staged.authority["meta"], str(rows._bound_id(session_id))
+            if meta.get(rows.HOLD_RELEASE_PREFIX + sid) != turn:
+                return False
+            meta[rows.HOLD_EARNED_PREFIX + sid] = turn
+            return True
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         state = self._state()

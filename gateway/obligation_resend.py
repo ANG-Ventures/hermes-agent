@@ -113,8 +113,9 @@ class ChatResends:
         self._going_first: dict[str, tuple[Chat, asyncio.TimerHandle]] = {}  # new replies being sent; older ones wait
         self._closed = False
         self._moved = asyncio.Event()
-        # By session key: the wait for what a stopped chat was owed at boot (``session_settlement_recovery``).
-        self.stopped_chats: dict[str, asyncio.Task] = {}
+        # By session key: the saved row that waits for what its chat is owed, and the view's count of Stops then
+        # (``session_settlement_recovery.wait_for_replies``).
+        self.waiting_rows: dict[str, tuple[dict, int]] = {}
         # Failed rows that only a reconnect or the next boot sends, while their adapter is up: neither may ever come.
         self.left_over: set[str] = set()
 

@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from typing import Any, Optional
 
 from gateway.dead_targets import classify_dead_error
@@ -34,6 +35,9 @@ _DB_LOCK = threading.Lock()
 _deferred_boot_claims: set[str] = set()
 # Claims this process holds (``spend=False``) whose attempt is not spent yet: ``spend_claim`` does it.
 _unspent_claims: set[str] = set()
+# Rows this process is sending or has queued to send. Any other ``pending`` or ``attempting`` row of its own has lost
+# its sender (a cut task, a result that could not be written): only the next boot sends that one.
+_sending: set[str] = set()
 
 # Redelivery policy knobs (deliberately not config — the ledger is gated by
 # ``gateway.delivery_ledger`` and these only matter in the rare recovery path).
@@ -263,6 +267,7 @@ def record_obligation(*, obligation_id: str, session_key: str, platform: str, ch
     in the same write."""
     pid, started = _owner_stamp()
     with _DB_LOCK, _store() as store:
+        _sending.add(obligation_id)
         store.coordination.record_delivery_obligation(
             obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
             thread_id=thread_id, content=content, adapter_profile=adapter_profile,
@@ -308,8 +313,25 @@ def mark_attempting(obligation_id: str) -> None:
         store.coordination.mark_obligation_attempting(obligation_id=obligation_id)
 
 
+def sending_ended(*obligation_ids: Optional[str]) -> None:
+    """The sender of these rows is gone, whatever it could still write about them (``replies_of``)."""
+    _sending.difference_update(obligation_ids)
+
+
+@contextmanager
+def _settling(obligation_id: str):
+    """The store for the write that ends a send. Under the lock a reader sees the row's old state with its sender or
+    the new state, never an unsent row without a sender, unless the write failed."""
+    with _DB_LOCK:
+        try:
+            with _store() as store:
+                yield store
+        finally:
+            _sending.discard(obligation_id)
+
+
 def mark_delivered(obligation_id: str) -> None:
-    with _DB_LOCK, _store() as store:
+    with _settling(obligation_id) as store:
         store.coordination.mark_obligation_delivered(obligation_id=obligation_id)
         _deferred_boot_claims.discard(obligation_id)
         _unspent_claims.discard(obligation_id)
@@ -317,7 +339,7 @@ def mark_delivered(obligation_id: str) -> None:
 
 def mark_failed(obligation_id: str, error: str = "", *, error_kind: Optional[str] = None,
                 retry_after: Optional[float] = None) -> None:
-    with _DB_LOCK, _store() as store:
+    with _settling(obligation_id) as store:
         store.coordination.mark_obligation_failed(
             obligation_id=obligation_id, error=error, error_kind=error_kind, retry_after=retry_after)
         _deferred_boot_claims.discard(obligation_id)
@@ -380,7 +402,7 @@ def release_runtime_claim(obligation_id: str, error: str = "") -> bool:
     pid, started = _owner_stamp()
     if started is None:
         return False
-    with _DB_LOCK, _store() as store:
+    with _settling(obligation_id) as store:
         released = store.coordination.release_runtime_obligation_claim(
             obligation_id=obligation_id, error=error, owner=OwnerStamp(pid=pid, started_at=started),
             refund=obligation_id not in _unspent_claims)
@@ -474,6 +496,8 @@ def sweep_recoverable(now: Optional[float] = None, *, deliverable_platforms: Opt
             deliverable_targets=None if deliverable_targets is None else frozenset(deliverable_targets),
             owner=OwnerStamp(pid=pid, started_at=started), dead_owners=dead, spend=spend)
         for row in claimed:
+            if not row.adopted:
+                _sending.add(row.obligation_id)
             if not spend and not row.adopted:
                 _unspent_claims.add(row.obligation_id)
             if row.adopted and row.attempts == MAX_ATTEMPTS - 1 and row.not_before is not None:
@@ -516,6 +540,7 @@ def sweep_failed_for_runtime(platform: str, now: Optional[float] = None, *,
                                     error_kind=row.error_kind, retry_after=row.retry_after))
         claimed = store.coordination.sweep_failed_obligations_for_runtime(
             platform, now=now, profile=profile, owner=owner, due=due, spend=spend)
+        _sending.update(row.obligation_id for row in claimed)
         if not spend:
             _unspent_claims.update(row.obligation_id for row in claimed)
     return [_claimed_dict(row) for row in claimed]
@@ -544,17 +569,21 @@ def pending_resume_sessions() -> dict[str, float]:
 
 def replies_of(session_key: str) -> dict[str, tuple[str, float]]:
     """The conversation's replies, oldest first: obligation id -> (fate, when it was saved). The fate is ``delivered``,
-    ``owed`` (still to be sent, by this process or the next pass that claims it) or ``lost`` (given up, or refused
-    with no retry left before a restart). A reply's text and each of its attachments are rows of their own."""
+    ``owed`` (still to be sent, by this process or the next pass that claims it) or ``lost`` (given up, refused with no
+    retry left before a restart, or left by a sender that is gone). A reply's text and each of its attachments are rows
+    of their own."""
     pid, started = _owner_stamp()
     me, now = RecordedOwner(pid=pid, started_at=started), time.time()
     with _DB_LOCK, _store() as store:
         rows = store.coordination.list_session_obligations(session_key=session_key)
+        sending = frozenset(_sending)
 
     def fate(row) -> str:
         if row.state == "delivered":
             return "delivered"
         if row.state == "abandoned" or now - row.created_at > STALE_AFTER_SECONDS:
+            return "lost"
+        if row.state in ("pending", "attempting") and row.owner == me and row.obligation_id not in sending:
             return "lost"
         if row.state == "failed" and row.owner == me and (
                 row.attempts >= MAX_ATTEMPTS

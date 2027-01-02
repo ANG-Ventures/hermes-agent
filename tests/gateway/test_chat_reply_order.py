@@ -236,6 +236,29 @@ async def test_a_reply_held_for_minutes_is_not_overtaken(monkeypatch, queue, lat
 
 
 @pytest.mark.asyncio
+async def test_a_chat_is_told_once_that_its_messages_wait_behind_a_send_that_does_not_return(
+        monkeypatch, durable_chat_queue):
+    from agent.turn_failure_copy import LATE_REPLY_NOTICE
+    monkeypatch.setattr('gateway.session_settlement_recovery._LATE_AFTER_S', 0.5)
+    chat = await _chat(monkeypatch)
+    chat.turns['one'] = asyncio.Event()
+    chat.adapter.hold('reply to one')
+    await chat.say('one')
+    await async_wait_until(lambda: chat.ran == ['one'], what='the turn')
+    chat.turns['one'].set()
+    await asyncio.wait_for(chat.adapter.entered['reply to one'].wait(), 15)
+    await asyncio.sleep(2.5)
+    assert not chat.adapter.sent, 'nothing waits yet'
+    await chat.say('two')  # sent after the reply was saved
+    notice = f'⚠️ {LATE_REPLY_NOTICE}'
+    await async_wait_until(lambda: notice in chat.adapter.sent, timeout=20, what='the notice')
+    await asyncio.sleep(2.5)
+    assert chat.adapter.sent.count(notice) == 1 and chat.ran == ['one']
+    chat.adapter.release('reply to one')
+    await _answered(chat, 'one', 'two')
+
+
+@pytest.mark.asyncio
 async def test_a_reply_that_is_retried_is_not_overtaken(monkeypatch, queue):
     chat = await _chat(monkeypatch)
     chat.adapter.failures['reply to one'] = [

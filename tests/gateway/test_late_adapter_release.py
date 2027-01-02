@@ -6,12 +6,13 @@ gateway runs here with the real boot and reconnect steps; its chat adapters conn
 """
 import asyncio
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agent.turn_failure_copy import LOST_REPLY_NOTICE
+from agent.turn_failure_copy import LATE_REPLY_NOTICE, LOST_REPLY_NOTICE
 from evals.gateway_queue_switch import replay
 from gateway.config import Platform
 from gateway.platforms._shared import note_send, request_starts
@@ -102,6 +103,12 @@ def _another_row(oid, state, seconds):
                    owner_started_at, adapter_profile from delivery_obligations""", oid, oid, state, seconds)
 
 
+def _refused_for(seconds):
+    """The killed gateway's owed reply was refused by flood control: no pass sends it before *seconds* are over."""
+    _ledger("update delivery_obligations set state = 'failed', last_error = ?, updated_at = ?",
+            f'flood_control:{seconds}', time.time())
+
+
 async def _before_held(seen):
     """What the chat saw before its first held message started, once all five ran, in their order."""
     try:
@@ -132,6 +139,50 @@ async def test_no_held_message_starts_before_the_owed_reply_is_out(monkeypatch, 
         await third.chat.say('later', chat='42')
     before = await _before_held(seen)
     assert _owed_reply_is_out(before), f'the reply was still owed: {seen}, ledger {_ledger_states()}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+async def test_stop_restart_then_a_new_answer_waits_for_the_owed_reply(monkeypatch, durable_chat_queue):
+    """The reply is owed, a /stop ends the release its turn earned, the gateway restarts, and a new message is answered
+    while flood control still holds the reply back. Held messages ran at 21 s here, and the reply went out at 405 s."""
+    _owe_a_reply()
+    _refused_for(6)
+    _ledger("delete from state_meta where key like 'gateway.queue_hold_release.%'")  # what storing that /stop does
+    third = await _boot(monkeypatch, TELEGRAM, late=False)
+    await third.chat.say('later', chat='42')
+    before = await _before_held(third.seen[TELEGRAM])
+    assert before[:2] == ['later', 'reply to later'] and _owed_reply_is_out(before), third.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+async def test_plain_queued_messages_wait_for_the_owed_reply_and_the_chat_is_told_once(monkeypatch, durable_chat_queue):
+    monkeypatch.setattr('gateway.session_settlement_recovery._OWED_REREAD_S', 0.3)
+    monkeypatch.setattr('gateway.session_settlement_recovery._LATE_AFTER_S', 0.5)
+    _owe_a_reply()
+    _refused_for(6)
+    _ledger("delete from state_meta where key like 'gateway.queue_hold%'")
+    third = await _boot(monkeypatch, TELEGRAM, late=False)
+    before = await _before_held(third.seen[TELEGRAM])
+    assert before[0] == f'⚠️ {LATE_REPLY_NOTICE}' and len(before) == 2 and _owed_reply_is_out(before), third.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+async def test_queue_run_does_not_wait_for_the_owed_reply(monkeypatch, durable_chat_queue):
+    _owe_a_reply()
+    _refused_for(300)
+    third = await _boot(monkeypatch, TELEGRAM, late=False)
+    seen = third.seen[TELEGRAM]
+    await third.chat.say('elsewhere', chat='43')
+    await async_wait_until(lambda: 'reply to elsewhere' in seen, timeout=15, what='another chat')
+    assert not set(HELD) & set(seen), seen
+    await third.chat.say('/queue run', chat='42')
+    assert not _owed_reply_is_out(await _before_held(seen)), seen
 
 
 @pytest.mark.asyncio
@@ -224,6 +275,7 @@ async def test_a_later_turn_that_fails_does_not_undo_the_release(monkeypatch, du
     await async_wait_until(lambda: _ledger_states() == ['failed'], timeout=15, what='the refused resend')
     await third.chat.say('later', chat='42')
     await async_wait_until(lambda: 'reply to later' in seen, timeout=15, what='the failed turn')
+    assert len(_ledger("select 1 from state_meta where key like 'gateway.queue_hold_earned.%'")) == 1, 'a restart loses it'
     if stopped:
         await third.chat.say('/stop', chat='42')
     may_send.set()

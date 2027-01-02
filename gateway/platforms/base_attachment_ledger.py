@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, unquote
 
+from gateway.delivery_ledger import sending_ended
 from gateway.obligation_resend import TEARDOWN
 from gateway.platforms.base_delivery_ledger import USER_STOP, run_to_end
 from gateway.platforms.docker_media_paths import send_pinned_media
@@ -175,6 +176,7 @@ async def owing_attachments(adapter: Any, event: Any, session_key: str, extracte
             await run_to_end(owed.settle())
         raise
     finally:
+        sending_ended(*(owed._ids or {}).values())
         _owed.reset(token)
 
 
