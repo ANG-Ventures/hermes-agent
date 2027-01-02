@@ -34,6 +34,8 @@ ROWS = {
     "same_request_params": "fork refused: the fork's request parameters would differ from the parent's" + _TAIL,
     "explicit_child_route": "fork refused: a fork cannot change model, provider or effort" + _TAIL,
     "pin_refused": "fork refused: the relay refused the parent's seat for the fork" + _TAIL,
+    "out_of_credits": ("fork refused: the parent's lane is out of credits (HTTP 402), so the fork's first call was not "
+                       "served" + _TAIL),
     "bridge_seed_refused": ("fork refused: the bridge cannot seed the fork from the parent's session, so it would run "
                             "without the parent's cache" + _TAIL),
 }
@@ -65,7 +67,8 @@ def _build(**extra):
                                  task_count=1, parent_agent=_parent(), inherit_context=True, **extra)
 
 
-@pytest.mark.parametrize("reason", [r for r in ROWS if r not in ("explicit_child_route", "pin_refused", "bridge_seed_refused")])
+@pytest.mark.parametrize("reason", [r for r in ROWS if r not in ("explicit_child_route", "pin_refused", "out_of_credits",
+                                                                 "bridge_seed_refused")])
 def test_each_ineligible_reason_is_refused_with_its_line_and_no_child(monkeypatch, built, reason):
     monkeypatch.setattr(fork, "fork_eligible", lambda *a, **k: (False, reason))
     with pytest.raises(fork.ForkRefused) as exc:

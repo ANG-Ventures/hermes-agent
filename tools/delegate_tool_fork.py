@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent.fallback_events import OUT_OF_CREDITS, pending_out_of_credits
 from agent.fork_ext.relay_headers import credit_pin_url, fork_seat_lane, takes_fork_pin
 from agent.fork_ext.seat_hint import inherit_seat_binding
 from agent.lane_facts import pool_capabilities
@@ -88,6 +89,7 @@ REFUSAL_REASONS = {
     "same_request_params": "the fork's request parameters would differ from the parent's",
     "explicit_child_route": "a fork cannot change model, provider or effort",
     "pin_refused": "the relay refused the parent's seat for the fork",
+    "out_of_credits": "the parent's lane is out of credits (HTTP 402), so the fork's first call was not served",
     "bridge_seed_refused": ("the bridge cannot seed the fork from the parent's session, so it would run without "
                             "the parent's cache"),
 }
@@ -144,6 +146,15 @@ class ForkSeedRefused(ForkPinRefused):
     def __init__(self, lane: Any = None):
         RuntimeError.__init__(self, refusal_line("bridge_seed_refused", lane))
         self.reason = "bridge_seed_refused"
+
+
+class ForkOutOfCredits(ForkPinRefused):
+    """t_60632505: the fork's first call got an HTTP 402. The lane can fork and no seat refused; its account has no
+    credit. A ForkPinRefused so every existing catch ends the child the same way."""
+
+    def __init__(self, lane: Any = None):
+        RuntimeError.__init__(self, refusal_line(OUT_OF_CREDITS, lane))
+        self.reason = OUT_OF_CREDITS
 
 
 def _is_bridge_seed_refusal(agent: Any, error: Any) -> bool:
@@ -244,6 +255,8 @@ def raise_if_fork_unserved(agent: Any, reason: Any = None) -> None:
     has_chain = getattr(agent, "_has_pending_fallback", None)
     if (getattr(agent, "_inherit_mode", None) == "fork" and getattr(agent, "_fork_pin_armed", False) is True
             and not getattr(agent, "_fork_first_served", False) and (not callable(has_chain) or has_chain())):
+        if pending_out_of_credits(agent, reason):
+            raise ForkOutOfCredits(lane=agent)
         raise ForkPinRefused(str(getattr(reason, "value", reason) or "retries_spent"), unserved=True, lane=agent)
 
 
@@ -667,6 +680,10 @@ def bridge_fork_suffix(parent: Any, child: Any) -> Optional[str]:
     return f"fork-{csid}" if len(psid) + len("-fork-") + len(csid) <= _BRIDGE_KEY_BUDGET else None
 
 
+#: What a route's 400 taught the parent about its reasoning effort (agent/route_verdicts.py).
+_EFFORT_VERDICTS = ("_reasoning_effort_rejected", "_reasoning_effort_levels")
+
+
 def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     """Make the built child's prefix the parent's: exact system prompt bytes, tools[],
     cache ttl, transcript. Returns the undo snapshot for ``revert_fork_overlay``.
@@ -681,11 +698,17 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         "_cache_ttl": getattr(child, "_cache_ttl", None),
         "_fork_wire_session_id": getattr(child, "_fork_wire_session_id", None),
         "_bridge_route_suffix": getattr(child, "_bridge_route_suffix", None),
+        **{name: getattr(child, name) for name in _EFFORT_VERDICTS if hasattr(child, name)},
     }
     child._cached_system_prompt = parent._cached_system_prompt
     child._cached_system_prompt_static = getattr(parent, "_cached_system_prompt_static", None)
     child.session_start = getattr(parent, "session_start", getattr(child, "session_start", None))
     child._cache_ttl = getattr(parent, "_cache_ttl", None)
+    # t_60632505: same route, so the effort it refused the parent is refused the fork too: start from that answer
+    # instead of one HTTP 400 per fork. It is also what the parent's own requests now send.
+    for name in _EFFORT_VERDICTS:
+        if hasattr(parent, name):
+            setattr(child, name, getattr(parent, name))
     child.tools = copy.deepcopy(getattr(parent, "tools", None) or [])
     # t_91e37407: the parent's tool SCHEMAS ride for the cache (request bytes) and NOT its
     # permissions. ``valid_tool_names`` (what validation and the executor check) stays the child's
