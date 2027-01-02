@@ -320,6 +320,16 @@ class OwnerReach:
         for key, timed, coded in closed:
             self._note_closed(key, timed, coded)
 
+    def close_from_before(self, session_key: str) -> None:
+        """As ``close``, for the codes that a process before this one gave out. Reads the ledger, on the agent thread."""
+        rows = [r for r in _rows(self.ledger) if r.get("code")]
+        over = {r["code"] for r in rows if r["event"] == "code_closed"}
+        for code, row in {r["code"]: r for r in rows if r["event"] == "would_text"}.items():
+            refs = row.get("ask_refs")
+            if (refs and code not in over and row["id"] not in self.coded and row["session_key"] == session_key
+                    and all((session_key, ref) in _closed for ref in refs)):
+                self._note("code_closed", row["id"], code=code, why="the question was closed")
+
     # ── deciding ────────────────────────────────────────────────────────────────────────────────
 
     async def tick(self, deaf: str, age: Optional[float] = 0.0) -> None:
@@ -445,7 +455,8 @@ class OwnerReach:
             coded = {}
             if kind == "text" and not q.ask_id:  # a filed ask has an id of its own
                 q.code = q.code or owner_reach_answers.next_code(rows)
-                coded = {"code": q.code, "origin": q.origin, "link": q.link}
+                coded = {"code": q.code, "origin": q.origin, "link": q.link, "session_key": q.session_key,
+                         "ask_refs": [ask.get("ref") for ask in q.asks]}
             self._append(f"would_{kind}", q.key, question=text, where=q.where, send=send,
                          asks=[ask.key for ask in asks], **unread, **coded)
             if coded:
@@ -912,6 +923,7 @@ def close(session_key: str, refs: list[str]) -> None:
     if _active is not None:
         _closed.update((session_key, ref) for ref in refs)
         _active.close(session_key)
+        _active.close_from_before(session_key)
 
 
 def _summary(questions: list[dict]) -> str:

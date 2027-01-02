@@ -11,7 +11,10 @@ from gateway.config import Platform
 from gateway.owner_reach import TEXT_AFTER_S
 from gateway.platforms.base import SendResult
 from gateway.session import SessionSource
-from tests.gateway.test_owner_reach import SOURCE, Fleet, fleet  # noqa: F401 -- a fixture
+from tests.gateway import test_owner_reach
+from tests.gateway.test_owner_reach import SOURCE
+
+fleet = test_owner_reach.fleet  # the fixture
 
 WORDS = "q12: No, the OTHER one\n(call me)"
 
@@ -48,7 +51,7 @@ async def _asked(fleet, monkeypatch, *, source=SOURCE, wait=True):
 
 
 @pytest.mark.asyncio
-async def test_the_text_carries_a_code_and_his_words_end_the_wait(fleet, monkeypatch):  # noqa: F811
+async def test_the_text_carries_a_code_and_his_words_end_the_wait(fleet, monkeypatch):
     _, asked, waiter = await _asked(fleet, monkeypatch)
     row = next(r for r in fleet.ledger() if r["event"] == "would_text")
     assert row["code"] == "Q11"
@@ -66,7 +69,7 @@ async def test_the_text_carries_a_code_and_his_words_end_the_wait(fleet, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_after_the_wait_his_words_wake_the_chat_and_stop_the_call(fleet, monkeypatch):  # noqa: F811
+async def test_after_the_wait_his_words_wake_the_chat_and_stop_the_call(fleet, monkeypatch):
     await _asked(fleet, monkeypatch, wait=False)
     runner = Runner()
     runner.result = {"delivered": False, "error": "downgraded"}
@@ -83,7 +86,7 @@ async def test_after_the_wait_his_words_wake_the_chat_and_stop_the_call(fleet, m
 
 
 @pytest.mark.asyncio
-async def test_a_restart_keeps_the_code(fleet, monkeypatch):  # noqa: F811
+async def test_a_restart_keeps_the_code(fleet, monkeypatch):
     await _asked(fleet, monkeypatch, wait=False)
     monkeypatch.setattr(owner_reach, "_active", fleet.start())
     runner = Runner()
@@ -93,17 +96,56 @@ async def test_a_restart_keeps_the_code(fleet, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.asyncio
-async def test_a_text_of_an_unproven_sender_ends_no_wait(fleet, monkeypatch):  # noqa: F811
+async def test_a_question_withdrawn_after_a_restart_closes_its_code(fleet, monkeypatch):
+    monkeypatch.setattr(owner_reach, "_closed", set())
+    monkeypatch.setattr(owner_reach, "_active", fleet.start())
+    await fleet.run(60)
+    asked = owner_reach.Asked([{"question": "Ship it?", "blocking": True, "ref": ref} for ref in ("r1", "r2")], "s1")
+    asked.since = fleet.clock()
+    await asked.posted(SOURCE, SendResult(success=True, message_id="55"))
+    await fleet.run(TEXT_AFTER_S + 60)
+    monkeypatch.setattr(owner_reach, "_active", fleet.start())
+    runner = Runner()
+    for closing in (("s1", ["r1"]), ("s2", ["r2"])):  # one of two is still open; another chat's
+        owner_reach.close(*closing)
+    assert (await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text()]}))["delivered"] is True
+    for _ in range(2):
+        owner_reach.close("s1", ["r2"])
+    assert (await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text(ref="gvoice:m2")]}))["closed"] is True
+    assert len(runner.woken) == 1 and [r["event"] for r in fleet.ledger()].count("code_closed") == 1
+
+
+def test_the_wake_goes_through_the_bot_that_got_the_question(tmp_path):
+    """A chat of team_b's bot whose turns run in ``default``, which has no Discord bot of its own."""
+    from gateway.control_address import AddressRefused, control_address
+    from gateway.session_identity import RoutingIdentity
+    source = SessionSource(Platform.DISCORD, "999", chat_type="channel", user_id="42", profile="default")
+    source._identity = RoutingIdentity("team_b", "default", tmp_path, tmp_path)
+    bot = SimpleNamespace(supports_async_delivery=True, handle_message=None)
+    runner = SimpleNamespace(_kanban_route_adapter=lambda platform, profile: {"team_b": bot}.get(profile))
+    origin = {**owner_reach_answers.origin_of(source, "default"), "text": "x"}
+    address = control_address(runner, origin)
+    assert (address.adapter, address.profile) == (bot, "default")
+    with pytest.raises(AddressRefused):
+        control_address(runner, {**origin, "transport_profile": ""})
+
+
+@pytest.mark.asyncio
+async def test_a_text_of_an_unproven_sender_ends_no_wait(fleet, monkeypatch):
     _, _, waiter = await _asked(fleet, monkeypatch)
     runner = Runner()
-    await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text(live=False, note="a carrier SMS")]})
-    assert not waiter.done() and "a carrier SMS" in runner.woken[0]["text"]
+    unmarked = {"ref": "gvoice:m2", "words": "yes"}
+    for unproven in (text(live=False, note="a carrier SMS"), text(ref="gvoice:m3", live="false"), unmarked):
+        await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [unproven]})
+    assert not waiter.done() and "a carrier SMS" in runner.woken[0]["text"] and len(runner.woken) == 3
+    for wake in runner.woken:  # it still waits, and the words may not be his
+        assert "no longer wait" not in wake["text"] and "act on them" not in wake["text"] and "the owner's text" not in wake["text"]
     clarify_gateway.resolve_gateway_clarify("c1", "x")
     await waiter
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_code_and_a_question_answered_in_the_chat_are_closed(fleet, monkeypatch):  # noqa: F811
+async def test_an_unknown_code_and_a_question_answered_in_the_chat_are_closed(fleet, monkeypatch):
     _, asked, waiter = await _asked(fleet, monkeypatch)
     clarify_gateway.resolve_gateway_clarify("c1", "Yes")
     await waiter
@@ -115,7 +157,7 @@ async def test_an_unknown_code_and_a_question_answered_in_the_chat_are_closed(fl
 
 
 @pytest.mark.asyncio
-async def test_his_text_is_the_result_of_the_agents_question(fleet, monkeypatch):  # noqa: F811
+async def test_his_text_is_the_result_of_the_agents_question(fleet, monkeypatch):
     """Through the real turn runner: it says which wait an answer ends."""
     from tests.gateway.test_owner_reach_faults import _CardAdapter, async_wait_until, clarify_runner
     reach = fleet.start()
