@@ -123,8 +123,10 @@ def decompose_triage_task(
         root_assignee = _canonical_assignee(root_assignee)
     _validate_children_graph(children)
     from hermes_cli.kanban_ruling_citation import validate_fields
+    from hermes_cli.kanban_studio_browser_pin import check_child_body, worker_or_kept
     for child in children:
         validate_fields(conn, [("title", child["title"]), ("body", child.get("body"))])
+        check_child_body(conn, task_id, child.get("body"))
 
     # ONE txn so the fan-out is atomic; helpers that open their own write_txn
     # (create_task, link_tasks, add_comment) must not be called in here.
@@ -261,6 +263,7 @@ def decompose_triage_task(
         # Flip the root: triage -> todo, set assignee to the orchestrator.
         # Also persist the resolved board workspace so the orchestration
         # run lands in the project directory (not a kanban scratch dir).
+        root_assignee, kept = worker_or_kept(conn, task_id, root_assignee)
         sets = ["status = 'todo'"]
         params: list[Any] = []
         if root_assignee is not None:
@@ -277,7 +280,7 @@ def decompose_triage_task(
             _insert_comment(
                 conn, task_id, author.strip(),
                 "Decomposed into " + ", ".join(child_ids)
-                + ". Root will wake when all children complete.",
+                + ". Root will wake when all children complete." + kept,
                 now,
             )
         _append_event(

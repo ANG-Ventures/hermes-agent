@@ -850,21 +850,16 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     raise _conflict(_open_parent_refusal(conn, task_id, s) or f"status transition to {s!r} not valid from current state")
 
 
-def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Optional[str]) -> None:
-    """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
-    (field names only — values never leave the DB via this payload)."""
-    with kanban_db.write_txn(conn):
+def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody) -> None:
+    with kanban_db.write_txn(conn, allow_nested=True):    # inside ``assign_task``'s when the patch also assigns
         old = kanban_db.body_before(conn, task_id)
-        if payload.title is not None and not payload.title.strip():
+        new = {f: v for f, v in (("title", payload.title and payload.title.strip()), ("body", payload.body)) if v is not None}
+        if new.get("title") == "":
             raise HTTPException(status_code=400, detail="title cannot be empty")
-        new = {"title": payload.title and payload.title.strip(), "body": payload.body}
-        fields = [f for f, value in new.items() if value is not None]
-        conn.execute(f"UPDATE tasks SET {', '.join(f'{f} = ?' for f in fields)} WHERE id = ?",
-                     (*(new[f] for f in fields), task_id))
+        conn.execute(f"UPDATE tasks SET {', '.join(f'{f} = ?' for f in new)} WHERE id = ?", (*new.values(), task_id))
         if payload.body is not None:
             kanban_db.sync_body(conn, task_id, payload.body, old)
-        kanban_db._append_event(conn, task_id, "edited", {"fields": fields})
-    kanban_db.notify_task_updated(conn, task_id, fields, board=board)
+        kanban_db._append_event(conn, task_id, "edited", {"fields": list(new)})
 
 
 @router.patch("/tasks/{task_id}")
@@ -879,9 +874,12 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
         mark = _linear_mark(conn)
+        edited = [f for f in ("title", "body") if getattr(payload, f) is not None]
+        edit = partial(_patch_title_body, conn, task_id, payload) if edited else None
         if payload.assignee is not None and not review_assignee_deferred:
-            with _map_errors(409, RuntimeError):
-                _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
+            with _map_errors(409, RuntimeError):    # one transaction: a Studio pin this patch takes out refuses nobody
+                _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None, new_body=payload.body, write_edit=edit))
+            edit = None
         if payload.status is not None:
             _patch_status(conn, task_id, payload, review_assignee_deferred)
         for wanted, apply, _refused in _OVERRIDE_OPS:
@@ -891,8 +889,10 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
                 _require_ok(ok)
         if payload.priority is not None:
             _set_priority(conn, task_id, payload.priority, board)
-        if payload.title is not None or payload.body is not None:
-            _patch_title_body(conn, task_id, payload, board)
+        if edit:
+            edit()
+        if edited:    # after the commit; field names only, values never leave the DB via this payload
+            kanban_db.notify_task_updated(conn, task_id, edited, board=board)
         updated = kanban_db.get_task(conn, task_id)
         body: dict[str, Any] = {"task": _task_dict(
             updated, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)

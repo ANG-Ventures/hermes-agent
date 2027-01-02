@@ -4125,7 +4125,6 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     unknown = _krw.refusal(body)
     if unknown and not unknown_ok:
         return _err(f"kanban edit: {unknown}", 2)
-    from hermes_cli.kanban_records import placement_edit_view
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
     retired = _krr.refusal(body) if body is not None else None
@@ -4144,11 +4143,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     rc = 0
     with kbc.connect_closing() as conn:
         card = kb.SqliteRecordStore(conn).get_task(args.task_id)
-        studio_pin_ok = _ksbp.accepted_override(getattr(args, "studio_pin_ok", None), card)
-        refusal, studio_pin = _ksbp.edit_preflight(
-            body, studio_pin_ok, lambda: card,
-            lambda: placement_edit_view(conn, args.task_id),
-        )
+        studio_pin_ok, refusal, studio_pin = _ksbp.edit_preflight(
+            conn, card, body, getattr(args, "studio_pin_ok", None), no_worker)
         why, unknown = _krw.edit_preflight(conn, args.task_id, body, unknown, unknown_ok)
         if refusal or why:
             return _err(f"kanban edit: {refusal or why}", 2)

@@ -128,9 +128,9 @@
    "hermes_cli.kanban_live_comments.poster_receipt",
    "hermes_cli.kanban_live_comments.record_context",
    "hermes_cli.kanban_parser.live_band_default",
-   "hermes_cli.kanban_records.placement_edit_view",
    "hermes_cli.kanban_requires_inherit.not_inherited_note",
    "hermes_cli.kanban_requires_words.edit_preflight",
+   "hermes_cli.kanban_studio_browser_pin.edit_preflight",
    "hermes_cli.kanban_verb_input.build_coverage",
    "hermes_cli.kanban_verb_input.why_report"
   ],
@@ -395,7 +395,6 @@
   "hermes_cli.kanban_placement_view.task_block": "admin",
   "hermes_cli.kanban_pr_owner.pr_card_map": "admin",
   "hermes_cli.kanban_priority.set_asap": "record",
-  "hermes_cli.kanban_records.placement_edit_view": "local_policy",
   "hermes_cli.kanban_records_schema.card_origin": "local_only",
   "hermes_cli.kanban_records_schema.card_origins": "local_only",
   "hermes_cli.kanban_records_schema.edit_card_origin": "local_only",
@@ -407,6 +406,7 @@
   "hermes_cli.kanban_resources.mark": "local_only",
   "hermes_cli.kanban_resources.outstanding": "local_only",
   "hermes_cli.kanban_resources.release_finished": "local_only",
+  "hermes_cli.kanban_studio_browser_pin.edit_preflight": "local_policy",
   "hermes_cli.kanban_studio_browser_pin.record_override": "local_only",
   "hermes_cli.kanban_swarm.create_swarm": "admin",
   "hermes_cli.kanban_verb_input.build_coverage": "local_policy",
@@ -1006,12 +1006,6 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_records.placement_edit_view",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
      "callee": "hermes_cli.kanban_records_schema.card_origin",
      "count": 1,
      "kind": "handle",
@@ -1031,6 +1025,12 @@
     },
     {
      "callee": "hermes_cli.kanban_requires_words.record_override",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_studio_browser_pin.edit_preflight",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

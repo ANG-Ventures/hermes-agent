@@ -106,7 +106,7 @@ from hermes_cli.kanban_identity import comments_inside as _comments_inside, harn
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
 from hermes_cli.kanban_comment_archive import bring_back_parents
 from hermes_cli.kanban_reopen_rows import bring_back_rows
-from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
+from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, check_worker_target, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
 
@@ -7879,27 +7879,8 @@ def is_worker_assignee(assignee: Optional[str]) -> bool:
     return bool(value) and not is_human_reviewer(value)
 
 
-def _check_worker_target(
-    conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, worker_ok: bool, sends_back: bool,
-) -> bool:
-    """Refuse a worker ``profile`` for a card kept from workers; True when ``worker_ok`` lifts its ``no_worker`` flag."""
-    if not is_worker_assignee(profile):
-        return False
-    row = conn.execute("SELECT no_worker FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    flagged = row is not None and bool(row["no_worker"])
-    if flagged and not worker_ok:
-        raise NoWorkerFlagSet(
-            f"refused: {task_id} is no-worker (dispatch: operator-only); "
-            f"assigning worker {profile!r} needs --worker-ok on the same call "
-            "(clears the flag)"
-        )
-    if not sends_back:    # a send-back returns the card to the worker that had it
-        _check_studio_pin(conn, task_id, profile)
-    return flagged
-
-
 from hermes_cli.model_policy import FlagshipAssigneeRefused
-from hermes_cli.kanban_studio_browser_pin import StudioPinRefused, check_assign as _check_studio_pin
+from hermes_cli.kanban_studio_browser_pin import StudioPinRefused, worker_or_kept as _worker_or_kept
 
 
 def authorize_flagship(
@@ -8210,8 +8191,13 @@ def assign_task(
     pr_query=None,
     worker_ok: bool = False,
     flagship_override_reason: Optional[str] = None,
+    new_body: Optional[str] = None,
+    write_edit: Optional[Callable[[], object]] = None,
 ) -> bool:
     """Assign or reassign a task.  Returns True on success.
+
+    ``write_edit`` edits the card in the same transaction; ``new_body`` is the body it
+    writes, and the Studio-pin check judges that one.
 
     A new ``profile`` whose ``model.default`` is a flagship route, on a card
     with no model pin, needs ``flagship_override_reason`` (``--allow-flagship``),
@@ -8234,7 +8220,9 @@ def assign_task(
     profile = dispatchable_assignee(profile)
     changes_reason = str(request_changes_reason or "").strip()
     sends_back = bool(changes_reason)
-    clear_no_worker = _check_worker_target(conn, task_id, profile, worker_ok=worker_ok, sends_back=sends_back)
+    target_check = functools.partial(
+        check_worker_target, conn, task_id, profile, worker_ok=worker_ok, sends_back=sends_back, body=new_body)
+    clear_no_worker = target_check()
     # ``operator`` (the CLI's verified author) is the actor; authority is
     # judged in here before any write or reclaim (fast refusal; the
     # authoritative judge runs again on the locked row below).
@@ -8261,10 +8249,13 @@ def assign_task(
         # ends on is ``profile``'s (a send-back only moves the assignee), and
         # a pin cleared since the preflight is seen here (Prism 5df499a16242,
         # 95da6539e615). A refusal leaves nothing written, so nothing to unwind.
+        clear_no_worker = target_check()    # a pin or flag set since the preflight (Prism 91edb65a409d)
         flagship_reason = _assignee_flagship_reason(
             conn, task_id, profile, flagship_override_reason, operator,
             releases_dispatch=clear_no_worker, sends_back=sends_back,
         )
+        if write_edit is not None:
+            write_edit()
         if sends_back:
             implementer = _reassign_request_changes(
                 conn, task_id, profile, changes_reason, operator,
@@ -12105,7 +12096,7 @@ def reassign_task(
     reclaim, so a refused reassign never signals a live worker.
     """
     sends_back = bool(str(request_changes_reason or "").strip())
-    lifts_flag = _check_worker_target(
+    lifts_flag = check_worker_target(
         conn, task_id, dispatchable_assignee(profile), worker_ok=worker_ok, sends_back=sends_back)
     # Flagship assignee gate BEFORE the reclaim, for the same reason: a refused
     # reassign must never signal a live worker (t_9e7ba884). ``--worker-ok``
@@ -18217,6 +18208,7 @@ def specify_triage_task(
         ).fetchone()
         if existing is None:
             return False
+        assignee, kept = _worker_or_kept(conn, task_id, assignee, body)
         sets: list[str] = ["status = 'todo'"]
         params: list[Any] = []
         changed_fields: list[str] = []
@@ -18245,7 +18237,7 @@ def specify_triage_task(
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(
                 conn, task_id, author.strip(),
-                "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo.",
+                "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo." + kept,
                 int(time.time()),
             )
         _append_event(

@@ -129,6 +129,7 @@ _cls("local_only", "hermes_cli.kanban_db_notify.",
 _cls("local_only", "hermes_cli.kanban_boomerang_default.", "wake_route")
 _cls("local_policy", "hermes_cli.kanban_records.", "placement_edit_view")  # the Studio-pin check of `kanban edit`
 _cls("local_policy", "hermes_cli.kanban_requires_words.", "edit_preflight")  # the word check of `kanban edit`
+_cls("local_policy", "hermes_cli.kanban_studio_browser_pin.", "edit_preflight")  # the Studio-pin check of `kanban edit`
 _cls("local_only", "hermes_cli.kanban_records_schema.", "card_origin", "card_origins", "edit_card_origin")  # measurement (t_959718ee)
 _cls("local_only", "hermes_cli.kanban_notify_thread.", "resolve_subscribe_thread", "resolve_unsubscribe_thread")
 _cls("local_only", "hermes_cli.kanban_home_move.", "finish_move")  # notify subs follow the home (t_5b6e3fc2)

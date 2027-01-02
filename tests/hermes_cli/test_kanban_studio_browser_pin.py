@@ -303,3 +303,130 @@ def test_a_pinned_card_moves_between_workers(board):
     with kbc.connect_closing() as conn:      # admitted before the rule: no override on record
         tid = kb.create_task(conn, title="t", body=PINNED, assignee="peer")
         assert kb.assign_task(conn, tid, "other")
+
+
+# t_ccac4ce6: the ways round that check.
+@pytest.mark.parametrize("verb", ["assign", "reassign"])
+def test_default_is_a_worker_profile_too(board, capsys, verb):
+    tid = _human_card()
+    run = {"assign": kc._cmd_assign, "reassign": kc._cmd_reassign}[verb]
+    capsys.readouterr()
+    assert run(_parse(verb, tid, "default")) == 1
+    assert "ssh cannot:" in capsys.readouterr().err and _assignee(tid) == "human:apollo"
+    flags = ("--body", PINNED, "--unhomed", "--assignee", "default", "--studio-pin-ok")
+    assert kc._cmd_create(_parse("create", "reload", *flags, "the tablet is here")) == 2
+    assert kc._cmd_create(_parse("create", "reload", *flags, WHY)) == 0
+
+
+def test_the_review_hold_lane_is_no_worker(board, monkeypatch):
+    monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "_review-hold")
+    tid = _human_card()
+    with kbc.connect_closing() as conn:
+        assert kb.assign_task(conn, tid, "_review-hold")
+        with pytest.raises(ksbp.StudioPinRefused):        # and does not launder the card for a worker
+            kb.assign_task(conn, tid, "peer")
+
+
+def test_a_pin_added_after_the_first_look_is_seen_under_the_lock(board, monkeypatch):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", body=POOL, assignee="human:apollo")
+        look = kb.review_hold_open_prs
+
+        def edited_meanwhile(*args, **kwargs):
+            with kbc.connect_closing() as other:
+                assert kb.edit_task(other, tid, body=PINNED)
+            return look(*args, **kwargs)
+
+        monkeypatch.setattr(kb, "review_hold_open_prs", edited_meanwhile)
+        with pytest.raises(ksbp.StudioPinRefused):
+            kb.assign_task(conn, tid, "peer")
+        assert kb.get_task(conn, tid).assignee == "human:apollo"
+
+
+def _tick(**kwargs):
+    from hermes_cli import kanban_db_dispatch as kbd
+    with kbc.connect_closing() as conn:
+        return kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: 12345, default_assignee="default", **kwargs)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_the_default_assignee_does_not_take_a_human_pin(board, dry_run):
+    tid = _human_card()
+    assert kc._cmd_assign(_parse("assign", tid, "none")) == 0
+    res = _tick(dry_run=dry_run)
+    assert res.auto_assigned_default == [] and res.spawned == [] and _assignee(tid) is None
+
+
+def test_the_default_assignee_still_takes_a_reason_that_counts(board):
+    tid = _human_card(WHY)
+    assert kc._cmd_assign(_parse("assign", tid, "none")) == 0
+    with kbc.connect_closing() as conn:
+        from hermes_cli import kanban_db_default_assignee as kbda
+        assert kbda.apply_default_assignee(conn, tid, "default", dry_run=False)
+    assert _assignee(tid) == "default"
+
+
+def _to_triage(tid, assignee="human:apollo"):
+    with kbc.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'triage', assignee = ? WHERE id = ?", (assignee, tid))
+
+
+def _comments(tid):
+    with kbc.connect_closing() as conn:
+        return "\n".join(c.body for c in kb.list_comments(conn, tid))
+
+
+@pytest.mark.parametrize("body, holder", [(None, None), (PINNED + "More detail.\n", None), (POOL, "peer")])
+def test_specify_gives_a_worker_only_what_the_new_body_allows(board, body, holder):
+    tid = _human_card()
+    _to_triage(tid, None)
+    with kbc.connect_closing() as conn:
+        assert kb.specify_triage_task(conn, tid, title="new title", body=body, assignee="peer", author="specifier")
+    assert _assignee(tid) == holder
+    assert ("ssh cannot:" in _comments(tid)) is (holder is None)
+
+
+@pytest.mark.parametrize("reason, holder", [("the board is on the USB port", "human:apollo"), (WHY, "default")])
+def test_decompose_leaves_a_human_pin_with_its_human(board, reason, holder):
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+    tid = _human_card(reason)
+    _to_triage(tid)
+    with kbc.connect_closing() as conn:
+        assert decompose_triage_task(conn, tid, root_assignee="default", author="decomposer",
+                                     children=[{"title": "c", "body": POOL, "assignee": "peer"}])
+    assert _assignee(tid) == holder
+    assert ("ssh cannot:" in _comments(tid)) is (holder != "default")
+
+
+def test_decompose_does_not_mint_a_pinned_worker_card(board):
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", body="split me", triage=True)
+        with pytest.raises(ValueError, match="reach: studio"):
+            decompose_triage_task(conn, tid, root_assignee="default",
+                                  children=[{"title": "c", "body": PINNED, "assignee": "peer"}])
+    assert _ids() == [tid]
+
+
+@pytest.mark.parametrize("extra, rc", [
+    ((), 2),
+    (("--body", "Fix it now.\nrequires: studio-host\n"), 2),
+    (("--body", PINNED, "--studio-pin-ok", "the tablet is here"), 2),
+    (("--body", PINNED, "--studio-pin-ok", WHY), 0),
+    (("--body", POOL), 0),
+])
+def test_worker_ok_on_an_operator_only_card_asks_again(board, capsys, extra, rc):
+    tid = _create(POOL)
+    assert kc._cmd_edit(_parse("edit", tid, "--no-worker")) == 0
+    assert kc._cmd_edit(_parse("edit", tid, "--body", PINNED, "--studio-pin-ok", "the tablet is here")) == 0
+    capsys.readouterr()
+    assert kc._cmd_edit(_parse("edit", tid, "--worker-ok", *extra)) == rc
+    assert ("ssh cannot:" in capsys.readouterr().err) is (rc == 2)
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).no_worker is (rc == 2)
+
+
+def test_worker_ok_on_a_human_card_waits_for_its_worker(board):
+    tid = _human_card()
+    assert kc._cmd_edit(_parse("edit", tid, "--no-worker")) == 0
+    assert kc._cmd_edit(_parse("edit", tid, "--worker-ok")) == 0
