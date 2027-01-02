@@ -1827,17 +1827,10 @@ class Mem0MemoryProvider(MemoryProvider):
             client = self._get_client()
             norm_hash = self._bgr_norm_hash(fact)
             retires = bool(supersedes) and self._supersedes_retires()
-            old, why = client.find_superseded(supersedes) if retires else ([], "")
-            one_save, corrects = False, {}   # what it corrects is a memory of one fact
+            old, why, one_save = [], "", ""   # one_save: the memory of one fact that it corrects
             if retires:
-                from .hindsight_backend import NOT_FOUND, ONE_SAVE, retire_superseded
-            if old:
-                one_save = why == ONE_SAVE or supersedes.startswith("whole:") and not why
-                # Found in the store, so the scan above has not seen them. Not refused: a held correction would stop the replay.
-                old = [{**f, "text": "[withheld: secret-shaped]"} if _secret_scan(f["text"]) else f for f in old]
-                if one_save or supersedes.startswith("fact:"):   # the saved row says what it replaced in words
-                    supersedes = old[0]["text"]
-                corrects = {"supersedes_id": old[0]["document_id"]} if one_save else {}   # recall shows the new one first
+                from .hindsight_backend import NOT_FOUND, corrected, retire_superseded
+                old, why, one_save, supersedes = corrected(client, supersedes)
             # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left. So may
             # one that names nothing live: the same call hid it, and its reply was lost.
             again = retires and (self._replay_at is not None or why == NOT_FOUND)
@@ -1869,11 +1862,11 @@ class Mem0MemoryProvider(MemoryProvider):
                             self._velocity_count("forget") >= self._destructive_cfg["max_forget_per_hour"]):
                         old, why = [], "the hourly forget limit is reached"
                     if supersedes:
-                        meta.update(supersedes=supersedes[:500], **corrects)
+                        meta["supersedes"] = supersedes[:500]
                     # Else the old value would live on as a fact of the new one. Of several facts none is replaced yet,
                     # and the call that names one saves this same text, so the same document, again.
                     if one_save:   # the same words on the call that only points and on the one that retires: one document
-                        content = f'{fact} (Corrects: "{supersedes[:300]}")'
+                        content, meta["supersedes_id"] = f'{fact} (Corrects: "{supersedes[:300]}")', one_save
                     elif supersedes and not old:
                         content = f'{fact} (Supersedes: "{supersedes[:300]}")'
                     # Waiting: the old fact goes only once the new one can be found.

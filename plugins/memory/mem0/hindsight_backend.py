@@ -32,6 +32,7 @@ from tools.context import is_interrupted
 from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
                register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
+from .capture_scrub import scan as secret_scan
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
 from .turn_search import TurnEnded
 
@@ -1005,6 +1006,18 @@ class HindsightClient(_DirectRestMem0Client):
                 except Exception as e:
                     logger.error("hindsight: a fact of %s is live again after a failed delete: %s", doc, e)
             raise
+
+
+def corrected(client: HindsightClient, named: str) -> Tuple[List[dict], str, str, str]:
+    """What a correction replaces: find_superseded's answer, the id of the memory when that is one fact (else ""), and the
+    words with which the saved row names it. The caller's own text was scanned for secrets, what the store holds was not: a
+    secret in it is neither quoted nor shown. The correction is not refused for it: a held one would stop the window's replay."""
+    old, why = client.find_superseded(named)
+    if not old:
+        return old, why, "", named
+    old = [{**f, "text": "[withheld: secret-shaped]"} if secret_scan(f["text"]) else f for f in old]
+    one = why == ONE_SAVE or named.startswith(_WHOLE) and not why
+    return old, why, old[0]["document_id"] if one else "", old[0]["text"] if one or named.startswith(_FACT) else named
 
 
 def retire_superseded(provider: Mem0MemoryProvider, client: HindsightClient, old: list, why: str, saved: list) -> Dict[str, Any]:
