@@ -78,6 +78,35 @@ def decision(task_id: str, kind: str, subject: str, *, proofs: Collection[str],
     return rows[0] if rows and rows[0].value != "reopened" else None
 
 
+# --- operator overrides: the Discord message each one cites, by session ---------------------------------------------
+
+def override_citation(payload: str | None) -> tuple[int | None, set]:
+    """``(message id, sessions)`` of an ``operator_override`` event. No id: it cited none, or cannot be read."""
+    from hermes_cli.kanban_db import _json_dict, ruling_msg_id
+
+    said = _json_dict(payload)
+    by = said.get("by_sessions")
+    return ruling_msg_id(str(said.get("reason") or "")), {s for s in by if isinstance(s, str)} if isinstance(by, list) else set()
+
+
+def record_override(conn: sqlite3.Connection, task_id: str, payload: str | None, now: int, *,
+                    by_actor: str | None = None, proof: str = "session") -> None:
+    """What makes it the home's ruling is the session it came from, so ``subject`` is the session. Safe to repeat."""
+    def rows() -> None:
+        cited, by = override_citation(payload)
+        for session in sorted(by) if cited is not None else ():
+            conn.execute("INSERT INTO decisions (task_id, kind, subject, value, by_actor, proof, source_msg, created_at) "
+                         "SELECT ?, 'override', ?, 'cited', ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM decisions WHERE "
+                         "task_id = ? AND kind = 'override' AND subject = ? AND source_msg = ?)",
+                         (task_id, session, by_actor or "unknown", proof, str(cited), now, task_id, session, str(cited)))
+    rec.write(conn, "decisions", rows)
+
+
+def newest_override(conn: sqlite3.Connection, task_id: str, sessions: set) -> int | None:
+    return max((int(d.source_msg) for d in decisions(task_id=task_id, kind="override", conn=conn)
+                if d.subject in sessions and d.source_msg), default=None)
+
+
 _EDITED = "Edited in Linear: "
 _SEND_BACK = re.compile(r"^ {0,3}changes requested \(")
 _OVERRIDE = re.compile(r"OPERATOR (?:CUT RULING|OVERRIDE)\b(?!\s*:\s*(?i:round cap))")

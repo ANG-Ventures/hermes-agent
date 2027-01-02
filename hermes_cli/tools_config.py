@@ -35,7 +35,7 @@ from hermes_cli.tools_config_providers import (
 from hermes_cli.tools_config_mcp import (
     _configure_mcp_tools_interactive, _apply_toolset_change, _apply_mcp_change, tools_disable_enable_command)
 from tools.toolsets import (
-    CONFIGURABLE_TOOLSETS, PLATFORMS, TOOLSETS, UNLISTED_TOOLSETS, _DEFAULT_OFF_TOOLSETS, _configurable_keys,
+    CONFIGURABLE_TOOLSETS, PLATFORMS, UNLISTED_TOOLSETS, _DEFAULT_OFF_TOOLSETS, _configurable_keys,
     _configurable_subset_of, _get_platform_tools, _get_plugin_toolset_keys, _platform_default_keys,
     _projected_plugin_toolsets, _resolve_preset, _saved_platform_row)
 # A pinned catalog plugin imports the first name from this file; processes that started on a release up to
@@ -394,11 +394,10 @@ def toolsets_partially_stripped(config: dict, enabled_toolsets: set[str]) -> dic
     return report
 
 
-def _inherited_presets(row: list, platform: str) -> set[str]:
-    """Names in a ``"*"`` row that stand for several checklist toolsets (``debugging``, legacy ``hermes``). Copied
-    into a platform's own row, one would turn a toolset the user just unchecked back on."""
-    return {name for name in map(str, row) if name == "hermes" or (
-        name in TOOLSETS and _configurable_subset_of(set(_resolve_preset(name)), platform))} - _configurable_keys()
+def _gets_every_mcp_server(config: dict, platform: str) -> bool:
+    """Whether ``platform`` gets MCP servers its list does not name: asks the resolver about one added for the check."""
+    added = "<any other server>"
+    return added in _get_platform_tools({**config, "mcp_servers": {**(config.get("mcp_servers") or {}), added: {}}}, platform)
 
 
 def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[str]):
@@ -413,25 +412,32 @@ def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[
     # unchecked selections on the next read. Saving from the picker is consent to clear the "no_mcp" sentinel
     # (no checkbox for it; users who once set it by hand could otherwise never re-enable MCP via the UI).
     drop = _configurable_keys() | plugin_keys | _platform_default_keys() | {"no_mcp"}
-    # A platform's first save under a "*" row starts from that row: without its MCP server names the new list
-    # would name no server, which means every enabled one.
+    # A platform's first save under a "*" row writes out what that row gives it now. A name that stands for checklist
+    # toolsets (``debugging``, ``all``, legacy ``hermes``) is saved as the ones the caller resolved and kept: copied,
+    # it would turn a toolset the user just unchecked back on.
     row_key, existing_toolsets = _saved_platform_row(config, platform)
     if row_key != platform:
-        presets = _inherited_presets(existing_toolsets or [], platform)
+        presets = {name for name in map(str, existing_toolsets or []) if name == "hermes"
+                   or _configurable_subset_of(set(_resolve_preset(name)), platform)} - _configurable_keys()
         enabled_toolset_keys -= presets  # the resolver passes their names through next to what they expand to
         drop |= presets
     preserved_entries = {str(e) for e in existing_toolsets or [] if str(e) not in drop}
     new_row = enabled_toolset_keys | preserved_entries
-    # A "*" row that shuts MCP off is a lock, so ticking a toolset must not lift it: a non-empty list needs the
-    # sentinel for that. Only while this platform is shut off too; a row that already has servers keeps them.
-    _star_key, default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)
-    if new_row and row_shuts_off_mcp(default_row) and row_shuts_off_mcp(existing_toolsets):
-        new_row.add("no_mcp")
+    # Under a "*" row, a save must not let in an MCP server this platform did not have. A list that shut MCP off still
+    # does (``no_mcp`` was dropped above), and one that named its servers must not end up naming none: that means all.
+    has_default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)[1] is not None
+    shut_off, had_every = row_shuts_off_mcp(existing_toolsets), _gets_every_mcp_server(config, platform)
     config["platform_toolsets"][platform] = sorted(new_row)
+    if has_default_row and new_row and (shut_off or (not had_every and _gets_every_mcp_server(config, platform))):
+        config["platform_toolsets"][platform] = sorted(new_row | {"no_mcp"})
     # Record which plugin toolsets this platform "knows" (distinguishes "new plugin, default enabled" from
     # "user disabled it"). _cfg_section normalizes a present-but-null key that setdefault alone would not replace.
-    if plugin_keys:
-        _cfg_section(config, "known_plugin_toolsets")[platform] = sorted(plugin_keys)
+    # With a "*" row, what was known so far stays: the record of the row that served the platform (it stops applying
+    # once the platform has its own row) and the platform's own, either of which may name a plugin not loaded now.
+    records = config.get("known_plugin_toolsets") or {}
+    known = plugin_keys.union(*(records.get(key) or [] for key in (row_key, platform) if has_default_row))
+    if known:
+        _cfg_section(config, "known_plugin_toolsets")[platform] = sorted(known)
     # Same record for builtin toolsets the checklist offered; without it an unchecked toolset is
     # indistinguishable from one shipped after the save and _enable_recently_shipped_toolsets re-enables it.
     _cfg_section(config, "known_builtin_toolsets")[platform] = sorted(_configurable_keys())

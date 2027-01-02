@@ -35,6 +35,7 @@ class FakeGh:
 
     def __init__(self, body="Worker notes.", head_ref=f"daedalus-opus/{TASK}-x", draft=True):
         self.body, self.head_ref, self.draft = body, head_ref, draft
+        self.base = {"base": {"repo": {"visibility": "private"}}}
         self.log = []   # ordered: ("patch", body) / ("ready", repo, n)
 
     def api(self, *args):   # kanban_pr_intent seam
@@ -43,7 +44,7 @@ class FakeGh:
             self.log.append(("patch", body))
             self.body = body
             return subprocess.CompletedProcess(args, 0, "{}", "")
-        return subprocess.CompletedProcess(args, 0, json.dumps({"body": self.body}), "")
+        return subprocess.CompletedProcess(args, 0, json.dumps({"body": self.body, **self.base}), "")
 
     def fresh(self, *args):   # kanban_pr_freshness seam
         if args[0] == "-X":
@@ -267,7 +268,8 @@ class TwoPrs:
         if args[0] == "-X":
             self.bodies[number] = next(a[len("body="):] for a in args if a.startswith("body="))
             return subprocess.CompletedProcess(args, 0, "{}", "")
-        return subprocess.CompletedProcess(args, 0, json.dumps({"body": self.bodies[number]}), "")
+        return subprocess.CompletedProcess(
+            args, 0, json.dumps({"body": self.bodies[number], "base": {"repo": {"visibility": "private"}}}), "")
 
     def fresh(self, *args):
         path = args[-1]
@@ -384,3 +386,81 @@ def test_parity_with_hermes_home_library_when_present():
     assert (lib.START, lib.END, lib.INTENT_MAX) == (pi.START, pi.END, pi.INTENT_MAX)
     for body, ver in [(CARD_BODY, ["a", "b"]), ("x " * 3000, ["y"] * 300), ("### Acceptance: h\n\nask", [])]:
         assert lib.build_section(TASK, "T", body, ver) == pi.build_section(TASK, "T", body, ver)
+
+
+# ---- the card link in every repository of our owners (t_941c3aae) --------------------------------------------------
+
+AGENT, SKILLS, HOME = "ANG-Ventures/hermes-agent", "ANG-Ventures/hermes-skills", "ANG-Ventures/hermes-home"
+LINK = f"https://kanban.ace/t/{TASK}"
+MARKED = {"id": TASK, "title": "MARK-TITLE", "body": (
+    "MARK-ASK\n\nAcceptance: MARK-ACCEPT\n\n## Rulings\n\nMARK-RULING\n\n## Verification\n\nMARK-PLAN")}
+MARKS = ("MARK-TITLE", "MARK-ASK", "MARK-ACCEPT", "MARK-RULING", "MARK-PLAN", "MARK-HANDBACK")
+
+
+@pytest.fixture
+def fleet_root(monkeypatch, tmp_path):
+    """A fleet root whose draft list names hermes-home only, as the live one does."""
+    import hermes_constants
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "worker-pr-draft.json").write_text(json.dumps({"repos": [HOME]}))
+    monkeypatch.delenv("KANBAN_WORKER_PR_DRAFT")   # read the list where the fleet has it, not through the override
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path)
+    return tmp_path
+
+
+def _handback(repo, base=None, head_ref=f"daedalus-opus/{TASK}-x"):
+    """The PR body after a handback of the marked card on a PR in ``repo``."""
+    g = FakeGh(head_ref=head_ref, draft=False)
+    g.base = {} if base is None else {"base": base}
+    fr.check(op.extract_pr_refs(f"https://github.com/{repo}/pull/5"), task_id=TASK, allow_arm=False, gh=g.fresh,
+             intent=pi.applier(MARKED, ["MARK-HANDBACK"], gh=g.api), event_land=False)
+    return g.body
+
+
+def _visibility(value):
+    return {"repo": {"visibility": value}}
+
+
+@pytest.mark.parametrize("repo", [AGENT, SKILLS, HOME])
+def test_card_link_reaches_the_cards_own_pr_in_every_repository(fleet_root, repo):
+    assert LINK in _handback(repo, _visibility("private"))
+
+
+def test_card_link_stays_out_of_prs_that_are_not_the_cards_or_not_ours(fleet_root):
+    assert _handback(AGENT, _visibility("private"), head_ref="daedalus/t_deadbeef-other") == "Worker notes."
+    assert _handback("NousResearch/hermes-agent", _visibility("private")) == "Worker notes."
+
+
+@pytest.mark.parametrize("base", [
+    _visibility("public"), _visibility("internal"), _visibility(None), {"repo": None}, None])
+@pytest.mark.parametrize("repo", [AGENT, HOME])
+def test_only_id_and_link_reach_a_repository_not_known_to_be_private(fleet_root, repo, base):
+    body = _handback(repo, base)
+    assert body == f"{pi.START}\n## Intent\n\nCard: `{TASK}` ({LINK})\n{pi.END}\n\nWorker notes.\n"
+    assert [m for m in MARKS if m in body] == []
+
+
+def test_a_private_repository_gets_the_full_block(fleet_root):
+    body = _handback(SKILLS, _visibility("private"))
+    assert body == _handback(HOME, _visibility("private"))
+    assert [m for m in MARKS if m not in body] == ["MARK-PLAN"]      # the handback's results replace the plan
+
+
+def test_a_full_block_already_in_a_public_pr_is_replaced_by_the_link():
+    g = FakeGh(body=pi.merge_body("Worker notes.", pi.build_section(TASK, MARKED["title"], MARKED["body"])))
+    g.base = {"base": _visibility("public")}
+    pi.applier(MARKED, [], gh=g.api)("o/r", 5)
+    assert LINK in g.body and [m for m in MARKS if m in g.body] == []
+
+
+@pytest.mark.parametrize("text", ['{"enabled": false}', "{not json", "[]", '{"enabled": "off"}'])
+def test_off_switch_restores_the_draft_list_and_the_full_block(fleet_root, text):
+    (fleet_root / "config" / "pr-card-link.json").write_text(text)
+    assert _handback(AGENT, _visibility("public")) == _handback(SKILLS, _visibility("private")) == "Worker notes."
+    assert "MARK-ASK" in _handback(HOME, None)
+
+
+@pytest.mark.parametrize("text", ['{"enabled": true}', "{}"])
+def test_switch_file_that_does_not_say_off_leaves_it_on(fleet_root, text):
+    (fleet_root / "config" / "pr-card-link.json").write_text(text)
+    assert LINK in _handback(SKILLS, _visibility("private"))

@@ -627,11 +627,11 @@ async def test_the_door_gets_the_question_the_chat_and_the_link(fleet):
     script.parent.mkdir(parents=True)
     script.write_text("import sys, json; import os; print(json.dumps([*sys.argv[1:], os.environ['ATTENTION_SEND_ID']])); print('RESULT: X'); sys.exit(3)")
     reach = fleet.start("aegis")
-    q = SimpleNamespace(where="Discord, G / #ops", link="https://discord.com/channels/9/7/55", ask_id="")
+    q = SimpleNamespace(where="Discord, G / #ops", link="https://discord.com/channels/9/7/55", ask_id="", code="Q12")
     rc, out = await OwnerReach._door(reach, "text", q, "Ship it?", "s1")
     assert rc == 3
     assert json.loads(out.splitlines()[0]) == [
-        "text", "--question", "Ship it?", "--where", q.where, "--link", q.link, "--agent", "Aegis", "s1"]
+        "text", "--question", "Ship it?", "--where", q.where, "--link", q.link, "--code", "Q12", "--agent", "Aegis", "s1"]
 
 
 def test_the_gateway_starts_the_watcher():
@@ -942,7 +942,7 @@ async def test_the_link_is_the_chat_when_the_message_may_not_hold_the_question(f
 async def test_a_telegram_or_matrix_message_is_linked_where_the_platform_has_a_web_link(fleet, platform, chat, message, link):
     reach = fleet.start()
     reach.owner_ids = {platform.value: frozenset({"1"})}
-    source = SimpleNamespace(platform=platform, user_id="1", chat_name="Ops", chat_id=chat)
+    source = SessionSource(platform=platform, user_id="1", chat_name="Ops", chat_id=chat)
     await reach.arm("k", "Ship?", source, since=fleet.clock(), message_id=message, asks=[], session_key="s")
     assert (reach.questions["k"].link, reach.questions["k"].where) == (link, f"Chat Ops on {platform.value.title()}")
 

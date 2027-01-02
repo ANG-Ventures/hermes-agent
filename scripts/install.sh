@@ -438,7 +438,7 @@ ensure_uv() {
         else
             local _curl_status=$?
             case "$_curl_status" in
-                5|6|7|18|22|28|52|55|56) ;;
+                5|6|7|18|22|28|35|52|55|56) ;;
                 *) rm -rf "$_tmp"; fail "failed to download pinned uv from $UV_PIN_URL (curl $_curl_status)" download_failed ;;
             esac
             if [ -n "${UV_PIN_MIRROR:-}" ] && curl -LsSf "$UV_PIN_MIRROR" -o "$_tmp/uv.tar.gz"; then

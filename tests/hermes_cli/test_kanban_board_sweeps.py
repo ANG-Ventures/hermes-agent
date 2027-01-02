@@ -428,12 +428,13 @@ def _replayed_opens():
     from gateway import kanban_boomerang_wake as bw
     from gateway import kanban_wake_defer as wd
     from gateway import kanban_wake_freshness as fresh
+    from hermes_cli import kanban_helper_record
 
     def entry(board, card):
         return {"board": board, "task_id": card, "delegation_id": "del-1", "key": f"{board}|{card}|1"}
 
     return {
-        "helper_answer": lambda b, c: kbn.write_helper_answer(c, 1, "helper_answer", {}, board=b),
+        "helper_answer": lambda b, c: kanban_helper_record.home_op("write", b, task_id=c, event_id=1, record={}),
         "wake_card": lambda b, c: kbn.read_wake_card(c, 0, board=b),
         "read_status": lambda b, c: fresh.read_status(b, c),
         "card_snapshot": lambda b, c: bw.card_snapshot(b, c),

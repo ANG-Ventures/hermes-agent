@@ -3,6 +3,7 @@ has in the home, a ``prepare`` through a link, a folder or a file swapped for a 
 from a store that cannot pin one read transaction while the session is folded."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -18,6 +19,7 @@ from hermes_cli.backup import _write_full_zip_backup
 from persistence.core.errors import SessionFileRefused
 from persistence.sqlite.admin import session_file, session_move
 from persistence.sqlite.admin._base import AdminFile
+from persistence.sqlite.conversation._store import retirement
 from persistence.sqlite.housekeeping import _portability
 from tests.hermes_cli import test_session_files_final_mac_read as mac
 from tests.hermes_cli import test_session_files_write_in as written_in
@@ -354,12 +356,12 @@ def test_a_heat_leaves_a_file_restored_over_the_name_it_just_gave(command_home, 
     assert place.read_bytes() == b"the only copy"
 
 
-# 4. an export from a store that cannot pin one read transaction
+# 4. an export from a store that has no pooled reader to give
 
 
 @pytest.fixture(params=["a read-only store", "no free reader"])
-def unpinned(request, home, monkeypatch):
-    """A store of ``home``, whose session has a turn only in its file, where each read of an export stands alone."""
+def no_pooled_reader(request, home, monkeypatch):
+    """A store of ``home``, whose session has a turn only in its file, that has no pooled reader for an export."""
     _heated(home, "in the file")
     if request.param == "a read-only store":
         persistence_assembly.close_all_stores()
@@ -369,6 +371,13 @@ def unpinned(request, home, monkeypatch):
         store, _door = _opened(home)
         monkeypatch.setattr(store.maintenance._store.holder(), "_checkout_read_conn", lambda: None)
         yield store
+
+
+@pytest.fixture
+def unpinned(no_pooled_reader, monkeypatch):
+    """The same where the export can open no reader of its own either, so each of its reads stands alone."""
+    monkeypatch.setattr(retirement, "_fd_headroom_ok", lambda **_kw: False)
+    return no_pooled_reader
 
 
 def _before_each_check(monkeypatch, then) -> None:
@@ -381,6 +390,135 @@ def _before_each_check(monkeypatch, then) -> None:
         real(holder, session_ids)
 
     monkeypatch.setattr(_portability, "refuse_in_files", checked)
+
+
+def _exported_texts(store, verb) -> list[str]:
+    exported = getattr(store.maintenance, verb)(*(() if verb == "export_all" else ("one",)))
+    return [message.content for message in (exported[0] if verb == "export_all" else exported).messages]
+
+
+def _door(home):
+    return persistence_assembly.open_profile_repair(persistence_assembly.profile_scope(home=home), read_only=False)
+
+
+@pytest.mark.parametrize("verb", ["export_session", "export_session_lineage", "export_all"])
+def test_an_export_on_its_own_reader_refuses_a_session_that_is_folded_meanwhile(verb, no_pooled_reader, home, monkeypatch):
+    """The reads are from before the fold, and so is the look: it names the session. Read again, it is whole."""
+    folded = []
+    _before_each_check(monkeypatch, lambda: folded or folded.append(_door(home).fold_session("one").status))
+    with pytest.raises(SessionFileRefused, match="hermes sessions fold one"):
+        _exported_texts(no_pooled_reader, verb)
+    assert folded == ["folded"]
+    assert _exported_texts(no_pooled_reader, verb) == mac.ALL
+
+
+@pytest.mark.parametrize("verb", ["export_session", "export_session_lineage", "export_all"])
+def test_an_export_on_its_own_reader_holds_all_there_was_when_the_session_is_heated_meanwhile(
+        verb, no_pooled_reader, home, monkeypatch):
+    _door(home).fold_session("one")
+    heated = []
+    _before_each_check(monkeypatch, lambda: heated or heated.append(_door(home).heat_session("one").status))
+    assert _exported_texts(no_pooled_reader, verb) == mac.ALL and len(heated) == 1
+    with pytest.raises(SessionFileRefused, match="hermes sessions fold one"):
+        _exported_texts(no_pooled_reader, verb)
+
+
+def _turn_elsewhere(home, n: int) -> None:
+    with closing(sqlite3.connect(home / "state.db", timeout=10)) as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                     "VALUES ('busy', 'user', ?, 9.0, ?)", (f"turn {n}", f"busy{n}"))
+        conn.commit()
+
+
+def test_an_export_on_its_own_reader_reads_once_however_often_another_session_is_written(
+        no_pooled_reader, home, monkeypatch):
+    _door(home).fold_session("one")
+    with closing(sqlite3.connect(home / "state.db", timeout=10)) as conn:
+        conn.execute("INSERT INTO sessions (id, source, started_at) VALUES ('busy', 'cli', 1.0)")
+        conn.commit()
+    checks = []
+    _before_each_check(monkeypatch, lambda: (checks.append(1), _turn_elsewhere(home, len(checks))))
+    exported = {entry.session.id: entry.messages for entry in no_pooled_reader.maintenance.export_all()}
+    assert len(checks) == 1
+    assert [message.content for message in exported["one"]] == mac.ALL and exported["busy"] == ()
+
+
+def _display_texts(store) -> list[str]:
+    return [message.content for message in store.maintenance.export_session("one", include_compacted=True).messages]
+
+
+@pytest.mark.parametrize("reader", ["pooled", "its own"])
+def test_an_export_in_one_read_transaction_holds_the_rows_that_have_no_display_slot_yet(reader, home, monkeypatch):
+    """An older release's rows get their slots on the first display read; one written beside the open read
+    transaction is not seen in it, so the export reads again. It holds what it holds of rows that had their slots."""
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.executemany("INSERT INTO messages (session_id, role, content, timestamp, message_uid, tool_call_id, active, "
+                         "compacted) VALUES ('one', ?, ?, 9.0, ?, ?, ?, ?)",
+                         [("tool", "the full output", "t", "call", 0, 1), ("tool", "short", "t", "call", 1, 0),
+                          ("user", "last", "u", None, 1, 0)])
+        conn.commit()
+    store, _door_ = _opened(home)
+    assert store.messages.ensure_display_index("one")
+    slotted = _display_texts(store)
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("UPDATE messages SET display_order = NULL, display_identity = NULL WHERE role = 'user'")
+        conn.commit()
+    if reader == "its own":
+        monkeypatch.setattr(store.maintenance._store.holder(), "_checkout_read_conn", lambda: None)
+    assert _display_texts(store) == slotted == ["before the heat", "the full output", "last"]
+
+
+def test_the_command_exports_a_prepared_home_while_a_turn_lands_every_20th_of_a_second(command_home, tmp_path, capsys):
+    """The rig of card t_30fae02f: 200 sessions, none in a file, and a writer that never rests."""
+    home = command_home
+    commands._run(capsys, "prepare")
+    sessions, rows = [f"s{n}" for n in range(200)], 60
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.executemany("INSERT INTO sessions (id, source, started_at) VALUES (?, 'cli', 1.0)",
+                         [(sid,) for sid in [*sessions, "busy"]])
+        conn.executemany("INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES (?, 'user', ?, 2.0, ?)",
+                         [(sid, f"{sid} {n}", f"{sid}.{n}") for sid in sessions for n in range(rows)])
+        conn.commit()
+    stop, wrote = threading.Event(), threading.Event()
+
+    def write() -> None:
+        n = 0
+        while not stop.wait(0.05):
+            _turn_elsewhere(home, n := n + 1)
+            wrote.set()
+
+    (writer := threading.Thread(target=write, daemon=True)).start()
+    try:
+        assert wrote.wait(30)
+        with closing(sqlite3.connect(home / "state.db")) as conn:
+            began = {row[0] for row in conn.execute("SELECT message_uid FROM messages WHERE message_uid IS NOT NULL")}
+        args = commands._parsed("export", str(tmp_path / "all.jsonl"))
+        code = commands.cmd_sessions(args)
+    finally:
+        stop.set()
+        writer.join(30)
+    assert not code, capsys.readouterr().out
+    lines = [json.loads(line) for line in (tmp_path / "all.jsonl").read_text(encoding="utf-8").splitlines()]
+    held = {session["id"]: [message["content"] for message in session["messages"]] for session in lines}
+    assert all(held[sid] == [f"{sid} {n}" for n in range(rows)] for sid in sessions)
+    assert len(began) >= len(sessions) * rows + 1 and sum(map(len, held.values())) >= len(began)
+    assert held["busy"] == [f"turn {n + 1}" for n in range(len(held["busy"]))]
+
+
+def test_an_export_of_a_store_that_was_never_prepared_holds_no_read_transaction(tmp_path, monkeypatch):
+    home = tmp_path / "plain"
+    home.mkdir()
+    with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
+        commands.seed_session(store, "one", "cli")
+        commands.seed_messages(store, "one", {"role": "user", "content": "hello"})
+    persistence_assembly.close_all_stores()
+    with persistence_assembly.open_persistence_reader(home / "state.db") as store:
+        holder = store.maintenance._store.holder()
+        for opens in ("transcript_read_snapshot", "_connect_read_only"):
+            monkeypatch.setattr(holder, opens, lambda *_a, **_kw: pytest.fail("the export pinned a reader"))
+        for verb in ("export_session", "export_session_lineage", "export_all"):
+            assert _exported_texts(store, verb) == ["hello"]
+        assert not holder._conn.in_transaction
 
 
 @pytest.mark.parametrize("verb", ["export_session", "export_session_lineage", "export_all"])

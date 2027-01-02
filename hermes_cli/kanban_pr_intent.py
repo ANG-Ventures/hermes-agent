@@ -15,12 +15,16 @@ its results are about (:func:`due_prs`): the others keep the results that are th
   here, a port with the SAME markers, cap and cut order, so the two can never disagree on what to replace.
 * Rulings: card comments whose first line starts ``ruling:`` are added to the card body the renderer reads.
 * Write: GET, merge, re-GET, PATCH ``body`` only when unchanged since the snapshot (one retry), as the library does.
+* Where (t_941c3aae): every repository of our owners, not only those of ``config/worker-pr-draft.json``. A repository
+  the PR read does not report as ``private`` gets the card id and link alone (:func:`link_section`): no card text and
+  no handback text. Off switch: :func:`card_link_everywhere`.
 * Kill switch: ``KANBAN_PR_INTENT=0`` or ``KANBAN_HANDOFF_PR_INTENT=0`` (env) or ``kanban.pr_intent: false``
   (config). Any failure is logged in one line and reported in the handoff metadata; it never blocks a handback.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -69,6 +73,22 @@ def enabled() -> bool:
     except Exception:  # noqa: BLE001 -- an unreadable config never turns the feature into a failure
         return True
     return value is not False and str(value).strip().lower() not in ("0", "false", "off", "no")
+
+
+def card_link_everywhere() -> bool:
+    """On unless ``<hermes root>/config/pr-card-link.json`` says otherwise (t_941c3aae). Off = the full block, in the
+    ``config/worker-pr-draft.json`` repositories only.
+
+    A root file, like the draft list, so one edit reaches every profile. Absent = on; a file that is unreadable or
+    whose ``enabled`` is not ``true`` = off, because its one purpose is to switch this off."""
+    from hermes_constants import get_default_hermes_root
+    try:
+        cfg = json.loads((get_default_hermes_root() / "config" / "pr-card-link.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return isinstance(cfg, dict) and cfg.get("enabled", True) is True
 
 
 # ---- in-repo renderer: a port of hermes-home scripts/lib/pr_intent.py build_section ------------------------------
@@ -133,6 +153,17 @@ def _clip(lines, limit):
     return cut.rstrip() + " [... cut; full card linked]"
 
 
+def _card_line(card_id):
+    link = CARD_URL % card_id if CARD_RE.match(card_id or "") else ""
+    return "Card: `%s`%s" % (_escape(card_id) or "?", " (%s)" % link if link else "")
+
+
+def link_section(card_id: str) -> str:
+    """The marked section for a repository not known to be private: the card id and its link, nothing else. It keeps the
+    heading: hermes-home ``scripts/lib/land_on_approve.py`` finds the card by marker, heading and ``Card:`` line."""
+    return "\n".join([START, "## Intent", "", _card_line(card_id), END])
+
+
 def build_section(card_id, title, body, verification=None, limit=INTENT_MAX):
     """The marked ``## Intent`` section; byte-for-byte the library's output for the same input."""
     title, body = _escape(title), _escape(body)
@@ -141,9 +172,7 @@ def build_section(card_id, title, body, verification=None, limit=INTENT_MAX):
     ver_label = "Verification (worker evidence)"
     if not ver and p["planned_verification"]:
         ver, ver_label = p["planned_verification"], "Verification (planned on the card)"
-    link = CARD_URL % card_id if CARD_RE.match(card_id or "") else ""
-    head = [START, "## Intent", "", "Card: `%s`%s" % (_escape(card_id) or "?", " (%s)" % link if link else ""),
-            "Title: %s" % (title or "").strip()]
+    head = [START, "## Intent", "", _card_line(card_id), "Title: %s" % (title or "").strip()]
     parts = [("Ask", p["ask"]), ("Acceptance (verbatim from the card)", p["acceptance"]),
              ("Rulings (verbatim)", p["rulings"]), (ver_label, ver)]
     fixed = len("\n".join(head)) + len(END) + 2 + sum(len(n) + 8 for n, v in parts if v)
@@ -283,29 +312,33 @@ def gh_run(*args: str) -> "subprocess.CompletedProcess":
                           env=dict(os.environ, GH_SHIM_FRESH="1"))
 
 
-def _read_body(gh: GhFn, repo: str, number: int) -> Optional[str]:
+def _read_pr(gh: GhFn, repo: str, number: int) -> Optional[tuple]:
+    """``(body, private)`` from one PR read, or None. ``private`` only when GitHub says so: a public, internal or
+    missing visibility is False."""
     r = gh(f"repos/{repo}/pulls/{number}")
     if getattr(r, "returncode", 1) != 0:
         return None
     try:
-        return json.loads(r.stdout).get("body") or ""
+        pr = json.loads(r.stdout)
+        target = (pr.get("base") or {}).get("repo") or {}
+        return pr.get("body") or "", target.get("visibility") == "private"
     except (ValueError, AttributeError, TypeError):
         return None
 
 
-def apply(gh: GhFn, repo: str, number: int, section: str) -> str:
-    """Write ``section`` at the top of the PR body. -> ``written`` | ``unchanged`` | ``error: ...``.
+def apply(gh: GhFn, repo: str, number: int, section_for: Callable[[bool], str]) -> str:
+    """Write ``section_for(private)`` at the top of the PR body. -> ``written`` | ``unchanged`` | ``error: ...``.
 
     GitHub has no If-Match on a PR update: the guard is a re-read right before the PATCH; a body edited after the
     snapshot restarts the merge once, a second change writes nothing."""
     for _attempt in (1, 2):
-        cur = _read_body(gh, repo, number)
+        cur = _read_pr(gh, repo, number)
         if cur is None:
             return "error: PR read failed"
-        new = merge_body(cur, section)
-        if new == cur:
+        new = merge_body(cur[0], section_for(cur[1]))
+        if new == cur[0]:
             return "unchanged"
-        now = _read_body(gh, repo, number)
+        now = _read_pr(gh, repo, number)
         if now is None:
             return "error: PR re-read failed"
         if now == cur:
@@ -327,18 +360,25 @@ def applier(card: Optional[dict], verification: list, *, gh: Optional[GhFn] = No
         if os.environ.get("PYTEST_CURRENT_TEST"):
             return None
         gh = gh_run
-    rendered: dict = {}
+    full = functools.cache(lambda: render(card, verification))
 
     def _apply(repo: str, number: int) -> str:
+        section, renderer = "", "?"
+
+        def section_for(private: bool) -> str:
+            nonlocal section, renderer
+            if private or not card_link_everywhere():
+                section, renderer = full()
+            else:
+                section, renderer = link_section(card["id"]), "card link"
+            return section
         try:
-            if "section" not in rendered:
-                rendered["section"], rendered["renderer"] = render(card, verification)
-            status = apply(gh, repo, number, rendered["section"])
+            status = apply(gh, repo, number, section_for)
         except Exception as exc:  # noqa: BLE001 -- the Intent block never blocks a handback
             status = "error: %s" % str(exc)[:160]
         if status.startswith("error"):
             _log.warning("pr intent: %s#%s %s (handback continues)", repo, number, status)
-        return "%s (%s, %d chars)" % (status, rendered.get("renderer", "?"), len(rendered.get("section", "")))
+        return "%s (%s, %d chars)" % (status, renderer, len(section))
     return _apply
 
 

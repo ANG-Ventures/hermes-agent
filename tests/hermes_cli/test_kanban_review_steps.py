@@ -17,6 +17,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_records_reviews as krv
 from hermes_cli import kanban_records_schema as krs
+from hermes_cli import kanban_transfer as transfer
 from hermes_cli import record_switch
 
 KINDS = ("review_requested", "assigned", "commented", "claimed", "heartbeat", "promoted", *kb._REVIEW_EXIT_KINDS)
@@ -290,3 +291,115 @@ def test_an_imported_board_keeps_its_steps_and_gives_no_event_their_ids(home, co
     krs.mark_imported(conn, "default", None)
     assert conn.execute("SELECT source FROM review_steps WHERE event_id = 5000").fetchone()[0] == "imported"
     assert _event(conn, tid, "assigned", {"assignee": "a"}) > 5000
+
+
+def _handed_and_swapped(conn):
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    assert kb.claim_task(conn, tid) and kb.request_review(conn, tid, summary="s", reviewer="human:one", force=True)
+    assert kb.assign_task(conn, tid, "human:two")
+    return tid
+
+
+def _wake_is_fresh(conn, tid):
+    """The freshness guard of a wake: what the board itself wrote about this stay in review is no news."""
+    entered, cursor = conn.execute("SELECT max(CASE WHEN kind = 'review_requested' THEN id END), max(id) FROM task_events "
+                                   "WHERE task_id = ?", (tid,)).fetchone()
+    _event(conn, tid, "review_deadman", {"episode": entered})
+    assert wake._review_entry_id(kb, conn, tid, cursor) == entered
+    return wake._moved({"task_id": tid, "event_id": cursor, "cursor_event_id": cursor, "child_session": "",
+                        "status": kb.get_task(conn, tid).status}, kb, conn) is None
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_a_card_from_before_the_steps_keeps_its_cycle_its_reviewer_and_its_wake(home, conn, caplog, rebuilt):
+    """The switch is on and the board was not rebuilt: the events answer, and each such read is counted in the log."""
+    tid = _handed_and_swapped(conn)
+    conn.execute("DELETE FROM review_steps")
+    assert not rebuilt or _cli("--board", "default", "records", "rebuild", "--apply") == 0
+    _mode(home, "on")
+    assert kb._review_cycle_scan(conn, tid) == (["human:two"], True)
+    assert kb.add_comment(conn, tid, "worker", "note")   # the writers look at the open cycle, and may not turn its reviewer back
+    krv.settle(conn, tid)
+    assert kb._latest_review_provenance(conn, tid) == "human:two" and _wake_is_fresh(conn, tid)
+    assert {f"field={field}:" in caplog.text for field in ("steps", "entered")} == {not rebuilt}
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_steps_that_begin_in_the_middle_of_a_history_answer_as_the_events_do(home, conn, seed):
+    """The triggers came while the card was under way: its older events have no step, its newer ones do."""
+    pick = random.Random(seed)
+    tid = kb.create_task(conn, title="t")
+    events = [_event(conn, tid, pick.choice(("review_requested", "assigned", "unblocked", "blocked", "commented")), pick.choice(PAYLOADS))
+              for _ in range(16)]
+    _mode(home, "on")
+    for first in events[::3]:
+        conn.execute("DELETE FROM review_steps WHERE event_id < ?", (first,))
+        for before in (*events, sys.maxsize):
+            assert krv.cycle_steps(conn, tid, before) == kb._event_cycle_scan(conn, tid, before), (first, before)
+            stamp = (events[4], True, False)
+            assert krv.cycle_steps(conn, tid, before, stamp) == kb._event_cycle_scan(conn, tid, before, stamp), (first, before)
+            entered = wake._review_entry_id(kb, conn, tid, before)
+            _mode(home, "off")
+            assert entered == wake._review_entry_id(kb, conn, tid, before), (first, before)
+            _mode(home, "on")
+
+
+def test_an_archive_from_before_the_steps_gets_them_at_import(home, conn, tmp_path, monkeypatch, caplog):
+    tid = _handed_and_swapped(conn)
+    real = transfer._scrub_local_state
+
+    def older_build(snapshot):
+        real(snapshot)
+        snapshot.executescript("DROP TRIGGER trg_events_review_step; DROP TRIGGER trg_events_review_step_edit; DROP TABLE review_steps;")
+    with monkeypatch.context() as m:
+        m.setattr(transfer, "_scrub_local_state", older_build)
+        archive = transfer.export_board("default", str(tmp_path / "old"))["archive"]
+    board = transfer.import_board(archive, slug="old")["board"]
+    _mode(home, "on")
+    with kb.connect_closing(board=board) as copy:
+        assert [tuple(r) for r in copy.execute("SELECT kind, phase, assignee, source FROM review_steps WHERE task_id = ?", (tid,))] == [
+            tuple(r)[:3] + ("imported",) for r in conn.execute("SELECT kind, phase, assignee FROM review_steps WHERE task_id = ?", (tid,))]
+        assert kb._review_cycle_scan(copy, tid) == (["human:two"], True) and _wake_is_fresh(copy, tid)
+    assert "records_unfilled" not in caplog.text
+
+
+@pytest.mark.parametrize("args", [("--undo",), ("--undo", "--apply")])
+def test_undo_is_refused_while_the_switch_is_on(home, conn, capsys, args):
+    tid = _handed_and_swapped(conn)
+    conn.execute("DELETE FROM review_steps")
+    krs.fill_review_steps(conn, tid)
+    _mode(home, "on")
+    steps = conn.execute("SELECT count(*) FROM review_steps").fetchone()[0]
+    base = ("--board", "default", "records", "rebuild")
+    assert _cli(*base, *args) == 1 and "records.reviews is on" in capsys.readouterr().err
+    assert conn.execute("SELECT count(*) FROM review_steps WHERE source = 'rebuilt'").fetchone()[0] == steps > 0
+    _mode(home, "off")
+    assert _cli(*base, *args) == 0
+
+
+def test_a_rebuild_repairs_the_reviewer_after_a_plain_sqlite_move(home, conn):
+    """Accepted, not prevented: a shell that moves a card into review writes no cycle. The check finds it."""
+    tid = _handed_and_swapped(conn)
+    _mode(home, "on")
+    for status, who in (("ready", "worker"), ("review", "human:three")):
+        with contextlib.closing(sqlite3.connect(kb.kanban_db_path())) as raw, raw:
+            raw.execute("UPDATE tasks SET status = ?, assignee = ? WHERE id = ?", (status, who, tid))
+    assert kb._latest_review_provenance(conn, tid) == "human:two"   # the stale one
+    base = ("--board", "default", "records", "rebuild")
+    assert _cli(*base, "--check") == 1 and _cli(*base, "--apply") == 0
+    assert kb._latest_review_provenance(conn, tid) == "human:three"
+
+
+def test_the_steps_can_be_dropped_for_a_rollback_and_come_back(home, conn):
+    """The order in docs/ontology/d1-reviews-switch-runbook.md. The next open by this build makes them again."""
+    tid = _handed_and_swapped(conn)
+    with contextlib.closing(sqlite3.connect(kb.kanban_db_path())) as raw:
+        raw.executescript("BEGIN IMMEDIATE; DROP TRIGGER trg_events_review_step; DROP TRIGGER trg_events_review_step_edit; "
+                          "DROP TABLE review_steps; COMMIT;")
+        raw.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'assigned', '{}', 1)", (tid,))
+        raw.commit()
+    kbc._INITIALIZED_PATHS.clear()   # another process
+    with kb.connect_closing() as again:
+        assert again.execute("SELECT count(*) FROM review_steps").fetchone()[0] == 0
+        _event(again, tid, "blocked", {})
+        assert [r[0] for r in again.execute("SELECT kind FROM review_steps")] == ["blocked"]
