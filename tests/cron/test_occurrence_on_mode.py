@@ -1,6 +1,7 @@
-"""What ``records.cron_occurrences: on`` owes before a profile may use it (t_48a95c4a)."""
+"""What a store whose occurrence rows decide owes its jobs (t_48a95c4a)."""
 import contextlib
 import errno
+import json
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -11,7 +12,7 @@ from cron import (executions, jobs, occurrence_store, quota_hold, run_outcome, s
                   store_health, store_pair, unreachable_retry)
 from cron import runtime_state as rs
 from tests.cron import test_occurrence_shadow as shadow
-from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql, _switch
+from tests.cron.test_occurrence_shadow import _claim, _dispatch, _fields_decide, _job, _sql
 
 clock, fresh_process, home = shadow.clock, shadow.fresh_process, shadow.home  # its fixtures
 COUNTS = "SELECT writes, mismatches FROM occurrence_stats"
@@ -38,14 +39,12 @@ def _locked(home):
         other.execute("ROLLBACK")
 
 
-# --- the same fires as in shadow ---
+# --- what fires ---
 
 
 @pytest.mark.parametrize("cut", [None, run_outcome.RunOutcome("cut_off", cut_by="code_skew", refire=True, cut_s=10)],
                          ids=["restart", "deploy"])
-@pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_a_restart_refire_rearms_an_interval_job_like_any_tick_fire(home, clock, mode, cut):
-    _switch(home, mode)
+def test_a_restart_refire_rearms_an_interval_job_like_any_tick_fire(home, clock, cut):
     jid = _job(schedule="every 30m")
     clock["now"] += timedelta(minutes=30)
     assert _dispatch() == [jid]
@@ -65,10 +64,7 @@ def test_a_restart_refire_rearms_an_interval_job_like_any_tick_fire(home, clock,
     assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) == fired + timedelta(minutes=29, seconds=30)
 
 
-@pytest.mark.parametrize("mode, runs", [("off", 0), ("shadow", 0), ("on", 1)])
-def test_a_refire_refused_by_a_live_claim_is_kept_only_in_on(home, clock, mode, runs):
-    """The one intended difference: off and shadow lose it, because the tick gives its slot up before the claim."""
-    _switch(home, mode)
+def test_a_refire_refused_by_a_live_claim_is_kept(home, clock):
     jid = _job()
     clock["now"] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -81,28 +77,23 @@ def test_a_refire_refused_by_a_live_claim_is_kept_only_in_on(home, clock, mode, 
                 done += 1
                 assert jobs.mark_job_run(jid, True, expected_fire_owner=claimed["fire_claim"]["by"])
         clock["now"] += timedelta(minutes=10)
-    assert done == runs
+    assert done == 1
 
 
 @pytest.mark.parametrize("schedule", ["every 30m", "0 9 * * *"])
-def test_a_retry_fire_is_one_in_every_mode(home, clock, schedule):
-    _switch(home, "on")
+def test_a_retry_fire_is_one(home, clock, schedule):
     jid = _job(schedule=schedule)
     clock["now"] += timedelta(hours=1)
     assert _dispatch() == [jid]
     assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), model_unreachable=True)
-    for mode in ("off", "shadow", "on"):
-        _switch(home, mode)
-        job = jobs.get_job(jid)
-        assert unreachable_retry.is_retry_fire(job, job["next_run_at"]), mode
+    job = jobs.get_job(jid)
+    assert unreachable_retry.is_retry_fire(job, job["next_run_at"])
 
 
-@pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_a_run_ahead_of_its_slot_does_not_use_the_slot_up(home, clock, monkeypatch, mode):
+def test_a_run_ahead_of_its_slot_does_not_use_the_slot_up(home, clock, monkeypatch):
     """A job in error is run at once under the name of its next slot. That run ends before the slot, so it is no
     proof that the slot, or a retry before it, is over (``occurrences.proves_slot``)."""
     monkeypatch.setattr(occurrence_store, "_now", lambda: clock["now"].isoformat())
-    _switch(home, mode)
     jid = _hold(clock, schedule="every 5m")
     clock["now"] = datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) + timedelta(minutes=1)
     jobs.update_job(jid, {"schedule": "every 15m"})
@@ -118,13 +109,11 @@ def test_a_run_ahead_of_its_slot_does_not_use_the_slot_up(home, clock, monkeypat
     assert _dispatch() == [jid]
 
 
-@pytest.mark.parametrize("mode, then", [("shadow", None), ("on", None), ("shadow", "row lost"), ("on", "row lost"),
-                                        ("shadow", "on"), ("shadow", "cancelled")])
-def test_a_slot_whose_only_run_came_early_still_fires(home, clock, monkeypatch, mode, then):
+@pytest.mark.parametrize("then", [None, "row lost", "taken over", "cancelled"])
+def test_a_slot_whose_only_run_came_early_still_fires(home, clock, monkeypatch, then):
     """As above, but the early run succeeds and the job waits for the very slot it was booked on."""
     monkeypatch.setattr(occurrence_store, "_now", lambda: clock["now"].isoformat())
     monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
-    _switch(home, mode)
     jid = _job(schedule="every 2h")
     clock["now"] += timedelta(hours=2)
     assert _dispatch() == [jid]
@@ -140,21 +129,18 @@ def test_a_slot_whose_only_run_came_early_still_fires(home, clock, monkeypatch, 
         if then == "row lost" and len(fires) == 1:  # a store left so by a build that made no second row
             with rs.transaction(home / "cron") as conn:
                 conn.execute("DELETE FROM occurrences WHERE state='due'")
-        elif then and len(fires) == 1:
-            _switch(home, "on")  # the slot waits in a second row, a retry of its own early run
-            if then == "cancelled":  # a store stuck so by a build that cancelled that row at the switch
-                with rs.transaction(home / "cron") as conn:
-                    assert conn.execute("UPDATE occurrences SET state='cancelled' WHERE state='due'").rowcount == 1
-                    conn.execute("INSERT OR IGNORE INTO mirror_state(k,v) VALUES (?,1)", (f"occ:{jid}",))
+        elif then == "taken over" and len(fires) == 1:
+            _fields_decide(home)  # the slot waits in a second row, a retry of its own early run
+        elif then and len(fires) == 1:  # a store stuck so by a build that cancelled that row at the takeover
+            with rs.transaction(home / "cron") as conn:
+                assert conn.execute("UPDATE occurrences SET state='cancelled' WHERE state='due'").rowcount == 1
         clock["now"] += timedelta(minutes=30)
     assert fires == ["11:00", "11:30", "12:00", "12:30"]
 
 
-@pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_a_quota_recovery_fire_runs_in_a_zone_off_utc(home, clock, mode):
+def test_a_quota_recovery_fire_runs_in_a_zone_off_utc(home, clock):
     """``quota_hold.is_recovery_fire`` compares the hold with ``next_run_at`` as text."""
     clock["now"] = datetime.fromisoformat("2026-12-28T08:00:00-08:00")
-    _switch(home, mode)
     jid = _job(timezone="America/Los_Angeles")
     clock["now"] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -169,12 +155,10 @@ def test_a_quota_recovery_fire_runs_in_a_zone_off_utc(home, clock, mode):
 
 
 @pytest.mark.parametrize("early_ok", [True, False])
-@pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_a_store_set_back_to_a_slot_that_was_run_again_goes_on(home, clock, monkeypatch, mode, early_ok):
+def test_a_store_set_back_to_a_slot_that_was_run_again_goes_on(home, clock, monkeypatch, early_ok):
     """The slot's own row ended early, the run at the slot has a row of its own: that one proves the slot."""
     monkeypatch.setattr(occurrence_store, "_now", lambda: clock["now"].isoformat())
     monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
-    _switch(home, mode)
     jid = _job(schedule="every 2h")
 
     def tick(ok=True):
@@ -210,7 +194,6 @@ def test_a_store_set_back_to_a_slot_that_was_run_again_goes_on(home, clock, monk
 
 
 def test_a_scan_opens_the_database_as_often_for_eight_jobs_as_for_one(home, clock, monkeypatch):
-    _switch(home, "on")
 
     def fail(name):  # a job whose last run failed is looked at for a hold in every scan
         jid = _job(name=name)
@@ -237,7 +220,6 @@ def test_a_scan_opens_the_database_as_often_for_eight_jobs_as_for_one(home, cloc
                                     OSError(errno.ENOSPC, "disk is full"), jobs.CronLockDegraded("degraded")],
                          ids=lambda d: d if isinstance(d, str) else type(d).__name__)
 def test_a_store_that_refuses_the_row_read_does_not_stop_the_due_scan(home, clock, caplog, monkeypatch, damage):
-    _switch(home, "on")
     jid = _hold(clock)
     assert jobs.get_due_jobs() == []
     monkeypatch.setattr(rs, "BUSY_TIMEOUT_S", 60.0)
@@ -258,7 +240,6 @@ def test_a_store_that_refuses_the_row_read_does_not_stop_the_due_scan(home, cloc
 
 def test_a_scan_that_could_not_read_the_rows_keeps_the_recovery_window(home, clock, monkeypatch):
     """Such a scan does not look at one-shots, so one that came due in a store outage still waits for its late fire."""
-    _switch(home, "on")
     jid = _job(schedule="2026-12-28T09:00:00+00:00", catch_up=False)
     assert jobs.get_due_jobs() == []
     due = clock["now"] + timedelta(hours=1)
@@ -276,7 +257,6 @@ def test_a_scan_that_could_not_read_the_rows_keeps_the_recovery_window(home, clo
 @pytest.mark.parametrize("damage", ["locked", "not a database"])
 def test_a_row_that_cannot_be_read_leaves_the_fields_in_charge(home, clock, caplog, monkeypatch, damage):
     """The planners ask for a row in the middle of a scan, and from code that holds no lock."""
-    _switch(home, "on")
     jid = _hold(clock)
     assert jobs.get_due_jobs() == []
     job = jobs.get_job(jid)
@@ -300,7 +280,6 @@ def test_a_row_that_cannot_be_read_leaves_the_fields_in_charge(home, clock, capl
 
 @pytest.mark.parametrize("call", ["edit", "claim"])
 def test_an_edit_and_a_claim_wait_for_a_locked_database_once(home, clock, monkeypatch, call):
-    _switch(home, "on")
     jid = _job()
     assert jobs.get_due_jobs() == []
     clock["now"] += timedelta(hours=1)
@@ -318,7 +297,6 @@ def test_an_edit_and_a_claim_wait_for_a_locked_database_once(home, clock, monkey
 
 
 def test_a_kept_connection_does_not_keep_the_wait_of_its_last_user(home, clock):
-    _switch(home, "on")
     _job()
 
     def wait(**kw):
@@ -331,11 +309,80 @@ def test_a_kept_connection_does_not_keep_the_wait_of_its_last_user(home, clock):
     assert scan[0] == edit[0] == again[0]  # one connection
 
 
+# --- the first load of a store that never had rows ---
+
+
+def _legacy(home, next_run_at, **more):
+    """A 2-hourly job in the file of a build that kept no rows, loaded and not yet scanned."""
+    expr = "40 */2 * * *"
+    (home / "cron" / "jobs.json").write_text(json.dumps({"jobs": [{
+        "id": "legacy000001", "name": "legacy", "prompt": "x", "enabled": True, "state": "scheduled",
+        "schedule": {"kind": "cron", "expr": expr}, "schedule_display": expr, "deliver": "local",
+        "repeat": {"times": None, "completed": 0}, "created_at": "2026-12-01T00:00:00+00:00",
+        "next_run_at": next_run_at, **more}]}), encoding="utf-8")
+    jobs.load_jobs()
+    assert _sql(home, "SELECT count(*) FROM occurrences") == [(0,)]
+    return "legacy000001"
+
+
+def _held(until, deadline):
+    return {"quota_hold_until": f"2026-12-{until}:00+00:00", "quota_hold_deadline": {"at": f"2026-12-{deadline}:00+00:00"}}
+
+
+@pytest.mark.parametrize("hold, want", [
+    ({}, ["03 20:40", "03 22:40", "04 00:40", "04 02:40", "04 04:40", "04 06:40"]),
+    (_held("04T07:10", "03T19:15"), ["03 20:40", "03 22:40", "04 00:40", "04 02:40", "04 04:40", "04 06:40"]),
+    (_held("04T07:10", "04T01:15"), ["04 02:40", "04 04:40", "04 06:40"]),  # no run while the provider is closed
+], ids=["no hold", "the provider has reopened", "the provider is still closed"])
+def test_a_schedule_edited_before_the_first_load_misses_no_run(home, clock, hold, want):
+    clock["now"] = datetime.fromisoformat("2026-12-03T19:16:00+00:00")
+    jid = _legacy(home, "2026-12-04T07:10:00+00:00", **hold)  # a slot of "10 7 */3 * *"; nothing on the job says so
+    fired = []
+    while clock["now"] <= datetime.fromisoformat("2026-12-04T07:16:00+00:00"):
+        if _dispatch():
+            assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+            fired.append(clock["now"].strftime("%d %H:%M"))
+        clock["now"] += timedelta(minutes=2)
+    assert fired == want
+
+
+@pytest.mark.parametrize("now, slot, stamp, want", [
+    ("2026-12-03T19:16", "2026-12-04T07:10", {"next_run_expr": "10 7 */3 * *"}, "2026-12-03T20:40"),
+    ("2026-12-04T07:11", "2026-12-04T07:10", {}, "2026-12-04T08:40"),  # due, and not run for the old expression
+    ("2026-12-03T19:16", "2026-12-03T22:40", {}, "2026-12-03T22:40"),  # a slot of the present one is kept
+    ("2026-12-03T19:16", "2026-12-03T22:40", _held("03T22:40", "03T21:15"), "2026-12-03T22:40"),
+    ("2026-12-03T19:16", "2026-12-03T21:15", _held("03T21:15", "03T21:15"), "2026-12-03T21:15"),  # the deadline itself
+], ids=["stamped edit", "due slot of the old expression", "slot of the present expression", "held to such a slot",
+        "held to the deadline"])
+def test_the_first_load_settles_which_slot_a_job_waits_for(home, clock, now, slot, stamp, want):
+    clock["now"] = datetime.fromisoformat(now + ":00+00:00")
+    jid = _legacy(home, slot + ":00+00:00", **stamp)
+    assert jobs.get_due_jobs() == []
+    assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) == datetime.fromisoformat(want + ":00+00:00")
+
+
+@pytest.mark.parametrize("failed, want", [("09:00", ["04 11:02"]), ("10:00", [])],
+                         ids=["the edited schedule has the failed slot", "it has not"])
+def test_an_edit_before_the_first_load_keeps_the_recovery_it_owes(home, clock, failed, want):
+    """Edited from hourly to daily at 09:00; the record of the hold names the slot that failed."""
+    clock["now"] = datetime.fromisoformat("2026-12-04T10:46:00+00:00")
+    hold = _held("04T12:00", "04T11:01")
+    hold["quota_hold_deadline"]["slot"] = f"2026-12-04T{failed}:00+00:00"
+    jid = _legacy(home, "2026-12-04T12:00:00+00:00", schedule={"kind": "cron", "expr": "0 9 * * *"}, **hold)
+    fired = []
+    while clock["now"] <= datetime.fromisoformat("2026-12-04T13:00:00+00:00"):
+        if _dispatch():
+            assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+            fired.append(clock["now"].strftime("%d %H:%M"))
+        clock["now"] += timedelta(minutes=2)
+    assert fired == want
+    assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) == datetime.fromisoformat("2026-12-05T09:00:00+00:00")
+
+
 # --- rows that were lost or fell behind ---
 
 
 def test_lost_rows_are_made_again_from_the_fields(home, clock, caplog):
-    _switch(home, "on")
     ids = [_job(name=name) for name in ("a", "b", "c")]
     assert jobs.get_due_jobs() == []
     with contextlib.closing(sqlite3.connect(home / "cron" / rs.DB_NAME)) as conn:
@@ -353,7 +400,6 @@ def test_lost_rows_are_made_again_from_the_fields(home, clock, caplog):
 
 
 def test_a_dispatched_slot_survives_the_loss_of_its_row(home, clock):
-    _switch(home, "on")
     jid = _job()
     clock["now"] += timedelta(hours=1)
     assert _dispatch() == [jid]  # advanced, not claimed: the slot is in pending_slot only
@@ -367,7 +413,6 @@ def test_a_dispatched_slot_survives_the_loss_of_its_row(home, clock):
 
 @pytest.mark.parametrize("gone", ["dispatched", "next"])
 def test_a_dispatched_slot_survives_the_loss_of_one_row(home, clock, caplog, gone):
-    _switch(home, "on")
     jid = _job(schedule="every 1h")
     clock["now"] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -388,7 +433,6 @@ def test_a_dispatched_slot_survives_the_loss_of_one_row(home, clock, caplog, gon
 @pytest.mark.parametrize("by", ["scan", "claim"])
 @pytest.mark.parametrize("gone", ["run-now", "slot"])
 def test_a_queued_run_now_survives_the_loss_of_one_row(home, clock, caplog, gone, by):
-    _switch(home, "on")
     jid = _job(schedule="every 1h")
     assert jobs.get_due_jobs() == []
     clock["now"] += timedelta(minutes=30)
@@ -407,70 +451,57 @@ def test_a_queued_run_now_survives_the_loss_of_one_row(home, clock, caplog, gone
     assert len(_said(caplog, "had no row")) == (gone == "run-now")
 
 
-@pytest.mark.parametrize("mode", ["on", "off"])
-def test_a_cancelled_slot_does_not_run_and_does_not_silence_the_job(home, clock, mode):
-    _switch(home, "on")
+def test_a_cancelled_slot_does_not_run_and_does_not_silence_the_job(home, clock):
     jid = _job(schedule="every 1h")
     assert jobs.get_due_jobs() == []
     with rs.transaction(home / "cron") as conn:
         row, = occurrence_store.open_for(conn, jid)
         assert occurrence_store.move(conn, row.id, expect="due", to="cancelled")
     clock["now"] += timedelta(hours=1)
-    _switch(home, mode)
     assert _dispatch() == []
     clock["now"] += timedelta(hours=1)
     assert _dispatch() == [jid]
 
 
-@pytest.mark.parametrize("skipped", ["refused by R4", "store busy", "another computer's"])
+@pytest.mark.parametrize("skipped", ["rows unreadable", "another computer's"])
 def test_a_row_behind_the_fields_does_not_decide(home, clock, monkeypatch, caplog, skipped):
     from cron import runs_on
 
-    _switch(home, "shadow")
     jid = _hold(clock)
     until = datetime.fromisoformat(jobs.get_job(jid)["quota_hold_until"])
     later = until + timedelta(hours=5)
     with rs.transaction(home / "cron") as conn:
         conn.execute("UPDATE occurrences SET not_before=? WHERE hold_reason='quota'", (later.isoformat(),))
-    counted = _sql(home, COUNTS)[0][1]
-    with monkeypatch.context() as gap:  # a write that the mirror skips, for each of its reasons
-        if skipped == "refused by R4":
-            gap.setattr(jobs, "_write_refused_by_r4", lambda: True)
-            gap.setattr(jobs, "_refuse_write_if_degraded", lambda what: None)
-        elif skipped == "store busy":
-            def busy():
-                raise sqlite3.OperationalError("database is locked")
-            gap.setattr(jobs, "_occurrence_txn", busy)
+    with monkeypatch.context() as gap:  # a write that leaves the rows alone, for each of its reasons
+        if skipped == "rows unreadable":
+            def unreadable(*a, **kw):
+                raise occurrence_store.LedgerUnavailable("offline")
+            gap.setattr(occurrence_store, "reconcile", unreadable)
         else:
             gap.setattr(runs_on, "rows_for_this_host", lambda rows, **kw: [])
         assert jobs.note_fire_forward_failure(jid, "x")
     assert _sql(home, "SELECT not_before FROM occurrences WHERE hold_reason='quota'") == [(later.isoformat(),)]
-    _switch(home, "on")
     clock["now"] = until + timedelta(minutes=1)
     assert not quota_hold.hold_active(jobs.get_job(jid))
     assert _dispatch() == [jid]
-    assert _sql(home, COUNTS)[0][1] == counted + 1
+    assert _sql(home, COUNTS) == [(1, 1)]
     assert len(_said(caplog, "record_mismatch")) == 1
 
 
 def test_a_run_that_reached_the_model_ends_the_hold_of_an_edited_job(home, clock, monkeypatch):
     monkeypatch.setattr(occurrence_store, "_now", lambda: clock["now"].isoformat())
-    _switch(home, "on")
     jid = _hold(clock)
-    _switch(home, "shadow")
     jobs.get_due_jobs()
-    jobs.update_job(jid, {"schedule": "*/2 * * * *"})  # the row keeps the deadline, the fields drop it
+    jobs.update_job(jid, {"schedule": "*/2 * * * *"})
     clock["now"] += timedelta(seconds=30)
     claimed = jobs.claim_job_for_fire(jid, manual=True, return_job=True)
     assert jobs.mark_job_run(jid, True, expected_fire_owner=claimed["fire_claim"]["by"])
     due = jobs.get_job(jid)["next_run_at"]
-    _switch(home, "on")
     clock["now"] = datetime.fromisoformat(due)
     assert _dispatch() == [jid]
 
 
 def test_carry_run_moves_the_row(home, clock):
-    _switch(home, "on")
     jid = _job(schedule="every 1h")
     start = clock["now"]
     assert jobs.get_due_jobs() == []
@@ -484,23 +515,10 @@ def test_carry_run_moves_the_row(home, clock):
     assert _sql(home, "SELECT state FROM occurrences ORDER BY due_at") == [("cancelled",), ("due",), ("due",)]
 
 
-# --- the count, the replay and the kill switch ---
-
-
-def test_a_quota_hold_kept_over_an_edit_is_not_a_mismatch(home, clock, caplog):
-    jid = _hold(clock)
-    jobs.update_job(jid, {"schedule": "*/7 * * * *"})
-    for _ in range(6):
-        jobs._occ_brought_up.clear()
-        jobs.get_due_jobs()
-        clock["now"] += timedelta(seconds=30)
-    assert _sql(home, "SELECT count(*) FROM occurrences WHERE hold_reason='quota' AND not_before > due_at") == [(1,)]
-    assert _sql(home, COUNTS)[0][1] == 0
-    assert _said(caplog, "record_mismatch") == []
+# --- the count and the replay ---
 
 
 def test_an_older_interruption_does_not_retire_a_oneshot_cut_off_now(home, clock, monkeypatch):
-    _switch(home, "on")
     monkeypatch.setattr(shutdown_replay, "page_alerts", lambda *a: pytest.fail("paged"))
     jid = _job(schedule="2026-12-28T09:00:00+00:00")
     clock["now"] += timedelta(hours=1)
@@ -512,9 +530,7 @@ def test_an_older_interruption_does_not_retire_a_oneshot_cut_off_now(home, clock
     with rs.transaction(home / "cron") as conn:  # left open by an older interruption
         old = occurrence_store.plan(conn, jid, "2026-12-27T09:00:00+00:00", "manual", schedule_key="x")
         assert occurrence_store.move(conn, old.id, expect="due", to="interrupted", execution_id="older")
-    with monkeypatch.context() as gap:  # and the mirror cannot repair it before the markers are read
-        gap.setattr(jobs, "_write_occurrences", lambda *a, **kw: None)
-        assert shutdown_replay.consume_replay_markers()["replayed"] == [jid]
+    assert shutdown_replay.consume_replay_markers()["replayed"] == [jid]
     assert _dispatch() == [jid]
 
 
@@ -545,20 +561,8 @@ def test_the_newest_interruption_is_the_last_one_cut_not_the_latest_slot(home, c
         ("now", "interrupted"), ("older", "done")]
 
 
-def test_the_refused_kill_switch_warns_once(home, clock, caplog, monkeypatch):
-    _switch(home, "on")
-    _job()
-    assert jobs.get_due_jobs() == []
-    monkeypatch.setenv(rs.ENV_MODE, "json")
-    caplog.clear()
-    for _ in range(3):
-        assert len(jobs.load_jobs()) == 1
-    assert len(_said(caplog, "staying on sqlite")) == 1
-
-
 def test_the_count_table_is_part_of_the_schema(home, clock):
     directory = home / "cron"
-    _switch(home, "off")
     _job()
     assert _sql(home, COUNTS) == []  # there before anything is counted
     with contextlib.closing(sqlite3.connect(directory / rs.DB_NAME)) as conn:  # a database from before the table

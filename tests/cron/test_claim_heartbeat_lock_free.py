@@ -149,6 +149,8 @@ def test_fence_revalidates_definition_after_unlocked_row_read(temp_home, monkeyp
     from cron import runtime_state as rs
 
     (jid, owner), = _claimed_jobs(cj, 1)
+    with rs.transaction(temp_home / "cron") as conn:  # a run that is over would keep the database
+        conn.execute("DELETE FROM occurrences WHERE state IN ('done', 'missed', 'cancelled')")
     jobs_file = temp_home / "cron" / "jobs.json"
     data = json.loads(jobs_file.read_text())
     data["jobs"] = [rs.strip_runtime(j) for j in data["jobs"]]  # definition-only mirror

@@ -7,11 +7,10 @@ import pytest
 from cron import dispatch_hold, executions, jobs, script_outcome_records, shutdown_replay
 from cron.scheduler_provider import InProcessCronScheduler, _settle_script_outcomes
 from tests.cron.test_marker_fields_gone import SLOT, _boot, pages  # noqa: F401
-from tests.cron.test_occurrence_shadow import _dispatch, _job, _quiet, _switch, clock, home  # noqa: F401
+from tests.cron.test_occurrence_shadow import _dispatch, _job, _quiet, clock, home  # noqa: F401
 
 LATER = "2026-12-28T09:04:00+00:00"
 ASKED = "Dry run only."
-MODES = pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 LANES = pytest.mark.parametrize("lane", ["agent", "script"])
 
 
@@ -27,8 +26,7 @@ def at(home, clock, monkeypatch, pages, caplog):  # health: allow F811 -- pytest
     _quiet(caplog)
 
 
-def _reminder(home, mode, lane="agent", **fields):  # health: allow F811 -- pytest fixtures
-    _switch(home, mode)
+def _reminder(home, lane="agent", **fields):  # health: allow F811 -- pytest fixtures
     if lane == "script":
         (home / "scripts").mkdir()
         (home / "scripts/a.py").write_text("print(1)", encoding="utf-8")
@@ -101,10 +99,9 @@ def _orphan_script(jid, run_id):
     return lambda: base.with_suffix(".rc").write_text("0\n", encoding="utf-8")
 
 
-@MODES
-def test_a_hand_run_that_outlives_its_cli_leaves_a_queued_run_now(home, clock, at, mode):  # health: allow F811 -- pytest fixtures
+def test_a_hand_run_that_outlives_its_cli_leaves_a_queued_run_now(home, clock, at):  # health: allow F811 -- pytest fixtures
     at("08:50:00")
-    jid = _reminder(home, mode, "script")
+    jid = _reminder(home, "script")
     jobs.trigger_job(jid, ASKED)
     at("08:50:10")
     run_id = executions.create_execution(jid, source=executions.HAND_RUN_SOURCE)["id"]
@@ -114,11 +111,10 @@ def test_a_hand_run_that_outlives_its_cli_leaves_a_queued_run_now(home, clock, a
     assert _replay(clock, jid) == [("08:51", ASKED), ("09:00", None)]
 
 
-@MODES
 @LANES
-def test_a_refused_run_now_does_not_take_the_queued_one_with_it(home, clock, at, monkeypatch, mode, lane):  # health: allow F811 -- pytest fixtures
+def test_a_refused_run_now_does_not_take_the_queued_one_with_it(home, clock, at, monkeypatch, lane):  # health: allow F811 -- pytest fixtures
     at("08:50:00")
-    jid = _reminder(home, mode, lane)
+    jid = _reminder(home, lane)
     _start(jid, manual=True)
     at("08:51:00")
     jobs.trigger_job(jid, ASKED)
@@ -129,10 +125,9 @@ def test_a_refused_run_now_does_not_take_the_queued_one_with_it(home, clock, at,
     assert _replay(clock, jid) == [("08:52", ASKED), ("09:00", None)]
 
 
-@MODES
 @LANES
-def test_a_refused_fire_does_not_take_a_moved_slot(home, clock, at, monkeypatch, mode, lane):  # health: allow F811 -- pytest fixtures
-    jid = _reminder(home, mode, lane)
+def test_a_refused_fire_does_not_take_a_moved_slot(home, clock, at, monkeypatch, lane):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, lane)
     at("09:00:00")
     _start(jid)
     jobs.update_job(jid, {"schedule": LATER})
@@ -143,11 +138,10 @@ def test_a_refused_fire_does_not_take_a_moved_slot(home, clock, at, monkeypatch,
     assert _replay(clock, jid) == [("09:05", None)]
 
 
-@MODES
 @LANES
 @pytest.mark.parametrize("boot, fires", [("09:02:00", [("09:02", ASKED)]), ("09:06:00", [])])
-def test_a_run_now_queued_over_a_dead_run_does_not_repeat_its_slot(home, clock, at, monkeypatch, mode, lane, boot, fires):  # health: allow F811 -- pytest fixtures
-    jid = _reminder(home, mode, lane)
+def test_a_run_now_queued_over_a_dead_run_does_not_repeat_its_slot(home, clock, at, monkeypatch, lane, boot, fires):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, lane)
     at("09:00:00")
     _start(jid)
     at("09:01:00")
@@ -157,12 +151,11 @@ def test_a_run_now_queued_over_a_dead_run_does_not_repeat_its_slot(home, clock, 
     assert _replay(clock, jid) == fires
 
 
-@MODES
 @pytest.mark.parametrize("boot", ["09:02:00", "09:06:00"])
 @pytest.mark.parametrize("outcome", ["interrupted", "finished", "unprovable"])
-def test_a_run_now_queued_over_a_drained_run(home, clock, at, monkeypatch, mode, boot, outcome):  # health: allow F811 -- pytest fixtures
+def test_a_run_now_queued_over_a_drained_run(home, clock, at, monkeypatch, boot, outcome):  # health: allow F811 -- pytest fixtures
     """Only a run the stop is known to have cut is owed again. Within its grace the run-now is that run."""
-    jid = _reminder(home, mode, catch_up=False)
+    jid = _reminder(home, catch_up=False)
     at("09:00:00")
     run = _start(jid)
     at("09:01:00")
@@ -177,29 +170,26 @@ def test_a_run_now_queued_over_a_drained_run(home, clock, at, monkeypatch, mode,
     assert _replay(clock, jid) == ([] if late and outcome != "interrupted" else [(boot[:5], None if late else ASKED)])
 
 
-@MODES
 @pytest.mark.parametrize("catch_up", [True, False])
-def test_an_expired_run_now_does_not_take_a_due_slot(home, clock, at, mode, catch_up):  # health: allow F811 -- pytest fixtures
-    jid = _reminder(home, mode, catch_up=catch_up)
+def test_an_expired_run_now_does_not_take_a_due_slot(home, clock, at, catch_up):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, catch_up=catch_up)
     at("08:56:00")
     jobs.trigger_job(jid, ASKED)
     at("09:01:45")
     assert _replay(clock, jid) == [("09:01", None)]
 
 
-@MODES
-def test_catch_up_still_starts_a_late_run_now_ahead_of_the_slot(home, clock, at, mode):  # health: allow F811 -- pytest fixtures
-    jid = _reminder(home, mode, catch_up=True)
+def test_catch_up_still_starts_a_late_run_now_ahead_of_the_slot(home, clock, at):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, catch_up=True)
     at("08:50:00")
     jobs.trigger_job(jid, ASKED)
     at("08:55:00")
     assert _replay(clock, jid) == [("08:55", ASKED), ("09:00", None)]
 
 
-@MODES
 @pytest.mark.parametrize("catch_up", [None, False])
-def test_a_run_now_that_ends_after_the_slot_is_not_a_run_of_it(home, clock, at, mode, catch_up):  # health: allow F811 -- pytest fixtures
-    jid = _reminder(home, mode, **({} if catch_up is None else {"catch_up": catch_up}))
+def test_a_run_now_that_ends_after_the_slot_is_not_a_run_of_it(home, clock, at, catch_up):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, **({} if catch_up is None else {"catch_up": catch_up}))
     at("08:55:00")
     first = _start(jid, manual=True)
     at("08:56:00")
@@ -210,11 +200,10 @@ def test_a_run_now_that_ends_after_the_slot_is_not_a_run_of_it(home, clock, at, 
     assert _replay(clock, jid) == [("09:06", None)]
 
 
-@MODES
 @pytest.mark.parametrize("pruned", [False, True])
-def test_a_script_whose_ledger_row_was_pruned_leaves_the_slot(home, clock, at, monkeypatch, mode, pruned):  # health: allow F811 -- pytest fixtures
+def test_a_script_whose_ledger_row_was_pruned_leaves_the_slot(home, clock, at, monkeypatch, pruned):  # health: allow F811 -- pytest fixtures
     at("08:50:00")
-    jid = _reminder(home, mode, "script")
+    jid = _reminder(home, "script")
     run = _start(jid, manual=True)
     end_script = _orphan_script(jid, run["execution_id"])
     at("08:51:00")
@@ -231,12 +220,11 @@ def test_a_script_whose_ledger_row_was_pruned_leaves_the_slot(home, clock, at, m
     assert _replay(clock, jid) == [("09:00", None)]
 
 
-@MODES
 @pytest.mark.parametrize("asked", [False, True])
 @pytest.mark.parametrize("stop", ["killed", "drained", "script killed", "script outlives the boot"])
-def test_a_slot_moved_behind_a_lost_run_now_still_runs(home, clock, at, monkeypatch, mode, asked, stop):  # health: allow F811 -- pytest fixtures
+def test_a_slot_moved_behind_a_lost_run_now_still_runs(home, clock, at, monkeypatch, asked, stop):  # health: allow F811 -- pytest fixtures
     """The edit puts the slot before the run-now's claim, so the two times do not tell that the run-now left it."""
-    jid = _reminder(home, mode, "script" if "script" in stop else "agent")
+    jid = _reminder(home, "script" if "script" in stop else "agent")
     at("08:50:00")
     run = _start(jid, manual=True)
     end_script = _orphan_script(jid, run["execution_id"]) if stop == "script outlives the boot" else None
@@ -257,11 +245,10 @@ def test_a_slot_moved_behind_a_lost_run_now_still_runs(home, clock, at, monkeypa
     assert _replay(clock, jid) == [("08:53", None)]
 
 
-@MODES
 @pytest.mark.parametrize("stop", ["killed", "drained", "script killed"])
-def test_a_slot_moved_behind_a_lost_run_now_outlives_a_fresh_request(home, clock, at, monkeypatch, mode, stop):  # health: allow F811 -- pytest fixtures
+def test_a_slot_moved_behind_a_lost_run_now_outlives_a_fresh_request(home, clock, at, monkeypatch, stop):  # health: allow F811 -- pytest fixtures
     """The boot finds the second run-now in its grace, and the first scan comes after it."""
-    jid = _reminder(home, mode, "script" if "script" in stop else "agent")
+    jid = _reminder(home, "script" if "script" in stop else "agent")
     at("08:50:00")
     run = _start(jid, manual=True)
     at("08:50:10")
@@ -278,14 +265,13 @@ def test_a_slot_moved_behind_a_lost_run_now_outlives_a_fresh_request(home, clock
     assert _replay(clock, jid) == [("08:53", None)]
 
 
-@MODES
 @pytest.mark.parametrize("stop", ["drained", "killed"])
 @pytest.mark.parametrize("catch_up", [None, False])
 @pytest.mark.parametrize("boot, late", [("08:51:00", False), ("08:53:00", True), ("13:50:00", True)])
-def test_a_reminder_moved_to_a_past_time_runs_however_late_the_boot(home, clock, at, monkeypatch, mode, stop, catch_up, boot, late):  # health: allow F811 -- pytest fixtures
+def test_a_reminder_moved_to_a_past_time_runs_however_late_the_boot(home, clock, at, monkeypatch, stop, catch_up, boot, late):  # health: allow F811 -- pytest fixtures
     """Prism a05a0c2ff994: the owner moved it behind the run-now, so it was due at once, also without catch_up."""
     at("08:50:00")
-    jid = _reminder(home, mode, **({} if catch_up is None else {"catch_up": catch_up}))
+    jid = _reminder(home, **({} if catch_up is None else {"catch_up": catch_up}))
     run = _start(jid, manual=True)
     at("08:50:10")
     jobs.update_job(jid, {"schedule": "2026-12-28T08:49:50+00:00"})
@@ -301,13 +287,12 @@ def test_a_reminder_moved_to_a_past_time_runs_however_late_the_boot(home, clock,
     assert _replay(clock, jid) == []
 
 
-@MODES
 @pytest.mark.parametrize("catch_up", [None, False])
-def test_a_slot_that_came_due_during_a_drained_run_now_is_late_or_missed(home, clock, at, monkeypatch, mode, catch_up):  # health: allow F811 -- pytest fixtures
+def test_a_slot_that_came_due_during_a_drained_run_now_is_late_or_missed(home, clock, at, monkeypatch, catch_up):  # health: allow F811 -- pytest fixtures
     """Five hours after the stop it says so in the run, or with ``catch_up: false`` in the notice of a skipped one."""
     jobs.drain_missed_oneshot_notices()
     at("08:59:50")
-    jid = _reminder(home, mode, **({} if catch_up is None else {"catch_up": catch_up}))
+    jid = _reminder(home, **({} if catch_up is None else {"catch_up": catch_up}))
     run = _start(jid, manual=True)
     at("09:00:30")
     _drain(jid, run)
@@ -318,12 +303,11 @@ def test_a_slot_that_came_due_during_a_drained_run_now_is_late_or_missed(home, c
     assert len(jobs.drain_missed_oneshot_notices()) == (catch_up is False)
 
 
-@MODES
 @pytest.mark.parametrize("stop", ["killed", "finished", "unprovable"])
-def test_a_reminder_that_ran_is_not_reported_as_never_run(home, clock, at, monkeypatch, mode, stop):  # health: allow F811 -- pytest fixtures
+def test_a_reminder_that_ran_is_not_reported_as_never_run(home, clock, at, monkeypatch, stop):  # health: allow F811 -- pytest fixtures
     """Prism 5fc475c3d498: the boot finds the run-now in its grace and the first scan comes after it."""
     jobs.drain_missed_oneshot_notices()
-    jid = _reminder(home, mode)
+    jid = _reminder(home)
     at("09:00:00")
     run = _start(jid)
     at("09:01:00")
@@ -339,11 +323,10 @@ def test_a_reminder_that_ran_is_not_reported_as_never_run(home, clock, at, monke
     assert jobs.drain_missed_oneshot_notices() == []
 
 
-@MODES
 @LANES
-def test_a_slot_moved_behind_the_run_that_took_it_with_a_run_now_still_runs(home, clock, at, monkeypatch, mode, lane):  # health: allow F811 -- pytest fixtures
+def test_a_slot_moved_behind_the_run_that_took_it_with_a_run_now_still_runs(home, clock, at, monkeypatch, lane):  # health: allow F811 -- pytest fixtures
     """Prism bf11c99289b9: one run for the run-now and the due slot, then the owner moves the reminder, then the kill."""
-    jid = _reminder(home, mode, lane)
+    jid = _reminder(home, lane)
     at("08:59:50")
     jobs.trigger_job(jid, ASKED)
     at("09:00:10")
@@ -359,10 +342,9 @@ def test_a_slot_moved_behind_the_run_that_took_it_with_a_run_now_still_runs(home
     assert _replay(clock, jid) == [("09:00", None)]
 
 
-@MODES
-def test_a_slot_that_comes_between_the_dispatch_and_the_claim_runs_once(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+def test_a_slot_that_comes_between_the_dispatch_and_the_claim_runs_once(home, clock, at, monkeypatch):  # health: allow F811 -- pytest fixtures
     """The run's ledger row is older than the slot its claim took with the run-now."""
-    jid = _reminder(home, mode)
+    jid = _reminder(home)
     at("08:59:50")
     jobs.trigger_job(jid, ASKED)
     at("08:59:59")
@@ -372,11 +354,10 @@ def test_a_slot_that_comes_between_the_dispatch_and_the_claim_runs_once(home, cl
     assert _replay(clock, jid) == []
 
 
-@MODES
 @pytest.mark.parametrize("stop", ["killed", "finished", "script killed", "script outlives the gateway"])
-def test_a_run_now_asked_between_the_dispatch_and_the_claim_runs_once(home, clock, at, monkeypatch, mode, stop):  # health: allow F811 -- pytest fixtures
+def test_a_run_now_asked_between_the_dispatch_and_the_claim_runs_once(home, clock, at, monkeypatch, stop):  # health: allow F811 -- pytest fixtures
     """Prism 0e49d9de6d3a: the claim took the request, whose stamp is newer than the run's ledger row."""
-    jid = _reminder(home, mode, "script" if "script" in stop else "agent")
+    jid = _reminder(home, "script" if "script" in stop else "agent")
     at("09:00:00")
 
     def asked():
@@ -398,11 +379,10 @@ def test_a_run_now_asked_between_the_dispatch_and_the_claim_runs_once(home, cloc
     assert _replay(clock, jid) == []
 
 
-@MODES
 @LANES
 @pytest.mark.parametrize("row", [True, False])
-def test_a_reminder_dispatched_but_never_claimed_still_runs(home, clock, at, monkeypatch, pages, mode, lane, row):  # health: allow F811 -- pytest fixtures
-    jid = _reminder(home, mode, lane)
+def test_a_reminder_dispatched_but_never_claimed_still_runs(home, clock, at, monkeypatch, pages, lane, row):  # health: allow F811 -- pytest fixtures
+    jid = _reminder(home, lane)
     at("09:00:00")
     assert _dispatch() == [jid]
     if row:
@@ -413,11 +393,10 @@ def test_a_reminder_dispatched_but_never_claimed_still_runs(home, clock, at, mon
     assert _replay(clock, jid) == [("09:01", None)]
 
 
-@MODES
 @pytest.mark.parametrize("lane, replay_pass", [("agent", True), ("script", True), ("script", False)])
-def test_a_reminder_whose_dispatch_died_twice_is_not_tried_again(home, clock, at, monkeypatch, pages, mode, lane, replay_pass):  # health: allow F811 -- pytest fixtures
+def test_a_reminder_whose_dispatch_died_twice_is_not_tried_again(home, clock, at, monkeypatch, pages, lane, replay_pass):  # health: allow F811 -- pytest fixtures
     """The owner is told once, in both lanes. The script runner boots without the replay pass."""
-    jid = _reminder(home, mode, lane)
+    jid = _reminder(home, lane)
     for minute in ("09:00", "09:01"):
         at(f"{minute}:00")
         assert _dispatch() == [jid]
@@ -432,12 +411,11 @@ def test_a_reminder_whose_dispatch_died_twice_is_not_tried_again(home, clock, at
     assert jobs.get_job(jid)["last_status"] == "unknown"
 
 
-@MODES
 @LANES
 @pytest.mark.parametrize("refused", [1, 250])
-def test_refused_fires_do_not_hide_the_lost_run_of_the_slot(home, clock, at, monkeypatch, mode, lane, refused):  # health: allow F811 -- pytest fixtures
+def test_refused_fires_do_not_hide_the_lost_run_of_the_slot(home, clock, at, monkeypatch, lane, refused):  # health: allow F811 -- pytest fixtures
     """Prism 24e24521aebb and 9fac50127511: the fresh run-now still runs, and the slot's own run is not repeated."""
-    jid = _reminder(home, mode, lane)
+    jid = _reminder(home, lane)
     at("09:00:00")
     _start(jid)
     at("09:00:10")
@@ -452,11 +430,10 @@ def test_refused_fires_do_not_hide_the_lost_run_of_the_slot(home, clock, at, mon
     assert _replay(clock, jid) == [("09:01", ASKED)]
 
 
-@MODES
-def test_a_run_now_a_dispatch_hold_kept_back_does_not_take_the_slot(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+def test_a_run_now_a_dispatch_hold_kept_back_does_not_take_the_slot(home, clock, at, monkeypatch):  # health: allow F811 -- pytest fixtures
     """Prism ec811e6ea48f: the hold excuses the late run-now, but not its one-use prompt on the reminder."""
     monkeypatch.setattr(dispatch_hold, "_hold_since", {})
-    jid = _reminder(home, mode)
+    jid = _reminder(home)
     at("08:54:00")
     run = _start(jid, manual=True)
     at("08:55:00")
@@ -471,10 +448,9 @@ def test_a_run_now_a_dispatch_hold_kept_back_does_not_take_the_slot(home, clock,
     assert _replay(clock, jid) == [("09:00", None)]
 
 
-@MODES
-def test_a_run_now_asked_in_the_hold_after_the_slot_keeps_its_prompt(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+def test_a_run_now_asked_in_the_hold_after_the_slot_keeps_its_prompt(home, clock, at, monkeypatch):  # health: allow F811 -- pytest fixtures
     monkeypatch.setattr(dispatch_hold, "_hold_since", {})
-    jid = _reminder(home, mode)
+    jid = _reminder(home)
     for held in ("08:59:00", "09:00:00", "09:01:00", "09:02:00", "09:03:00"):
         at(held)
         dispatch_hold.note_held(clock["now"].timestamp())
@@ -484,12 +460,11 @@ def test_a_run_now_asked_in_the_hold_after_the_slot_keeps_its_prompt(home, clock
     assert _replay(clock, jid) == [("09:04", ASKED)]
 
 
-@MODES
 @pytest.mark.parametrize("first, stop", [("slot", "drained"), ("run-now", "drained"), ("run-now", "finished")])
-def test_a_run_now_asked_after_the_slot_keeps_its_prompt_when_the_slot_moves(home, clock, at, monkeypatch, mode, first, stop):  # health: allow F811 -- pytest fixtures
+def test_a_run_now_asked_after_the_slot_keeps_its_prompt_when_the_slot_moves(home, clock, at, monkeypatch, first, stop):  # health: allow F811 -- pytest fixtures
     """Prism 5ec20cf6ad9d: the boot, or the end of the run-now that held it up, puts the slot behind the request."""
     monkeypatch.setattr(dispatch_hold, "_hold_since", {})
-    jid = _reminder(home, mode)
+    jid = _reminder(home)
     at("09:00:00" if first == "slot" else "08:59:50")
     run = _start(jid, manual=first == "run-now")
     at("09:01:00")
@@ -508,10 +483,9 @@ def test_a_run_now_asked_after_the_slot_keeps_its_prompt_when_the_slot_moves(hom
     assert _replay(clock, jid) == [("09:04", ASKED)]
 
 
-@MODES
-def test_a_fresh_run_now_over_a_cut_run_is_not_reported_as_a_replay(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+def test_a_fresh_run_now_over_a_cut_run_is_not_reported_as_a_replay(home, clock, at, monkeypatch):  # health: allow F811 -- pytest fixtures
     """Prism 2d2c7aed1eda: one run is right, as it carries the reminder's own prompt and the run-now's."""
-    jid = _reminder(home, mode)
+    jid = _reminder(home)
     at("09:00:00")
     run = _start(jid)
     at("09:00:20")

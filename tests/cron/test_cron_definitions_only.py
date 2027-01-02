@@ -113,6 +113,8 @@ def test_b4_actual_tick_keeps_definitions_byte_stable(temp_home, monkeypatch):
                         script="fixture-not-executed.py", no_agent=True)
     due = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat()
     rs.write_rows(temp_home / "cron", {job["id"]: {"next_run_at": due}})
+    with rs.transaction(temp_home / "cron") as conn:
+        conn.execute("DELETE FROM mirror_state WHERE k GLOB 'occ:*'")  # the fields decide
     cj.maybe_flush_runtime_mirror(force=True)
     before = _jobs(temp_home).read_bytes()
     assert not rs.file_has_runtime(json.loads(before))

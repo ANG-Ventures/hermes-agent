@@ -2282,7 +2282,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # deploy rewrites (hermes_cli/commit_folders.py). Read from the host's root config at every start: no restart needed.
     "commit_folders": {"enabled": False},
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here). In the board owner's (root) config.yaml: off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does. prs, reviews, decisions: always written, the switch is for the readers.
-    # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
+    # delegation_units, executions, turn_facts: each profile's own; executions is read once per process (a change waits for a restart).
     # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
     # One key per line, A to Z, so two PRs that each add a key merge without a conflict.
     "records": {
@@ -2294,7 +2294,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "close": "off",
         "conversations": "off",
         "conversation_address": "off",
-        "cron_occurrences": "off",
         "decisions": "off",
         "delegation_units": "off",
         "executions": "off",

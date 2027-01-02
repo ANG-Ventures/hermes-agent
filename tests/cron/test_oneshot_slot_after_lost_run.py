@@ -7,15 +7,14 @@ import pytest
 from cron import executions, jobs, shutdown_replay
 from cron.scheduler_provider import InProcessCronScheduler
 from tests.cron.test_marker_fields_gone import SLOT, _boot, pages  # noqa: F401
-from tests.cron.test_occurrence_shadow import _dispatch, _job, _switch, clock, home  # noqa: F401
+from tests.cron.test_occurrence_shadow import _dispatch, _job, clock, home  # noqa: F401
 
 MOVED_TO = "2026-12-28T11:00:00+00:00"
 
 
-def _lost_run(home, clock, monkeypatch, *, mode, lane, case, started):  # health: allow F811 -- pytest fixtures
+def _lost_run(home, clock, monkeypatch, *, lane, case, started):  # health: allow F811 -- pytest fixtures
     """A one-shot due at SLOT whose *case* run died with its gateway. Returns the job id."""
     monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
-    _switch(home, mode)
     script = {}
     if lane == "script":
         (home / "scripts").mkdir()
@@ -59,13 +58,12 @@ def _runs_once_at(clock, jid, slot, *, late):  # health: allow F811 -- pytest fi
     assert jobs.get_job(jid)["state"] == "completed"
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("lane", ["agent", "script"])
 @pytest.mark.parametrize("started", [False, True])
 @pytest.mark.parametrize("late", [False, True])  # the boot comes after the slot
 @pytest.mark.parametrize("case", ["run-now", "queued run-now"])
-def test_a_run_now_lost_before_the_slot_leaves_it_due(home, clock, monkeypatch, pages, mode, lane, started, late, case):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case=case, started=started)
+def test_a_run_now_lost_before_the_slot_leaves_it_due(home, clock, monkeypatch, pages, lane, started, late, case):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane=lane, case=case, started=started)
     if late:
         clock["now"] = datetime.fromisoformat(SLOT) + timedelta(minutes=5)
     _boot(monkeypatch, "the next boot")
@@ -74,12 +72,11 @@ def test_a_run_now_lost_before_the_slot_leaves_it_due(home, clock, monkeypatch, 
     _runs_once_at(clock, jid, SLOT, late=late)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("lane", ["agent", "script"])
 @pytest.mark.parametrize("started", [False, True])
 @pytest.mark.parametrize("late", [False, True])
-def test_a_one_shot_moved_after_its_run_died_runs_at_the_new_time(home, clock, monkeypatch, pages, mode, lane, started, late):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="own slot", started=started)
+def test_a_one_shot_moved_after_its_run_died_runs_at_the_new_time(home, clock, monkeypatch, pages, lane, started, late):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane=lane, case="own slot", started=started)
     jobs.update_job(jid, {"schedule": MOVED_TO})
     if late:
         clock["now"] = datetime.fromisoformat(MOVED_TO) + timedelta(minutes=5)
@@ -89,18 +86,16 @@ def test_a_one_shot_moved_after_its_run_died_runs_at_the_new_time(home, clock, m
     _runs_once_at(clock, jid, MOVED_TO, late=late)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("lane", ["agent", "script"])
-def test_a_run_now_lost_before_its_fire_claim_leaves_the_slot(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="unclaimed run-now", started=False)
+def test_a_run_now_lost_before_its_fire_claim_leaves_the_slot(home, clock, monkeypatch, pages, lane):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane=lane, case="unclaimed run-now", started=False)
     _boot(monkeypatch, "the next boot")
     assert InProcessCronScheduler().recover_interrupted() == 1
     _runs_once_at(clock, jid, SLOT, late=False)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
-def test_a_run_now_queued_after_the_lost_one_keeps_its_prompt(home, clock, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="queued run-now", started=True)
+def test_a_run_now_queued_after_the_lost_one_keeps_its_prompt(home, clock, monkeypatch, pages):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane="agent", case="queued run-now", started=True)
     jobs.trigger_job(jid, "The second one.")
     _boot(monkeypatch, "the next boot")
     assert InProcessCronScheduler().recover_interrupted() == 1
@@ -112,10 +107,9 @@ def test_a_run_now_queued_after_the_lost_one_keeps_its_prompt(home, clock, monke
     _runs_once_at(clock, jid, SLOT, late=False)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("lane", ["agent", "script"])
-def test_a_one_shot_lost_on_its_own_slot_is_still_retired(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="own slot", started=True)
+def test_a_one_shot_lost_on_its_own_slot_is_still_retired(home, clock, monkeypatch, pages, lane):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane=lane, case="own slot", started=True)
     _boot(monkeypatch, "the next boot")
     assert InProcessCronScheduler().recover_interrupted() == 1
     job = jobs.get_job(jid)
@@ -127,19 +121,18 @@ def test_a_one_shot_lost_on_its_own_slot_is_still_retired(home, clock, monkeypat
 def test_the_page_names_a_re_run_that_leaves_a_pending_slot(home, clock, monkeypatch, pages, case, command):  # health: allow F811 -- pytest fixtures
     texts = []
     monkeypatch.setattr(shutdown_replay, "page_alerts", lambda key, text: texts.append(text))
-    jid = _lost_run(home, clock, monkeypatch, mode="off", lane="agent", case=case, started=True)
+    jid = _lost_run(home, clock, monkeypatch, lane="agent", case=case, started=True)
     _boot(monkeypatch, "the next boot")
     InProcessCronScheduler().recover_interrupted()
     assert len(texts) == 1 and texts[0].endswith("re-run it: " + command.format(jid))
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("case", ["run-now", "queued run-now", "moved"])
 @pytest.mark.parametrize("outcome", ["interrupted", "finished", "unprovable"])
-def test_a_drained_stop_leaves_the_slot_too(home, clock, monkeypatch, pages, mode, case, outcome):  # health: allow F811 -- pytest fixtures
+def test_a_drained_stop_leaves_the_slot_too(home, clock, monkeypatch, pages, case, outcome):  # health: allow F811 -- pytest fixtures
     """The stop marked the run for a replay at the next boot. A run-now replays ahead of the slot; a moved one-shot
     waits for its new time."""
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", started=True,
+    jid = _lost_run(home, clock, monkeypatch, lane="agent", started=True,
                     case="own slot" if case == "moved" else case)
     run_id = executions.latest_execution(jid)["id"]
     assert shutdown_replay.mark_replay_pending(
@@ -162,9 +155,8 @@ def test_a_drained_stop_leaves_the_slot_too(home, clock, monkeypatch, pages, mod
     _runs_once_at(clock, jid, MOVED_TO if case == "moved" else SLOT, late=False)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
-def test_a_drained_run_now_is_not_replayed_over_a_slot_that_came_during_the_stop(home, clock, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="queued run-now", started=True)
+def test_a_drained_run_now_is_not_replayed_over_a_slot_that_came_during_the_stop(home, clock, monkeypatch, pages):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane="agent", case="queued run-now", started=True)
     run_id = executions.latest_execution(jid)["id"]
     clock["now"] = datetime.fromisoformat(SLOT) - timedelta(minutes=1)
     assert shutdown_replay.mark_replay_pending(jid, fire_owner=jobs.get_job(jid)["fire_claim"]["by"], run_id=run_id)
@@ -183,11 +175,9 @@ def _finish_extra(jid):
     executions.finish_execution(claimed["execution_id"], success=True)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("lost", [False, True])  # also a second run-now that died
-def test_a_finished_run_now_does_not_stop_the_late_catch_up(home, clock, monkeypatch, pages, mode, lost):  # health: allow F811 -- pytest fixtures
+def test_a_finished_run_now_does_not_stop_the_late_catch_up(home, clock, monkeypatch, pages, lost):  # health: allow F811 -- pytest fixtures
     monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
-    _switch(home, mode)
     jid = _job(schedule=SLOT)
     _finish_extra(jid)
     clock["now"] += timedelta(minutes=5)
@@ -199,16 +189,14 @@ def test_a_finished_run_now_does_not_stop_the_late_catch_up(home, clock, monkeyp
     _runs_once_at(clock, jid, SLOT, late=True)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("stop", ["none", "killed", "drained"])  # what became of a run-now before the queued one
 @pytest.mark.parametrize("down", [1, 10])  # minutes: inside and past the grace; a drained stop fires it either way
-def test_a_queued_run_now_never_takes_the_slot_with_it(home, clock, monkeypatch, pages, mode, stop, down):  # health: allow F811 -- pytest fixtures
+def test_a_queued_run_now_never_takes_the_slot_with_it(home, clock, monkeypatch, pages, stop, down):  # health: allow F811 -- pytest fixtures
     if stop == "none":
         monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
-        _switch(home, mode)
         jid = _job(schedule=SLOT)
     else:
-        jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="queued run-now", started=True)
+        jid = _lost_run(home, clock, monkeypatch, lane="agent", case="queued run-now", started=True)
     jobs.trigger_job(jid, "The second one.")
     if stop == "drained":
         run_id = executions.latest_execution(jid)["id"]
@@ -229,10 +217,9 @@ def test_a_queued_run_now_never_takes_the_slot_with_it(home, clock, monkeypatch,
     _runs_once_at(clock, jid, SLOT, late=False)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("lane", ["agent", "script"])
-def test_a_run_now_asked_during_the_slots_own_run_does_not_give_the_slot_back(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="own slot", started=True)
+def test_a_run_now_asked_during_the_slots_own_run_does_not_give_the_slot_back(home, clock, monkeypatch, pages, lane):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane=lane, case="own slot", started=True)
     jobs.trigger_job(jid, "Try again.")
     clock["now"] += timedelta(minutes=5)  # past the run-now's grace
     _boot(monkeypatch, "the next boot")
@@ -242,10 +229,9 @@ def test_a_run_now_asked_during_the_slots_own_run_does_not_give_the_slot_back(ho
     assert _dispatch() == []
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("refused", ["dashboard", "hand"])  # the newest ledger row, which never held the dead claim
-def test_the_boot_judges_the_attempt_that_held_the_dead_claim(home, clock, monkeypatch, pages, mode, refused):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="run-now", started=True)
+def test_the_boot_judges_the_attempt_that_held_the_dead_claim(home, clock, monkeypatch, pages, refused):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane="agent", case="run-now", started=True)
     clock["now"] -= timedelta(minutes=4)  # the claim's lease still holds
     jobs.trigger_job(jid, "The second one.")
     clock["now"] += timedelta(seconds=10)
@@ -266,11 +252,10 @@ def test_the_boot_judges_the_attempt_that_held_the_dead_claim(home, clock, monke
     _runs_once_at(clock, jid, SLOT, late=False)
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("lane", ["agent", "script"])
-def test_a_fresh_run_now_outlives_the_slots_own_lost_run(home, clock, monkeypatch, pages, mode, lane):  # health: allow F811 -- pytest fixtures
+def test_a_fresh_run_now_outlives_the_slots_own_lost_run(home, clock, monkeypatch, pages, lane):  # health: allow F811 -- pytest fixtures
     """It runs once, with its own prompt, and the spent slot does not come back."""
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane=lane, case="own slot", started=True)
+    jid = _lost_run(home, clock, monkeypatch, lane=lane, case="own slot", started=True)
     jobs.trigger_job(jid, "Try again.")
     clock["now"] += timedelta(seconds=20)
     _boot(monkeypatch, "the next boot")
@@ -286,11 +271,10 @@ def test_a_fresh_run_now_outlives_the_slots_own_lost_run(home, clock, monkeypatc
     assert jobs.get_job(jid)["state"] == "completed"
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("outcome", ["finished", "delivered", "unprovable"])
-def test_a_fresh_run_now_outlives_the_slots_own_drained_run(home, clock, monkeypatch, pages, mode, outcome):  # health: allow F811 -- pytest fixtures
+def test_a_fresh_run_now_outlives_the_slots_own_drained_run(home, clock, monkeypatch, pages, outcome):  # health: allow F811 -- pytest fixtures
     """The stop marked the slot's run, which is recorded, not replayed: the run-now behind it still runs once."""
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="own slot", started=True)
+    jid = _lost_run(home, clock, monkeypatch, lane="agent", case="own slot", started=True)
     jobs.trigger_job(jid, "Follow up.")
     run_id = executions.latest_execution(jid)["id"]
     assert shutdown_replay.mark_replay_pending(jid, fire_owner=jobs.get_job(jid)["fire_claim"]["by"], run_id=run_id)
@@ -312,9 +296,8 @@ def test_a_fresh_run_now_outlives_the_slots_own_drained_run(home, clock, monkeyp
     assert jobs.get_job(jid)["state"] == "completed"
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
-def test_an_old_queued_run_now_does_not_take_a_slot_that_came_during_the_stop(home, clock, monkeypatch, pages, mode):  # health: allow F811 -- pytest fixtures
-    jid = _lost_run(home, clock, monkeypatch, mode=mode, lane="agent", case="run-now", started=True)
+def test_an_old_queued_run_now_does_not_take_a_slot_that_came_during_the_stop(home, clock, monkeypatch, pages):  # health: allow F811 -- pytest fixtures
+    jid = _lost_run(home, clock, monkeypatch, lane="agent", case="run-now", started=True)
     clock["now"] = datetime.fromisoformat(SLOT) - timedelta(minutes=7)
     jobs.trigger_job(jid, "The second one.")
     run_id = executions.latest_execution(jid)["id"]

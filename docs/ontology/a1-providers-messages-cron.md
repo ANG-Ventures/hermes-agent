@@ -86,7 +86,7 @@ sibling design notes that exist (D2, D3, D5, D7, D10), and the upstream context 
 ## 4. Rules for every slice
 
 **Switch.** D3 defines `hermes_cli/record_switch.py` with `mode(name) -> "off" | "shadow" | "on"`. A1 uses it with the names
-`lane_facts`, `message_origin`, `cron_outcome` and `cron_occurrences`. D3 describes it as reading the board owner's config. A1's names must be
+`lane_facts`, `message_origin`, `cron_outcome` and `cron_occurrences` (gone since t_35416e2d: the rows always decide). D3 describes it as reading the board owner's config. A1's names must be
 read from the active profile's config; D3-00 has to allow that. The context engine keeps its own setting, because it is also a separate plugin.
 
 - `off`: today's code. New columns may be filled but nothing reads them.
@@ -430,8 +430,8 @@ def prune(conn, *, keep_per_job=50) -> int                   # never prunes the 
 **Failed read.** Keep today's rule: `LedgerUnavailable` is raised. A recurring job may still fire, since a duplicate beats a silent skip. A one-shot must neither fire
 nor be retired.
 
-**Order:** C1 table. C2 shadow writes. C3 hold and replay modules. C4 the due scan reads it. C5 deletes the markers. **Switch:** `cron_occurrences`. Going back from `on` to
-`off` must fold open rows into the old fields; C4 owns that and its test.
+**Order:** C1 table. C2 shadow writes. C3 hold and replay modules. C4 the due scan reads it. C5 deletes the markers. **Switch:** none since t_35416e2d: the rows
+always decide. Only the json kill switch and `runtime-export --retire` still fold open rows into the old fields.
 
 **Deletable:** most of 541 lines of named functions in `cron/jobs.py`, and part of the 832 lines in `shutdown_replay.py`, `quota_hold.py`,
 `unreachable_retry.py` and `scheduler_shutdown_skip.py`. C5 measures; I did not trace each branch.

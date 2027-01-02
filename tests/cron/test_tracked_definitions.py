@@ -139,8 +139,6 @@ def test_a_run_now_survives_a_deploy_that_replaces_the_file(waiting):
 
 
 def test_a_restart_refire_with_no_slot_under_it_stays_out_of_the_file(tracked, monkeypatch):
-    (tracked.parent.parent / "config.yaml").write_text("records: {cron_occurrences: 'on'}\n")
-    monkeypatch.setattr(cj, "_occ_brought_up", set())
     now = {"now": datetime(2026, 12, 28, 8, tzinfo=timezone.utc)}
     monkeypatch.setattr(cj, "_hermes_now", lambda: now["now"])
     _store(tracked, DAILY)

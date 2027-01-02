@@ -299,15 +299,6 @@ records:
 
 `records.message_origin` controls how each profile distinguishes a person's messages from automated ones. `"off"` (the default) uses the existing wording and flags. `"shadow"` keeps that behavior and compares it with the stored origin. When the answers differ, Hermes logs `record_mismatch` once per key with IDs and both answers, never message text. `"on"` uses the stored origin when available. Do not set `"on"` until the transport update carries message origins through the entire request.
 
-`records.cron_occurrences` is per profile too. It keeps one row for each run a cron job owes, in that profile's `cron/runtime_state.db`: when it was due, why, and whether it is waiting, claimed, done or missed:
-
-```yaml
-records:
-  cron_occurrences: "off"
-```
-
-`"shadow"` writes these rows next to the job's own fields and logs `record_mismatch name=cron_occurrences` once for each job and field where the two disagree. The job's fields still decide what runs and when, and a row that fails to write is logged and never stops, delays or repeats a run. With `"on"` the rows decide. While they cannot be read, a recurring job runs by its own fields and a one-shot waits. A change takes effect without a restart.
-
 `records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
 
 ```yaml

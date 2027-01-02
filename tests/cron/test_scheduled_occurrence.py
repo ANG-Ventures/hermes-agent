@@ -157,17 +157,18 @@ def test_ledger_migration_and_completion_identity(tmp_path, monkeypatch):
         assert adopted is not None
         assert adopted['scheduled_instant'] == slot
 
-        # A runnable legacy wall-clock value cannot establish an exact UTC identity.
-        from datetime import timedelta
+        # A legacy wall-clock value is read in the profile's zone; its occurrence row gives the exact identity.
+        from datetime import UTC, timedelta
         from hermes_time import now
         naive = jobs.create_job(prompt='legacy', schedule='every 4h')
         rows = jobs.load_jobs()
         for item in rows:
             if item['id'] == naive['id']:
-                item['next_run_at'] = (now() - timedelta(minutes=10)).replace(tzinfo=None).isoformat()
+                at = now() - timedelta(minutes=10)
+                item['next_run_at'] = at.replace(tzinfo=None).isoformat()
         jobs.save_jobs(rows)
         due = next(item for item in jobs.get_due_jobs() if item['id'] == naive['id'])
-        assert due['_scheduled_instant'] is None
+        assert due['_scheduled_instant'] == at.astimezone(UTC).isoformat()
 
 
 def test_completion_before_occurrence_does_not_prove_slot_completed(tmp_path, monkeypatch):

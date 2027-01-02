@@ -29,7 +29,7 @@ def queued(job: dict[str, Any]) -> bool:
 
 
 def refire(job: dict[str, Any]) -> bool:
-    """A restart re-fire the due scan queued with ``records.cron_occurrences`` on: a run-now with no slot under it
+    """A restart re-fire the due scan queued: a run-now with no slot under it
     (``cron.jobs._apply_restart_requeue``). A run cut by a deploy leaves its cut on the job, not a count."""
     return queued(job) and job[RESTORE_KEY] is None and (
         bool(job.get("restart_requeue_count")) or skew_cuts.open_cut(job) is not None)

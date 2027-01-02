@@ -100,6 +100,13 @@ def _write_store(home, jobs):
                                 encoding="utf-8")
 
 
+def _forget_runs(home):
+    """These tests are about the runtime rows. The row of a run that is over keeps the database on its own
+    (test_occurrence_shadow.py)."""
+    with sqlite3.connect(_db(home)) as conn:
+        conn.execute("DELETE FROM occurrences WHERE state IN ('done', 'missed', 'cancelled')")
+
+
 def _snapshot(path):
     st = path.stat()
     return st.st_mtime_ns, st.st_ino, path.read_bytes()
@@ -304,6 +311,7 @@ def test_kill_switch_json_folds_rows_back(temp_home, monkeypatch):
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="ks")
     assert cj.claim_job_for_fire(created["id"]) is True
+    _forget_runs(temp_home)
     monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
     rec = cj.get_job(created["id"])
     assert rec["fire_claim"]["by"]
@@ -323,6 +331,7 @@ def test_cli_runtime_export(temp_home, capsys):
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="cli")
     assert cj.claim_job_for_fire(created["id"]) is True
+    _forget_runs(temp_home)
     assert cron_runtime_export(None) == 0  # --to-json alone: fold, keep the db
     assert "1 job(s)" in capsys.readouterr().out
     assert _db(temp_home).exists()
@@ -479,6 +488,7 @@ def test_unlocked_load_retries_when_definitions_change_between_reads(temp_home, 
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="race")
     assert cj.claim_job_for_fire(created["id"]) is True
+    _forget_runs(temp_home)
     real_read = cj._read_runtime_rows
     fired = []
 
@@ -741,6 +751,7 @@ def test_export_rolls_forward_pending_generation_first(temp_home):
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="pend-exp")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     _stage_crashed_generation(temp_home, created["id"], "next_run_at", "2099-01-01T00:00:00+00:00")
     cj.export_runtime_to_json()
     assert _raw(temp_home, created["id"])["next_run_at"] == "2099-01-01T00:00:00+00:00"
@@ -1272,6 +1283,7 @@ def test_export_lists_orphan_rows_and_keeps_them_in_db(temp_home, caplog):
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="kept")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     orphan = {"last_status": "ok", "repeat.completed": 4}
     rs.write_rows(temp_home / "cron", {"gone0000abcd": orphan})
     with caplog.at_level("WARNING"):
@@ -1624,6 +1636,7 @@ def test_retire_refuses_on_unreadable_row(temp_home):
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="bad-row")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     with sqlite3.connect(_db(temp_home)) as conn:
         conn.execute("UPDATE job_runtime SET fields='{not json' WHERE job_id=?", (created["id"],))
     before = _snapshot(_jobs_file(temp_home))
@@ -1940,6 +1953,7 @@ def test_degraded_lock_refuses_retire_on_every_path(temp_home, monkeypatch):
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="r1-retire")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     rs.write_rows(temp_home / "cron", {created["id"]: {"last_status": "from-row"}})
     before = _snapshot(_jobs_file(temp_home))
     with monkeypatch.context() as mp:
@@ -2264,6 +2278,7 @@ def test_retire_keeps_db_when_a_row_changed_after_the_export_snapshot(temp_home,
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="cas")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     real_write = cj._write_definitions_file
     calls = []
 
@@ -2384,6 +2399,7 @@ def _r3_store(temp_home):
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="r3")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     rs.write_rows(temp_home / "cron", {created["id"]: {"last_status": "from-row"}})
     return created["id"]
 
@@ -2497,6 +2513,7 @@ def test_retire_keeps_db_when_a_new_row_appeared_after_the_export_snapshot(temp_
     a = cj.create_job(prompt="x", schedule="every 5m", name="a")
     b = cj.create_job(prompt="y", schedule="every 5m", name="b")
     cj.mark_job_run(a["id"], True)
+    _forget_runs(temp_home)
     with rs.connect(temp_home / "cron") as conn:
         conn.execute("DELETE FROM job_runtime WHERE job_id=?", (b["id"],))
         conn.commit()
@@ -2504,17 +2521,17 @@ def test_retire_keeps_db_when_a_new_row_appeared_after_the_export_snapshot(temp_
 
     def write_then_sibling_adds_b(defs, **kw):
         real_write(defs, **kw)
-        rs.write_rows(temp_home / "cron", {b["id"]: {"next_run_at": "2030-01-01T13:00:00+00:00"}})
+        rs.write_rows(temp_home / "cron", {b["id"]: {"last_status": "sibling"}})
 
     monkeypatch.setattr(cj, "_write_definitions_file", write_then_sibling_adds_b)
     with pytest.raises(cj.RuntimeRetireRefused, match="appeared while exporting"):
         cj.export_runtime_to_json(retire=True)
     assert _db(temp_home).exists()
     with rs.connect(temp_home / "cron") as conn:
-        assert rs.read_row(conn, b["id"]) == {"next_run_at": "2030-01-01T13:00:00+00:00"}
+        assert rs.read_row(conn, b["id"]) == {"last_status": "sibling"}
     monkeypatch.setattr(cj, "_write_definitions_file", real_write)
     assert cj.export_runtime_to_json(retire=True, keep_orphans=True) >= 1
-    assert _db(temp_home).exists() or _raw(temp_home, b["id"])["next_run_at"] == "2030-01-01T13:00:00+00:00"
+    assert _db(temp_home).exists() or _raw(temp_home, b["id"])["last_status"] == "sibling"
 
 
 def test_stale_mirror_publication_is_not_certified(temp_home):
@@ -2562,6 +2579,7 @@ def test_runtime_write_after_its_row_was_folded_keeps_unrelated_fields(temp_home
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="fold-race")
     cj.mark_job_run(created["id"], False, error="boom")
+    _forget_runs(temp_home)
     with rs.connect(temp_home / "cron") as conn:
         before = rs.read_row(conn, created["id"])
     assert before.get("next_run_at") and before.get("last_error") == "boom"
@@ -2636,6 +2654,7 @@ def test_retire_drop_is_inside_the_empty_check_transaction(temp_home, monkeypatc
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="txn")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     child_src = (
         "import os, sys\n"
         "os.environ['HERMES_HOME'] = sys.argv[1]\n"
@@ -2678,6 +2697,7 @@ def test_full_save_after_its_row_was_folded_keeps_the_folded_values(temp_home, m
         frozen = copy.deepcopy(cj._jobs_lock_state.load_baseline)
         # another PROCESS updates last_error and exports with retire (its own lock section)
         cj.mark_job_run(created["id"], False, error="newer")
+        _forget_runs(temp_home)
         cj.export_runtime_to_json(retire=True)
         assert not _db(temp_home).exists()
         cj._jobs_lock_state.load_baseline = frozen  # ours is unchanged by the other process
@@ -2765,6 +2785,7 @@ def test_fold_race_recovery_applies_to_an_empty_baseline_row(temp_home, monkeypa
 
     def fn(jobs, idx, job):
         cj.mark_job_run(created["id"], True)  # lock holder writes last_run_at ...
+        _forget_runs(temp_home)
         cj.export_runtime_to_json(retire=True)  # ... and exports with retire
         job["next_run_at"] = "2030-01-01T00:00:00+00:00"
         cj.save_jobs(jobs)
@@ -2857,6 +2878,7 @@ def test_r4_closes_round17_mid_export_sibling_write(temp_home, monkeypatch):
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="r17")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     child_src = (
         "import os, sys\n"
         "os.environ['HERMES_HOME'] = sys.argv[1]\n"
@@ -2894,6 +2916,7 @@ def test_orphans_only_cache_requires_every_remaining_row_to_be_undefined(temp_ho
 
     a = cj.create_job(prompt="x", schedule="every 5m", name="a")
     cj.mark_job_run(a["id"], True)
+    _forget_runs(temp_home)
     real_retire = cj._retire_runtime_rows
 
     def sibling_changes_a_mid_export(conn, texts):
@@ -2977,6 +3000,7 @@ def test_export_rows_stay_authoritative_through_the_shrink_merge(temp_home, monk
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="finite", repeat=5)
     cj.mark_job_run(created["id"], True); cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     cj.maybe_flush_runtime_mirror(force=True)
     store = cj._current_cron_store()
     real_merge = cj._merge_unexpected_disk_jobs
@@ -3008,6 +3032,7 @@ def test_retire_drops_the_database_after_its_connection_closes(temp_home, monkey
 
     created = cj.create_job(prompt="x", schedule="every 5m", name="win")
     cj.mark_job_run(created["id"], True)
+    _forget_runs(temp_home)
     open_conns = []
     real_connect = sqlite3.connect
 

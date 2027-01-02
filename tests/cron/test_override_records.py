@@ -990,6 +990,8 @@ def _due(path):
     past = (cj._hermes_now() - cj.timedelta(seconds=5)).isoformat()
     for job in cj.load_jobs():
         rs.write_rows(path.parent, {job["id"]: {"next_run_at": past}})
+    with rs.transaction(path.parent) as conn:
+        conn.execute("DELETE FROM mirror_state WHERE k GLOB 'occ:*'")  # the fields decide
     return {j["id"] for j in cj.get_due_jobs()}
 
 

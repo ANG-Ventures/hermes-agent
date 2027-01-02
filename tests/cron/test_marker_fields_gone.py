@@ -1,11 +1,11 @@
-"""On-mode scans take dispatch slots and expression identity from occurrences."""
+"""Scans take dispatch slots and expression identity from occurrences."""
 import json
 from datetime import timedelta, timezone
 
 import pytest
 
 from cron import executions, jobs, runtime_state, shutdown_replay
-from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql, _switch
+from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql
 from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
 
 
@@ -17,7 +17,6 @@ def clean(home):
 
 
 def test_edit(home, clock, monkeypatch):
-    _switch(home, 'on')
     jid = _job()
     jobs.get_due_jobs()
     path = home / 'cron/jobs.json'
@@ -32,7 +31,6 @@ def test_edit(home, clock, monkeypatch):
 
 
 def test_dispatch_gap(home, clock, monkeypatch):
-    _switch(home, 'on')
     jid = _job()
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -51,7 +49,6 @@ def test_dispatch_gap(home, clock, monkeypatch):
 @pytest.mark.parametrize('started', [False, True])
 @pytest.mark.parametrize('offset', [0, -8])
 def test_boot_after_claim(home, clock, monkeypatch, started, offset, quota):
-    _switch(home, 'on')
     clock['now'] = clock['now'].replace(tzinfo=timezone(timedelta(hours=offset)))
     jid = _job()
     clock['now'] += timedelta(hours=1)
@@ -92,7 +89,6 @@ def test_boot_after_claim(home, clock, monkeypatch, started, offset, quota):
 
 
 def test_manual_hold_restart(home, clock):
-    _switch(home, 'on')
     jid = _job()
     jobs.trigger_job(jid, extra_prompt='one fire')
     clean(home)
@@ -174,7 +170,6 @@ REFUSALS = {  # what the boot finds beside the claim, by case
 @pytest.mark.parametrize('case', ['none', *REFUSALS, 'other slot', 'other source', 'one-shot'])
 def test_boot_restores_only_an_exact_unstarted_attempt(home, clock, monkeypatch, pages, case):
     """Each refusal releases the claim and pages, and does not put the slot back. 'none' is the control."""
-    _switch(home, 'on')
     jid = _job(schedule=SLOT) if case == 'one-shot' else _job()
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -200,12 +195,10 @@ def test_boot_restores_only_an_exact_unstarted_attempt(home, clock, monkeypatch,
         assert _dispatch() == ([jid] if case == 'none' else [])
 
 
-@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
 @pytest.mark.parametrize('started', [False, True])
-def test_a_one_shot_paged_for_a_re_run_by_hand_does_not_also_run_by_itself(home, clock, monkeypatch, pages, mode, started):  # health: allow F811 -- pytest fixtures
+def test_a_one_shot_paged_for_a_re_run_by_hand_does_not_also_run_by_itself(home, clock, monkeypatch, pages, started):  # health: allow F811 -- pytest fixtures
     from cron.scheduler_provider import InProcessCronScheduler
 
-    _switch(home, mode)
     jid = _job(schedule=SLOT)
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -213,7 +206,6 @@ def test_a_one_shot_paged_for_a_re_run_by_hand_does_not_also_run_by_itself(home,
     if started:
         executions.mark_execution_running(attempt)
     monkeypatch.setattr(executions, '_PROCESS_ID', 'the next boot')
-    monkeypatch.setattr(jobs, '_occ_brought_up', set())
     assert InProcessCronScheduler().recover_interrupted() == 1
     assert len(pages) == 1
     job = jobs.get_job(jid)
@@ -226,7 +218,6 @@ def test_a_one_shot_paged_for_a_re_run_by_hand_does_not_also_run_by_itself(home,
 
 def _boot(monkeypatch, name):
     monkeypatch.setattr(executions, '_PROCESS_ID', name)
-    monkeypatch.setattr(jobs, '_occ_brought_up', set())
 
 
 def _reap_from_the_cli():
@@ -235,14 +226,12 @@ def _reap_from_the_cli():
     cronjob_tools._reap_stale_executions('another job')  # the first step of `hermes cron run <any job>`
 
 
-@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
 @pytest.mark.parametrize('case', ['reconcile raises', 'killed before reconcile', '200 newer attempts', 'handoff pending',
                                   'swept before boot', 'swept by the cli'])
-def test_a_paged_one_shot_is_retired_whatever_the_rest_of_the_boot_does(home, clock, monkeypatch, pages, mode, case):  # health: allow F811 -- pytest fixtures
+def test_a_paged_one_shot_is_retired_whatever_the_rest_of_the_boot_does(home, clock, monkeypatch, pages, case):  # health: allow F811 -- pytest fixtures
     """The retire is in the save of the page, so it needs neither the ledger sweep nor the reconcile after it."""
     from cron.scheduler_provider import InProcessCronScheduler
 
-    _switch(home, mode)
     jid = _job(schedule=SLOT)
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -280,7 +269,6 @@ def test_a_paged_one_shot_is_retired_whatever_the_rest_of_the_boot_does(home, cl
 
 
 def test_a_run_now_that_died_before_its_one_shot_was_due_leaves_the_slot(home, clock, monkeypatch, pages):  # health: allow F811 -- pytest fixtures
-    _switch(home, 'on')
     jid = _job(schedule=SLOT)
     assert jobs.claim_job_for_fire(jid, manual=True, return_job=True)
     assert shutdown_replay.release_orphaned_claims() == [jid]
@@ -291,7 +279,6 @@ def test_a_run_now_that_died_before_its_one_shot_was_due_leaves_the_slot(home, c
 
 
 def test_boot_leaves_a_claim_whose_newest_attempt_is_live(home, clock, monkeypatch, pages):
-    _switch(home, 'on')
     jid = _job()
     clock['now'] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -302,7 +289,6 @@ def test_boot_leaves_a_claim_whose_newest_attempt_is_live(home, clock, monkeypat
 
 
 def test_a_start_that_dies_on_every_boot_is_handed_out_twice(home, clock, monkeypatch, pages):
-    _switch(home, 'on')
     jid = _job()
     clock['now'] += timedelta(hours=1)
     handed = 0
@@ -310,7 +296,6 @@ def test_a_start_that_dies_on_every_boot_is_handed_out_twice(home, clock, monkey
         if _dispatch() == [jid]:
             handed += 1
             _die_after_claim(monkeypatch, jid)
-        monkeypatch.setattr(jobs, '_occ_brought_up', set())
         shutdown_replay.release_orphaned_claims()
         clock['now'] += timedelta(minutes=2)
     assert (handed, len(pages)) == (2, 1)

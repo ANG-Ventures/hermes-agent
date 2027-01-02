@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 
 from cron import executions, jobs, occurrence_store, runtime_state, store_pair
-from tests.cron.test_occurrence_shadow import _claim, _job, _switch
+from tests.cron.test_occurrence_shadow import _claim, _job
 from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
 
 
@@ -162,7 +162,6 @@ def damage(home):
 
 
 def test_finished_and_unsafe_control(home, clock, tmp_path):
-    _switch(home, 'on')
     at = clock['now'] + timedelta(hours=1)
     jid = _job(schedule=at.isoformat())
     assert not jobs.get_due_jobs()
@@ -188,7 +187,6 @@ def test_finished_and_unsafe_control(home, clock, tmp_path):
 
 
 def test_recurring_resumes_after_latest(home, clock, tmp_path):
-    _switch(home, 'on')
     jid = _job(schedule='every 1h')
     backup = snapshot(home, tmp_path)
     for _ in range(2):
@@ -202,7 +200,6 @@ def test_recurring_resumes_after_latest(home, clock, tmp_path):
 
 @pytest.mark.parametrize('definitions_only', [False, True])
 def test_new_manual_after_snapshot(home, clock, tmp_path, monkeypatch, definitions_only):
-    _switch(home, 'on')
     monkeypatch.setenv('HERMES_CRON_DEFINITIONS_ONLY', str(int(definitions_only)))
     jid = _job(schedule='every 1h')
     backup = snapshot(home, tmp_path)
@@ -220,7 +217,6 @@ def test_new_manual_after_snapshot(home, clock, tmp_path, monkeypatch, definitio
 
 
 def test_changed_interval(home, clock, tmp_path):
-    _switch(home, 'on')
     jid = _job(schedule='every 1h')
     backup = snapshot(home, tmp_path)
     clock['now'] += timedelta(hours=1)
@@ -237,7 +233,6 @@ def test_changed_interval(home, clock, tmp_path):
 
 
 def test_manual_final_does_not_finish_scheduled_sibling(home, clock, tmp_path):
-    _switch(home, 'on')
     at = clock['now'].isoformat()
     jid = _job(schedule=at)
     eid = executions.create_execution(jid, source='builtin', scheduled_instant=at)['id']
@@ -255,7 +250,6 @@ def test_manual_final_does_not_finish_scheduled_sibling(home, clock, tmp_path):
 
 
 def test_unproven_slots_are_paused(home, clock, tmp_path):
-    _switch(home, 'on')
     at = clock['now'] + timedelta(hours=1)
     once = _job(schedule=at.isoformat())
     manual = _job(name='manual')
@@ -271,7 +265,6 @@ def test_unproven_slots_are_paused(home, clock, tmp_path):
 
 
 def test_final_receipt_survives_later_claim(home, clock, tmp_path):
-    _switch(home, 'on')
     at = clock['now'] + timedelta(hours=1)
     jid = _job(schedule=at.isoformat())
     backup = snapshot(home, tmp_path)
@@ -285,7 +278,6 @@ def test_final_receipt_survives_later_claim(home, clock, tmp_path):
 
 
 def test_manual_sibling_keeps_prompt_and_restore(home, clock, tmp_path):
-    _switch(home, 'on')
     jid = _job(schedule='every 1h')
     jobs.trigger_job(jid, extra_prompt='review me')
     backup = snapshot(home, tmp_path)
@@ -303,7 +295,6 @@ def test_manual_sibling_keeps_prompt_and_restore(home, clock, tmp_path):
 
 
 def test_refuse_override_loss_before_moving_files(home, clock, tmp_path, monkeypatch):
-    _switch(home, 'on')
     (home / '.env').write_text('HERMES_CRON_OVERRIDES=only\nHERMES_CRON_DEFINITIONS_ONLY=1\n')
     monkeypatch.setenv('HERMES_CRON_OVERRIDES', 'only')
     monkeypatch.setenv('HERMES_CRON_DEFINITIONS_ONLY', '1')
@@ -319,7 +310,6 @@ def test_refuse_override_loss_before_moving_files(home, clock, tmp_path, monkeyp
 
 @pytest.mark.parametrize('started', [False, True])
 def test_rearmed_once_keeps_live_slot(home, clock, tmp_path, started):
-    _switch(home, 'on')
     at = clock['now'] + timedelta(hours=1)
     jid = _job(schedule=at.isoformat())
     backup = snapshot(home, tmp_path)
@@ -346,7 +336,6 @@ def test_rearmed_once_keeps_live_slot(home, clock, tmp_path, started):
 
 
 def test_old_final_cannot_prove_replay(home, clock, tmp_path):
-    _switch(home, 'on')
     at = clock['now'].isoformat()
     jid = _job(schedule=at)
     eid = executions.create_execution(jid, source='builtin', scheduled_instant=at)['id']
@@ -365,7 +354,6 @@ def test_old_final_cannot_prove_replay(home, clock, tmp_path):
 
 
 def test_a_receipt_of_the_scheduled_run_does_not_finish_a_manual_sibling(home, clock, tmp_path):
-    _switch(home, 'on')
     at = clock['now'].isoformat()
     jid = _job(schedule=at)
     eid = executions.create_execution(jid, source='builtin', scheduled_instant=at)['id']
@@ -380,7 +368,6 @@ def test_a_receipt_of_the_scheduled_run_does_not_finish_a_manual_sibling(home, c
 
 
 def test_a_manual_run_does_not_finish_a_moved_once(home, clock, tmp_path):
-    _switch(home, 'on')
     at = clock['now'] + timedelta(hours=1)
     jid = _job(schedule=at.isoformat())
     backup = snapshot(home, tmp_path)
@@ -396,7 +383,6 @@ def test_a_manual_run_does_not_finish_a_moved_once(home, clock, tmp_path):
 
 
 def test_an_owed_restart_requeue_is_held(home, clock, tmp_path):
-    _switch(home, 'on')
     jid = _job(schedule='every 1h')
     backup = snapshot(home, tmp_path)
     clock['now'] += timedelta(hours=1)

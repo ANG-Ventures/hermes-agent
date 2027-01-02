@@ -8,7 +8,7 @@ import sys
 import tarfile
 import uuid
 from argparse import Namespace
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +17,7 @@ import pytest
 from cron import executions, extra_fire, jobs, occurrence_store, shutdown_replay, store_pair
 from cron import runtime_state as rs
 from tests.cron import test_occurrence_shadow as shadow
-from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _switch
+from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _no_rows
 
 clock, fresh_process = shadow.clock, shadow.fresh_process  # its fixtures
 KEY = occurrence_store.SNAPSHOT_KEY
@@ -34,15 +34,13 @@ def home(tmp_path, monkeypatch):
     (path / "cron").mkdir(parents=True)
     monkeypatch.delenv("HERMES_CRON_RUNTIME_STATE", raising=False)
     _enter(monkeypatch, path)
-    _switch(path, "on")
     return path
 
 
 def _enter(monkeypatch, home):
     """A new process of *home*."""
     monkeypatch.setenv("HERMES_HOME", str(home))
-    for name in ("_occ_said", "_occ_brought_up"):
-        monkeypatch.setattr(jobs, name, set())
+    monkeypatch.setattr(jobs, "_occ_said", set())
 
 
 def _table(home):
@@ -179,7 +177,6 @@ def _by_file(monkeypatch, home, tmp_path):
     store_pair.capture(home, stage / "cron")
     store_pair.scrub(stage)
     (target / "cron").mkdir(parents=True)
-    _switch(target, "on")
     _enter(monkeypatch, target)
     _job(name="was here")
     member = stage / "cron" / "jobs.json"
@@ -193,7 +190,6 @@ def _by_full_backup(monkeypatch, home, tmp_path):
     stage, target = tmp_path / "stage", tmp_path / "q"
     store_pair.capture(home, stage / "cron")
     (target / "cron").mkdir(parents=True)
-    _switch(target, "on")
     store_pair.restore(stage / "cron", target)
     return target
 
@@ -211,24 +207,9 @@ def test_what_a_store_owes_is_run_as_often_and_when_it_would_have_been(home, clo
     assert _fires(monkeypatch, target, clock) == expected
 
 
-@pytest.mark.parametrize("mode", ["off", "shadow"])
-@pytest.mark.parametrize("owe", [_quota_recovery, _manual, _requeued, _row_ahead_of_its_field])
-def test_the_importer_may_have_the_rows_switched_off(home, clock, monkeypatch, tmp_path, owe, mode):
-    """Rollback: its first scan folds the rows into the fields, as the source's own would."""
-    owe(clock, monkeypatch)
-    target = _by_profile(monkeypatch, home, tmp_path)
-    def slots(home):
-        _switch(home, mode)
-        _enter(monkeypatch, home)
-        due = jobs.get_due_jobs()
-        return [(job["id"], job["next_run_at"]) for job in due], [
-            {k: v for k, v in job.items() if k not in ("last_dispatch", "pending_slot")} for job in jobs.load_jobs()]
-    assert slots(target) == slots(home)
-
-
 def test_a_store_without_occurrences_exports_as_before(home, clock, tmp_path):
-    _switch(home, "off")
     _job()
+    _no_rows(home)
     store_pair.capture(home, tmp_path / "stage" / "cron")
     store_pair.scrub(tmp_path / "stage")
     store_pair.scrub(tmp_path / "stage", what="import")
@@ -275,7 +256,6 @@ def test_a_paused_backup_of_open_occurrences(home, clock, monkeypatch, tmp_path,
     assert policy.pause_staged_pair(stage, names, home) == ["jobs.json"]
     assert names == ["j"]
     (target / "cron").mkdir(parents=True)
-    _switch(target, "on")
     store_pair.restore_members({"jobs.json": lambda: open(stage / "cron" / "jobs.json", "rb")}, target)
     assert {row[0] for row in _table(target)[0]} >= {row[0] for row in _table(home)[0] if row[1] == users}
     assert _fires(monkeypatch, target, clock) == []
@@ -300,7 +280,6 @@ def test_an_import_that_pauses_keeps_the_occurrences(home, clock, monkeypatch, t
     store_pair.capture(home, stage / "cron")
     store_pair.scrub(stage)
     (target / "cron").mkdir(parents=True)
-    _switch(target, "on")
     store_pair.restore_members({"jobs.json": lambda: open(stage / "cron" / "jobs.json", "rb")}, target,
                                prepare=policy._pause_store)
     assert {row[0] for row in _table(target)[0]} == before
@@ -727,6 +706,7 @@ def test_a_backup_and_an_import_through_the_commands(home, clock, monkeypatch, t
     from hermes_cli.backup import run_backup, run_import
 
     home = home.rename(tmp_path / "plain")  # under profiles/ it would be a part of the backup of its root
+    (home / "config.yaml").write_text("{}\n")  # what makes it a home to the import
     _enter(monkeypatch, home)
     _quota_recovery(clock, monkeypatch)
     jobs.trigger_job(asked := _job(name="asked"), extra_prompt="only today")
