@@ -7,7 +7,7 @@ import os
 import sqlite3
 import sys
 import time
-from typing import Any, MutableMapping, Optional
+from typing import Any, Callable, MutableMapping, Optional
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY, steer_origin_names
 from session_rules.origin import reading
 from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
@@ -380,12 +380,14 @@ def append_message(
     api_content: Optional[str] = None, display_kind: Optional[str] = None,
     display_metadata: Optional[dict[str, Any]] = None, compression_lock_holder: Optional[str] = None,
     turn_lease_holder: Optional[str] = None, turn_lease_ttl_seconds: float = 300.0,
-    message_uid: Optional[str] = None, origin: Optional[str] = None) -> int:
+    message_uid: Optional[str] = None, origin: Optional[str] = None,
+    unless: Optional[Callable[[Any], bool]] = None) -> int:
     """Append one message; returns the row id and bumps the session counters. ``platform_message_id``:
     the platform's own id. ``api_content``: byte-fidelity sidecar, the exact string sent to the API when
     it differed from ``content``, stored as sent except lone surrogates. ``message_uid``: the id a caller
     that keeps the message as a live dict already stamped on it (``stamp_message_uid``); minted when
-    absent, but then only the row carries it. ``origin``: who wrote it (``session_rules.origin``)."""
+    absent, but then only the row carries it. ``origin``: who wrote it (``session_rules.origin``).
+    ``unless``: asked in the insert's own transaction; when it says so nothing is written and the answer is 0."""
     msg = dict(locals())  # every keyword above is a message-dict field of the same name
     # Encode outside the write txn (display metadata first: log-order parity).
     msg["display_metadata"] = _encode_display_metadata(display_metadata)
@@ -398,6 +400,8 @@ def append_message(
     def _do(conn):
         _check_transcript_write_guards(holder, conn, session_id, compression_lock_holder,
             turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
+        if unless is not None and unless(conn):
+            return 0
         msg_id = conn.execute(_INSERT_MESSAGE_SQL, params).lastrowid
         _new_occurrence_slot(conn, msg_id)
         _bump_session_counters(conn, session_id, 1, _tool_calls_count(tool_calls), unit=True)
@@ -2143,26 +2147,6 @@ def message_count(holder: StoreHolder, session_id: str | None = None) -> int:
            f"SELECT (SELECT COUNT(*) FROM messages) - ({DELETED_ROWS_COUNT_SQL})")
     row = holder._read_one(sql, (session_id,) if session_id else ())
     return int(row[0]) if row is not None else 0
-
-
-def has_gateway_input_owner(holder: StoreHolder, session_id: str, owner: str, taken_back: bool = False) -> bool:
-    """Probe the accepted-input marker without allocating message bodies or archives; *taken_back*: also on inactive rows."""
-    return holder._read_one(
-        "SELECT 1 FROM messages WHERE session_id = ? AND role = 'user' "
-        f"AND observed = 0 {'' if taken_back else 'AND (active = 1 OR compacted = 1) '}"
-        "AND CASE WHEN json_valid(display_metadata) "
-        "THEN json_extract(display_metadata, '$.gateway_input_owner') END = ? LIMIT 1",
-        (session_id, owner)) is not None
-
-
-def gateway_input_owner_row(holder: StoreHolder, session_id: str, owner: str) -> Optional[int]:
-    """Row id of the newest active, unobserved ``user`` row carrying the accepted-input marker, or ``None``."""
-    row = holder._read_one(
-        "SELECT id FROM messages WHERE session_id = ? AND role = 'user' AND observed = 0 AND active = 1 "
-        "AND CASE WHEN json_valid(display_metadata) "
-        "THEN json_extract(display_metadata, '$.gateway_input_owner') END = ? ORDER BY id DESC LIMIT 1",
-        (session_id, owner))
-    return None if row is None else int(row[0])
 
 
 def has_platform_message_id(holder: StoreHolder, session_id: str, platform_message_id: str,

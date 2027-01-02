@@ -113,11 +113,12 @@ def test_a_follow_up_that_ends_in_an_error_is_one_row(tmp_path, monkeypatch, tex
     assert PARTIAL_FAILED_TURN_NOTICE in reply
 
 
-def test_a_follow_up_is_recorded_when_the_look_for_its_row_fails(tmp_path, monkeypatch):
-    """The contention that failed the follow-up fails the error reply's look too."""
+@pytest.mark.parametrize("began", [False, True], ids=["before it began", "after its row was written"])
+def test_a_follow_up_is_one_row_when_the_look_for_it_fails(tmp_path, monkeypatch, began):
+    """The contention that failed the follow-up fails the error reply's look too: the write looks again."""
     def look(session_id, *_args, **_kwargs):
         raise TranscriptReadError(session_id)
-    rows, *_ = _turn(tmp_path, monkeypatch, ["one", "two"], fails="two", look=look)
+    rows, *_ = _turn(tmp_path, monkeypatch, ["one", "two"], fails="two", look=look, began=began)
     assert rows == _answered("one") + _failed("two")
 
 

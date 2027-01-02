@@ -156,6 +156,39 @@ def test_failure_owner_follows_only_live_lineage_markers(tmp_path):
     asyncio.run(check())
 
 
+def test_an_error_after_the_chat_was_reset_leaves_the_message_in_the_session_that_has_it(tmp_path):
+    """A conversation that could not be compressed is reset before its turn ends (``_hmwa_compression_exhaustion_reset``).
+    An error after that is replied to with the new session's entry, and the message is in the old one."""
+    import asyncio
+    from gateway.config import GatewayConfig, Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import SessionSource, SessionStore
+
+    async def check():
+        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        runner = object.__new__(GatewayRunner)
+        runner.session_store = store
+
+        async def stop_typing(event, source):
+            return None
+        runner._hmwa_stop_typing_for_turn = stop_typing
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id="reset", user_id="u")
+        entry = store.get_or_create_session(source)
+        old = entry.session_id
+        db = store._persistence_for_session_id(old)
+        _append(db, old, "user", "same", display_metadata={"gateway_input_owner": "o"})
+        fresh = store.reset_session(entry.session_key)
+        assert fresh.session_id != old
+        prepared = runner._PreparedTurn([], "", "same", None, None, None, old, "o")
+        await runner._hmwa_agent_error_reply(RuntimeError("after the reset"), MessageEvent(text="same", source=source),
+                                             source, fresh, fresh.session_key, prepared)
+        assert transcript_rows(db, fresh.session_id) == []
+        close_stores_under(db.scope.profile_dir)
+
+    asyncio.run(check())
+
+
 def test_context_overflow_exception_persists_nothing(tmp_path):
     """Exception-path overflow (400/500 on a long session) must not write the user row or a
     boundary — the same no-grow rule as the persist path (#1630)."""
