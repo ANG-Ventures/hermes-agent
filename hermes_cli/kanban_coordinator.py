@@ -110,14 +110,19 @@ CHAT_ENV = tuple("HERMES_SESSION_" + name for name in (
 # Verbs that are one request and one answer about the board, with every input in argv, stdin or a carried file.
 # Only these are sent to the board's home. Any other verb works on the files or processes of the computer it is typed
 # on (a dispatcher, a workspace sweep, an export to a local path, a stream), so away from the board it is refused
-# with the command to run there; a verb added later is refused until it is listed here.
+# with the command to run there; a verb added later is refused until it is listed here. Of a listed verb the forms
+# ``kanban_host_forms.stays_here`` names are refused too. ``admit`` and ``dispatch`` start workers as the board's own
+# dispatcher does, so they belong where it runs. ``linear-sync`` is left out: a pass has no time limit of ours.
 FORWARDED_VERBS = frozenset({
     "create", "swarm", "list", "ls", "show", "locate", "pins", "assign", "set-model", "lane-model", "reclaim",
     "reassign", "diagnostics", "diag", "allocation", "placement-holds", "dispatch-pause", "dispatch-resume", "link",
     "unlink", "comment", "attach", "attachments", "attach-rm", "complete", "priority", "edit", "update", "block",
     "schedule", "unblock", "requeue", "reopen", "request-review", "request-changes", "sendback", "promote",
     "triage-resolve", "archive", "studio-override", "stats", "notify-subscribe", "notify-list", "notify-unsubscribe",
-    "log", "runs", "heartbeat", "context", "assignees", "obligation", "home-lint"})
+    "log", "runs", "heartbeat", "context", "assignees", "obligation", "home-lint", "records", "admit", "rehome",
+    "claim", "dispatch", "boards", "resource"})
+# Run here, with the board's rows asked from its home: this one also reads this computer's sessions, costs and documents.
+ASKING_VERBS = frozenset({"session-closeout"})
 LOCAL_VERBS = frozenset({"clone", "base-check"})     # git on this computer; they read no board
 CARRIED_MAX = 25 * 1024 * 1024                      # one --body-file or attached file sent with a forwarded call
 AT_PATH_FLAGS = {"--json": "json_input", "--coverage": "coverage"}     # flag -> argparse dest; the value may be @PATH
@@ -149,6 +154,7 @@ READERS = {
     "events": "hermes_cli.kanban_coordinator:board_events",
     "board-live": "hermes_cli.kanban_coordinator:board_live",
     "home-files": "hermes_cli.kanban_home_files:taken",
+    "closeout-rows": "hermes_cli.kanban_session_closeout:home_rows",
 }
 
 _own_move: ContextVar[bool] = ContextVar("kanban_coordinator_own_move", default=False)
@@ -1308,6 +1314,21 @@ def _caller_chats(session: Optional[str]) -> dict:
     return {session: ids} if ids else {}
 
 
+def _named_homes(args: argparse.Namespace) -> dict:
+    """``{session: what names its chat}`` for the session ``--session`` names (``rehome``, ``edit``, ``create``): the
+    gateway here writes the session store, and the board's home has none of it. ``error``: it could not be read."""
+    from gateway.kanban_home_route import SessionLookupError, read_session_row
+    from hermes_cli import kanban_db as kb
+    sid = str(getattr(args, "session", None) or "").strip()
+    if not sid or kb.is_operator_home(sid) or sid.lower() == "none":
+        return {}
+    try:
+        row = read_session_row(sid)
+    except SessionLookupError as exc:
+        return {sid: {"error": str(exc)}}
+    return {sid: {"row": row and {k: row.get(k) for k in ("id", "session_key", "origin_json", "ended_at", "archived")}}}
+
+
 def _caller(session: Optional[str] = None) -> dict:
     """What a forwarded call says about its caller. ``hand``: a person typed it (this side's terminal is not there)."""
     from hermes_cli import kanban_db as kb
@@ -1318,8 +1339,10 @@ def _caller(session: Optional[str] = None) -> dict:
 def _as_caller(payload: dict) -> None:
     """This process answers for the caller: what the caller did not send is unset, not this computer's own."""
     global vouched_sessions
+    from gateway import kanban_home_route
     from hermes_cli import kanban_db as kb, kanban_db_notify as kbn
     env = payload.get("env") or {}
+    kanban_home_route.forwarded_rows = dict(payload.get("homes") or {})
     kbn.forwarded_chats = {sid: tuple(ids) for sid, ids in (payload.get("chats") or {}).items()}
     kb.HAND_TYPED_SLASH.set(bool(payload.get("hand")))
     vouched_sessions = frozenset(payload.get("sessions") or ())
@@ -1331,14 +1354,17 @@ def _as_caller(payload: dict) -> None:
     execution.enter_process_from_env()  # it was entered from this computer's own variables
 
 
-def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
+def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool, args: Optional[argparse.Namespace] = None) -> str:
     """Why a call made here does not go to the board's home, or "" when it does."""
+    from hermes_cli.kanban_host_forms import stays_here
     from agent.delegation_context import is_delegated_child_context, is_delegated_child_process_context
     if pointer.state == MOVING or not pointer.ssh:
         return pointer.line()
-    if verb and verb not in FORWARDED_VERBS:
-        return (f"{pointer.line()}; `kanban {verb}` works on the files or processes of the computer it runs on and "
-                f"is not sent there. On {pointer.home}: {pointer.remote_cmd} kanban {verb} ...")
+    form = (verb, "works on the files or processes of the computer it runs on") if verb and verb not in FORWARDED_VERBS \
+        else stays_here(args) if args is not None else None
+    if form:
+        return (f"{pointer.line()}; `kanban {form[0]}` {form[1]} and is not sent there. On {pointer.home} "
+                f"(ssh {pointer.ssh}): {pointer.remote_cmd} kanban {form[0]} ...")
     if _served:
         return f"{pointer.line()}; a forwarded call is not forwarded again"
     if is_delegated_child_context() or is_delegated_child_process_context():
@@ -1476,12 +1502,12 @@ def kanban_entry(args: argparse.Namespace) -> int:
     if action == "coordinator":
         return run(args)
     pointer = away()
-    if pointer is None or not action or action in LOCAL_VERBS:
+    if pointer is None or not action or action in LOCAL_VERBS | ASKING_VERBS:
         from hermes_cli.kanban import kanban_command
         return kanban_command(args)
     from hermes_cli import kanban
     from hermes_cli.kanban_read import is_read
-    refusal = _not_forwarded(pointer, action, reads=is_read(args))
+    refusal = _not_forwarded(pointer, action, reads=is_read(args), args=args)
     try:
         files = [] if refusal else _carried(args)
     except (OSError, MoveRefused) as exc:
@@ -1490,7 +1516,8 @@ def kanban_entry(args: argparse.Namespace) -> int:
         print(f"kanban: {refusal}", file=sys.stderr)
         return MOVING_EXIT if pointer.state == MOVING else 1
     argv = sys.argv[sys.argv.index("kanban") + 1:] if "kanban" in sys.argv else []
-    payload = {"argv": argv, **_caller(kanban._caller_session_id()), "files": files, "typed": kvi._typed_in_agent_shell()}
+    payload = {"argv": argv, **_caller(kanban._caller_session_id()), "files": files, "typed": kvi._typed_in_agent_shell(),
+               "homes": _named_homes(args)}
     code = _send_piped(pointer, payload) if kvi.names_stdin(args) else _send(pointer, "serve", payload, capture=False).returncode
     if code == 255:     # ssh's own exit code: no connection, or one that broke off
         print(f"kanban: board {getattr(args, 'board', None) or 'default'}: {pointer.line()}; `ssh {pointer.ssh}` ended "
@@ -1547,6 +1574,11 @@ def _with_file(argv: list, option: str, token: str, landed: str) -> list:
             continue
         break
     return out
+
+
+def serves_another_computer() -> bool:
+    """Whether this process answers a call typed on another computer, whose paths are not this one's."""
+    return _served
 
 
 def _serve(payload: dict) -> int:
@@ -1674,16 +1706,17 @@ def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin
     from hermes_cli import kanban
     pointer = away()
     action = kanban.slash_action(rest) if pointer is not None else None
-    if pointer is None or action is None or action == "coordinator" or action in LOCAL_VERBS:    # None: help, usage error
+    if pointer is None or action is None or action == "coordinator" or action in LOCAL_VERBS | ASKING_VERBS:    # None: help, usage error
         return tuple(slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
                                         chat_admin_key=chat_admin_key, host_paths=host_paths))
     # First: what is refused for the board's sake is refused in a terminal too, so no terminal command is named.
     from hermes_cli.kanban_read import READ_ACTIONS
-    refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
+    args = kanban._slash_parser()[0].parse_args(kanban._slash_tokens(rest))
+    refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds", args=args)
     if refusal:
         return f"kanban: {refusal}", None
     # Only the text goes: a path in it would be opened on the board's home, where it is another file or none.
-    files = _named_files(kanban._slash_parser()[0].parse_args(kanban._slash_tokens(rest)))
+    files = _named_files(args)
     if files:
         return (f"kanban: {action}: {', '.join(files.values())} is a file of this computer and /kanban sends only "
                 f"its text to the board's home ({pointer.home}), so nothing was sent. In a terminal here, "
@@ -1695,7 +1728,8 @@ def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin
     try:
         return tuple(at_home("slash-created", pointer, rest=rest, surface=surface,
                              session_id=session_id or kanban._caller_session_id(), chat_admin=chat_admin,
-                             chat_admin_key=chat_admin_key, **({} if host_paths else {"host_paths": False})))
+                             chat_admin_key=chat_admin_key, **({} if host_paths else {"host_paths": False}),
+                             **({"homes": homes} if (homes := _named_homes(args)) else {})))
     except KanbanBoardAway as exc:
         return f"kanban: {exc}", None
 

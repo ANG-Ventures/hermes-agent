@@ -402,8 +402,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     if action == "boards" and _boards_sub(args) not in _BOARDS_RESOLVED:
         return _dispatch_boards(args)
 
-    # `locate` reads every board read-only; it must not initialise (or depend on) any one board.
-    if action in ("locate", "linear-watch", *_LINEAR_SWITCH):   # the linear ones: the same, for every Linear board
+    # These read every board read-only; they must not initialise (or depend on) any one board.
+    if action in ("locate", "session-closeout", "linear-watch", *_LINEAR_SWITCH):   # the linear ones: the same, for every Linear board
         return _dispatch_verb(action, args)
 
     # A records verb with nothing to write (its switch is off, or the branch names no card) needs no board.
@@ -3485,8 +3485,12 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
             if existing is None:
                 return _err(f"no such task: {args.task_id}")
             return _err(f"cannot claim {args.task_id}: status={existing.status} lock={existing.claim_lock or '(none)'}")
-        workspace = kbw.resolve_workspace(task)
-        kbw.set_workspace_path(conn, task.id, str(workspace))
+        from hermes_cli.kanban_coordinator import serves_another_computer
+        if serves_another_computer():       # a review claim: the reviewer is not here, and the path may not be either
+            workspace = task.workspace_path or "(none)"
+        else:
+            workspace = kbw.resolve_workspace(task)
+            kbw.set_workspace_path(conn, task.id, str(workspace))
     print(f"Claimed {task.id}\nWorkspace: {workspace}\nRun: {task.current_run_id}")
     return 0
 

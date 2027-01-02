@@ -31,6 +31,7 @@ import json
 import re
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
@@ -121,11 +122,11 @@ def _chunked(conn: sqlite3.Connection, sql: str, ids: list, order: str = "id") -
     return sorted(out, key=lambda r: r[order] or "")
 
 
-def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
+def load_cards(root: Path, sids: list[str], where: Optional[tuple] = None) -> tuple[list[dict], list[str]]:
     """Every card whose session_id is in ``sids`` on every board, with comments, runs and
     the latest block reason. Returns (cards, unreadable board slugs)."""
     cards, bad = [], []
-    clause, params = kanban_db.home_filter(sids)
+    clause, params = where or kanban_db.home_filter(sids)
     for slug, path in board_dbs(root):
         try:
             conn = _ro(path)
@@ -180,10 +181,10 @@ def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
     return cards, bad
 
 
-def header_counts(root: Path, sids: list[str]) -> tuple[dict, int, dict]:
+def header_counts(root: Path, sids: list[str], where: Optional[tuple] = None) -> tuple[dict, int, dict]:
     """ONE count(*) + GROUP BY status query per board, independent of :func:`load_cards`."""
     by, total, per = collections.Counter(), 0, {}
-    clause, params = kanban_db.home_filter(sids)
+    clause, params = where or kanban_db.home_filter(sids)
     for slug, path in board_dbs(root):
         try:
             with _ro(path) as conn:
@@ -198,6 +199,30 @@ def header_counts(root: Path, sids: list[str]) -> tuple[dict, int, dict]:
             for st, n, _ in rows:
                 by[st] += n
     return dict(by), total, per
+
+
+def home_rows(sids: list[str], where: list) -> dict:
+    """On the board's home (``kanban_coordinator.READERS``): what :func:`board_rows` reads from the boards. ``where`` is
+    the caller's ``kanban_db.home_filter``: which cards are a chat's is known where its sessions are."""
+    root = kanban_db.kanban_home()
+    return {"cards": load_cards(root, sids, where), "counts": header_counts(root, sids, where)}
+
+
+def board_rows(root: Path, sids: list[str]) -> tuple[tuple[list[dict], list[str]], tuple[dict, int, dict]]:
+    """``(load_cards, header_counts)`` of the sessions, from the board's home when the board has left ``root``: the files
+    here are then an old copy."""
+    from hermes_cli import kanban_coordinator as kco
+
+    pointer = kco.away(root)
+    if pointer is None:
+        return load_cards(root, sids), header_counts(root, sids)
+    if refusal := kco._not_forwarded(pointer, reads=True):
+        raise kco.KanbanBoardAway(refusal)
+    found = kco.at_home("closeout-rows", pointer, sids=sids, where=kanban_db.home_filter(sids))
+    cards, unreadable = found["cards"]
+    for card in cards:
+        card["_pr_refs"] = [tuple(ref) for ref in card["_pr_refs"]]
+    return (cards, unreadable), tuple(found["counts"])
 
 
 def state_dbs(root: Path) -> list[tuple[str, Path]]:
@@ -500,8 +525,7 @@ def _md_cell(s: str) -> str:
 
 def build(root: Path, sids: list[str], *, pr_query: Optional[PrQuery] = None, network: bool = True,
           vault_dir: Optional[Path] = None) -> dict:
-    cards, unreadable = load_cards(root, sids)
-    by, total, per_board = header_counts(root, sids)
+    (cards, unreadable), (by, total, per_board) = board_rows(root, sids)
     ids = [c["id"] for c in cards]
     open_ids = {c["id"] for c in cards if c["status"] not in TERMINAL}
 
@@ -798,14 +822,19 @@ def to_json(r: dict) -> dict:
 
 def run(args) -> int:
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_coordinator import KanbanBoardAway
 
     root = Path(args.root).expanduser() if getattr(args, "root", None) else kb.kanban_home()
     vault = Path(args.vault).expanduser() if getattr(args, "vault", None) else None
     sids = list(dict.fromkeys(args.session_ids))
-    r = build(root, sids, network=not args.no_network, vault_dir=vault)
+    try:
+        r = build(root, sids, network=not args.no_network, vault_dir=vault)
+    except KanbanBoardAway as exc:
+        print(f"kanban session-closeout: {exc}", file=sys.stderr)
+        return 1
     if not r["census"]:
         print(f"kanban session-closeout: no cards for {', '.join(sids)} on any board under {root}",
-              file=__import__("sys").stderr)
+              file=sys.stderr)
         return 2
     if args.vault_out:
         r["vault_written"] = str(Path(args.vault_out).expanduser())

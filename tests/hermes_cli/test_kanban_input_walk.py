@@ -184,7 +184,7 @@ def test_a_verb_that_is_not_sent_reads_nothing(hosts, monkeypatch, capsys):
     kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
     monkeypatch.setattr(sys, "stdin", _Probe())
     for path, parser in _verbs(_parse()):
-        if path[0] in kco.FORWARDED_VERBS | kco.LOCAL_VERBS | {"coordinator"}:
+        if path[0] in kco.FORWARDED_VERBS | kco.LOCAL_VERBS | kco.ASKING_VERBS | {"coordinator"}:
             continue
         for _name, argv in _calls_with(path, parser, "t_00000000", "-"):
             with contextlib.suppress(argparse.ArgumentError, SystemExit):
