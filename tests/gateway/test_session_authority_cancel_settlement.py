@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway.delivery_ledger import whole_since
 from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_contract import SessionActor, SessionRef, Submission
 from persistence.core.errors import AuthorityRefusal
@@ -19,6 +20,7 @@ def _authority(tmp_path, monkeypatch, platform=None):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     persistence = storage_handle(tmp_path)
     seed_session(persistence, 's', 'test')
+    whole_since()  # the real start begins the delivery ledger too, before the first message
     epoch = persistence.runtime.begin_epoch(instance_id='current')
     runner = SimpleNamespace(_draining=False, config=SimpleNamespace(multiplex_profiles=False),
                              _adapter_for_source=lambda source: None)
