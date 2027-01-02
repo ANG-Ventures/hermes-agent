@@ -470,6 +470,8 @@ class SQLiteProfileRepairAdmin(AdminFile):
         if replace and "messages" not in payload:
             # A row alone (export_session_row) would replace the resident transcript with nothing.
             raise ValueError("replace needs a payload with its messages")
+        if replace and (session_id := payload["session"]["id"]) in self.sessions_in_files():
+            self.fold_session(session_id)  # its rows here are replaced, so they have to be here
         with self._writer("import_moved_session") as holder:
             return moved_import.import_session(holder, payload, profile_name=profile_name, replace=replace)
 

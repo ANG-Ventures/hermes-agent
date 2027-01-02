@@ -419,22 +419,20 @@ def test_a_release_is_refused_while_another_connection_keeps_the_wal_from_emptyi
 # ── F7: usage for a session in its file ──
 
 
-def test_usage_for_a_session_in_its_file_is_raised_and_not_dropped(at):
+def test_usage_for_a_session_in_its_file_is_counted_there(at):
     """Reader F7: the delta was queued, refused by the guards on the queue's thread, logged as a warning and
-    dropped, and ``flush_usage`` still returned True. It is raised to the caller, as a message is."""
+    dropped, and ``flush_usage`` still returned True. It goes to the session's file, as a message does."""
     from tests.fixtures.storage_seed import seed_usage
 
     seed_session(at.store, "two", "telegram")
     at.door.heat_session("one")
-    with pytest.raises(SessionFileRefused) as refused:
-        seed_usage(at.store, "one", model="m1", input_tokens=5)
-    assert refused.value.reason == "state" and "hermes sessions fold one" in str(refused.value)
+    seed_usage(at.store, "one", model="m1", input_tokens=5)
     seed_usage(at.store, "two", model="m1", input_tokens=5)  # a session state.db holds is counted as before
     assert at.door.fold_session("one").status == "folded"
     seed_usage(at.store, "one", model="m1", input_tokens=7)
     with closing(sqlite3.connect(at.home / "state.db")) as conn:
         assert conn.execute("SELECT session_id, input_tokens FROM session_model_usage ORDER BY session_id").fetchall() == [
-            ("one", 7), ("two", 5)]
+            ("one", 12), ("two", 5)]
 
 
 def test_usage_under_the_default_provider_for_a_session_left_in_its_file_is_logged_and_the_rest_counted(at, caplog):

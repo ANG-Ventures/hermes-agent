@@ -7,7 +7,9 @@ import time
 from collections.abc import Callable
 from typing import Any, Optional
 from persistence.sqlite._holder import StoreHolder, T
+from persistence.sqlite._session_router import home_of
 from persistence.sqlite._last_active import (
+    in_session_file,
     _expected_effective_last_active, _recompute_effective_last_active_for_session, _resolve_effective_last_active_root,
 )
 from persistence.sqlite.conversation._store.compression import _UNSET_CREATED_SOURCES
@@ -78,6 +80,8 @@ _TOKEN_UPDATE_ABSOLUTE_SQL = _token_update_sql(delta=False)
 
 
 _TOKEN_UPDATE_DELTA_SQL = _token_update_sql(delta=True)
+# In a session's own file: the model column is ``state.db``'s, where the row guard has filled it before this runs.
+_MODEL_FILL = "model = COALESCE(model, ?),"
 # Rows a compaction or prune archived: the prompt-cache clock's durable context generation. Read about eight
 # times per model call. The partial index holds every such row and ``active`` itself, so the pinned form reads
 # no table row: on a session with 128,000 archived rows 8 ms, where ``compacted`` looked up row by row took 190 ms.
@@ -229,7 +233,7 @@ def update_token_counts(
     # writer it must carry the agent's real source: the turn lease treats an existing row as
     # proof the create already happened, so the creator never returns to repair an anonymous
     # ``unknown`` placeholder and the session stays a phantom for life (#111999).
-    _insert_session_row(holder, session_id, guard_source, model=model)
+    _insert_session_row(home_of(holder), session_id, guard_source, model=model)
     holder._execute_write(_apply)
 
 
@@ -254,6 +258,7 @@ def _update_token_counts_in_transaction(
     for f in _USAGE_UNKNOWN_FLAGS:
         usage[f] = bool(usage.get(f))
     sql = _TOKEN_UPDATE_ABSOLUTE_SQL if absolute else _TOKEN_UPDATE_DELTA_SQL
+    in_file = in_session_file(conn)
     has_usage = bool(input_tokens or output_tokens or cache_read_tokens or cache_write_tokens or reasoning_tokens
                      or api_call_count or estimated_cost_usd)
     has_accounted_usage = bool(has_usage or actual_cost_usd)
@@ -299,11 +304,20 @@ def _update_token_counts_in_transaction(
         and bool(billing_provider)
         and (existing.get("model") != model or existing.get("billing_provider") != billing_provider)
     )
-    if first_accounted_route:
+    if first_accounted_route and in_file:
+        # ``state.db`` first: a kill in between leaves a delta nobody was told is stored, and its next try finds the
+        # same first call.
+        home_of(holder)._write_sql("UPDATE sessions SET model = ? WHERE id = ?", (model, session_id))
+        conn.execute("UPDATE sessions SET billing_provider = ?, billing_base_url = ?, billing_mode = ? WHERE id = ?",
+                     (billing_provider, billing_base_url, billing_mode, session_id))
+    elif first_accounted_route:
         conn.execute("""UPDATE sessions
                    SET model = ?, billing_provider = ?,
                    billing_base_url = ?, billing_mode = ?
                    WHERE id = ?""", (model, billing_provider, billing_base_url, billing_mode, session_id))
+    if in_file:
+        fill = sql[:sql.index(_MODEL_FILL)].count("?")
+        sql, params = sql.replace(_MODEL_FILL, ""), params[:fill] + params[fill + 1:]
     conn.execute(sql, params)
     if prompt_cache_clock is not None:
         conn.execute("UPDATE sessions SET prompt_cache_clock = ? WHERE id = ?", (prompt_cache_clock, session_id))
@@ -451,7 +465,16 @@ def record_auxiliary_usage(
                 "UPDATE sessions SET profile_name=? WHERE id=? AND profile_name IS NULL",
                 (own_profile, session_id))
         _record_model_usage(holder, conn, session_id, task=task, **usage)
-    holder._execute_write(_write, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+
+    def _in_file(conn):
+        if not in_session_file(conn):
+            return _write(conn)
+        row = conn.execute("SELECT profile_name FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if row["profile_name"] is None and (own_profile := _own_profile_name(holder)):
+            home_of(holder)._write_sql("UPDATE sessions SET profile_name=? WHERE id=? AND profile_name IS NULL",
+                                       (own_profile, session_id))
+        _record_model_usage(holder, conn, session_id, task=task, **usage)
+    holder._execute_write(_in_file, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
 
 
 def auxiliary_usage_by_task(holder: StoreHolder, session_id: str) -> dict[str, dict[str, float]]:

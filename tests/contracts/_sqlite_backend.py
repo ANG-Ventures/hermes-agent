@@ -1,4 +1,4 @@
-"""The SQLite backend of the contract suites, registered once per SQLite provider name (``SQLITE_BACKENDS``) when the ``persistence.sqlite`` package is importable in this tree. ``sqlite-sessions`` runs with no session source listed."""
+"""The SQLite backend of the contract suites, registered once per SQLite provider name (``SQLITE_BACKENDS``) when the ``persistence.sqlite`` package is importable in this tree. ``sqlite-sessions`` runs with every session in ``state.db``, ``sqlite-sessions-hot`` with every session in a file of its own when a verb starts; there a test fails when a statement was sent to a file that does not own its table or column."""
 
 from __future__ import annotations
 
@@ -14,7 +14,10 @@ from unittest import mock
 from persistence import ProfileScope
 
 # The registered names; a suite that reaches into the SQLite backend's modules asks ``backend_name in SQLITE_BACKENDS``.
-SQLITE_BACKENDS = ("sqlite", "sqlite-sessions")
+# ``sqlite-sessions-hot`` moves every session before every verb, which makes a suite some ten times slower, so it runs on
+# request: it is the gate of a change to what a session's file is sent (``persistence/sqlite/_session_router.py``).
+HOT_SESSIONS = os.environ.get("HERMES_CONTRACT_HOT_SESSIONS") == "1"
+SQLITE_BACKENDS = ("sqlite", "sqlite-sessions", *(("sqlite-sessions-hot",) if HOT_SESSIONS else ()))
 
 if TYPE_CHECKING:
     from tests.contracts._sqlite_seams import ContractSQLiteBackend
@@ -34,8 +37,11 @@ def _open_sqlite_backend(scopes: Sequence[ProfileScope], provider: str = "sqlite
     from hermes_constants import get_hermes_home
     import persistence_assembly
     from persistence.sqlite import _registry
+    from persistence.sqlite._session_router import MISROUTED
     from tests.contracts._sqlite_seams import ContractSQLiteBackend
 
+    hot = provider == "sqlite-sessions-hot"
+    provider = provider.removesuffix("-hot")
     root = Path(tempfile.mkdtemp(prefix="sqlite-backend-", dir=get_hermes_home()))
     stores = {}
     # A contract home is a lab home: ``sqlite-sessions`` is refused anywhere else (``require_session_files_lab``).
@@ -54,9 +60,11 @@ def _open_sqlite_backend(scopes: Sequence[ProfileScope], provider: str = "sqlite
     # The backend's folder is the Hermes root while it is open: the store derives its owner profile from its path under that root, as the reference derives it from its own.
     previous = os.environ.get("HERMES_HOME")
     os.environ["HERMES_HOME"] = str(root)
-    backend = ContractSQLiteBackend(stores, root=root)
+    backend = ContractSQLiteBackend(stores, root=root, session_files=provider == "sqlite-sessions", every_session_hot=hot)
+    MISROUTED.clear()
     try:
         yield backend
+        assert MISROUTED == [], "a session's file was sent what it does not own"
     finally:
         backend.close()
         _registry.close_all()

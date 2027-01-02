@@ -19,6 +19,7 @@ from persistence.sqlite.conversation._store.sql_common import (
     _SUBAGENT_CHILD_CLAUSE, _sql_session_last_active,
 )
 from persistence.sqlite._holder import ReadHolder, StoreHolder
+from persistence.sqlite._session_router import need_rows
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 
 
@@ -254,6 +255,7 @@ def reopen_orphaned_compression_session(holder: StoreHolder, session_id: str) ->
     if not session_id:
         return False
     def _do(conn):
+        need_rows(holder, conn, session_id)  # its compression lock
         if not _ended_by_compression(conn.execute(_ENDED_ROW_SQL, (session_id,)).fetchone()):
             return False
         child = conn.execute(_PUBLISHED_CONTINUATION_SQL, (session_id,)).fetchone()

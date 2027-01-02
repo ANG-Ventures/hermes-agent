@@ -131,7 +131,7 @@ def test_the_canonical_delete_moves_the_file_too_and_an_archive_leaves_it(real, 
     assert _shards(home) == ["two.db"] and _trash(home) == ["one"]
 
 
-def test_an_empty_session_cleanup_leaves_a_session_in_its_file(real, tmp_path):
+def test_an_empty_session_cleanup_keeps_what_only_the_file_holds(real, tmp_path):
     """Prism 3a6056004623: the quit-time cleanup of one empty session read the stale home rows of a session in a
     file, found none, gave the file up and deleted the session with the messages its file held."""
     home, store, door = real
@@ -142,7 +142,7 @@ def test_an_empty_session_cleanup_leaves_a_session_in_its_file(real, tmp_path):
         conn.commit()
     assert store.sessions.is_empty_candidate("fresh") is False
     assert store.sessions.delete_if_empty("fresh", media_root=str(tmp_path)) == ()
-    assert _shards(home) == ["fresh.db"] and door.fold_session("fresh").status == "folded"
+    assert door.sessions_in_files() == []  # folded first: the check read the message from ``state.db``
     with closing(sqlite3.connect(home / "state.db")) as conn:
         assert conn.execute("SELECT COUNT(*) FROM messages WHERE session_id = 'fresh'").fetchone()[0] == 1
 

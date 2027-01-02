@@ -1,7 +1,8 @@
 """``hermes sessions prepare | heat | fold | release | restore-file | status | purge``: a session's own SQLite file,
 by hand (``sqlite-sessions``).
 
-No turn makes or uses a session file yet. These commands are the only way one comes to be and goes away
+The turns of a session that is in a file go there (``persistence/sqlite/_session_router.py``); nothing heats a
+session by itself yet. These commands are the only way a file comes to be and goes away
 (``prepare`` and ``heat`` need the provider; the others, the ways back, run under any):
 ``prepare`` makes the directories once, ``heat`` moves a session out of ``state.db`` into its file, ``fold`` checks it
 back in, and ``release`` gives a session whose file is gone or empty back to ``state.db`` with what ``state.db`` holds,

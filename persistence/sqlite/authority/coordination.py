@@ -34,6 +34,7 @@ from persistence.authority.subagents import SubagentLimits, SubagentRecovery
 from process_identity import holder_process_is_dead
 
 from .._backend import SQLiteStore, register_repository, translated
+from .._session_router import lease_holder, need_lease, need_rows, rows_in_files, session_holder
 from ..conversation._store.after_turn import release_turn_lease_on_conn
 from ..conversation._store.compression import _session_turn_lease_key_on_conn, get_session_turn_lease_holder
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
@@ -247,7 +248,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         """``_write_sql`` that logs a store failure instead of raising."""
         try:
             with translated():
-                self._store.holder()._write_sql(sql, params)
+                session_holder(self._store.holder(), session_id, own_row=True)._write_sql(sql, params)
         except StoreReplaced:
             raise
         except _LOCK_FAILURES as exc:
@@ -261,13 +262,15 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         now = time.time()
         expires_at = now + ttl_seconds
         def _do(conn):
+            need_rows(store, conn, session_id)  # heated since the look: no guard trigger is on this table
             return _claim_lease_row(
                 conn, "compression_locks", "session_id", session_id, holder, now, expires_at,
                 lambda h, e: e < now or holder_process_is_dead(h))
 
         try:
             with translated():
-                acquired, reclaimed_holder = self._store.holder()._execute_write(_do)
+                store = session_holder(self._store.holder(), session_id, own_row=True)
+                acquired, reclaimed_holder = store._execute_write(_do)
         except StoreReplaced:
             raise
         except _LOCK_FAILURES as exc:
@@ -287,7 +290,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         expires_at = time.time() + ttl_seconds
         try:
             with translated():
-                return self._store.holder()._write_rowcount(
+                return session_holder(self._store.holder(), session_id, own_row=True)._write_rowcount(
                     "UPDATE compression_locks SET expires_at = ? WHERE session_id = ? AND holder = ?",
                     (expires_at, session_id, holder)) > 0
         except StoreReplaced:
@@ -308,7 +311,7 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         if not session_id:
             return None
         with translated():
-            row = self._store.holder()._read_one(
+            row = session_holder(self._store.holder(), session_id, own_row=True)._read_one(
                 "SELECT holder FROM compression_locks WHERE session_id = ? AND expires_at >= ?",
                 (session_id, time.time()))
         return None if row is None else row[0]
@@ -321,11 +324,12 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             return False
         now = time.time()
         expires_at = now + max(0.1, float(ttl_seconds))
-        store = self._store.holder()  # resolved before the write: a re-resolve inside it can wait on a sweep behind this lock
+        store = lease_holder(self._store.holder(), session_id)  # resolved before the write: a re-resolve inside it can wait on a sweep behind this lock
         def _do(conn):
             # Sweep rows that expired long ago: a holder that died without releasing leaves its row behind, and
             # nothing else revisits a conversation nobody resumes. The grace keeps the recent expiries a live
             # owner can renew from a starved refresher.
+            need_lease(store, conn, session_id)  # heated since the look: no guard trigger is on this table
             conn.execute("DELETE FROM session_turn_leases WHERE expires_at < ?",
                          (now - TURN_LEASE_SWEEP_GRACE_SECONDS,))
             conversation_id = _session_turn_lease_key_on_conn(store, conn, session_id)
@@ -343,8 +347,9 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
         if not session_id or not holder:
             return False
         expires_at = time.time() + max(0.1, float(ttl_seconds))
-        store = self._store.holder()
+        store = lease_holder(self._store.holder(), session_id)
         def _do(conn):
+            need_lease(store, conn, session_id)
             conversation_id = _session_turn_lease_key_on_conn(store, conn, session_id)
             return conn.execute(
                 "UPDATE session_turn_leases SET expires_at = ? "
@@ -356,14 +361,14 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
     def release_turn_lease(self, *, session_id: SessionId, holder: str) -> None:
         if not session_id or not holder:
             return
-        store = self._store.holder()
+        store = lease_holder(self._store.holder(), session_id)
         with translated():
             store._execute_write(lambda conn: release_turn_lease_on_conn(store, conn, session_id, holder))
 
     def turn_lease_expires_at(self, *, session_id: SessionId, holder: str) -> Optional[float]:
         if not session_id or not holder:
             return None
-        store = self._store.holder()
+        store = lease_holder(self._store.holder(), session_id)
         with translated(), store._read_ctx() as conn:
             row = conn.execute(
                 "SELECT expires_at FROM session_turn_leases WHERE conversation_id = ? AND holder = ?",
@@ -373,17 +378,16 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
 
     def turn_lease_holder(self, *, session_id: SessionId) -> Optional[str]:
         with translated():
-            return get_session_turn_lease_holder(self._store.holder(), session_id)
+            return get_session_turn_lease_holder(lease_holder(self._store.holder(), session_id), session_id)
 
     def list_active_turn_lease_ids(self) -> tuple[SessionId, ...]:
         now = time.time()
         try:
             store = self._store.holder()
+            sql = "SELECT conversation_id, holder FROM session_turn_leases WHERE expires_at > ?"
             with translated(), store._read_ctx() as conn:
-                rows = conn.execute(
-                    "SELECT conversation_id, holder FROM session_turn_leases WHERE expires_at > ?",
-                    (now,),
-                ).fetchall()
+                rows = conn.execute(sql, (now,)).fetchall()
+            rows += rows_in_files(store, sql, (now,))
             return tuple(
                 SessionId(str(conv_id))
                 for conv_id, holder in rows
@@ -400,6 +404,8 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             return conn.execute("SELECT holder FROM session_turn_leases WHERE expires_at > ?", (now,)).fetchall()
         with translated():
             rows = self._ledger_probe_read(_read)
+            if rows is not None:
+                rows += rows_in_files(self._store.holder(), "SELECT holder FROM session_turn_leases WHERE expires_at > ?", (now,))
         return None if rows is None else tuple(holder for (holder,) in rows)
 
     # ── hygiene streak ──────────────────────────────────────────────────────

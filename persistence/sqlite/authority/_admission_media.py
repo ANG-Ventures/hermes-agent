@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 from persistence.sqlite._schema_ddl import NOT_DELETED_ROW_SQL
+from persistence.sqlite._session_router import each_file, has_files
 from persistence.sqlite._state.keys import prefix_range
 from persistence.sqlite.conversation._store.input_names import inputs_named
 from session_rules.media import hosted_document_references
@@ -54,6 +55,8 @@ def _held_media_paths(conn, media_root):
 # The rows a deleted chat left behind (``deleted_rows``) mention nothing.
 _MENTIONS_SQL = ('WITH digests(value) AS MATERIALIZED (SELECT value FROM json_each(?)) SELECT CAST(content AS BLOB) FROM messages '
                  f'WHERE id>? AND {NOT_DELETED_ROW_SQL} AND EXISTS (SELECT 1 FROM digests WHERE instr(content, digests.value))')
+# In a session's file no row is a deleted chat's.
+_MENTIONS_IN_FILE_SQL = _MENTIONS_SQL.replace(f'AND {NOT_DELETED_ROW_SQL} ', '')
 
 
 def _needles(reference):
@@ -64,16 +67,20 @@ def _needles(reference):
     return sorted({*tails, *(json.dumps(tail)[1:-1] for tail in tails)})
 
 
-def _mentioned_after(conn, references, after_id):
+def _mentioned_after(conn, references, after_id, sql=_MENTIONS_SQL):
     """The paths that a message with an id above *after_id* mentions. SQL picks the messages on the literal text before each
     candidate's digest directory, so only rows that could name a candidate reach the exact test."""
     digests = json.dumps(sorted({reference['sha256'] for reference in references}))
     needles = {needle: reference['path'] for reference in references for needle in _needles(reference)}
     mentioned = set()
-    for (content,) in conn.execute(_MENTIONS_SQL, (digests, after_id)):
+    for (content,) in conn.execute(sql, (digests, after_id)):
         text = content.decode('utf-8', 'replace')
         mentioned.update(raw for needle, raw in needles.items() if needle in text)
     return mentioned
+
+
+def _named_in_history(conn, references):
+    return inputs_named(conn, {reference['path']: (reference['sha256'], _needles(reference)) for reference in references})
 
 
 def history_mentions(holder, references):
@@ -81,9 +88,10 @@ def history_mentions(holder, references):
     (``input_names``); None while the store cannot tell. A message that comes to mention a path meanwhile has a higher id, or
     an admission holds the path."""
     with holder._read_ctx() as conn:
+        in_files = [_mentioned_after(rows, references, 0, _MENTIONS_IN_FILE_SQL) for _sid, rows in each_file(holder, conn)]
         last_id = conn.execute('SELECT coalesce(max(id), 0) FROM messages').fetchone()[0]
-        named = inputs_named(conn, {reference['path']: (reference['sha256'], _needles(reference)) for reference in references})
-    return None if named is None else (last_id, named)
+        named = _named_in_history(conn, references)
+    return None if named is None else (last_id, named.union(*in_files))
 
 
 def unheld_media(holder, references, *, after_id, retain_history, media_root):
@@ -92,6 +100,11 @@ def unheld_media(holder, references, *, after_id, retain_history, media_root):
         held = _held_media_paths(conn, media_root)
         if retain_history:
             held |= _mentioned_after(conn, references, after_id)
+            held = held.union(*(_mentioned_after(rows, references, 0, _MENTIONS_IN_FILE_SQL) for _sid, rows in each_file(holder, conn)))
+            # A row folded since ``after_id`` has an id below it. Not known: every path is held.
+            if has_files(holder) and conn.execute('SELECT 1 FROM session_id_blocks LIMIT 1').fetchone() is not None:
+                named = _named_in_history(conn, references)
+                held |= {reference['path'] for reference in references} if named is None else named
         return [reference for reference in references if reference['path'] not in held], held
     return holder._execute_write(collect)
 

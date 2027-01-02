@@ -14,6 +14,7 @@ from persistence.core.errors import AuthorityRefusal
 from session_rules.api_payloads import compacted_api_payload
 from session_rules.automation import folded_payload
 
+from .._session_router import need_rows
 from ..gateway.turn_facts import queued_rows
 from ._runtime import (
     _execution_rows,
@@ -185,6 +186,7 @@ def close_discarded_turn(holder, conn, row, notice=None, *, replace_after=None, 
     from ._admission_store import _canonical_chain
     from ._local import local_physical_target
     target = _canonical_chain(conn, local_physical_target(conn, row['target_session_id']))[-1]
+    need_rows(holder, conn, target)
     tail = conn.execute("SELECT role, tool_calls, id, display_kind FROM messages WHERE session_id=? AND active=1 "
                         "AND role NOT IN ('session_meta','system') ORDER BY id DESC LIMIT 1", (target,)).fetchone()
     if (notice is not None and type(replace_after) is int and tail is not None and tail[0] == 'assistant'

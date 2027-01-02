@@ -39,6 +39,7 @@ from persistence.workers.sessions import (
 )
 
 from .._backend import SQLiteStore, register_repository
+from .._session_router import folded
 from ..authority._runtime import _worker_public, refused
 from . import _gateway
 from ._compression import worker_claim_origin, worker_retry_target
@@ -92,7 +93,7 @@ class SQLiteWorkerExecutionRepository:
     def _persist(self, operation: str, payload: Any, *, epoch: Any, execution_id: Any, session_id: Any,
                  generation: Any, sequence: Any) -> Any:
         with refused():
-            return mutate_worker_execution(self._store.holder(), epoch=epoch, execution_id=execution_id,
+            return mutate_worker_execution(folded(self._store.holder(), session_id), epoch=epoch, execution_id=execution_id,
                                            session_id=session_id, generation=generation, sequence=sequence,
                                            operation=operation, payload=payload)
 
@@ -106,7 +107,7 @@ class SQLiteWorkerExecutionRepository:
                  probe_refused: str | None = None) -> dict[str, Any]:
         with refused():
             return _gateway.persist_worker_delegation(
-                self._store.holder(), epoch=epoch, execution_id=execution_id, session_id=session_id,
+                folded(self._store.holder(), session_id), epoch=epoch, execution_id=execution_id, session_id=session_id,
                 generation=generation, sequence=sequence, operation=operation, payload=payload, worker_pid=worker_pid,
                 worker_birth=worker_birth, owner_started_at=owner_started_at, probe_refused=probe_refused)
 

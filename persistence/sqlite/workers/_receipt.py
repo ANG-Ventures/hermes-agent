@@ -88,6 +88,7 @@ def annotation_page(conn, execution_id, payload, *, cache=True):
     return {'annotations': pages[page]}
 
 
+from .._session_router import need_chain
 from ..authority._runtime import _epoch, _json, _text
 
 # The contract vocabulary keeps the one copy.
@@ -300,6 +301,7 @@ def apply_worker_receipt(holder, *, epoch, execution_id, session_id, generation,
             raise AuthorityRefusal('invalid_params')
         # Each SQLite retry gets fresh rows; rolled-back annotations must not escape.
         changes = conn.total_changes
+        need_chain(holder, conn, session_id)  # a handler that names another session folds it after its own check
         result = handlers[operation](holder, conn, session_id, json.loads(encoded))
         # The CAS fence moves only when the handler changed durable state (or the execution
         # closes): a read-only receipt (context, history, lineage, lifecycle) must not make a

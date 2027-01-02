@@ -17,6 +17,7 @@ from persistence.sqlite._last_active import (
     _recompute_effective_last_active_for_session, _recompute_effective_last_active_many,
     _resolve_effective_last_active_root,
 )
+from persistence.sqlite._session_router import need_rows, session_holder
 from persistence.sqlite._schema_ddl import (
     _RESET_CHILD_SQL, _RESET_END_REASONS, _legacy_reset_child_sql, _non_continuation_child_sql, _sql_json_extract,
 )
@@ -24,7 +25,7 @@ from persistence.conversation.search import SenderScope
 from persistence.sqlite.conversation._store.activity_stamps import ActivityStamp, activity_stamps
 from persistence.sqlite.conversation._store.sql_common import (
     sender_scope_sql, _LISTABLE_CHILD_SQL, _RECOVERABLE_END_REASONS, _RECOVERABLE_END_REASONS_SQL, _SUBAGENT_CHILD_CLAUSE,
-    _not_pinned_sql, _sql_preview_raw, QUEUED_PROMPT_METADATA_KEY, _sql_in_window, _sql_session_last_active,
+    _not_pinned_sql, _sql_preview_raw, _sql_in_window, _sql_session_last_active,
     _sql_session_last_active_by_id, escape_like as _escape_like, _SQL_IN_CHUNK, _id_chunks,
     _placeholders as _session_ids_placeholders, _source_match_clause, launch_stub_filter_sql,
 )
@@ -37,6 +38,7 @@ from persistence.sqlite.conversation._store.deleted_rows import (
 )
 from persistence.sqlite.conversation._store.messages import _bump_conversation_generation, _display_messages_from_conn, _is_explicit_fork_child_row
 from persistence.sqlite.conversation._store.portability import _compact_session_cols
+from persistence.sqlite.conversation._store.queued_rows import _retire_undrained_queue_rows_conn, retire_undrained_queue_rows
 from persistence.sqlite.conversation._store.write_guards import _guarded_ids
 from hermes_state_ext import _session_list_denorm_enabled
 
@@ -522,43 +524,23 @@ def _end_and_bump(holder: StoreHolder, conn, sql: str, params: tuple, session_id
     return changed
 
 
-def _retire_undrained_queue_rows_conn(conn, session_id: str) -> int:
-    """The still-marked == never-drained accept-row UPDATE (#125577), on a caller's connection."""
-    return conn.execute(
-        "UPDATE messages SET active = 0 "
-        "WHERE session_id = ? AND role = 'user' AND active = 1 "
-        f"AND COALESCE({_sql_json_extract('display_metadata', '$.' + QUEUED_PROMPT_METADATA_KEY)}, 0) = 1",
-        (session_id,),
-    ).rowcount
-
-
-def retire_undrained_queue_rows(holder: StoreHolder, session_id: str) -> int:
-    """Deactivate busy-queue accept rows that never drained (#125577): a restart discarded the
-    in-memory queue, so nothing re-placed/deactivated the row written at accept time and
-    alternation repair would glue the never-run prompt into the previous turn's user message.
-    The drain's replacement row carries no marker, so still-marked == never drained; a
-    dispatched-then-interrupted turn's row is never marked (its discard is handled in-process,
-    #123532). Deactivated, never deleted — the row stays as history.
-
-    Split out of :meth:`reopen_session` so the read-only mount paths (#85303: resume,
-    lazy watch, hydration) can retire stale accept rows WITHOUT clearing ``ended_at`` —
-    after a restart the marked row would otherwise stay active and visible on every
-    mount until the next send. Idempotent; returns the number of rows retired.
-    """
-    return holder._execute_write(
-        lambda conn: _retire_undrained_queue_rows_conn(conn, session_id))
-
-
 def reopen_session(holder: StoreHolder, session_id: str) -> None:
     """Clear ended_at/end_reason so a session can be resumed; first freeze markerless legacy reset
     children, skipping explicit fork/delegate provenance and children that predate the parent itself.
     The guard compares against the parent's started_at, not its current ended_at: a parent that was
     reopened and re-ended later still owns reset children from its earlier boundaries."""
+    files = holder.session_files
+    in_file = files is not None and files.generation(session_id) is not None
+    if in_file:  # the rows are in the session's file, every column below is ``state.db``'s
+        retire_undrained_queue_rows(session_holder(holder, session_id, own_row=True), session_id)
+
     def _do(conn):
         # Fork denorm gate: capture the recency root BEFORE any mutation below, so the walk sees
         # the pre-reopen lineage edges.
         root_id = _resolve_effective_last_active_root(conn, session_id)
-        _retire_undrained_queue_rows_conn(conn, session_id)
+        if not in_file:
+            need_rows(holder, conn, session_id)  # heated since: run again
+            _retire_undrained_queue_rows_conn(conn, session_id)
         conn.execute(
             "UPDATE sessions AS child SET model_config = json_set("
             "COALESCE(child.model_config, '{}'), '$._reset_from', child.parent_session_id) "

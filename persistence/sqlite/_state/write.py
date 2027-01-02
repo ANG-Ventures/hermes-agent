@@ -1,6 +1,7 @@
 """SessionDB write phases: local mutex patience and post-commit maintenance."""
 from contextlib import contextmanager, suppress
 import logging
+import os
 import sqlite3
 import sys
 import threading
@@ -33,6 +34,26 @@ class WriterMutexTimeout(sqlite3.OperationalError):
         self.holder = holder  # who held the mutex when this waiter gave up
         self.sqlite_errorcode = sqlite3.SQLITE_BUSY
         self.sqlite_errorname = "SQLITE_BUSY"
+
+
+# A kanban worker's last transcript flush runs after its terminal board call, and the dispatcher reaps a
+# worker still alive TERMINAL_WORKER_REAP_GRACE_SECONDS after that call (t_5d2adfad: 180 s patience vs
+# a 120 s reap killed finished workers mid-flush). The worker's patience ends this much before the reap,
+# leaving room for the final assistant turn between the board call and the flush.
+_KANBAN_REAP_MARGIN_S = 30.0
+
+
+def _transcript_write_patience_s(default_s: float) -> float:
+    """*default_s*, or for a kanban worker the reaper's grace less _KANBAN_REAP_MARGIN_S when that is
+    shorter, so a slow final write is given up instead of being killed mid-flush."""
+    if not (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
+        return default_s
+    try:
+        from hermes_cli.kanban_db_dispatch import TERMINAL_WORKER_REAP_GRACE_SECONDS as grace_s
+    except Exception:  # health: allow BLE001 -- no dispatcher in this install: nothing reaps this worker
+        logger.debug("kanban reaper grace unavailable; transcript patience stays %.0fs", default_s, exc_info=True)
+        return default_s
+    return min(default_s, max(float(grace_s) - _KANBAN_REAP_MARGIN_S, float(grace_s) / 2))
 
 
 _WRAPPER_NAMES = frozenset({"_write_sql", "_write_rowcount"})

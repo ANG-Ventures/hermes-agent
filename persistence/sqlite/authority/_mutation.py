@@ -19,6 +19,7 @@ from session_rules.retry import as_opener, without_replay_frame
 from session_rules.turns import typed_prompt_content
 
 from .._schema import TITLE_SOURCE_DERIVED, TITLE_SOURCE_USER, next_title_in_lineage
+from .._session_router import need_chain
 from ._runtime import _epoch, _json, _sqlite_text, _text, replay_mutation_receipt
 
 
@@ -131,8 +132,19 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
     return copy.run(write) if copy is not None else holder._execute_write(write, foreign_keys=operation != 'delete')
 
 
+#: The actions that read, copy or rewrite a transcript or write a turn-owned column; the others change columns of the
+#: registry row alone, and a session in a file of its own stays there.
+_TRANSCRIPT_ACTIONS = frozenset({'compress', 'branch', 'reset', 'rewind', 'restore', 'model', 'import'})
+
+
 def apply_action(holder, conn, session_id, operation, payload, *, prepared=None, media_root=None, owner=None,
                  memberships=None, copy=None):
+    if operation in _TRANSCRIPT_ACTIONS and holder.session_files is not None and conn.execute(
+            'SELECT 1 FROM sessions WHERE id=?', (session_id,)).fetchone():
+        from ._local import local_physical_target
+        from ..conversation._store.compression import _compression_tip_on
+        physical = local_physical_target(conn, session_id)
+        need_chain(holder, conn, session_id, physical, _compression_tip_on(holder, conn, physical))
     if operation == 'compress':
         from ._mutation_publish import compress_in_transaction
         return compress_in_transaction(holder, conn, session_id, payload, prepared)

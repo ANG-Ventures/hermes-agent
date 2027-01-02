@@ -555,7 +555,8 @@ class SQLiteSessionMaintenance(SessionPortability):
                         # A live turn lease or compression lock means a process is acting in the row right
                         # now; retire_prunable then skips any row whose ledger holds work (one busy row
                         # cannot abort the sweep) and fences reset/compression conversations whole.
-                        ids = [sid for sid in still_stale if not _write_guards_reject(holder, conn, sid)]
+                        guarded = _guarded_ids(holder, conn, still_stale)  # each row is open, so no closed parent is let by
+                        ids = [sid for sid in still_stale if sid not in guarded]
                         retired = retire_prunable(conn, ids, media_root=media_root, files=holder in FILE_STORES)
                         if not retired:
                             return []

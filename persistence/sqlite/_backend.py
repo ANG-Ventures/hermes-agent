@@ -287,6 +287,10 @@ class SQLiteBackend:
                     raise
             if self._session_files:
                 FILE_STORES.add(fresh)
+                if fresh.session_files is None:
+                    from ._session_router import SessionFiles
+
+                    fresh.session_files = SessionFiles(fresh)
         with self._lock:
             current = self._holders.get(key)
             closed = self._closed
