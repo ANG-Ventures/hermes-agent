@@ -2069,7 +2069,7 @@ class GatewaySlashCommandsMixin(
                 return EphemeralReply(f"{reply}{note}")
             return reply
         except Exception:
-            # The old conversation goes on, but its /yolo was cleared first.
+            # Its /yolo was cleared before it failed, so the chat hears of that too.
             if not (note := await unsaved_off_note(self, self._session_key_for_source(event.source))):
                 raise
             logger.exception("/new failed, and its /yolo clear was not stored")
