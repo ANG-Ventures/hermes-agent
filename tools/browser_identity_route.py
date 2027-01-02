@@ -3,8 +3,9 @@
 The built-in browser has no account session, and shopping sites block it (eBay: 12 of 12 page loads,
 t_4b0d820b). The route decision belongs to the fleet home's ``scripts/browsers/browser_route.py pick``,
 which this module runs as a subprocess: the home tree is never imported, and an install without that
-script browses as before. Only ``R2 <identity> <class>`` followed by a ``refuse-builtin`` line refuses (the table
-marks shopping sites); a route without that line, or any lookup failure, allows.
+script browses as before. Only a ``refuse-builtin`` line refuses (the table marks shopping sites). It follows
+``R2 <identity> <class>``, or stands alone when the table has no login to give (banned, retired, or several and none
+is the default): the site is no more public then. A route without that line, or any lookup failure, allows.
 """
 from __future__ import annotations
 
@@ -20,7 +21,8 @@ from hermes_constants import get_default_hermes_root
 logger = logging.getLogger(__name__)
 
 _PICK_TIMEOUT_S = 5.0  # measured 0.2 s on the Studio; past this the lookup counts as failed
-_REFUSED_ROUTE = re.compile(r"^R2 (id-[a-z0-9-]+) (read|act)\nrefuse-builtin$", re.MULTILINE)
+# The R2 pair counts on any line (a banner may come first); the marker alone only as the first line.
+_REFUSED_ROUTE = re.compile(r"^R2 (id-[a-z0-9-]+) (read|act)\nrefuse-builtin$|\Arefuse-builtin$", re.MULTILINE)
 
 
 def identity_route_error(url: str) -> Optional[str]:
@@ -45,6 +47,10 @@ def identity_route_error(url: str) -> Optional[str]:
         return None
     identity, klass = route.groups()
     notes = " ".join(r.stderr.split())[:600]  # other accounts of the site, or why the container is not ready
+    if identity is None:
+        return (f"Refused: {parts.hostname} needs an identity browser and the route table names none. The built-in "
+                f"browser is signed out and was not opened. Do not use a host browser or another account instead"
+                + (f" (route notes: {notes})" if notes else ""))
     return (f"Refused: {parts.hostname} has an identity browser, {identity}. The built-in browser is signed out "
             f"and was not opened. Lease the identity browser instead: "
             f"browserctl with {identity} --class {klass} -- <cmd>" + (f" (route notes: {notes})" if notes else ""))

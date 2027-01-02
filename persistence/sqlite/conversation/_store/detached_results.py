@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._last_active import _bump_effective_last_active_for_message
@@ -35,10 +35,11 @@ def _compression_lineage(conn, session_id: str | None) -> Iterator[str]:
 
 
 def _first_lineage_match(conn, session_id: str, match_sql: str, params: tuple, *, newer_than: int = 0,
-                         read: frozenset[str] = frozenset(), walked: list[str] | None = None):
+                         read: frozenset[str] = frozenset(), walked: list[str] | None = None,
+                         lineage: Callable[[Any, str], Iterator[str]] = _compression_lineage):
     """The first row ``match_sql`` (a condition on ``m``) finds walking up the lineage, or None. In a session
-    listed in ``read`` only rows with an id above ``newer_than`` are checked; ``walked`` collects the visit."""
-    for lineage_id in _compression_lineage(conn, session_id):
+    listed in ``read`` only rows with an id above ``newer_than`` are checked; ``walked`` collects the visit; ``lineage`` is the walk."""
+    for lineage_id in lineage(conn, session_id):
         if walked is not None:
             walked.append(lineage_id)
         floor = newer_than if lineage_id in read else 0
@@ -50,7 +51,8 @@ def _first_lineage_match(conn, session_id: str, match_sql: str, params: tuple, *
     return None
 
 
-def _precheck_lineage(holder: StoreHolder, session_id: str, match_sql: str, params: tuple):
+def _precheck_lineage(holder: StoreHolder, session_id: str, match_sql: str, params: tuple,
+                      lineage: Callable[[Any, str], Iterator[str]] = _compression_lineage):
     """Walk the lineage on a reader before the writer is taken: (copy id or None, id horizon, sessions read).
 
     A miss reads every row of every lineage session, so it must not run under the writer mutex (#157132). The
@@ -65,7 +67,7 @@ def _precheck_lineage(holder: StoreHolder, session_id: str, match_sql: str, para
         if conn is None:
             return None, 0, frozenset()
         horizon = conn.execute("SELECT coalesce(max(id), 0) FROM messages").fetchone()[0]
-        row = _first_lineage_match(conn, session_id, match_sql, params, walked=walked)
+        row = _first_lineage_match(conn, session_id, match_sql, params, walked=walked, lineage=lineage)
     return (None if row is None else row[0]), horizon, frozenset(walked)
 
 

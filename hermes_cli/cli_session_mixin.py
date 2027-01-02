@@ -22,13 +22,14 @@ from rich.markup import escape as _escape
 from typing import Any, Dict, List, Optional
 
 
-def _user_turn_indices(history: list) -> list[int]:
+def _user_turn_indices(history: list, requests: bool = False) -> list[int]:
     """Indices of *real* user turns: excludes ephemeral scaffolding, display_kind timeline
-    rows and compaction handoffs — the same predicate as resume turn counting."""
+    rows and compaction handoffs — the same predicate as resume turn counting. *requests* (/retry): also the
+    turns a wake or a continuation opened."""
     from session_rules.origin import user_indices
     from session_rules.turns import _is_ephemeral_scaffolding
 
-    return [i for i in user_indices(history) if not _is_ephemeral_scaffolding(history[i])]
+    return [i for i in user_indices(history, requests=requests) if not _is_ephemeral_scaffolding(history[i])]
 
 
 def _is_gateway_store(store) -> bool:
@@ -821,7 +822,7 @@ class CLISessionMixin:
         )
 
         warm_history = list(self.conversation_history)
-        user_indices = _user_turn_indices(warm_history)
+        user_indices = _user_turn_indices(warm_history, requests=True)
         if not user_indices:
             print(t("cli.session.retry_no_user_message"))
             return None
@@ -832,7 +833,7 @@ class CLISessionMixin:
         # by /retry, so fail closed before archiving anything.
         try:
             truncated, live_view = history_before_user_originated_turn(
-                warm_history, user_indices[-1])
+                warm_history, user_indices[-1], requests=True)
             live_content = live_view.get("content")
             if isinstance(live_content, str):
                 live_content = sanitize_context(live_content).strip()

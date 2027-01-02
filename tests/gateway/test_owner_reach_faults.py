@@ -393,10 +393,12 @@ def test_a_full_disk_does_not_cost_the_agent_his_answer(fleet, loop, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("end,outcome,sent", [
+    ("still waiting", "timed_out", ["text", "call"]),
     ("timeout", "timed_out", ["text", "call"]), ("timeout, then he writes", "timed_out", []),
     ("answer", "submitted", []), ("withdrawn", "cancelled", [])])
 async def test_a_question_whose_wait_times_out_is_still_texted_and_called(fleet, monkeypatch, end, outcome, sent):
-    """The turn's real wait of 10 minutes on the fleet's clock; an answer or a withdrawal comes at 9."""
+    """The turn's real wait of 10 minutes on the fleet's clock; an answer or a withdrawal comes at 9. "still waiting":
+    a wait of 1 hour, so text and call go out while the buttons work."""
     from approval import clarify_gateway
     from gateway.platforms.base import SendResult
     reach = fleet.start()
@@ -408,7 +410,7 @@ async def test_a_question_whose_wait_times_out_is_still_texted_and_called(fleet,
     async def card():
         return SendResult(success=True, message_id="55")
 
-    runner = clarify_runner(_CardAdapter(card), asyncio.get_running_loop(), monkeypatch, timeout=600)
+    runner = clarify_runner(_CardAdapter(card), asyncio.get_running_loop(), monkeypatch, timeout=3600 if end == "still waiting" else 600)
     runner._ctx.source, runner._approval_owner = SOURCE, None
     turn = asyncio.create_task(asyncio.to_thread(runner._clarify_callback_sync, [
         {"qid": "q0", "question": "Ship?", "choices": ["yes", "no"], "multi_select": False, "blocking": True}]))
@@ -425,13 +427,23 @@ async def test_a_question_whose_wait_times_out_is_still_texted_and_called(fleet,
         clarify_gateway.clear_session("sk-fallback")
     else:
         assert not turn.done()
-        await fleet.run(60)
+        await fleet.run(51 * 60 if end == "still waiting" else 60)
     assert (await asyncio.wait_for(turn, 30))["outcome"] == outcome
-    assert fleet.sent == []
+    if end != "still waiting":
+        assert fleet.sent == []
     if end == "timeout, then he writes":
         reach.saw("discord", "message")
     await fleet.run(TEXT_AFTER_S + CALL_AFTER_TEXT_S)
-    assert fleet.sent == [(kind, "Ship?", "https://discord.com/channels/9/7/55") for kind in sent]
+    words = "Ship? The buttons have expired: type your answer in the chat." if end == "timeout" else "Ship?"
+    assert fleet.sent == [(kind, words, "https://discord.com/channels/9/7/55") for kind in sent]
+
+
+@pytest.mark.parametrize("kind", ["text", "call"])
+def test_a_long_question_does_not_push_out_that_its_buttons_expired(kind):
+    question = owner_reach._Question("k", "x" * 500, "", "", 0.0, 0.0, expired=True)
+    words = owner_reach._worded(question, "", kind)
+    assert words.endswith("x… The buttons have expired: type your answer in the chat.")
+    assert len(words) == owner_reach.MAX_CHARS[kind]
 
 
 @pytest.mark.asyncio

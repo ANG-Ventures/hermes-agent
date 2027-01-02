@@ -101,16 +101,23 @@ class RowState(ah.BoomerangWakeState):
         return self.slugs[board]
 
     def _budgets(self, data, events, slug):
-        # A counter can outlive its last open claim. Keep its board even then.
-        owners = {task: board for board, snapshot in self.budgets.items()
-                  for counters in snapshot.values() for task in counters}
-        for key in events:
-            board, task, _ = key.split('|')
-            owners.setdefault(task, slug(board))
+        """The counters by board. One that a claim of this write spends goes to the claim's board, in its transaction;
+        until the next write the board that had it keeps the old number, and ``_read`` takes a named board's over that
+        of ``default``. Any other stays where it is, or joins its card's: a counter can outlive its last open claim."""
+        held = {}
+        for board, snapshot in self.budgets.items():
+            for name, counters in snapshot.items():
+                for task, n in counters.items():
+                    held[name, task], held[None, task] = (board, n), (board, None)
+        claimed = {task: slug(board) for board, task, _ in (key.split('|') for key in events)}
         grouped = {board: {} for board in self.budgets}
         for name in _BUDGETS:
             for task, n in self._restart_spent_of(data, name).items():
-                board = owners.get(task, 'default')
+                board, old = held.get((name, task)) or held.get((None, task)) or ('default', None)
+                if n != old and task in claimed:
+                    if old is not None:
+                        grouped[board].setdefault(name, {})[task] = old
+                    board = claimed[task]
                 grouped.setdefault(board, {}).setdefault(name, {})[task] = n
         return grouped
 
@@ -128,14 +135,11 @@ class RowState(ah.BoomerangWakeState):
         budgets = self._budgets(data, events, slug_of) if data is not None else {}
         if importing:
             budgets.setdefault('default', {})
-            listed = set()
             for board in {*batches, *self.boards} - {'default'}:
                 changes = batches.pop(board, [])
                 slug = self._op('slug', board)
                 if slug:
                     budgets.setdefault(slug, {})
-                    if board in self.boards:
-                        listed.add(slug)
                 if board in budgets and board != slug:
                     counters = budgets.pop(board)
                     for name, values in counters.items():
@@ -148,9 +152,11 @@ class RowState(ah.BoomerangWakeState):
             # Each read asks these boards: one with closed claims only is not among them.
             self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
             self.boards.update(board for board, snapshot in budgets.items() if snapshot)
-            for board in sorted(listed - self.boards):   # the report of a deleted card has no claim and no counter
+            # The report of a deleted card has no claim and no counter in the files. Nor may an open row or a counter
+            # that a resumed import finds on a board: those are kept. ``again`` puts the files' in their place.
+            for board in sorted(batches.keys() - {'default'} - self.boards):
                 found = self._op('boom_read', board)
-                if found and found[3]:
+                if found and (found[3] or not again and (found[1] or any((found[2] or {}).values()))):
                     self.boards.add(board)
         for board, snapshot in budgets.items():
             if snapshot != self.budgets.get(board):
@@ -160,7 +166,7 @@ class RowState(ah.BoomerangWakeState):
             batches.setdefault('default', [])
         # Publish a new board before its first non-import claim. A crash can leave
         # an empty board in the manifest, never a committed but invisible claim.
-        for board in sorted(batches, key=lambda slug: (slug == 'default') == importing):
+        for board in sorted(batches, key=lambda slug: (slug == 'default') == bool(importing)):
             self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing, again=again,
                      shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None,
                      budgets=budgets.get(board))
@@ -246,13 +252,16 @@ class RowState(ah.BoomerangWakeState):
             process_ownership.reserve([self.home])
         first = self._op('boom_read', 'default')
         hot, self._disk_sha = wake_queue.read_state(self.path)
-        again = first is not None and bool(hot) and not hot.get(ROWS_MARK)
+        unmarked = bool(hot) and not hot.get(ROWS_MARK)
+        again = first is not None and unmarked
         self.budgets = {'default': {}}
         if first is None or again:
             data = super()._read()
             self.refs = {}
             self.boards.update(first[0] if first else ())
-            self._commit(_by_event(data), importing=True, again=again, data=data)
+            self._commit(_by_event(data), again=again, data=data,
+                         # The mirror may be lost like the mark: the files replace only what they name.
+                         importing='named' if first is None and unmarked else True)
             self._log_import({name: self._restart_spent_of(data, name) for name in _BUDGETS})
             self._archived = {}
             first = self._op('boom_read', 'default')

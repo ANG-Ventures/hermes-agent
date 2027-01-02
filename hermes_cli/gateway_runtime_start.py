@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -277,6 +278,6 @@ def startup_failure_report(profile_home: Path, offset: int, status: int, pid: in
             path = profile_home / "logs" / "gateway.log"
     from agent.redact import redact_sensitive_text
     tail = redact_sensitive_text("\n".join(lines), force=True, redact_url_credentials=True)
-    see = f'type "{path}"' if sys.platform == "win32" else f"tail -n 200 '{path}'"
+    see = f'type "{path}"' if sys.platform == "win32" else f"tail -n 200 {shlex.quote(str(path))}"
     body = "\n".join("  " + line for line in tail.splitlines()) if tail else "  (it wrote no output)"
     return f"the gateway exited with status {status} before it could serve:\n{body}\nFull log: {see}"

@@ -2142,7 +2142,7 @@ def _inject_context_engine_tools(agent):
                 conversation_id=getattr(agent, "_gateway_session_key", None),
             )
         except Exception as _ce_err:
-            _ra().logger.debug("Context engine on_session_start: %s", _ce_err)
+            _ra().logger.warning("Context engine was not bound to session=%s: %s", agent.session_id, _ce_err)
 
 
 def _init_usage_state(agent):

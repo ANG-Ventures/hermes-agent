@@ -66,9 +66,8 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     IS the fallback of every board sweep when ``list_boards()`` itself failed
     (:func:`sweep_boards`).
 
-    The returned ``slug`` is left unstamped (only :func:`list_boards` marks
-    provenance), so a caller that NAMES a board still refuses when it goes on to
-    open it.
+    The returned ``slug`` is a plain name: an open by it refuses under a pin on
+    another board. A sweep opens the board by handle (``kanban_board_ref.swept``).
     """
     slug = _kb._slug_or_default(board)
     meta: dict[str, Any] = {
@@ -266,12 +265,7 @@ def list_boards(*, include_archived: bool = True, skip_refused: bool = False) ->
                 continue
             entries.append(meta)
             seen.add(normed)
-    # Stamp provenance at the SOURCE. Every entry here was discovered by
-    # scanning ``boards/``, never named by a caller, so no consumer of this
-    # list should ever trip the pin-contradiction guard — including the ones
-    # that carry a slug out of this
-    # frame into another thread or a later tick.
-    return [_kb._mark_board_meta(m) for m in entries]
+    return entries
 
 
 def remove_board(slug: str, *, archive: bool = True) -> dict:

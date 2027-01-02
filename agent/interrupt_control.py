@@ -13,7 +13,7 @@ from typing import Any, Callable, Literal, NamedTuple, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
 from agent.route_note_ingest import relabel_route_note_text
-from agent.turn_author import turn_is_shared
+from agent.turn_author import drop_turn_messages, join_turn_messages, turn_is_shared
 from session_rules.shared_turns import mark_shared
 from tools.context import request_yield as _request_yield
 from tools.context import set_interrupt as _set_interrupt
@@ -52,20 +52,22 @@ def late_result_nudge():
 
 
 class _Senders(threading.local):
-    now: tuple = (None, (), False, None)
+    now: tuple = (None, (), False, None, None)
 
 
 _SENDERS = _Senders()
 
 
 @contextlib.contextmanager
-def steer_senders(senders: Optional[tuple], words: tuple = (), shared: bool = False, record: Optional[dict] = None):
+def steer_senders(senders: Optional[tuple], words: tuple = (), shared: bool = False, record: Optional[dict] = None,
+                  message: Optional[dict] = None):
     """Who wrote the text a ``steer()``/``redirect()`` on this thread inside the block hands over (``turn_author.UNKNOWN``
     has the shape), None when the surface does not say. *words*: ``(senders, text)`` of each message, for a text that
     joins several. *shared*: it came from a chat several people write in, or whose members nobody could count. These for
-    memory only. *record*: the platform message's inbound record, for the row the text becomes
-    (``gateway.inbound_record``). A context, not a keyword, for the reason ``late_result_nudge`` is one."""
-    prev, _SENDERS.now = _SENDERS.now, (senders, words, shared, record)
+    memory only, and so is *message*: the chat message, or messages, the text came in
+    (``gateway.inbound_record.chat_message``). *record*: the platform message's inbound record, for the row the text
+    becomes (``gateway.inbound_record``). A context, not a keyword, for the reason ``late_result_nudge`` is one."""
+    prev, _SENDERS.now = _SENDERS.now, (senders, words, shared, record, message)
     try:
         yield
     finally:
@@ -318,7 +320,7 @@ class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
     surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed;
     ``senders`` is who wrote it, ``words`` its messages when it joins several, ``shared`` whether others could read
-    along, ``record`` the platform message's inbound record (``steer_senders``)."""
+    along, ``record`` the platform message's inbound record, ``message`` which chat message it is (``steer_senders``)."""
     ticket: Any
     text: str
     voice: Optional[str] = None
@@ -326,6 +328,7 @@ class SteerPart(NamedTuple):
     words: tuple = ()
     shared: bool = False
     record: Optional[dict] = None
+    message: Optional[dict] = None
 
 
 def _steer_parts(agent) -> list:
@@ -343,13 +346,16 @@ def _set_steer_parts(agent, parts: list) -> None:
     agent._pending_steer = "\n".join(part.text for part in parts) or None
 
 
-def last_drained_steer_parts(agent, steer_text: str) -> list:
-    """``(text, voice)`` per part of the text the last ``_drain_pending_steer`` returned; one typed part
-    when *steer_text* is not that drain's (a stand-in agent, a text another writer built)."""
+def drained_steer_parts(agent, steer_text: str) -> list[SteerPart]:
+    """The parts of the text the last ``_drain_pending_steer`` returned; one typed part when *steer_text* is not that
+    drain's (a stand-in agent, a text another writer built)."""
     drained, parts = vars(agent).get("_steer_last_drain", (None, None))
-    if drained != steer_text or not parts:
-        return [(steer_text, None)]
-    return [(part.text, part.voice) for part in parts]
+    return parts if drained == steer_text and parts else [SteerPart(None, steer_text)]
+
+
+def last_drained_steer_parts(agent, steer_text: str) -> list:
+    """``(text, voice)`` per part of ``drained_steer_parts``."""
+    return [(part.text, part.voice) for part in drained_steer_parts(agent, steer_text)]
 
 
 def steer_row_display_metadata(agent: Any, text: str, **drained: Any) -> dict[str, Any]:
@@ -596,6 +602,7 @@ def take_back_undispatched_steers(agent, messages: list) -> int:
         staged.clear()
         if restored:  # drained first, so they go back ahead of anything steered since
             _set_steer_parts(agent, restored + _steer_parts(agent))
+            drop_turn_messages(agent, restored)
     return taken
 
 
@@ -962,11 +969,17 @@ class InterruptControlMixin:
                 if ticket is not None:
                     with _ic_lock(self, "_pending_steer_lock"):
                         _steer_fates(self)[ticket] = _UNCONFIRMED
-            # Before the request: the turn may end before its answer is read here. A refused one costs the citation too.
-            self._turn_message = None   # the turn is no longer one message's (``gateway.inbound_record.turn_message``)
+            # The turn names no message while nobody knows whether Codex took this one: it may end before the answer is
+            # read here (then *turn* is gone). A refused one costs the citation too.
+            part = SteerPart(ticket, cleaned, voice, *current_steer_senders())
+            turn, unsure = vars(self).get("_turn_messages"), part._replace(senders=None, message=None)
+            join_turn_messages(self, [unsure])
             try:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
+                    if vars(self).get("_turn_messages") is turn:
+                        drop_turn_messages(self, [unsure])
+                        join_turn_messages(self, [part])
                     _note_input_joined(self)
                     if current_steer_senders()[2]:
                         _join_shared_words(self)

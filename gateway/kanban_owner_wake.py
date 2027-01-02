@@ -56,6 +56,7 @@ history nor drops held events. A first run with no state starts
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import hashlib
 import json
@@ -76,7 +77,7 @@ from gateway import kanban_wake_freshness as _fresh
 from gateway import kanban_owner_wake_rows as _rows
 from gateway import wake_digest
 from gateway.kanban_home_link import held_unread, wake_mode
-from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
+from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan, restore_checkpoint, restore_file  # noqa: F401
 from hermes_cli.kanban_pr_status_kinds import prism_text as _prism_text, split_review
 
 logger = logging.getLogger(__name__)
@@ -865,7 +866,7 @@ class WakeState:
         except (OSError, ValueError):
             return
         self._file_sha = hashlib.sha256(blob).hexdigest()
-        self._restore(raw)
+        restore_file(self, raw)
 
     def checkpoint(self, snapshot=None) -> str:
         """The board's copy. It names the file it is newer than: when the write of the file then fails, the next
@@ -898,7 +899,7 @@ class WakeState:
             logger.info("owner checkpoint import: pending=%d cursors=%d", len(self.pending), len(self.cursors))
         elif (self._persisted is None or getattr(self, "_row_mirror", False)
               or json.loads(previous).get("supersedes") == self._file_sha):
-            self._restore(json.loads(previous))
+            restore_checkpoint(self, json.loads(previous))
         elif previous != snapshot:
             # An intervening off/shadow writer owns the new scan position.
             local, _ = kanban_wakes.local_owner_checkpoint(profile, snapshot)
@@ -908,19 +909,17 @@ class WakeState:
 
     def _restore(self, raw):
         if isinstance(raw, dict):
-            self._row_mirror = raw.get("rows") is True
-            self.cursors = {str(k): int(v) for k, v in (raw.get("cursors") or {}).items()}
-            self.pending = dict(raw.get("pending") or {})
-            self.last_wake = {str(k): float(v) for k, v in (raw.get("last_wake") or {}).items()}
-            self.red_seen = {str(k): float(v) for k, v in (raw.get("red_seen") or {}).items()}
-            self.comment_wake = {str(k): float(v) for k, v in (raw.get("comment_wake") or {}).items()}
-            self.comment_floor = {str(k): int(v) for k, v in (raw.get("comment_floor") or {}).items()}
-            self.moves_woken = {str(k): float(v) for k, v in (raw.get("moves_woken") or {}).items()}
-            self.row_failures = {str(k): int(v) for k, v in (raw.get("owed") or {}).items()}
-            self.unread = {str(k): float(v) for k, v in (raw.get("unread") or {}).items()}
-            self.resume = dict(raw.get("resume") or {})
-            self.cursors.update({str(k): int(v) for k, v in (raw.get("reached") or {}).items()})
-            self._persisted = self._serialize()
+            new = copy.copy(self)   # an unreadable part raises before anything here, a pending wake included, is lost
+            new._row_mirror = raw.get("rows") is True
+            new.cursors = {str(k): int(v) for part in ("cursors", "reached") for k, v in (raw.get(part) or {}).items()}
+            new.pending = dict(raw.get("pending") or {})
+            for part in ("last_wake", "red_seen", "comment_wake", "moves_woken", "unread"):
+                setattr(new, part, {str(k): float(v) for k, v in (raw.get(part) or {}).items()})
+            new.comment_floor = {str(k): int(v) for k, v in (raw.get("comment_floor") or {}).items()}
+            new.row_failures = {str(k): int(v) for k, v in (raw.get("owed") or {}).items()}
+            new.resume = dict(raw.get("resume") or {})
+            new._persisted = new._serialize()
+            vars(self).update(vars(new))
 
     def _serialize(self) -> str:
         # Compare immutable snapshots: pending items can be edited in place.
@@ -1784,7 +1783,7 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
     statuses: dict = {}
     for c in cards or []:
         try:
-            statuses[c["task_id"]] = await asyncio.to_thread(_fresh.read_status, c.get("board"), c["task_id"])
+            statuses[c["task_id"]] = await asyncio.to_thread(_fresh.on_board, c, _fresh.read_status, c.get("board"), c["task_id"])
         except Exception:
             statuses[c["task_id"]] = None
     try:
@@ -1834,7 +1833,7 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                                   delegation_id=c.get("delegation_id"), status=statuses.get(c["task_id"]),
                                   action=c.get("handback_action"), fork_died=bool(c.get("fork_died")),
                                   events=c.get("event_ids") or [i.get("event_id") for i in c.get("items") or []],
-                                  claim_key=c.get("claim_key"))
+                                  claim_key=c.get("claim_key"), db_pin=c.get("db_pin"))
                 for c in cards or []
             ],
         },

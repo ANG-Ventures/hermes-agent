@@ -46,7 +46,7 @@ from .temporal_parse import created_at_in_window, local_now, parse_temporal_wind
 from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall, gbrain_tools
-from .turn_search import EXCHANGE, MarksSent, _TurnSearch, host_load, mark_received
+from .turn_search import EXCHANGE, MarksSent, _TurnSearch, connect, deadline_passed, host_load, mark_received, stop_with_turn
 from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, source_message, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
@@ -235,7 +235,7 @@ class _RequestDeadline:
         class _Watched(MarksSent, base):  # type: ignore[misc, valid-type]
             def connect(self):
                 def _create(*a, **k):
-                    sock = socket.create_connection(*a, **k)
+                    sock = connect(*a, **k)
                     watch.add(sock)
                     return sock
                 self._create_connection = _create
@@ -266,7 +266,7 @@ def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=N
                       extra_handlers: tuple = (), timeout: float = 30) -> bytes:
     """Open ``req`` and read its whole body, or raise TimeoutError at ``deadline`` (monotonic).
     HTTPError/URLError propagate as from urlopen."""
-    watch = _RequestDeadline(deadline)
+    watch = stop_with_turn(_RequestDeadline(deadline))
     try:
         timeout = min(timeout, max(0.05, deadline - time.monotonic()))
         opener = urllib.request.build_opener(
@@ -281,14 +281,14 @@ def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=N
             except Exception:
                 body = b""
             if watch.fired:
-                raise TimeoutError("request deadline passed") from e
+                raise deadline_passed() from e
             raise urllib.error.HTTPError(e.url, e.code, e.msg, e.hdrs, io.BytesIO(body)) from None
         except Exception as e:
             if watch.fired:
-                raise TimeoutError("request deadline passed") from e
+                raise deadline_passed() from e
             raise
         if watch.fired:  # a shut socket can end a body early without an error
-            raise TimeoutError("request deadline passed")
+            raise deadline_passed()
         mark_received()
         return raw
     finally:
@@ -1735,7 +1735,8 @@ class Mem0MemoryProvider(MemoryProvider):
     # (cosine >= dedup_cosine_threshold against what search returns) -> write. A fact that CHANGES a
     # stored one is written only with ``supersedes`` naming the stored text, so recall shows both and
     # the newer row says what it replaces; nothing is overwritten or deleted. With
-    # ``supersedes_retires`` (backend hindsight) the one stored fact it names is forgotten instead. Cosine cannot tell a
+    # ``supersedes_retires`` (backend hindsight) the one stored fact it names is forgotten instead; a memory
+    # that is one fact only when it is named whole. Cosine cannot tell a
     # paraphrase from a value flip (2026-06-27 calibration: both land 0.6-0.99), which is why a
     # near-match is returned to the reviewer to decide rather than guessed at here.
 
@@ -1826,18 +1827,19 @@ class Mem0MemoryProvider(MemoryProvider):
             client = self._get_client()
             norm_hash = self._bgr_norm_hash(fact)
             retires = bool(supersedes) and self._supersedes_retires()
-            old, why = client.find_superseded(supersedes) if retires else ([], "")
-            if old and supersedes.startswith("fact:"):   # the saved row says what it replaced in words
-                supersedes = old[0]["text"]
-            # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left.
-            again = retires and self._replay_at is not None
+            old, why, one_save = [], "", ""   # one_save: the memory of one fact that it corrects
+            if retires:
+                from .hindsight_backend import NOT_FOUND, corrected, retire_superseded
+                old, why, one_save, supersedes = corrected(client, supersedes)
+            # A replayed correction may be stored already (its hide failed, or the process died): only the hide is left. So may
+            # one that names nothing live: the same call hid it, and its reply was lost.
+            again = retires and (self._replay_at is not None or why == NOT_FOUND)
             hit = [] if supersedes and not again else self._drop_forgotten(self._unwrap_results(
                 client.search_meta_filtered(fact, {"dedup_hash": norm_hash}, top_k=5)))
             if again:  # the old fact itself, when the correction repeats its text, is no replacement for it
                 hit = [h for h in hit if h["id"] not in {f["document_id"] for f in old}]
             if hit:
                 out = {"result": "Already stored (exact match); nothing written.", "verdict": "deduped_exact"}
-                from .hindsight_backend import NOT_FOUND, retire_superseded
                 if again and why != NOT_FOUND:  # not found = hidden by the earlier run
                     out.update(retire_superseded(self, client, old, why, hit))
             else:
@@ -1863,14 +1865,15 @@ class Mem0MemoryProvider(MemoryProvider):
                         meta["supersedes"] = supersedes[:500]
                     # Else the old value would live on as a fact of the new one. Of several facts none is replaced yet,
                     # and the call that names one saves this same text, so the same document, again.
-                    if supersedes and not old:
+                    if one_save:   # the same words on the call that only points and on the one that retires: one document
+                        content, meta["supersedes_id"] = f'{fact} (Corrects: "{supersedes[:300]}")', one_save
+                    elif supersedes and not old:
                         content = f'{fact} (Supersedes: "{supersedes[:300]}")'
                     # Waiting: the old fact goes only once the new one can be found.
                     saved = client.add([{"role": "user", "content": content}], **filters, infer=False,
                                        **({"wait": True} if old else {}))
                     out = {"result": "Fact stored.", "verdict": "stored_supersedes" if supersedes else "stored"}
                     if retires:
-                        from .hindsight_backend import retire_superseded
                         out.update(retire_superseded(self, client, old, why, saved["results"]))
                     if matched:
                         out.update(matched=matched, score=round(score, 3))

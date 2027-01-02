@@ -54,7 +54,7 @@ def read_day(lines, day):
     return sorted(day_events, key=lambda row: datetime.fromisoformat(row[0]))
 
 
-def child(home, phase, events=(), memory=False):
+def child(home, phase, events=(), memory=False, platform='telegram'):
     config = f'records: {{turn_facts: "on"}}\ngateway: {{chat_queue_in_process: {str(memory).lower()}}}\ndisplay: {{busy_input_mode: steer}}\n'
     (home / 'config.yaml').write_text(config)
     (home / 'schedule').write_text(json.dumps(events))
@@ -62,7 +62,7 @@ def child(home, phase, events=(), memory=False):
            'HERMES_DISABLE_LAZY_INSTALLS': '1', 'TELEGRAM_ALLOWED_USERS': 'fixture-user',
            'HERMES_GATEWAY_BUSY_ACK_ENABLED': 'false',  # compare commands, not unsolicited steer notices
            'PYTHONPATH': str(Path(__file__).resolve().parents[2])}
-    run = subprocess.run([sys.executable, '-m', 'evals.gateway_queue_switch.replay', '--worker', phase],
+    run = subprocess.run([sys.executable, '-m', 'evals.gateway_queue_switch.replay', '--worker', phase, '--platform', platform],
                          env=env, cwd=home, stdin=subprocess.DEVNULL, stdout=None if phase == 'reconnect' else subprocess.DEVNULL, timeout=330)
     assert run.returncode == (-signal.SIGKILL if phase in ('cut', 'stop', 'send-cut', *HELLO_CUTS) else 0), (phase, run.returncode)
     print(phase, (home / 'pid').read_text(), 'exit', run.returncode, flush=True)
@@ -137,10 +137,11 @@ async def reconnect(chat, patch):
     print('timeout and marked retry', flush=True)
 
 
-async def worker(home, phase):
+async def worker(home, phase, platform='telegram'):
     from pytest import MonkeyPatch
-    from tests.gateway.test_chat_reply_order import _chat
+    from tests.gateway.test_chat_reply_order import HeldAdapter, _chat
     from tests.waiting import async_wait_until
+    from gateway.config import Platform
     from gateway.platforms.event import MessageEvent
     from gateway.session_results import claimed_turn, execution_result
     from gateway.run_runtime import recover_profile_native_sessions
@@ -151,7 +152,7 @@ async def worker(home, phase):
         raise RuntimeError('worker requires an isolated replay home')
     (home / 'pid').write_text(str(os.getpid()))
     patch = MonkeyPatch()
-    chat = await _chat(patch)
+    chat = await _chat(patch, adapter=HeldAdapter(platform=Platform(platform)))
     runner, owner, adapter = chat.runner, chat.authority, chat.adapter
     if phase == 'send-cut':
         from tests.gateway.test_chat_reply_order import _sending, _another_chat_is_answered
@@ -398,13 +399,14 @@ if __name__ == '__main__':
         raise RuntimeError('queue drills require assertions; run without -O')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--worker', help=argparse.SUPPRESS)
+    parser.add_argument('--platform', default='telegram', help=argparse.SUPPRESS)
     parser.add_argument('--drill', action='store_true')
     parser.add_argument('--transport', action='store_true')
     parser.add_argument('--day', type=lambda s: datetime.strptime(s, '%Y-%m-%d').date().isoformat())
     parser.add_argument('logs', nargs='*', type=Path)
     args = parser.parse_args()
     if args.worker:
-        asyncio.run(worker(Path.cwd(), args.worker))
+        asyncio.run(worker(Path.cwd(), args.worker, args.platform))
     elif args.transport:
         for memory in (True, False):
             print('chat_queue_in_process', memory, flush=True)

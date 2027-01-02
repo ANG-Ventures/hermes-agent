@@ -259,7 +259,7 @@ def test_a_delivery_before_a_first_pinned_turn_is_counted_before_a_computer_is_a
     async def steps(stack):
         Computer(stack, "host-a")
         _runner, message = the_gateway(stack, monkeypatch)
-        stack.store.load_transcript = lambda _session_id: [{"role": "user", "content": FLIGHT}]
+        stack.store.load_transcript = lambda _session_id, **_how: [{"role": "user", "content": FLIGHT}]
         refused = await message("host-a", "when is my flight?", history=())
         assert "before it was pinned" in refused["final_response"]
         assert stack.coord.asked == [] and stub.was_placed(stack.home).get(SID) is None

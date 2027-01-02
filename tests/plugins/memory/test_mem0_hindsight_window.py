@@ -421,24 +421,40 @@ def test_a_replayed_near_duplicate_is_stored(opened, monkeypatch):
     assert p.remember("the NAS is at .30")["verdict"] == "deduped_similar"  # outside a replay: as before
 
 
-def _correcting(make):  # noqa: F811
+MARKED = f'{NEW} (Corrects: "{OLD}")'
+
+
+def _correcting(make, hs, text=""):  # noqa: F811
     p = make("hindsight", pin_user_id=True, supersedes_retires=True)
     p._get_client().add([{"content": OLD}], metadata={"write_kind": "deliberate"}, wait=True)
+    old, = hs.docs
     assert window.main(["open", "--store", "hindsight", "--minutes", "5"]) == 0
-    assert p.remember(NEW, supersedes=OLD)["verdict"] == "held"
+    assert p.remember(NEW, supersedes=text or f"whole:{old}")["verdict"] == "held"
     return p
 
 
 def test_a_held_correction_that_retires_is_done_once(stores, make):  # noqa: F811
     _, hs, _ = stores
-    _correcting(make)
+    _correcting(make, hs)
     row = hindsight_hold._journal().read_text()
     assert _close() == 0
     live = [f["text"] for f in hs.facts.values() if f["state"] == "valid"]
-    assert live == [NEW] and len(hs.docs) == 2
+    assert live == [MARKED] and len(hs.docs) == 2
     hindsight_hold._replaying().write_text(row)  # died before the journal said so
     assert window.main(["replay", "--store", "hindsight"]) == 0
     assert [f["text"] for f in hs.facts.values() if f["state"] == "valid"] == live and len(hs.docs) == 2
+
+
+def test_a_held_correction_that_only_points_leaves_both_and_is_stored_once(stores, make, capsys):  # noqa: F811
+    _, hs, _ = stores
+    _correcting(make, hs, OLD)
+    row = hindsight_hold._journal().read_text()
+    assert _close() == 0
+    said = capsys.readouterr().out
+    assert "old fact still live: 1 (that memory is stored as one text" in said and OLD not in said
+    hindsight_hold._replaying().write_text(row)
+    assert window.main(["replay", "--store", "hindsight"]) == 0
+    assert _valid(hs) == [OLD, MARKED] and len(hs.docs) == 2
 
 
 def _valid(hs):
@@ -448,7 +464,7 @@ def _valid(hs):
 def test_a_held_correction_whose_hide_failed_is_stored_once_and_hidden_by_the_next_close(  # noqa: F811
         stores, make, monkeypatch, capsys):  # noqa: F811
     _, hs, _ = stores
-    _correcting(make)
+    _correcting(make, hs)
     hs.calls.clear()
     real = hs.handle
     monkeypatch.setattr(hs, "handle", lambda m, *a: (503, {}) if m == "PATCH" else real(m, *a))
@@ -456,26 +472,26 @@ def test_a_held_correction_whose_hide_failed_is_stored_once_and_hidden_by_the_ne
     assert "applied=0 rejected=0 still_held=1 stopped: HTTP 503" in capsys.readouterr().out
     monkeypatch.setattr(hs, "handle", real)
     assert _close() == 0
-    assert _valid(hs) == [NEW] and len(hs.docs) == 2
+    assert _valid(hs) == [MARKED] and len(hs.docs) == 2
     assert [m for m, _ in _writes(hs)].count("POST") == 1  # the second close did not store it again
-    new, = [d["document_id"] for d in hs.docs.values() if d["content"] == NEW]
+    new, = [d["document_id"] for d in hs.docs.values() if d["content"] == MARKED]
     old, = [f for f in hs.facts.values() if f["text"] == OLD]
     assert old["invalidation_reason"] == f"[FORGOTTEN] superseded_by:{new}"
 
 
 def test_a_held_correction_retires_whatever_the_hourly_forget_cap_says_by_then(stores, make):  # noqa: F811
     _, hs, _ = stores
-    p = _correcting(make)
+    p = _correcting(make, hs)
     p._ledger_append({"op": "forget", "outcome": "ok", "rows": 10_000})
     assert _close() == 0
-    assert _valid(hs) == [NEW] and hindsight_hold.held() == []
+    assert _valid(hs) == [MARKED] and hindsight_hold.held() == []
     # Outside a replay the cap holds.
-    assert "hourly forget limit" in p.remember("the NAS is at .30", supersedes=NEW)["not_retired"]
+    assert "hourly forget limit" in p.remember("the NAS is at .30", supersedes=f"whole:{list(hs.docs)[1]}")["not_retired"]
 
 
 def test_a_correction_that_can_retire_nothing_is_stored_and_counted_by_reason(stores, make, capsys):  # noqa: F811
     _, hs, _ = stores
-    p = _correcting(make)
+    p = _correcting(make, hs, OLD)
     p.remember(UPS, supersedes="the UPS is a PR9999")
     p.remember("the UPS has two batteries", supersedes="the UPS has one battery")
     tags = next(f for f in hs.facts.values() if f["text"] == OLD)["tags"]

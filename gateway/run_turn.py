@@ -204,7 +204,7 @@ class _DeliveryStageClock:
 from gateway.run_turn_prepare import GatewayTurnPrepareMixin, RouteOrigin  # RouteOrigin is imported from here
 from gateway.run_background import GatewayBackgroundMixin
 from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
-from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+from gateway.run_turn_persistence import GatewayTurnPersistenceMixin, named_if_it_fails
 from gateway.run_turn_final_reconcile import settle_final_media
 
 
@@ -2149,17 +2149,15 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Key delivery by inbound ID, not the reply anchor (None in topics), so identical turns stay distinct.
         next_message_id = next_channel_prompt = next_message_type = next_inbound_id = None
         # Queued Discord turns carry the same routing note as first turns; persist the authored text.
-        next_persist_message = None
+        next_persist_message = next_persist_timestamp = None
         next_display_kind = display_kind_for_event(pending_event)
         next_reply_expected = pending_event.reply_expected if pending_event is not None else None
         inbox_note = ""
         if pending_event is not None:
             next_source = getattr(pending_event, "source", None) or source
-            if self._is_goal_continuation_event(pending_event) and not self._goal_still_active_for_session(
-                session_id, getattr(pending_event, "_goal_round", None),
-            ):
+            if await self._goal_followup_dropped(pending_event, next_source, session_id):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 if droppable_goal_turn(self, pending_event):
-                    logger.info("Discarding stale goal continuation for session %s", session_key or "?")
+                    logger.info("Discarding stale or held goal continuation for session %s", session_key or "?")
                     queue_mgmt.claim_inflight(self, session_key or "", pending_event)
                     return result
                 shed_goal_prompt(pending_event)
@@ -2204,14 +2202,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             next_channel_prompt = turn_ctx.channel_prompt
             next_source = inbound_record.leftover_source(_leftover_steer_meta(result, pending), next_source)
             with self._follow_up_turn_event(next_source, session_key, source, None, pending) as (_hook_adapter, _turn_event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                pass  # no text to prepare: the claim is for the turn's processing hooks
+                _turn_event._contributions = inbound_record.leftover_contributions(_leftover_steer_meta(result, pending))  # the claim is for the hooks
             # A leftover /steer that becomes this turn keeps its platform message id on the row (t_b8fbfc54).
             next_inbound_id = inbound_record.leftover_message_id(_leftover_steer_meta(result, pending))
 
         # Same composition as a fresh inbound turn: the follow-up (queued event, interrupt text, leftover
         # /steer) must persist the clean text + send time it was rendered from, or replay renders a
         # timestamp prefix this turn never sent (fork #1606, t_29abfaf6).
-        next_persist_timestamp = None
         try:
             from gateway.run import _compose_inbound_user_turn
             _composed, _clean, next_persist_timestamp = _compose_inbound_user_turn(
@@ -2272,11 +2269,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # A /stop or other invalidation put it back into held meanwhile: never run it twice.
                 return await _close_superseded_followup(_hook_adapter, _turn_event, result)
             owner_inbox_note.add_to_turn(self, next_session_key, "\n\n".join(filter(None, (inbox_note, kanban_wake_carry.rides(carried)))))
+            _record = self._PreparedTurn([], "", next_message, next_persist_message, next_persist_timestamp, next_display_kind, session_id)
             inbox_log.log_disposition("became-next-turn", next_session_key, pending_event, path="followup")
             reply_reached_turn(self, pending_event)
             _followup_started_at = time.time()
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
-            with self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
+            with named_if_it_fails(_turn_event, _record) as input_owner, self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
                 # A late /steer shares the admission: the first reply can stream on until the next turn really starts.
                 if seal := getattr(turn_ctx, "seal_streamed_reply", None):
                     seal()
@@ -2289,10 +2287,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     persist_user_message=next_persist_message, persist_user_timestamp=next_persist_timestamp,
                     sender_words=inbound_record.followup_words(pending_event, _leftover_steer_meta(result, pending), source), sent=inbound_record.sent(pending_event) if pending_event is not None else inbound_record.leftover_sent(_leftover_steer_meta(result, pending), source),
                     persist_user_display_kind=next_display_kind, reply_expected=next_reply_expected, persist_user_display_metadata={
-                        **await inbound_record.turn_display(pending_event, next_message, None, display_metadata_for_event),
+                        "gateway_input_owner": input_owner, **await inbound_record.turn_display(pending_event, next_message, None, display_metadata_for_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
                         **wake_display_metadata(pending_event),
-                        **(_leftover_steer_meta(result, pending) if pending_event is None else {})} or None,
+                        **(_leftover_steer_meta(result, pending) if pending_event is None else {})},
                 )
         except asyncio.CancelledError:
             await _run_followup_processing_hook(

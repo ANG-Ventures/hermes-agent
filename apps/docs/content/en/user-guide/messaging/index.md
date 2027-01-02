@@ -373,6 +373,9 @@ Semantics are honest at-least-once:
   still sending, is redelivered with a visible
   "♻️ Recovered reply — … may be a duplicate" prefix. Ambiguity is labeled,
   never silently resent.
+- If the chat's platform is **not connected at boot**, the response is redelivered when it connects.
+  With `gateway.chat_queue_in_process: false`, messages that `/stop` held in that chat wait until the
+  response is out. If it was given up (3 attempts, or a day old), the chat is told so before they run.
 - A **file attached to a response** is redelivered by the same two rules. If the file is gone or its
   content has changed since the response, the chat gets a notice with its name instead.
 - A final send refused by **flood control** (such as Telegram rate limits) is retried automatically
@@ -418,8 +421,8 @@ gateway:
 - Any message, voice note, button tap, reaction, edit, typing or voice activity from him, in any chat, cancels every open question.
   Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
   the API server cancels nothing, unless it answers the question itself.
-- A question that the agent stopped waiting for (`agent.clarify_timeout`) still gets its text and call. An answer, or the
-  agent withdrawing the question, ends both.
+- A question that the agent stopped waiting for (`agent.clarify_timeout`) still gets its text and call. Both then say that
+  the buttons have expired and to type the answer in the chat. An answer, or the agent withdrawing the question, ends both.
 - A text or call that an agent sends him by hand through `get-ace-attention` cancels only the question it names: by the
   ask id (`A47`), the same link or the same words. One that names no question, or another one, cancels nothing.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.

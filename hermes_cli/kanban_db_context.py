@@ -277,6 +277,28 @@ def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
         lines.append("")
 
 
+def own_card(task_id: str, *, board: Optional[str] = None) -> Optional[tuple[Task, str, dict, list]]:
+    """``(card, text, spans, events)`` for a reader that may see this card only; None when it is gone. The text is
+    ``build_worker_context``'s without the two parts that are of other cards: the parents' results and the assignee's
+    recent work. ``spans`` as there: what a cut leaves whole."""
+    from hermes_cli import kanban_archive_read as _kar
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board, readonly=True) as conn:
+        task = _kb.get_task(conn, task_id)
+        if task is None:
+            return None
+        now, lines = int(time.time()), []
+        _ctx_header(lines, task)
+        marks, current = {"head": (0, len(lines))}, _kb._ctx_current_sendback(conn, task_id)
+        _ctx_attachments(lines, _kb.list_attachments(conn, task_id))
+        _ctx_prior_attempts(lines, conn, task_id, now, current, marks)
+        _kb._ctx_sendbacks(lines, conn, task_id, now, current, marks)
+        _ctx_comments(lines, _kar.comments_with_archive(conn, task_id), now)
+        events = _kb.list_events(conn, task_id)
+    spans = {name: (len("\n".join(lines[:a])), len("\n".join(lines[:b]))) for name, (a, b) in marks.items()}
+    return task, "\n".join(lines).rstrip() + "\n", spans, events
+
+
 # Late-bound origin namespace (see module docstring); imported LAST so this module is fully
 # populated before ``kanban_db`` re-exports from it.
 from hermes_cli import kanban_db as _kb

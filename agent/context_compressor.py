@@ -4584,6 +4584,11 @@ Write only the summary body. Do not include any preamble or prefix."""
         return _turns._is_real_user_turn(message)
 
     @classmethod
+    def _is_request_turn(cls, message: dict[str, Any]) -> bool:
+        """``_is_real_user_turn``, or the row a wake or a continuation opened a turn with: the request the tail keeps."""
+        return cls._is_real_user_turn(message) or _turns.opened_turn(message)
+
+    @classmethod
     def _real_user_indices_desc(cls, messages: list[dict[str, Any]], head_end: int) -> list[int]:
         """Newest-first indices of actionable, non-synthetic user turns at or after *head_end* (no handoffs/blank echoes)."""
         return [
@@ -4596,7 +4601,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         # Early-exit generator: callers want the newest hit only, and collecting every index
         # (``_real_user_indices_desc``) costs a full backward scan per call.
         return next(
-            (i for i in range(len(messages) - 1, head_end - 1, -1) if self._is_real_user_turn(messages[i])),
+            (i for i in range(len(messages) - 1, head_end - 1, -1) if self._is_request_turn(messages[i])),
             -1,
         )
 
@@ -4633,7 +4638,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         if last_asst_idx < 0:
             return cut_idx
         for anchor_idx in _reply_turn_start_candidates(
-            messages, last_asst_idx, self._is_context_summary_message, lower_bound=head_end, is_real_user=self._is_real_user_turn,
+            messages, last_asst_idx, self._is_context_summary_message, lower_bound=head_end, is_real_user=self._is_request_turn,
         ):
             if anchor_idx >= cut_idx:
                 return cut_idx
@@ -4723,7 +4728,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             # _is_real_user_message also rejects metadata-flagged scaffolding
             # (_todo_snapshot_synthetic, recovery nudges, ...) that
             # _is_actionable_user_turn cannot see.
-            if cls._is_actionable_user_turn(msg) and _is_real_user_message(msg):
+            if (cls._is_actionable_user_turn(msg) and _is_real_user_message(msg)) or _turns.opened_turn(msg):
                 last_user_idx = i
                 break
             if cls._has_merged_inflight_replay(msg):
@@ -4777,7 +4782,7 @@ Write only the summary body. Do not include any preamble or prefix."""
             return compressed
 
         for msg in compressed[carrier_idx + 1:]:
-            if self._is_real_user_turn(msg):
+            if self._is_request_turn(msg):
                 # A real request already follows the summary.
                 return compressed
 
@@ -4998,10 +5003,10 @@ Write only the summary body. Do not include any preamble or prefix."""
             and user_anchored_cut < cut_idx
             # The handoff can restate text, but cannot replace an audio, image,
             # or unknown structured input with its text-only projection.
-            and _is_text_only_content(messages[last_user_idx].get("content"))
+            and _is_text_only_content((request := self._request_alone(messages[last_user_idx])).get("content"))
             # A single oversized user message is indivisible and must stay verbatim in the tail; this
             # exception is only for aggregate turn growth after a normally sized opening request.
-            and _estimate_msg_budget_tokens(messages[last_user_idx]) <= soft_ceiling
+            and _estimate_msg_budget_tokens(request) <= soft_ceiling
             # The token ceiling is the only size guard: the request is restated verbatim after the
             # handoff, so a character cap only pinned long requests (e.g. /goal prompts) in place.
             # Only split when there is real turn body to summarize: if the oversized weight is the
@@ -5344,7 +5349,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         inflight = self._task_for_restatement(messages, task)
         if inflight is not None and inflight is not task:
             stamp_origin(inflight, "continuation")  # the stand-in for a pinned brief
-        compressed = self._reappend_inflight_user_task(compressed, inflight)
+        compressed = self._reappend_inflight_user_task(compressed, self._request_to_restate(inflight))
         self.compression_count += 1
         # Replace image parts in all compressed messages before the newest image-bearing user turn with a short text
         # placeholder. Without this, tail messages keep their original multi-MB base-64 image payloads forever, which can

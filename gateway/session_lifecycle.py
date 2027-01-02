@@ -109,6 +109,51 @@ def auto_continue_freshness_window() -> float:
         return float(_AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT)
 
 
+# A cut turn older than this is not told to its chat any more. A ledger row lives as long.
+UNANSWERED_NOTICE_WITHIN_S = 24 * 60 * 60
+# The metadata of a chat whose suspended conversations were replaced before their notices were stored: what each
+# ``CutTurn`` holds.
+UNANSWERED_KEY = "unanswered_cut_turns"
+
+
+@dataclass(frozen=True)
+class CutTurn:
+    """A turn that was cut and will not run again, whose sender has not been told yet."""
+
+    session_id: str
+    marked_at: float
+    replaced: bool = False  # a newer conversation has the chat
+    origin: Optional[SessionSource] = None  # of a replaced one: who wrote there, and through which bot
+    transport_profile: Optional[str] = None
+
+    @property
+    def expired(self) -> bool:
+        return time.time() - self.marked_at > UNANSWERED_NOTICE_WITHIN_S
+
+
+def untold_cut_turns(entry: SessionEntry) -> list[CutTurn]:
+    """The cut turns this chat still has to be told about (``stuck_loop_counts.tell_unanswered``): the one a breaker
+    suspended it in while it was marked to resume, and those of suspended conversations new messages replaced."""
+    from gateway.session import SessionSource
+    found = [CutTurn(str(kept["session_id"]), kept["marked_at"], True, SessionSource.from_dict(kept["origin"]),
+                     kept["transport_profile"])
+             for kept in entry.metadata.get(UNANSWERED_KEY) or ()]
+    marked_at = entry.last_resume_marked_at
+    if entry.suspended and entry.resume_pending and entry.user_stopped_at is None and marked_at is not None:
+        found.append(CutTurn(entry.session_id, marked_at.timestamp(), False, entry.origin, entry.transport_profile))
+    return found
+
+
+def kept_for_successor(ended: SessionEntry) -> dict[str, Any]:
+    """The metadata with which the conversation that replaces *ended* still owes the notice."""
+    from gateway.bot_peer_notices import automatic_notices_allowed  # a bot gets none, and ``to_dict`` forgets it is one
+    untold = [{"session_id": turn.session_id, "marked_at": turn.marked_at, "origin": turn.origin.to_dict(),
+               "transport_profile": turn.transport_profile}
+              for turn in untold_cut_turns(ended)
+              if turn.origin is not None and automatic_notices_allowed(turn.origin) and not turn.expired]
+    return {UNANSWERED_KEY: untold} if untold else {}
+
+
 def _reset_resume(entry: SessionEntry) -> None:
     for field, value in RESUME_RESET.items():
         setattr(entry, field, value)
@@ -436,6 +481,28 @@ class SessionLifecycleMixin(SessionStoreHost):
         self._update_all_entries_locked(_suspend)
         return suspended
 
+    def owes_unanswered_notice(self, platform_message_id: str) -> bool:
+        """Whether a cut turn that will not run holds this message and its sender has been told nothing yet
+        (``untold_cut_turns``): its row alone does not finish it."""
+        with self._lock:
+            held = [(turn.session_id, entry.session_key) for entry in self._entries.values()
+                    for turn in untold_cut_turns(entry) if not turn.expired]
+        for session_id, session_key in held:
+            self.hint_session_owner(session_id, session_key)  # a replaced one is in no route: whose store has it?
+        return any(self.has_platform_message_id_answerable(sid, platform_message_id)[1] for sid, _key in held)
+
+    def unanswered_told(self, session_key: str, session_id: str) -> None:
+        """The notice for *session_id* is stored: what the chat's newer conversation took over of it goes."""
+        def _drop(entry: SessionEntry):
+            kept = entry.metadata.get(UNANSWERED_KEY) or ()
+            left = [one for one in kept if one["session_id"] != session_id]
+            if len(left) == len(kept):
+                return False
+            entry.metadata.pop(UNANSWERED_KEY)
+            if left:
+                entry.metadata[UNANSWERED_KEY] = left
+        self._update_entry_metadata(session_key, _drop)
+
     def recover_interrupted_turns(self, max_age_seconds: int = 60 * 60) -> int:
         """Promote crash-left turn markers into ``resume_pending`` (unclean startup only).
         Old/invalid markers are cleared without resuming; suspended sessions are never re-armed.
@@ -465,10 +532,11 @@ class SessionLifecycleMixin(SessionStoreHost):
         self._update_all_entries_locked(_promote)
         return promoted
 
-    def discard_active_turn_markers(self) -> int:
-        """Clear orphan turn markers after a verified clean shutdown."""
+    def discard_active_turn_markers(self, keep: Iterable[str] = ()) -> int:
+        """Clear orphan turn markers after a verified clean shutdown, but not those with the tokens *keep*."""
         def _discard(entry: SessionEntry) -> bool:
-            if not entry.active_turn_token and entry.active_turn_started_at is None:
+            if entry.active_turn_token in keep or (
+                    not entry.active_turn_token and entry.active_turn_started_at is None):
                 return False
             entry.active_turn_token = None
             entry.active_turn_started_at = None

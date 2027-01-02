@@ -260,6 +260,37 @@ def test_a_verb_changes_nothing_through_a_link_made_while_it_runs(verb, where, s
         name: data for name, data in held.items() if name.endswith(".db")}
 
 
+@pytest.mark.parametrize("step, nth, then", [
+    ("full_flush", 1, "a link"), ("full_flush", 1, "nothing"), ("full_flush", 1, "an empty folder"),
+    ("_fsync_dir", 1, "nothing"), ("_fsync_dir", 2, "nothing")])  # the sync of ``create``, then that of ``publish``
+def test_a_heat_whose_shard_is_gone_before_it_opens_something_there_is_refused(step, nth, then, command_home, tmp_path,
+                                                                               monkeypatch, capsys):
+    """The swap comes right BEFORE the step, which opens by name what was there (the flush does on macOS only)."""
+    home, calls = command_home, []
+    commands._run(capsys, "prepare")
+    shard, states, real = session_file.path_for(home, "a").parent, commands._states(home), getattr(session_file, step)
+
+    def swapped_first(path: Path) -> None:
+        calls.append(path)
+        if len(calls) == nth:
+            _swapped(shard, tmp_path, same=False)
+            if then != "a link":
+                shard.unlink()
+            if then == "an empty folder":
+                shard.mkdir()
+        real(path)
+
+    monkeypatch.setattr(session_file, step, swapped_first)
+    code, out = commands._run(capsys, "heat", session_id="a")
+    assert len(calls) >= nth and code == 1 and "refused: " in out[-1]
+    assert then != "a link" or f"{shard} is a symbolic link" in out[-1]
+    assert commands._states(home) == states and _everything(tmp_path / "outside") == {}
+    if os.path.lexists(shard):
+        shard.unlink() if shard.is_symlink() else shard.rmdir()
+    (tmp_path / "parked").rename(shard)
+    assert commands._run(capsys, "heat", session_id="a")[0] == 0
+
+
 def test_a_damaged_file_behind_a_link_is_still_given_up_by_the_fold(command_home, tmp_path, capsys):
     """A fold works in a linked home, and its way of keeping a damaged file goes on working there."""
     home = command_home

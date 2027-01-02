@@ -112,6 +112,17 @@ class CompactionWindowMixin:
             }
         return inflight
 
+    def _request_alone(self, row: dict[str, Any]) -> dict[str, Any]:
+        """The request in *row*. With ``records.message_origin`` on, a row that joins the last summary to a request is a
+        request too; that summary is not part of it, and its size would pin the turn in every later compaction."""
+        return cast("ContextCompressor", self)._strip_context_summary_handoff_message(row) or row
+
+    def _request_to_restate(self, inflight: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        """*inflight* without a joined summary, which would be restated with it. A framed one is cut at its frame."""
+        if inflight is None or cast("ContextCompressor", self)._has_merged_inflight_replay(inflight):
+            return inflight
+        return self._request_alone(inflight)
+
     def _protect_head_size(self, messages: list[dict[str, Any]]) -> int:
         """Head messages to protect: the system prompt (if present) plus the decaying ``protect_first_n`` extra rows.
 

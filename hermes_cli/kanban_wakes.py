@@ -3,9 +3,13 @@
 Unique on card, cause event and recipient: a second path that sees the same event finds the row. Every state change
 is a compare-and-set on ``gen``; False means another path moved it first.
 A failed read raises ``sqlite3.Error``: the caller keeps its cursor and the wake.
+
+Last, the grant and the one answer of the helper that reads a wake on a pool host, as rows of its card
+(``hermes_cli.kanban_helper_record`` is their one caller, and says what they mean).
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import secrets
@@ -483,6 +487,11 @@ def _boom_hot(conn, profile):
         + " AND json_extract(detail,'$.gateway_profile')=?", (profile,))}
 
 
+def _has_dead_letter(conn, wake_id):
+    return conn.execute("SELECT 1 FROM owed_wakes, json_each(owed_wakes.detail, '$.dead_letters') "
+                        "WHERE owed_wakes.id=? LIMIT 1", (wake_id,)).fetchone() is not None
+
+
 def _boom_recipient(conn, task, entry):
     home = conn.execute("SELECT home_conversation_id FROM tasks WHERE id=?", (task,)).fetchone()
     if home and home[0]:
@@ -505,21 +514,35 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
     # Per board, the marker and the last imported delegation commit together. A partially
     # completed multi-board import resumes at the first unmarked board, before dispatch.
     conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
-    if importing and not again and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
+    # "named": the files were written with the switch off, but perhaps anew after a loss. They take over the events and
+    # counters they name, also on a marked board. A home with older code reads it as True and keeps a marked board.
+    named = importing == "named"
+    if importing and not (again or named) and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?",
+                                                           (profile,)).fetchone():
+        if budgets is not None:   # older code marked the board after its claims alone
+            _checkpoint(conn, profile, "budgets", budgets, seed=True)
         return
     if budgets is not None:
+        if named:
+            held = _checkpoint(conn, profile, "budgets") or {}
+            budgets = {name: {**held.get(name, {}), **budgets.get(name, {})} for name in {*held, *budgets}}
         _checkpoint(conn, profile, "budgets", budgets)
     counts = dict(open=0, handbacks=0, dead_letters=0)
-    left = _boom_hot(conn, profile) if again else {}
+    left = _boom_hot(conn, profile) if again or named else {}
     # The files may still have the report of a deleted card as one to send: it stays retired.
     retired = {tuple(report["claim_key"].split("|")[1:]) for item in _retired(conn, profile)
                for part in ("handbacks", "dead_letters") for report in item[part].values()} if importing else ()
     for task, event, ref, detail in changes:
         if (task, str(event)) in retired:
             continue
-        ref = ref or left.pop((task, event), None)
         claim_data = detail.get('claim') or {}
         pending, dead = detail['handbacks'], detail['dead_letters']
+        if named and not (pending or dead) and (task, event) in left and (
+                claim_data.get('redispatched_as') or _has_dead_letter(conn, left[task, event][0])):
+            # The files have only the helper before a restart, and the row is its successor's. Or they lost the text of
+            # a dead letter with the mirror: nothing settles one, and the archive has its closed claim alone.
+            continue
+        ref = ref or left.pop((task, event), None)
         sample = claim_data or next(iter(pending.values() or dead.values()), {})
         phase = claim_data.get('state', 'terminal')
         status = ('deferred' if phase == 'deferred' else 'claimed' if phase != 'terminal' else
@@ -578,7 +601,7 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
                     (boot, status, attempt, 9223372036854775807 if status == 'claimed' else None,
                      due, sample.get('delegation_id'), sample.get('outcome'), _json(detail)), '1'):
             raise RuntimeError('stale boomerang generation')
-    for wid, gen in left.values():
+    for wid, gen in left.values() if again else ():
         # It ended while the files were the authority, and they have pruned it since.
         detail = json.loads(conn.execute("SELECT detail FROM owed_wakes WHERE id=?", (wid,)).fetchone()[0])
         detail.update(handbacks={}, dead_letters={})
@@ -604,6 +627,60 @@ def older_gateways():
                             check=True, timeout=lanes._GIT_TIMEOUT_S).stdout.strip()
     running = lanes.host_gateways()
     return running, [g for g in running if not lanes.code_contains_s1(g.code_sha, tree=tree, s1_sha=needed)]
+
+
+def _grant_refusal(conn: sqlite3.Connection, task_id: str, event_id: int, grant_kind: str, kind: str,
+                   digest: str) -> Optional[str]:
+    """Why ``digest`` opens nothing for the wake on ``event_id`` now, or None. Only the newest grant of an event counts."""
+    newest: dict[str, dict] = {}
+    for row in conn.execute("SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN (?, ?) ORDER BY id",
+                            (task_id, grant_kind, kind)):
+        payload = json.loads(row["payload"] or "{}")
+        if payload.get("claim_event_id") == event_id:
+            newest[row["kind"]] = payload
+    grant = newest.get(grant_kind)
+    if grant is None or not hmac.compare_digest(str(grant["sha256"]), digest):
+        return "no grant for this card and event"
+    if kind in newest:
+        return "its grant is spent: the event has its one answer"
+    return "its grant's time is over" if time.time() > grant["expires_at"] else None
+
+
+def mint_helper_grant(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, seconds: float, *,
+                      board: Optional[str] = None) -> None:
+    """Record the grant of the helper for the wake on ``event_id``. An event the card does not have, or one that has
+    its answer (``kind``), gets none."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board) as conn, _kb.write_txn(conn):
+        if conn.execute("SELECT 1 FROM task_events WHERE id = ? AND task_id = ?", (event_id, task_id)).fetchone() is None:
+            raise ValueError(f"event {event_id} is not one of {task_id}")
+        for row in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, kind)):
+            if json.loads(row["payload"] or "{}").get("claim_event_id") == event_id:
+                raise ValueError(f"event {event_id} has its helper's answer already")
+        _kb._append_event(conn, task_id, grant_kind, {"claim_event_id": event_id, "sha256": digest,
+                                                      "expires_at": time.time() + seconds})
+
+
+def helper_grant_refusal(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, *,
+                         board: Optional[str] = None) -> Optional[str]:
+    """:func:`_grant_refusal` on a read of its own."""
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board, readonly=True) as conn:
+        return _grant_refusal(conn, task_id, event_id, grant_kind, kind, digest)
+
+
+def write_helper_answer(task_id: str, event_id: int, grant_kind: str, kind: str, digest: str, record: dict, *,
+                        board: Optional[str] = None) -> bool:
+    """Append the one ``kind`` event that answers the wake on ``event_id``, which spends the grant ``digest`` names.
+    False, and nothing written, when that grant opens nothing: the event has its answer, or it is another's."""
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(board=board) as conn, _kb.write_txn(conn):
+        if _grant_refusal(conn, task_id, event_id, grant_kind, kind, digest):
+            return False
+        _kb._append_event(conn, task_id, kind, record)
+    return True
 
 
 if __name__ == "__main__":

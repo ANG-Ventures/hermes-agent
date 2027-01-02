@@ -38,8 +38,11 @@ Which lines are replayed: those written after the line of the snapshot's newest
 event, whatever the wall clock said. The event and its line have the same random
 ``line_id``, and ``mono`` orders two lines. Where one of the two has no ``mono`` (an
 older build wrote it), a line counts as later by its place in the file or by its time.
-When that event has no line at all, only the time is left: later than the snapshot's
-newest second.
+When that event has no line at all (raw SQL wrote it, or the journal was off), the newest
+event that has one takes its place, and ``mono`` says whether a line came after the second
+of the event without a line. Three cases are left to the time alone, later than the snapshot's
+newest second: none of the newest 10,000 events has a line, the clock was set back between
+the two events, or the line is from a later boot than the event that has one.
 
 Replay is idempotent: re-running against the same snapshot and journal produces
 the same DB. A comment is present when its id is taken and (task_id, author,
@@ -336,7 +339,7 @@ def replay_into(
                     ).rowcount
                 continue
 
-            if closes.took(kind, task_id, payload):
+            if closes.took(kind, task_id, payload, record):
                 continue
 
             # Every other kind is a lifecycle event: replay it so the audit
@@ -348,7 +351,7 @@ def replay_into(
             payload = _event_payload(kind, payload)
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
             run_id = record.get("run_id")
-            if kind in ("placement", "allocation") and run_id is not None:
+            if kind in ("placement", "allocation") and run_id is not None and "unreadable_payload" not in payload:
                 # One placement row per run, as ``_write_placement`` keeps it (t_4b313c15, Prism 12234d70b060):
                 # a full record replaces an ``unrecorded`` placeholder in place, any other prior record stands,
                 # and a run with no row gets one. A (task, kind, second) dedup would keep the placeholder or

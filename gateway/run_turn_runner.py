@@ -918,8 +918,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
             finally:
                 undelivered = raw in (UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE)
-                if answered or undelivered or raw == CANCELLED:  # else the wait timed out: he is still reached about it
-                    self._asked.closed()
+                ended = answered or undelivered or raw == CANCELLED  # else the wait timed out: he is still reached about it
+                (self._asked.closed if ended else self._asked.expired)()
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
@@ -1444,7 +1444,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if _accepts_keyword(agent.run_conversation, "turn_author"):
                 # Sent on every transport: a provider gating durable writes needs the bot flag in a DM too.
                 from gateway.inbound_record import turn_author, turn_message, turn_writers
-                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled, agent._turn_uncounted), agent._turn_message = turn_author(api, ctx.source), turn_writers(ctx.source), turn_message(api, ctx.inbound_message_id)
+                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled, agent._turn_uncounted), agent._turn_messages = turn_author(api, ctx.source), turn_writers(ctx.source), [(None, turn_message(api, ctx.inbound_message_id))]
             if ctx.title_user_message is not None:
                 kwargs["title_user_message"] = ctx.title_user_message
             if persist_user_message is not None:
@@ -2023,7 +2023,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             "error": result.get("error"),
             # e.g. "safeguard_refusal": the transcript-skip log names the real class (t_438a9c74).
             "error_code": result.get("error_code"),
-            **{key: result[key] for key in ("silence_turn_id", "input_joined_at") if key in result},
+            **{key: result[key] for key in ("silence_turn_id", "input_joined_at", "refused_turn_boundary_row_id") if key in result},
             **{key: result[key] for key in _FAILURE_DESCRIPTOR_KEYS if key in result},
             "compression_exhausted": result.get("compression_exhausted", False),
             "compression_deferred": result.get("compression_deferred", False),

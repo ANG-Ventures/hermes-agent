@@ -5,7 +5,9 @@ KWLB v0.1 (PRD ``plans/2026-10-03_kanban-worker-load-balancing-PRD.md`` §5.1-§
 Hosts come from two files under the fleet root (``<kanban_home>/fleet``):
 
 * ``fleet-roles.json``: role ``kanban-worker`` = ``{"slots": N}`` (schema 1,
-  the same validators as the CI and Prism readers);
+  the same validators as the CI and Prism readers), each host's ``state`` and
+  ``last_change`` from ``<kanban_home>/state/fleet-roles-runtime.json``
+  (``roles_runtime.overlay``, t_7652703f);
 * ``kanban-pool.json``: the kanban sidecar (``priority``, ``capacity_pct``,
   ``studio_only`` (deny-list: every other profile is a pool profile) or the
   legacy ``profiles`` allow-list, ``studio_bound_skills``, ``hosts.<id>.{enabled, absence,
@@ -62,6 +64,7 @@ from hermes_cli import kanban_placement_reasons as _reasons
 from hermes_cli import placement_ledger as _ledger
 from hermes_cli import allocation_policy as _policy
 from hermes_cli.config_backend import config_exists
+from hermes_cli.fleet_placement import roles_runtime
 from hermes_cli.kanban_coordinator import fed, key_here
 from hermes_cli.kanban_home_files import retired_names
 from hermes_cli.kanban_host_capabilities import read_ssh_skills, skill_host_bound
@@ -431,12 +434,15 @@ def read_pool(fleet_dir: Path, *, kanban_cfg: Optional[Mapping] = None) -> PoolC
     pool plus a warning."""
     fleet_dir = Path(fleet_dir)
     try:
-        roles_doc = _read_json(fed(fleet_dir / ROLES_FILE))
+        roles_path = fed(fleet_dir / ROLES_FILE)
+        roles_doc = _read_json(roles_path)          # takes a BOM, which roles_runtime.load refuses; read before the state
+        if isinstance(roles_doc, dict) and isinstance(roles_doc.get("hosts"), dict):
+            roles_doc = roles_runtime.overlay(roles_path, roles_doc)
         sidecar = _read_json(fleet_dir / SIDECAR_FILE)
     except (OSError, ValueError) as exc:
         return PoolConfig(warnings=(f"kanban pool: unreadable pool file: {exc}",),
                           refused="unreadable")
-    warnings: List[str] = []
+    warnings = [f"kanban pool: {h}: state {v!r} reads as draining" for h, v in getattr(roles_doc, "unknown", {}).items()]
     try:
         roles = {}
         if roles_doc is not None:

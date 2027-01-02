@@ -17,14 +17,15 @@ to try again. The readers that work inside a long-lived process ask the home too
 The move, run on a computer that is one of its two ends (the other is reached by ssh):
 
 0. a new home (or an ``--also`` computer) that has cards of its own is refused before anything is copied: only a home
-   without cards, or one the board has left, is written over. So is a new home that is not fit (:func:`fit`): a
+   without cards, or one the board has left, is written over. So is a new home that is not fit (``kanban_move_fit``): a
    SQLite with the WAL-reset bug or one that opens a new board outside WAL, another runtime commit, a pool host's
-   worker key missing, no pool host that answers it, or no pool at all on a computer that is not the board's first;
+   worker key missing, too few pool hosts that answer it, or no pool at all on a computer that is not the board's first;
 1. copy while everything runs: an online backup of every ``kanban.db`` under the kanban home (the default board's and
    every named board's), then rsync of those copies, the attachment trees and the boards' own files. The first copy
    reserves the old home for this move (``coordinator-move/reserved``), so a second move is refused;
 2. stop: the old home's pointer goes to ``moving``, running cards are refused (or reclaimed with
-   ``--release-running``), the databases are backed up again and rsync sends what changed since step 1;
+   ``--release-running``), the databases are backed up again and rsync sends what changed since step 1. An archive
+   nobody wrote since step 1 is neither backed up nor sent again (:func:`_stamp`);
 3. the new home rewrites each attachment row from the old root to its own, opens a sample of them, and only then puts
    the databases in place and writes ``state: here``. What it held before goes to ``coordinator-move/replaced``. A
    sample that does not open ends the move and the old home goes back to ``here``. When the answer is lost, the new
@@ -71,6 +72,7 @@ from typing import Any, BinaryIO, Callable, Iterator, Optional
 
 from agent import execution
 from hermes_cli import kanban_identity
+from hermes_cli import kanban_move_fit as fitness
 from hermes_cli import kanban_move_guard as guard
 from hermes_cli import kanban_move_steps as steps
 from hermes_cli import kanban_verb_input as kvi
@@ -441,115 +443,6 @@ def status(root: Path) -> dict:
             **({"gave": _record(root)} if _record(root) else {}), **_move_report(root)}
 
 
-@contextlib.contextmanager
-def _fleet_as_sent(root: Path, token: str) -> Iterator[Path]:
-    """``<root>/fleet`` as the pool will read it once the files the move ``token`` staged here are in place
-    (``kanban_home_files.stage``): a view with the staged roles and the staged profiles' ``config.yaml``, links to
-    everything else. Without staged files, the directory itself. Nothing under ``root`` is written but the view."""
-    from hermes_cli import kanban_home_files as khf
-    from hermes_cli.kanban_worker_pool import ROLES_FILE
-    sent = khf.staged(root, token)
-    if sent is None:
-        yield root / "fleet"
-        return
-    with tempfile.TemporaryDirectory(dir=root / "kanban" / STAGING, prefix="view-") as tmp:
-        fleet, profiles, unit = Path(tmp) / "fleet", Path(tmp) / "profiles", f"fleet/{ROLES_FILE}"
-        fleet.mkdir()
-        profiles.mkdir()
-        for held in (root / "fleet").glob("*"):
-            if held.name != ROLES_FILE or unit not in sent["digests"]:
-                (fleet / held.name).symlink_to(held)
-        if unit in sent["content"]:
-            (fleet / ROLES_FILE).write_bytes(base64.b64decode(sent["content"][unit]["b64"]))
-        for held in (root / "profiles").glob("*"):
-            if not khf.retired(held):       # sent again: its settings are the staged ones
-                (profiles / held.name).symlink_to(held)
-        for name, content in sent["content"].items():
-            if name.startswith("profile:") and "config.yaml" in content.get("texts", {}):
-                home = profiles / Path(name[len("profile:"):]).name
-                if not home.exists():
-                    home.mkdir()
-                    (home / "config.yaml").write_bytes(base64.b64decode(content["texts"]["config.yaml"]))
-        if (root / "config").exists():
-            (Path(tmp) / "config").symlink_to(root / "config")
-        yield fleet
-
-
-def fit(root: Path, token: str = "") -> dict:
-    """What the board's home needs, as this computer has it (``token``: with the files that move staged here, as
-    they will be once it takes the board). Both ends answer before a move stops the old home:
-    a SQLite without the WAL-reset bug that opens a new board in WAL (the board's copy to the NAS reads the WAL),
-    the runtime commit, for a home with pool hosts other than itself each one's worker key and one that answers it, and why its
-    dispatcher would place nothing on the pool (``pool_off``: the operator's switch, or a refused pool; ``guest_off``:
-    what stops it only on a home the board moved to, which this computer is not yet when it is asked)."""
-    from hermes_cli import kanban_home_files
-    from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli import kanban_worker_pool as kwp
-    from hermes_cli.fleet_placement.placement import admission_mode
-    from hermes_cli.kanban_load_gate import unified_admit
-    from hermes_cli.kanban_loop_stub import runtime_commit
-    from hermes_cli.sqlite_runtime import is_sqlite_wal_reset_vulnerable
-    problems = []
-    if is_sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info):
-        problems.append(f"{sys.executable} links SQLite {sqlite3.sqlite_version}, which has the WAL-reset bug "
-                        "(fixed in 3.51.3, 3.50.7 and 3.44.6)")
-    (root / "kanban" / STAGING).mkdir(parents=True, exist_ok=True)
-    own = _own_move.set(True)       # a probe file of this module, on the board's filesystem; no board is opened
-    try:
-        with tempfile.TemporaryDirectory(dir=root / "kanban" / STAGING, prefix="probe-") as tmp, \
-                kbc.connect_closing(Path(tmp) / "kanban.db") as conn:
-            mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0])
-    finally:
-        _own_move.reset(own)
-    if mode != "wal":
-        problems.append(f"a new board opens in journal_mode={mode} here, not wal")
-    from hermes_cli.config import cfg_get, load_config
-    kanban_cfg = cfg_get(load_config(), "kanban", default=None)
-    kanban_cfg = kanban_cfg if isinstance(kanban_cfg, dict) else {}
-    with _fleet_as_sent(root, token) as fleet:
-        pool = kwp.read_pool(fleet, kanban_cfg=kanban_cfg)             # as the dispatcher's tick reads it
-    pool_off = ("kanban.worker_pool.enabled is false" if cfg_get(kanban_cfg, "worker_pool", "enabled", default=True) is False
-                else "; ".join(pool.warnings) if pool.refused else "")
-    own = own_pool_host(root)       # not a worker of this home's dispatcher (guest_home)
-    others = [h for h in pool.pool_hosts if h.name.lower() != own]
-    keyed = [h for h in others if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
-    problems += [f"pool host {h.name}: its worker key {h.ssh_identity} is not readable here"
-                 for h in others if h not in keyed]
-    answered = next((h.name for h in keyed if not _run(kwp._ssh_argv(h, "true"), timeout=60).returncode), "")
-    if keyed and not answered:
-        problems.append(f"no pool host answers the worker key from here (asked {', '.join(h.name for h in keyed)})")
-    return {"host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
-            "commit": runtime_commit(), "pool_hosts": len(others), "pool_host_that_answered": answered,
-            "pool_off": pool_off, "problems": problems, "unified": unified_admit() and admission_mode() == "utilization",
-            "guest_off": kanban_home_files._books_in_allocd() or kanban_home_files._inventory_elsewhere(root)}
-
-
-def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
-    """``origin``: the computer the board first lived on (the old home's pointer; empty before a first move). Any
-    other new home starts no card on itself (:func:`guest_home`), so without a pool its dispatcher starts none. A
-    return to the first computer is never refused for its count of pool hosts: it starts its own cards."""
-    problems = list(new["problems"])
-    home_again = bool(origin) and same_host(new["host"], origin)
-    if new.get("guest_off") and not same_host(new["host"], origin or old["host"]):
-        problems.append(f"its dispatcher would place no card once the board is there: {new['guest_off']}")
-    if new["commit"] != old["commit"]:
-        problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
-    if old.get("unified") and not new.get("unified") and new["pool_hosts"]:       # a pin there would be booked unjudged
-        problems.append(f"{old['host']} places cards by kanban.admission: utilization and the dispatcher there would not")
-    if old["pool_hosts"] and new.get("pool_off"):
-        problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s) and the dispatcher there "
-                        f"would place none: {new['pool_off']}")
-    elif old["pool_hosts"] and not new["pool_hosts"] and not home_again:
-        problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
-                        "fleet/fleet-roles.json name none there")
-    elif not same_host(new["host"], origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
-        problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
-                        "places none on a pool host ("
-                        + (new.get("pool_off") or "fleet/kanban-pool.json and fleet/fleet-roles.json name none there") + ")")
-    if problems:
-        raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))
-
-
 def _refuse_pin(root: Path) -> None:
     """A database pinned outside this home's layout is no part of the move: its cards would stay, open to writes."""
     from hermes_cli.kanban_db import raw_db_pin
@@ -623,6 +516,21 @@ def _below(path: Path, root: Path) -> Path:
     return path.relative_to(root)
 
 
+def _stamp(db: Path) -> list:
+    """What any write to the database ``db`` changes: inode, size and times of the file and of its WAL. Empty when
+    the last write is under two seconds old: a next one could leave the same times. Empty too when the database changed
+    while its WAL was read: a last connection that closes then folds the WAL in and removes it, and neither shows."""
+    path, files = os.path.realpath(db), []
+    for name in (path, f"{path}-wal", path):
+        with contextlib.suppress(FileNotFoundError):        # the WAL: none, or removed just now
+            st = os.stat(name)
+            if st.st_size:
+                files.append([st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns])
+    if not files or files[0] != files[-1] or any(time.time() - mtime / 1e9 < 2 for _ino, _size, mtime, _ctime in files):
+        return []
+    return files[:-1]
+
+
 def pack(root: Path, *, final: bool, release_running: bool = False, to_home: str = "", token: str = "",
          route: Optional[dict] = None) -> dict:
     """:func:`_pack`, one at a time: a pack whose move gave up may still run here."""
@@ -647,6 +555,8 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
     _write_record(root, record)
     out = root / "kanban" / STAGING / "out"
     out.mkdir(parents=True, exist_ok=True)
+    first = _read_json(out / "manifest.json") if final else {}
+    sent = first.get("archives", {}) if first.get("token") == token and not first.get("final") else {}
     released: list[str] = []
     own = _own_move.set(True)
     try:
@@ -658,13 +568,19 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
             for db in board_dbs(root):
                 guard.still_closed(root, token)
                 released += _release_running(db, release_running)
-        dbs, beside, samples, witnessed = {}, [], {}, {}
+        dbs, beside, samples, witnessed, archives, kept = {}, [], {}, {}, {}, []
         for db in board_dbs(root):
             rel = _below(db, root)
             (out / rel).parent.mkdir(parents=True, exist_ok=True)
             siblings = [s for s in (db.with_name(n) for n in SIBLING_DBS) if s.is_file() and s.stat().st_size]
             for source in (db, *siblings):
                 staged = out / _below(source, root)
+                if source is not db:
+                    name = str(_below(source, root))
+                    archives[name] = _stamp(source)         # before the copy: a write during it shows in the next pack
+                    if archives[name] and archives[name] == sent.get(name) and staged.is_file():
+                        kept.append(name)                   # this move's first copy, on both homes already
+                        continue
                 staged.unlink(missing_ok=True)
                 _snapshot_db(source, staged)
             for side in (s for s in (db.with_name(n) for n in SIDECARS) if s.is_file()):
@@ -686,6 +602,7 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
     if secret.is_file():
         shutil.copy2(secret, out / "operator-token")
     manifest = {"root": str(root), "host": socket.gethostname(), "epoch": pointer.epoch + 1, "final": final, "dbs": dbs,
+                "token": token, "archives": archives, "kept": kept,
                 "origin": pointer.origin or socket.gethostname(),
                 "beside": beside, "released": released, "samples": samples, "witnessed": witnessed}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -843,7 +760,7 @@ def _discard(root: Path, name: str) -> None:
 
 
 def _check_copies(root: Path, inbox: Path, manifest: dict) -> dict:
-    report, problems = {}, []
+    report, problems = {}, [f"{rel}: not among the copies" for rel in manifest.get("beside", ()) if not (inbox / rel).is_file()]
     from hermes_cli.sqlite_safe_read import connect_tracked
     for rel, counts in manifest["dbs"].items():
         staged = inbox / rel
@@ -1112,7 +1029,7 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
         try:
             if not same_host(new["host"], origin):
                 _feed_new_home(src, dst, new["host"], token)
-            _refuse_unfit(src.call("fit"), dst.call("fit", "--token", token), old["pointer"]["origin"])
+            fitness.refuse_unfit(src.call("fit"), dst.call("fit", "--token", token), old["pointer"]["origin"])
             if plan.start_first and plan.start_cmd:
                 if new["pointer"]["state"] == HERE:     # no board of its own (refused above): its dispatcher must start none
                     dst.call("point", "--state", AWAY, "--home", old["host"], "--epoch", str(old["pointer"]["epoch"]),
@@ -1131,7 +1048,7 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
             with steps.within(steps.CLOSED_S):
                 packed = src.call("pack", "--final", "--token", token, *route,
                                   *(["--release-running"] if plan.release_running else []))
-                _copy(src, dst, old["root"], new["root"], token)
+                _copy(src, dst, old["root"], new["root"], token, packed["kept"])
                 asked = True
                 _asking(src, token)
         except BaseException as exc:       # the new home was never asked to take the board
@@ -1927,7 +1844,7 @@ def _answer(args: argparse.Namespace) -> dict:
     if action == "status":
         return status(root)
     if action == "fit":
-        return fit(root, token)
+        return fitness.fit(root, token)
     if action == "recover":
         with steps.within(steps.ASK_S):
             return recover(root, ssh=getattr(args, "ssh", "") or "", remote_cmd=getattr(args, "remote_cmd", "") or "")

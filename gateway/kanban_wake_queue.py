@@ -46,7 +46,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from agent.daemon_pool import DaemonThreadPoolExecutor
-from gateway import kanban_wake_carry as wake_carry
+from gateway import kanban_wake_carry as wake_carry, kanban_wake_freshness as fresh
 from gateway.kanban_watchers_common import _run_in_fresh_context, _tick_step_failed
 from terminal_backends.delegated_child_qos import CARD_EVENT_HELPER
 from hermes_cli.kanban_identity import actor_evaluation
@@ -73,7 +73,7 @@ HOUSEKEEPING_KINDS = frozenset({
     "continuation_observed", "placement_affinity_warn", "retention_shadow",   # a log of what a switched-off rule would do
     "allocation_wait",                                              # no host is free yet: the card stays ready
     "dispatch_scope_partial", "dispatch_scope_unknown", "dispatch_collision_warning",   # the file overlap check's notes
-    "boomerang_helper_answer",                                      # another event's helper answered
+    "boomerang_helper_grant", "boomerang_helper_answer",            # another event's helper started, or answered
     "attachment_read",                                              # someone was handed a file's bytes
     "notify_suppressed"})                                           # a chat line was withheld
 #: An unreadable board is tried this often before the wake goes to the home its claim names.
@@ -670,7 +670,6 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
     stop, the card's home, whether the wake still applies, and its class. The claim only says which wake it is,
     and what the card looked like then, to tell whether it moved."""
     from gateway import kanban_boomerang_wake as ah
-    from gateway import kanban_wake_freshness as fresh
     from gateway.kanban_wake_disposition import AUTO
     from hermes_cli.kanban_db_notify import read_wake_card
 
@@ -723,7 +722,7 @@ async def _start(runner: Any, entry: dict, state: Any) -> Optional[dict]:
     closed = (ah.STATE_CANCELLED, ah.STATE_TERMINAL)
     for left in range(_CHECK_TRIES - 1, -1, -1):
         try:
-            check = await asyncio.to_thread(start_check, runner, entry, state)
+            check = await asyncio.to_thread(fresh.on_board, entry, start_check, runner, entry, state)
             break
         except Exception as exc:  # health: allow BLE001 -- unread facts start no child; the wake still goes to a home
             logger.warning("kanban boomerang-wake: %s not re-read after its wait (%d tries left): %s", entry["task_id"],
@@ -776,13 +775,26 @@ async def _drop(entry: dict, state: Any, reason: str, *, comment: bool = True) -
                             state=ah.STATE_TERMINAL, outcome="dropped", reason=reason, slot_at=entry.get("slot_at"))
 
 
+async def write_landed(entry: dict) -> Optional[bool]:
+    """Whether the board has the receipt of an executing claim. None: its board was refused or cannot be read, so the
+    claim stays as it is for the next tick, and the claims after it still get their turn."""
+    from gateway import kanban_boomerang_wake as ah
+
+    try:
+        return await asyncio.to_thread(
+            fresh.on_board, entry, ah.board_has_receipt, entry.get("board"), entry["task_id"], entry["delegation_id"])
+    except Exception as exc:  # health: allow BLE001 -- one claim's board must not stop the recovery of the others
+        logger.warning("kanban boomerang-wake: %s receipt not read (%s); its claim waits", entry["task_id"], exc)
+        return None
+
+
 def done_parts(row: dict, delegation_id: str) -> Optional[set]:
     """The parts of a pending handback the board has a receipt for (blocking). None: the board is busy, and they may
     have been sent already, so the next drain asks again."""
     from gateway import kanban_boomerang_wake as ah
 
     try:
-        return ah._board_delivered(row.get("board"), row["task_id"], delegation_id)
+        return fresh.on_board(row, ah._board_delivered, row.get("board"), row["task_id"], delegation_id)
     except Exception as exc:  # health: allow BLE001 -- unreadable board: send; the state row still dedupes
         if is_busy_error(exc):
             return None
@@ -1009,7 +1021,8 @@ async def stopped(runner: Any, entry: dict, state: Any, *, retry: bool) -> tuple
     home: dict = {}
     refused = None
     try:
-        card = await asyncio.to_thread(read_wake_card, entry["task_id"], int(entry["event_id"]), board=entry.get("board"))
+        card = await asyncio.to_thread(fresh.on_board, entry, read_wake_card, entry["task_id"], int(entry["event_id"]),
+                                       board=entry.get("board"))
         if card.task is not None:
             home = await asyncio.to_thread(_home_now, runner, entry, card)
             refused = await asyncio.to_thread(_owner_gate, runner, entry, home)

@@ -169,6 +169,78 @@ def test_reader_incident_shape_keeps_n_minus_one_hosts(tmp_path):
     assert [w for w in cfg.warnings if "studio-arm" in w] == []
 
 
+def _drain_pool(tmp_path, *, tracked, state):
+    """ace-ai's row as the tracked file (``tracked``) and the state file (``state``) have it, {} = no runtime fields;
+    ``state`` None = no state file. ace-media is active wherever the fields live."""
+    def fields(word, day):
+        return {"state": word, "last_change": {"by": "x", "card": "t_00000001", "reason": "r",
+                                               "at": f"2026-12-{day:02d}T00:00:00Z"}}
+    other = fields("active", 1)
+    _write_pool(tmp_path / "fleet", roles={"schema": 1, "hosts": {
+        "ace-ai": {"roles": {"kanban-worker": {}}, **(fields(*tracked) if tracked else {})},
+        "ace-media": {"roles": {"kanban-worker": {}}, **(other if tracked or state is None else {})}}})
+    if state is not None:
+        (tmp_path / "state").mkdir(exist_ok=True)
+        (tmp_path / "state" / "fleet-roles-runtime.json").write_text(json.dumps({
+            "schema": 1, "mirror": bool(tracked),
+            "hosts": {"ace-ai": fields(*state), "ace-media": other}}), encoding="utf-8")
+    return tmp_path / "fleet"
+
+
+@pytest.mark.parametrize("tracked,state,want", [
+    (("draining", 2), ("draining", 2), "draining"),     # new code drained it, mirror on
+    ({}, ("draining", 2), "draining"),                  # new code drained it, mirror off
+    (("draining", 3), ("active", 2), "draining"),       # old code drained it after the import
+    (("active", 2), ("draining", 3), "draining"),       # the tracked copy is the older one
+    (("active", 2), ("draining", 2), "draining"),       # a tie is not active
+    (("draining", 2), ("active", 2), "draining"),
+    (("draining", 2), None, "draining"),                # no state file: the tracked values
+    (("active", 2), None, "active"),
+    (("draining", 2), ("active", 3), "draining"),       # mirror on: a tracked drain wins with an older stamp too
+    (("active", 3), ("draining", 2), "active"),         # resumed by old code since
+    ({}, ("active", 2), "active"),
+])
+def test_reader_takes_the_drain_from_the_state_file_and_the_tracked_one(tmp_path, tracked, state, want):
+    cfg = kwp.read_pool(_drain_pool(tmp_path, tracked=tracked, state=state))
+    assert cfg.refused is None and cfg.warnings == ()
+    assert {h.name: h.state for h in cfg.pool_hosts} == {"ace-ai": want, "ace-media": "active"}
+
+
+def test_a_drain_by_old_code_after_the_mirror_went_off_is_read(tmp_path):
+    fleet = _drain_pool(tmp_path, tracked={}, state=("active", 2))
+    doc = json.loads((fleet / kwp.ROLES_FILE).read_text(encoding="utf-8"))
+    doc["hosts"]["ace-ai"].update(state="draining", last_change={"at": "2026-12-03T00:00:00Z"})
+    (fleet / kwp.ROLES_FILE).write_text(json.dumps(doc), encoding="utf-8")
+    assert {h.name: h.state for h in kwp.read_pool(fleet).pool_hosts} == {"ace-ai": "draining", "ace-media": "active"}
+
+
+def test_a_roles_file_saved_with_a_bom_is_read_with_its_drain(tmp_path):
+    fleet = _drain_pool(tmp_path, tracked={}, state=("draining", 2))
+    path = fleet / kwp.ROLES_FILE
+    path.write_text(path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+    cfg = kwp.read_pool(fleet)
+    assert cfg.refused is None and {h.name: h.state for h in cfg.pool_hosts} == {"ace-ai": "draining", "ace-media": "active"}
+
+
+@pytest.mark.parametrize("damage", ["{nope", "[]", '{"schema": 1, "hosts": {}}', '{"schema": 1, "mirror": true, "hosts": {"h": {}}}', None])
+def test_an_unreadable_state_file_refuses_the_pool(tmp_path, damage):
+    """Also where the tracked copy says active: the newer drain may be what cannot be read."""
+    fleet = _drain_pool(tmp_path, tracked=("active", 2), state=("draining", 3))
+    path = tmp_path / "state" / "fleet-roles-runtime.json"
+    path.unlink()
+    path.mkdir() if damage is None else path.write_text(damage, encoding="utf-8")
+    cfg = kwp.read_pool(fleet)
+    assert cfg.refused == "unreadable" and cfg.pool_hosts == ()
+    assert "fleet-roles-runtime.json" in cfg.warnings[0]
+
+
+def test_a_host_whose_state_no_file_has_is_dropped(tmp_path):
+    fleet = _drain_pool(tmp_path, tracked={}, state=("draining", 2))
+    (tmp_path / "state" / "fleet-roles-runtime.json").unlink()
+    cfg = kwp.read_pool(fleet)
+    assert cfg.pool_hosts == () and any("ace-ai" in w and "host dropped" in w for w in cfg.warnings)
+
+
 def test_reader_envelope_errors_still_refuse_the_file(tmp_path):
     _write_pool(tmp_path, roles={"schema": 2, "hosts": {}})
     assert kwp.read_pool(tmp_path).refused == "roles"

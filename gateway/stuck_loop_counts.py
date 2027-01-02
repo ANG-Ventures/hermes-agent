@@ -28,6 +28,7 @@ STOP_CREDIT_LIMIT_S = 10.0
 STOP_LOCK_WAIT_S = 1.0
 # The store has 8 read connections. A read beyond them waits for the writer lock and fails after 5 s (t_d4b54307).
 _CREDIT_READERS = 4
+UNANSWERED_RETRY_S = 60.0
 # One interrupted turn: (conversation stamp, turn token); token is None when no live marker was captured.
 Strike = tuple[str, Optional[str]]
 
@@ -329,3 +330,90 @@ def suspend_stuck_loop_sessions(path: Path, store: Any, threshold: int) -> int:
     if ok:
         drop_restart_failure_counts(path, stuck_keys)
     return len(suspended_keys)
+
+
+def unanswered_messages(rows: Iterable[dict]) -> int:
+    """How many stored messages of a person no finished reply follows. A draft the turn went on from is none."""
+    from gateway.response_filters import is_machinery_display_kind
+    from session_rules.origin import is_human
+    from session_rules.turns import is_interim_draft, is_interrupted_fragment
+    waiting = 0
+    for row in rows:
+        if row.get("role") == "user":
+            waiting += bool(row.get("content") and is_human(row) and not is_machinery_display_kind(row.get("display_kind")))
+        elif (row.get("role") == "assistant" and row.get("content") and not row.get("tool_calls")
+              and row.get("finish_reason") != "interrupt_close" and not is_interim_draft(row)
+              and not is_interrupted_fragment(row)):
+            waiting = 0
+    return waiting
+
+
+def unanswered_notice(count: int, person: str = "", *, replaced: bool = False) -> str:
+    """*person*: who wrote them, in a channel where each person has a conversation of their own. *replaced*: a newer
+    conversation has the chat already."""
+    whose, it = f"{person}, your" if person else "The", "it" if count == 1 else "them"
+    earlier = "earlier" if replaced else "last"
+    what = f"{whose} {earlier} message here was" if count == 1 else f"{whose} {earlier} {count} messages here were"
+    fresh = "This chat has a new conversation since then" if replaced else "Your next message starts a new conversation"
+    return (f"⚠️ {what} not answered. The gateway stopped several times in a row while it was working in this chat, "
+            f"so I did not try again. Please send {it} again if you still need an answer. {fresh}; "
+            "/resume brings the old one back.")
+
+
+async def tell_unanswered(runner: Any) -> int:
+    """Owe each chat a breaker suspended mid-turn a notice that its message was not answered. Every start runs it, so
+    a suspension made during a stop, or by a start that was killed, is told too. The notice is in the delivery ledger
+    before the resume mark is cleared; until then the chat's messages do not count as finished
+    (``SessionStore.owes_unanswered_notice``). Returns how many could not be stored (``keep_telling_unanswered``)."""
+    from gateway.run import _is_messaging_resume_source
+    from gateway.session_lifecycle import untold_cut_turns
+
+    failed = 0
+    for entry in await runner.async_session_store.snapshot_entries():
+        if not _is_messaging_resume_source(entry.origin):
+            continue
+        for cut in untold_cut_turns(entry):
+            try:
+                await _tell_cut_turn(runner.async_session_store, entry, cut)
+            except Exception:
+                failed += 1
+                logger.warning("Suspended chat %s: its unanswered message is not told yet", entry.session_key, exc_info=True)
+    return failed
+
+
+async def _tell_cut_turn(store: Any, entry: Any, cut: Any) -> None:
+    from gateway.bot_peer_notices import automatic_notices_allowed
+    from gateway.delivery_ledger import compute_obligation_id, ledger_enabled, record_boot_notice
+
+    origin, key = cut.origin, entry.session_key
+    await store.hint_session_owner(cut.session_id, key)  # a replaced one is in no route: a named profile's has its own store
+    count = unanswered_messages(await store.load_transcript_rows(cut.session_id))
+    if count and cut.expired:
+        logger.warning("PHASE=unanswered_notice_expired key=%s messages=%d: the turn was cut over a day ago, the chat "
+                       "is not told", key, count)
+    elif count and automatic_notices_allowed(origin):
+        if not await asyncio.to_thread(ledger_enabled):
+            logger.warning("Suspended chat %s has an unanswered message and cannot be told: "
+                           "gateway.delivery_ledger is off", key)
+            return
+        own = origin.chat_type != "dm" and origin.user_id and key.endswith(f":{origin.user_id}")
+        text = unanswered_notice(count, origin.user_name or "" if own else "", replaced=cut.replaced)
+        await asyncio.to_thread(
+            record_boot_notice, content=text, session_key=key, platform=origin.platform.value,
+            obligation_id=compute_obligation_id(key, f"unanswered:{cut.marked_at}", ""),
+            chat_id=origin.chat_id, thread_id=origin.thread_id, adapter_profile=cut.transport_profile,
+            routing_metadata={k: getattr(origin, k) for k in ("scope_id", "user_id", "profile")})
+        logger.warning("PHASE=unanswered_notice key=%s messages=%d", key, count)
+    if not cut.replaced:
+        await store.clear_resume_pending(key, marked_at=entry.last_resume_marked_at)
+    await store.unanswered_told(key, cut.session_id)  # also when a message replaced it during the write
+
+
+async def keep_telling_unanswered(runner: Any) -> None:
+    """A start could not store every notice (the disk was full, the store busy): try again until it can, at most an
+    hour apart, and send what was stored. The adapters are up by then."""
+    failed, wait = 1, UNANSWERED_RETRY_S
+    while failed:
+        await asyncio.sleep(wait)
+        failed, wait = await tell_unanswered(runner), min(wait * 2, 3600.0)
+        await runner._redeliver_pending_obligations()

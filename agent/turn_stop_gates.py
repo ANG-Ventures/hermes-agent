@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from agent import execution
 from agent.message_metadata import append_message
+from session_rules.turns import LATE_LSP_NOTE_OPENING
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -118,7 +119,7 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
     if not notes:
         return None
     body = "\n\n".join(text for _path, text in notes)
-    return ("[System note: the language server reported problems in files you edited this turn, after "
+    return (f"{LATE_LSP_NOTE_OPENING}, after "
             "those tool results had returned. Fix them if they are real, then give your final answer.]\n\n"
             + body)
 

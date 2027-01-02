@@ -693,14 +693,14 @@ class _WorkspaceRefusalOutageNotifier:
 def _claim_refusal_pages(board: str, entries):
     from hermes_cli import kanban_db as kb
 
-    with kb.connect_closing(board=board) as conn:
+    with kb.pin_first_board_resolution(), kb.connect_closing(board=board) as conn:
         return kb.claim_workspace_refusal_pages(conn, entries)
 
 
 def _release_refusal_pages(board: str, event_ids) -> None:
     from hermes_cli import kanban_db as kb
 
-    with kb.connect_closing(board=board) as conn:
+    with kb.pin_first_board_resolution(), kb.connect_closing(board=board) as conn:
         kb.release_workspace_refusal_pages(conn, event_ids)
 
 
@@ -862,7 +862,7 @@ def _guard_stuck_cards(results) -> tuple[list[tuple[str, dict]], set[str]]:
         if result is None or getattr(result, "skipped_locked", False):
             continue
         try:
-            with kb.connect_closing(board=board) as conn:
+            with kb.pin_first_board_resolution(), kb.connect_closing(board=board) as conn:
                 cards.extend(
                     (board, item)
                     for item in kb.respawn_guard_stuck_tasks(conn, board=board)
@@ -1304,7 +1304,7 @@ def _needs_input_cards(results, include_dependency: bool = False
         if result is None or getattr(result, "skipped_locked", False):
             continue
         try:
-            with kb.connect_closing(board=board) as conn:
+            with kb.pin_first_board_resolution(), kb.connect_closing(board=board) as conn:
                 cards.extend(
                     (board, item) for item in kb.needs_input_page_candidates(
                         conn, include_dependency=include_dependency)
@@ -1803,7 +1803,7 @@ class GatewayKanbanWatchersMixin:
             platform=plat,
             chat_id=sub["chat_id"],
             chat_type=str(sub.get("chat_type") or "") or "group",
-            thread_id=sub.get("thread_id") or None,
+            thread_id=sub.get("thread_id") or None, user_id=sub.get("user_id") or None,
             scope_id=sub.get("scope_id") or None,
         )) or None
 
@@ -1919,6 +1919,7 @@ class GatewayKanbanWatchersMixin:
         return share_as_stored(self, source), identity
 
     def _control_source(self, plat, adapter, sub, profile):
+        from gateway.control_address import with_workspace
         from gateway.routing_identity import StoredRouteGone
         from gateway.session import SessionSource
         from gateway.kanban_home_link import wake_mode
@@ -1926,35 +1927,25 @@ class GatewayKanbanWatchersMixin:
 
         if wake_mode(self)[0] != "on":
             return self._build_wake_source(plat, adapter, sub, profile=profile)
+        sub = with_workspace(self, adapter, sub)
         profile = profile or self._wake_route_profile(plat, sub)
         owner = profile or self._active_profile_name() or "default"
-        source = SessionSource(platform=plat, profile=profile, **{
-            **sub, "scope_id": sub["scope_id"] or _wake_scope_id(adapter, sub),
-        })
+        source = SessionSource(platform=plat, profile=profile, **sub)
         key = self.session_store._generate_session_key(source)
         cid = conversations.of_key(key, profile=owner)
+        from gateway.config import session_isolation_flags
+        group, thread = session_isolation_flags(self.session_store.config, plat)
+        asked = conversations.address_of(source, shared=bool(not group or (source.thread_id and not thread)))
         if not cid:
-            from gateway.config import session_isolation_flags
-            group, thread = session_isolation_flags(self.session_store.config, plat)
-            shared = not group or (source.thread_id and not thread)
-            addressed = conversations.by_address(owner, conversations.address_of(source, shared=bool(shared)))
+            addressed = conversations.by_address(owner, asked)
             if addressed:
                 cid = addressed.conversation_id
-        if not cid:
-            # A merge removes the loser's address and key, but its session
-            # remains listed under the survivor. Never create a route here.
-            # After a /resume another chat runs that session: only the same chat is the survivor.
-            old = self.session_store.lookup_by_session_key(key)
-            if old:
-                candidate = conversations.of_session(old.session_id, profile=owner)
-                survivor = conversations.get(candidate) if candidate else None
-                asked = conversations.address_of(source, shared=True)
-                if (survivor and len(conversations.ids_for(candidate)) > 1
-                        and (survivor.platform, survivor.chat_id, survivor.thread_id)
-                        == (asked.platform, asked.chat_id, asked.thread_id)
-                        and asked.scope_id in ("", survivor.scope_id)):
-                    cid = candidate
         chat = conversations.get(cid) if cid else None
+        old = self.session_store.lookup_by_session_key(chat.session_key if chat and chat.session_key else key)
+        if not chat or not (chat.current_session_id or old):
+            # No route answers at this key. Never create one here. A DM's address names a chat, not a member.
+            member = set() if source.chat_type == "dm" else set(filter(None, (source.user_id, source.user_id_alt)))
+            chat = conversations.successor(old and old.session_id, asked, member, profile=owner) or chat
         if not chat or chat.profile != owner or chat.state != "live" or not chat.session_key:
             raise StoredRouteGone("no live conversation for control wake")
         return self._build_wake_source(plat, adapter, sub, profile=profile, conversation=chat)
@@ -1967,7 +1958,7 @@ class GatewayKanbanWatchersMixin:
         notifier's (stored conversation in row mode), delivery is ``gateway.wake.deliver_wake``. Answers
         ``{"delivered": bool, "error": str}`` and never raises.
         """
-        from gateway.control_address import AddressRefused, control_address
+        from gateway.control_address import AddressRefused, control_address, with_workspace
         from gateway.wake import deliver_wake
 
         def _fail(error: str) -> dict:
@@ -1987,7 +1978,7 @@ class GatewayKanbanWatchersMixin:
         # never downgrades it, dispatcher proc_paused and the lane still do.
         downgrade = await _to_thread_process_service(
             _wake_downgrade_reason, self,
-            self._wake_gate_profile(plat, sub, profile or None),
+            self._wake_gate_profile(plat, await off_loop(self, with_workspace, self, adapter, sub), profile or None),
             params.get("human_owner") is True,
         )
         if downgrade:
@@ -3274,7 +3265,7 @@ class GatewayKanbanWatchersMixin:
                                           _fresh.META_KEY: [_fresh.card_entry(
                                     board_slug, sub["task_id"], _wake_kinds,
                                     max((ev.created_at for ev in d["events"]), default=None),
-                                    _synth,
+                                    _synth, db_pin=_kb.claim_pin(),
                                     events=[i for i, kind in _wake_evs.items()
                                             if kind in _wake_kinds and i not in (d.get("suppressed") or ())],
                                 )]},

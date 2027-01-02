@@ -140,3 +140,15 @@ def test_half_turns_keeps_a_compaction_handoff_and_prefills_the_live_ask(db):
 def test_half_turns_payload_is_closed(db, payload):
     with pytest.raises(AuthorityRefusal, match='invalid_params'):
         _mutate(db, 'rewind', payload)
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_a_turn_a_wake_opened_after_the_undo_blocks_the_redo(db, monkeypatch, mode):
+    """The undone rows would land behind it, whoever opened it."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
+    undone = _mutate(db, "rewind", {"target_message_id": _id(db, "q2")})
+    append_message(db, "s", "user", "card t_1 is done", origin="wake")
+    assert _mutate(db, "restore", {"message_ids": undone["rewound_ids"]})["restored_count"] == 0
+    assert _live(db) == ["q1", "a1", "card t_1 is done"]

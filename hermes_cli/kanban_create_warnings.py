@@ -30,7 +30,8 @@ _ALWAYS_LOADED = "kanban-worker"
 # hermes-home rules t_83e7abaf, t_04971c38 and t_83aa128d: the PR's changed paths and size decide, not the line.
 OPERATOR_READ_WARNING = ("`operator-read: required` holds no PR while pipeline approval is on: only the PR's changed paths "
                          "and size do (hermes-home config/kept-classes.json); any other PR lands without your read. To "
-                         "read this card's PRs first, comment `merge-hold: <reason>` on the card now")
+                         "hold this card's PRs until something else has happened, comment `merge-hold: <reason> until: "
+                         "<owner/repo>#<n> is merged` (or `t_<card> is done`, or a time) on the card now")
 
 
 def _names_a_skill(body: str, skills: Iterable[str], home) -> bool:

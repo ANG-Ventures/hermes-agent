@@ -329,7 +329,7 @@ def check_gateway_restart_requirements() -> bool:
 GATEWAY_RESTART_SCHEMA = {
     "name": "gateway_restart",
     "description": (
-        "Request a restart of the gateway process this chat runs in; it restarts after your current turn ends, then "
+        "Request a restart of the gateway process this chat runs in. It restarts after your current turn ends, then "
         "this session resumes. When the owner has said to restart, pass owner_message, the ref of that message, on the "
         "first call: nobody is asked again. If he has not, say in an ordinary chat message that a restart is needed "
         "and why, and pass the ref of his answer. (A host with no restart gate asks an admin to approve instead.) The "

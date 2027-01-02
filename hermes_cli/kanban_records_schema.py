@@ -34,7 +34,72 @@ from hermes_cli import kanban_started_by as origin
 from hermes_cli.sqlite_util import write_txn
 
 
+# The text reader of both is ``kanban_db._event_cycle_scan``.
+# Event kinds that take a card OUT of review (or end the review cycle). An ``assigned`` event while the latest
+# review cycle is open (after its ``review_requested``, before an exit, or after a resume back INTO review) is a
+# reviewer swap.
+# ``descendant_invalidated``: a reopened parent demotes the card to todo (Prism f696ae12d330).
+# ``gave_up``: the failure breaker blocks the card, untyped path without a ``blocked`` event (f696ae12d330).
+# ``scheduled``: a deferred review waits outside review (8b9c9d5fc015).
+REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "blocked", "completed", "unblocked",
+                     "reopened", "requeued", "archived", "triage_resolved", "descendant_invalidated", "gave_up", "scheduled",
+                     "block_loop_detected")
+# Of those, the kinds that can also put the card BACK in review, and the payload key naming the destination:
+# ``unblocked`` / ``promoted`` with ``status: review`` (a parked or dependency-held review card resuming its review
+# phase; Prism 2a08733c4d2a); ``reopened`` with ``to_status: review`` (``reopen_task(to_status="review")``, no new
+# ``review_requested``; Prism 3ad3e981f866).
+REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
+_STEP_KINDS = ", ".join(f"'{k}'" for k in dict.fromkeys(("review_requested", "assigned", *REVIEW_EXIT_KINDS, *REVIEW_RESUME_KINDS)))
+
+
+def _step_sql(e: str, resumed: str, source: str) -> str:
+    """The SELECT that makes a ``review_steps`` row of the event ``e``. A payload that is no JSON says nothing."""
+    said = f"CASE WHEN json_valid({e}.payload) THEN {e}.payload ELSE '{{}}' END"
+    back = " OR ".join(f"({e}.kind = '{k}' AND json_extract({said}, '$.{key}') = 'review')"
+                       for k, key in REVIEW_RESUME_KINDS.items())
+    phase = (f"CASE WHEN {e}.kind = 'review_requested' OR {back} THEN 'in' "
+             f"WHEN {e}.kind = 'assigned' THEN 'assigned' WHEN {e}.kind <> 'promoted' THEN 'out' END")
+    name = f"json_extract({said}, '$.assignee')"
+    who = (f"CASE WHEN {e}.kind IN ('assigned', 'reopened') AND json_type({said}, '$.assignee') = 'text' "
+           f"AND TRIM({name}) <> '' THEN {name} END")
+    return (f"SELECT {e}.id, {e}.task_id, {e}.kind, {phase}, {who}, "
+            f"{e}.kind = 'review_requested' AND COALESCE(json_extract({said}, '$.source') = 'lifecycle_entry_repair', 0), "
+            f"{resumed}, CASE WHEN {e}.kind = 'review_requested' THEN json_extract({said}, '$.review_exit_id') END, '{source}'")
+
+
+_WOKE = "kind IN ('unblocked', 'promoted', 'reopened')"
+
+# Triggers of ``task_events``: a migration that drops that table runs them again (``kanban_db_connect._REBUILD_SPECS``).
+# ``source``: an undo of the rebuild must not take a step that a live event has changed.
+# The second: ``_append_event`` turns the hand-off that a raw move made up into the verb's own.
+STEP_TRIGGERS = (f"""
+CREATE TRIGGER IF NOT EXISTS trg_events_review_step AFTER INSERT ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
+BEGIN
+    INSERT OR IGNORE INTO review_steps {_step_sql("NEW", "0", "event")};
+    UPDATE review_steps SET resumed = 1, source = 'event' WHERE NEW.{_WOKE} AND kind = 'review_requested' AND event_id = (
+        SELECT max(id) FROM task_events WHERE task_id = NEW.task_id AND id < NEW.id AND kind <> 'commented');
+END;""", f"""
+CREATE TRIGGER IF NOT EXISTS trg_events_review_step_edit AFTER UPDATE OF payload ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
+BEGIN
+    INSERT OR REPLACE INTO review_steps {_step_sql("NEW", "COALESCE((SELECT resumed FROM review_steps WHERE event_id = NEW.id), 0)", "event")};
+END;""")
+
 D1_SQL = """
+-- What each event did to the card's review, written by the file itself (so by a process of any version). It outlives the
+-- event, which is pruned.
+CREATE TABLE IF NOT EXISTS review_steps (
+    event_id    INTEGER PRIMARY KEY,
+    task_id     TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    phase       TEXT,               -- in | out | assigned; NULL: promoted to another status
+    assignee    TEXT,               -- assigned, and a reopen that names the reviewer
+    repaired    INTEGER NOT NULL,   -- 1: the hand-off that a raw move into review made up
+    resumed     INTEGER NOT NULL,   -- 1: such a hand-off of a card that a verb brought back to its review
+    exit_id     INTEGER,            -- of a hand-off: the last exit from review before it, in task_status_audit
+    source      TEXT NOT NULL       -- event | rebuilt | imported
+);
+CREATE INDEX IF NOT EXISTS idx_review_steps_task ON review_steps(task_id, event_id);
+""" + "".join(STEP_TRIGGERS) + """
 -- Ontology D1. On the card's board.
 CREATE TABLE IF NOT EXISTS card_prs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,6 +119,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_card_prs_impl ON card_prs(repo, number)
     WHERE role = 'implements' AND ended_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_card_prs_pr ON card_prs(repo, number);
 CREATE INDEX IF NOT EXISTS idx_card_prs_task ON card_prs(task_id);
+
+-- Who worked on a PR: one row for each PR that a run's hand-back declared. card_prs says which card has the PR now.
+CREATE TABLE IF NOT EXISTS pr_authors (
+    run_id      INTEGER NOT NULL,
+    repo        TEXT NOT NULL,      -- lower case, as in card_prs
+    number      INTEGER NOT NULL,
+    task_id     TEXT NOT NULL,
+    profile     TEXT,               -- the run's
+    own         INTEGER NOT NULL,   -- 1: named as the run's own work (pr_url, own_prs); 0: under pr or pr_urls only
+    source      TEXT NOT NULL,      -- handback | rebuilt | imported
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (run_id, repo, number)
+);
+CREATE INDEX IF NOT EXISTS idx_pr_authors_task ON pr_authors(task_id);
+CREATE INDEX IF NOT EXISTS idx_pr_authors_pr ON pr_authors(repo, number);
+
+-- Whose PR the head branch says it is, worked out when the branch was read. Not a card's row: a PR nobody owns has one.
+CREATE TABLE IF NOT EXISTS pr_branches (
+    repo        TEXT NOT NULL,      -- lower case, as in card_prs
+    number      INTEGER NOT NULL,
+    head_ref    TEXT NOT NULL,
+    cards       TEXT NOT NULL,      -- JSON list of the card ids in the branch name
+    operator    INTEGER NOT NULL,   -- 1: an operator's branch that names no card
+    source      TEXT NOT NULL,      -- completion | supersession | timeout
+    found_for   TEXT,               -- the card that was looked at
+    seen_at     INTEGER NOT NULL,
+    PRIMARY KEY (repo, number)
+);
 
 CREATE TABLE IF NOT EXISTS review_cycles (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -358,8 +451,8 @@ COLUMNS = (
 )
 
 # Rows keyed by a card's ``task_id``: they go with the card when it is hard-deleted.
-CARD_TABLES = ("card_prs", "review_cycles", "review_assignments", "pr_verdicts", "decisions", "close_conditions", "pr_holds",
-               "task_waits", "task_attrs", "run_workers", "owed_wakes")
+CARD_TABLES = ("card_prs", "pr_authors", "review_cycles", "review_steps", "review_assignments", "pr_verdicts", "decisions", "close_conditions",
+               "pr_holds", "task_waits", "task_attrs", "run_workers", "owed_wakes")
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set:
@@ -504,6 +597,20 @@ def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3
         conn.execute(sql)
 
 
+def fill_review_steps(conn: sqlite3.Connection, task_id: str) -> None:
+    """The steps of a card from its events, for those from before the trigger."""
+    resumed = ("e.kind = 'review_requested' AND COALESCE((SELECT n." + _WOKE + " FROM task_events n WHERE n.task_id = e.task_id "
+               "AND n.id > e.id AND n.kind <> 'commented' ORDER BY n.id LIMIT 1), 0)")
+    conn.execute(f"INSERT OR IGNORE INTO review_steps {_step_sql('e', resumed, 'rebuilt')} FROM task_events e "
+                 f"WHERE e.task_id = ? AND +e.kind IN ({_STEP_KINDS})", (task_id,))
+
+
+def step_now(conn: sqlite3.Connection, event_id: int) -> None:
+    """The step of an event whose insert still runs: a TEMP trigger runs before ``trg_events_review_step``, which then
+    finds the step there."""
+    conn.execute(f"INSERT OR IGNORE INTO review_steps {_step_sql('e', '0', 'event')} FROM task_events e WHERE e.id = ?", (event_id,))
+
+
 def ensure_identity(conn: sqlite3.Connection, slug: Optional[str]) -> None:
     """Write the board's id once. ``slug`` None = no board owns this file (a snapshot, a copy): no id."""
     if slug:
@@ -533,8 +640,8 @@ def scrub_local(conn: sqlite3.Connection) -> None:
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     conn.execute("PRAGMA secure_delete=ON")  # remove payload bytes from freed pages of the archive too
     for table in ("run_workers", "workspaces", "owed_wakes", "pr_changes", "pr_links", "boomerang_shadow",
-                  "boomerang_imports", "wake_checkpoints", "retired_reports"):
-        if table in tables:   # the pr_* rows belong to a default board; an import never lands as one
+                  "boomerang_imports", "wake_checkpoints", "retired_reports", "pr_branches"):
+        if table in tables:   # pr_changes, pr_links: a default board's; no import lands as one. A branch is read again
             conn.execute(f"DELETE FROM {table}")
     if "pr_holds" in tables:   # a card's hold stays with its card
         conn.execute("DELETE FROM pr_holds WHERE task_id IS NULL")
@@ -573,6 +680,14 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE pr_holds SET set_proof = 'imported', lifted_at = NULL, lifted_by = NULL, "
                  "lifted_head = NULL, lift_reason = NULL, operator_heads = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
+    conn.execute("UPDATE pr_authors SET source = 'imported'")
+    conn.execute("UPDATE review_steps SET source = 'imported'")
+    # A step outlives its event, and a new event under its id would get no step of its own. AUTOINCREMENT gives no id
+    # again that a row once had, so one row with the last step's id keeps them all.
+    last = conn.execute("SELECT max(event_id) FROM review_steps").fetchone()[0]
+    if last and last > conn.execute("SELECT COALESCE(max(id), 0) FROM task_events").fetchone()[0]:
+        conn.execute("INSERT INTO task_events (id, task_id, kind, created_at) VALUES (?, '', 'id_kept', 0)", (last,))
+        conn.execute("DELETE FROM task_events WHERE id = ?", (last,))
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
     conn.execute("DELETE FROM board_identity")
     ensure_identity(conn, slug)
