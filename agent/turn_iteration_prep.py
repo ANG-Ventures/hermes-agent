@@ -20,8 +20,8 @@ from typing import Any, Dict, List, Tuple
 from agent import execution
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import (
-    interrupt_issuer, interrupted_during_api_call_reason, redirect_row_display_metadata, steer_senders)
-from agent.turn_author import note_corrections
+    interrupt_issuer, interrupted_during_api_call_reason, redirect_row_display_metadata, steer_senders, SteerPart)
+from agent.turn_author import join_turn_messages, note_corrections
 from agent.turn_context import drop_stale_api_content
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
@@ -445,6 +445,7 @@ def begin_iteration(
         # correction rows follow, the tail is no longer a tool result and an insert would bury it.
         _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
+        join_turn_messages(agent, vars(agent).get("_redirect_last_drain_parts") or [SteerPart(None, _redirect_text)])
         if isinstance(original_user_message, str):
             note_corrections(agent, original_user_message, vars(agent).get("_redirect_last_drain_words") or ())
             original_user_message = (

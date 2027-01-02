@@ -677,6 +677,9 @@ def mark_merged(target: Any, *others: Any) -> None:
         target._parts = None   # its text is no longer the joined steers
         target._senders = tuple(dict.fromkeys(s for e in (target, *others) for s in _senders(e)))
         _share_merged(target, others)
+        # Messages of two chats, or one whose text was replaced: no list of ids says where the batch was said.
+        target._one_message = (all(e._one_message for e in (target, *others))
+                               and len({_stands_in(e, e.message_id) for e in (target, *others)}) == 1)
     except Exception:
         pass
     meta = getattr(target, "metadata", None)
@@ -792,23 +795,48 @@ def _senders(event: Any) -> tuple:
 def one_message(event: Any) -> bool:
     """Whether *event* is one platform message: not a batch, an edited queue item, nor a stored row or a connector's
     frame that does not say so."""
-    return event._one_message and not event.inbound_merged
+    return event._one_message and not event.inbound_merged and len(event._made_of or ()) < 2
 
 
-def turn_message(api: Any, message_id: Any) -> dict[str, Any] | None:
-    """The chat message that opened the turn this context runs, ``{"platform", "chat_id", "message_id"}``, for memory
-    provenance only. None when no message of a chat did, or when it cannot be told which one: a batch, or an event that is
-    not this turn's (*message_id* is the turn's own). A leftover steer's event has no id; the turn's is its record's, which
-    names none for several messages (``leftover_message_id``)."""
-    from gateway.session_context import _SESSION_TURN_EVENT
-    event = _SESSION_TURN_EVENT.get()
-    if (api is not None or message_id is None or event is None or event.internal or not one_message(event)
-            or str(event.message_id or message_id) != str(message_id)):
-        return None
+def as_sent(event: Any) -> bool:
+    """Whether *event* is ``one_message``, or a batch of one chat's messages that names each of them (``_made_of``) and
+    holds them as they were sent."""
+    return event._one_message and (one_message(event) or len(event._made_of or ()) > 1)
+
+
+def _stands_in(event: Any, message_id: Any) -> tuple:
+    """``(platform, chat id)`` of where *event*'s message *message_id* stands."""
     source, chat_id = event.source, event.source.chat_id
     if source.auto_thread_created and str(source.message_id) == str(message_id):
         chat_id = source.parent_chat_id   # Discord opened the thread for this message, which stands in the channel
-    return {"platform": getattr(source.platform, "value", source.platform), "chat_id": chat_id, "message_id": str(message_id)}
+    return getattr(source.platform, "value", source.platform), chat_id
+
+
+def chat_message(event: Any, message_id: Any) -> dict[str, Any] | None:
+    """The chat message *event* is, ``{"platform", "chat_id", "message_id"}``, for memory provenance only. A batch adds
+    ``message_ids``: *message_id*, the one its row carries, then the others in the order of its text. Without *message_id*
+    (unread steers that became a turn) the first of them leads. None when it is no message of a chat, or when it cannot be
+    told which (``as_sent``)."""
+    if event.internal or not as_sent(event):
+        return None
+    made_of = [one.message_id for one in sent(event)]
+    opener = made_of[0] if message_id is None else str(message_id)
+    ids = list(dict.fromkeys([opener, *made_of])) if len(made_of) > 1 else [opener]
+    if None in ids:
+        return None
+    platform, chat_id = _stands_in(event, opener)
+    return {"platform": platform, "chat_id": chat_id, "message_id": opener, **({"message_ids": ids} if len(ids) > 1 else {})}
+
+
+def turn_message(api: Any, message_id: Any) -> dict[str, Any] | None:
+    """``chat_message`` of the message, or messages, that opened the turn this context runs; those it takes in while it runs
+    join them (``agent.turn_author.join_turn_messages``). None for an event that is not this turn's (*message_id* is the
+    turn's own). A leftover steer's event has no id; the turn's is its record's, if it has one (``leftover_message_id``)."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    event = _SESSION_TURN_EVENT.get()
+    if api is not None or event is None or str(event.message_id or message_id) != str(message_id):
+        return None
+    return chat_message(event, message_id)
 
 
 def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
@@ -829,7 +857,8 @@ def steering(event: Any, internal: bool) -> Any:
     """``interrupt_control.steer_senders`` of the words *event* steers into a running turn, with its record: unknown
     without an event."""
     return steer_senders(NOTICE if internal else _senders(event), shared=event is not None and shared_chat(event.source),
-                         record=steer_record(event))
+                         record=steer_record(event),
+                         message=None if internal or event is None else chat_message(event, event.message_id))
 
 
 def steered_record() -> Any:

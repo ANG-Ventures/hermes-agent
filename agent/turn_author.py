@@ -154,7 +154,38 @@ def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
     """Remember who wrote what in a turn whose text *opener* gains *corrections*, ``(senders, text)`` each
     (``interrupt_control.steer_senders``). ``build_turn_context`` starts every turn without any."""
     agent._turn_words = [*(vars(agent).get("_turn_words") or [(None, opener)]), *corrections]
-    agent._turn_message = None   # the turn is no longer one message's (``gateway.inbound_record.turn_message``)
+
+
+def _message_ids(message: dict[str, Any]) -> list[str]:
+    return message.get("message_ids") or [message["message_id"]]
+
+
+def _with_ids(message: dict[str, Any], ids: list[str]) -> dict[str, Any]:
+    named = {key: value for key, value in message.items() if key != "message_ids"}
+    return {**named, "message_ids": ids} if len(ids) > 1 else named
+
+
+def join_turn_messages(agent: Any, parts: Any) -> None:
+    """*agent*'s turn took *parts* (``SteerPart``) in: the chat messages they came in join the turn's own
+    (``gateway.inbound_record.turn_message``), in order. The turn names none once a part is no chat message, or stands in
+    another chat. A notice is nobody's message and changes nothing."""
+    turn = vars(agent).get("_turn_message")
+    for part in parts:
+        if part.senders == NOTICE:
+            continue
+        said = part.message
+        if not turn or not said or any(turn[key] != said[key] for key in ("platform", "chat_id")):
+            turn = None
+            break
+        turn = _with_ids(turn, list(dict.fromkeys([*_message_ids(turn), *_message_ids(said)])))
+    agent._turn_message = turn
+
+
+def drop_turn_messages(agent: Any, parts: Any) -> None:
+    """*parts* leave the turn unread (``take_back_undispatched_steers``): each opens, or joins, a later one."""
+    if turn := vars(agent).get("_turn_message"):
+        gone = {i for part in parts if part.message for i in _message_ids(part.message)} - {turn["message_id"]}
+        agent._turn_message = _with_ids(turn, [i for i in _message_ids(turn) if i not in gone])
 
 
 def _messages(parts: Any, text: str) -> list:

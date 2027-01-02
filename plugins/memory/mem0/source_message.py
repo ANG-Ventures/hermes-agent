@@ -1,4 +1,4 @@
-"""The chat message a captured fact came from (README "Which message a fact came from").
+"""The chat message, or messages, a captured fact came from (README "Which message a fact came from").
 
 Metadata from end to end: never part of a recalled line, so it cannot be taken for the fact's own words.
 """
@@ -23,9 +23,20 @@ def _named(message: Any) -> dict[str, str]:
     return dict(zip(_KEYS, (platform, chat_id, message_id))) if shape and chat_id and shape.fullmatch(message_id) else {}
 
 
+def _others(message: dict[str, str], ids: Any) -> list[str]:
+    """*ids* but for *message*'s own, [] unless each has the shape of its platform's."""
+    others = [i for i in ids if i != message.get("message_id")]
+    return others if message and all(_SHAPE[message["platform"]].fullmatch(i) for i in others) else []
+
+
 def metadata(turn: Optional[dict[str, Any]]) -> dict[str, str]:
-    """The ``source_*`` keys of a turn's facts (``gateway.inbound_record.turn_message``), {} when it names no message."""
-    return {f"source_{key}": value for key, value in _named(turn or {}).items()}
+    """The ``source_*`` keys of a turn's facts (``gateway.inbound_record.turn_message``), {} when it names no message. A
+    turn of several messages adds ``source_message_ids``: all of them, the opener first, with a space between (the store
+    keeps text alone, and no id holds one)."""
+    message, ids = _named(turn or {}), (turn or {}).get("message_ids") or ()
+    if ids and not _others(message, ids):
+        return {}   # one of them is no message there
+    return {**{f"source_{key}": value for key, value in message.items()}, **({"source_message_ids": " ".join(ids)} if ids else {})}
 
 
 def added(provenance: Optional[dict[str, Any]], turn: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -34,10 +45,12 @@ def added(provenance: Optional[dict[str, Any]], turn: Optional[dict[str, Any]]) 
     return {**(provenance or {}), **named} if (named := metadata(turn)) else provenance
 
 
-def field(row: Any, config: Any) -> dict[str, dict[str, str]]:
+def field(row: Any, config: Any) -> dict[str, dict[str, Any]]:
     """What a memory_search result adds: {} when switched off, or when the row names no message."""
     if not _truthy((config or {}).get("show_source_message", False)):
         return {}
     meta = row.get("metadata") or {}
-    message = _named({key: meta.get(f"source_{key}") for key in _KEYS})
+    message: dict[str, Any] = _named({key: meta.get(f"source_{key}") for key in _KEYS})
+    if more := _others(message, str(meta.get("source_message_ids") or "").split()):
+        message = {**message, "more_messages": len(more), "more_message_ids": more}
     return {"captured_from": message} if message else {}

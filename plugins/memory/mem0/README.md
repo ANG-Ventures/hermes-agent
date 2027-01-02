@@ -128,15 +128,20 @@ fact has one. Ranking does not change.
 
 ### Which message a fact came from
 
-With `capture_provenance`, a fact captured from a turn that one Discord, Telegram or Matrix message opened keeps that message in
-its metadata: `source_platform`, `source_chat_id`, `source_message_id`. The store writes several facts from one turn and does not
-say which message each is from, so a turn that holds more than one names none: an album, a burst of photos, messages sent close
-together, a correction or a steer while it ran. Nor does an automatic notice, a cron job, an API request or a text typed in a
-Desktop client.
+With `capture_provenance`, a fact captured from a turn that a Discord, Telegram or Matrix message opened keeps that message in
+its metadata: `source_platform`, `source_chat_id`, `source_message_id`. A turn can hold several messages: an album, a burst of
+photos, messages sent close together, a correction or a steer the model read while it ran. Then `source_message_id` is the one
+that opened the turn, and `source_message_ids` lists them all with a space between, the opener first. The store writes several
+facts from one turn and does not say which message each is from.
+
+A turn names none when one of its messages stands in another chat (also the channel message a Discord thread was opened for, once
+a message from the thread joins it), when a text typed in a Desktop client or sent by an API joins it, when `/queue edit` replaced
+its text, or when a connector joined the messages without saying which. An automatic notice, a cron job, an API request and a text
+typed in a Desktop client have none to name; a notice that arrives in the turn of a message leaves that turn's as they are.
 
 | key | default | |
 |---|---|---|
-| `show_source_message` | `false` | `true`: `memory_search` adds `"captured_from": {"platform": "discord", "chat_id": "<id>", "message_id": "<id>"}` to a result that has it. It is where the fact was heard, not proof that the owner ruled it: an uncited owner rule keeps its label. The automatic recall does not show it |
+| `show_source_message` | `false` | `true`: `memory_search` adds `"captured_from": {"platform": "discord", "chat_id": "<id>", "message_id": "<id>"}` to a result that has it; of a turn with several messages that is the opener, and `"more_messages": 2, "more_message_ids": ["<id>", "<id>"]` names the others. It is where the fact was heard, not proof that the owner ruled it: an uncited owner rule keeps its label. The automatic recall does not show it |
 
 ### Whose words a captured turn holds
 
