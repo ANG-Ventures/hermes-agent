@@ -3,16 +3,21 @@
 
 import json
 import logging
+import sqlite3
 import time
 import uuid
 import weakref
+from contextlib import contextmanager
+from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import AuthorityRefusal, SessionFileRefused
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TEXT_PREFIXES
 from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
+from persistence.sqlite._state.readpool import _LONG_READ_FDS, _fd_headroom_ok
 from persistence.core.canonical import canonical_json as _json
 from persistence.sqlite.authority._queue_hold import HOLD_RELEASE_PREFIX, QUEUE_HOLD_PREFIX
 from persistence.sqlite.conversation._store.messages_sql import _RESET_COUNTERS_SQL
+from sqlite_support import _on_disk_journal_mode, apply_database_pragmas
 
 
 RETIRED_PREFIX = 'gateway.retired_session.v1.'
@@ -221,23 +226,65 @@ def _has_file_state(holder) -> bool:
 _EXPORT_TRIES = 5
 
 
+@contextmanager
+def _own_reader(holder):
+    """A read-only connection of its own on *holder*'s file, or None: the store is not in WAL mode (a read transaction
+    would keep its writers waiting), few files can still be opened, or the open failed."""
+    conn = None
+    try:
+        if _fd_headroom_ok(need=_LONG_READ_FDS):
+            try:
+                conn = holder._connect_read_only(timeout=holder._read_busy_timeout_s)
+                apply_database_pragmas(conn, db_label="state.db")
+            except sqlite3.Error:
+                logger.debug("an export's own reader of %s could not be opened", holder.db_path, exc_info=True)
+        yield conn if conn is not None and _on_disk_journal_mode(conn) == "wal" else None
+    finally:
+        if conn is not None:
+            holder._close_conn_logged(conn, "export reader")
+
+
+@contextmanager
+def _one_generation(holder):
+    """``transcript_read_snapshot`` that pins a reader of its own where the store has none to give: a read-only store
+    (what ``hermes sessions export`` opens), or every pooled reader out."""
+    with holder.transcript_read_snapshot() as consistent:
+        if consistent.pinned:
+            yield consistent
+            return
+        with _own_reader(holder) as conn:
+            if conn is None:
+                yield consistent
+                return
+            conn.execute("BEGIN")
+            holder._snapshot_pins.conn = conn
+            try:
+                yield ReadCheck(lambda: conn.in_transaction, pinned=True)
+            finally:
+                holder._snapshot_pins.conn = None
+
+
 def exported_together(holder, read):
     """``read()``, an export's reads and its ``refuse_in_files``: on a store prepared for session files they see ONE
-    generation, so a fold that commits between them cannot pass rows from before it. A store that can pin no read
-    transaction (a read-only one, which is what ``hermes sessions export`` opens, or no free reader) reads again after
-    any write landed meanwhile, and refuses (``changed``) when that never ends. Any other store has nothing to fold,
-    and no long read transaction is held there. Queued usage is written before the transaction begins."""
+    generation, in one read transaction, so a fold that commits between them cannot pass rows from before it and a turn
+    of any session meanwhile costs nothing. Only where none can be held (``_own_reader``) is each read its own: then it
+    reads again after any write landed meanwhile, and refuses (``changed``) when that never ends. It also reads again
+    when the read itself gave rows of an older release their display slots (``_ensure_display_order``), which the open
+    transaction does not see. Any other store has nothing to fold, and no long read transaction is held there. Queued
+    usage is written before the transaction begins."""
     holder.flush_for_read()
     if not _has_file_state(holder):
         return read()
     for _ in range(_EXPORT_TRIES):
-        with holder.transcript_read_snapshot() as consistent:
+        holder._snapshot_pins.outdated = False
+        with _one_generation(holder) as consistent:
             exported = read()
-            if consistent():
+            if consistent() and not holder._snapshot_pins.outdated:
                 return exported
     raise SessionFileRefused("changed", (
-        f"the export stopped: the session store was written during each of {_EXPORT_TRIES} reads, so what was read may "
-        "lack turns. When less is being written, export again, or export one session at a time"))
+        f"the export stopped: in {_EXPORT_TRIES} tries the session store could not be read in one transaction (it is not "
+        "in WAL mode, this process has too many files open, or a read failed), so what was read may lack turns. When "
+        "less is being written, export again, or export one session at a time"))
 
 
 def refuse_in_files(holder, session_ids):
