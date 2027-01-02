@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
 import re
 import secrets
@@ -17,6 +18,7 @@ from agent.lane_facts import WITHOUT_A_TABLE, ever_pools, lane_of, pool_words, p
 from agent.relay_lanes import SEAT_PIN_RE, _LANE_RE
 from hermes_constants import hermes_home_key
 
+logger = logging.getLogger(__name__)
 
 # t_7a8dead1: CLIProxyAPI answers a model call with ``X-Cpa-Trace-Id: <UTC time>-<login index>-<request id>``;
 # the request id (a UUID) is the primary key of the proxy's own usage row (``external_calls.request_id``).
@@ -528,6 +530,9 @@ def merge_pool_capability_headers(agent, api_kwargs):
 # gets the call id too, plus ``x-hermes-session``: the gate takes its admission
 # session from that header and joins its usage row to ``turn_api_calls`` by the
 # call id (GLM serve spec C3). Both end at our own gate on the LAN.
+#
+# Any other custom endpoint gets the call id alone, when its ``providers:`` entry
+# sets ``send_call_id: true`` (the DeepSeek gate, ``spark-ds41f``; t_50907f82).
 CALL_ID_HEADER = "x-hermes-call-id"
 SESSION_HEADER = "x-hermes-session"
 _SESSION_PROVIDER_RE = re.compile(r"^(?:custom:)?spark-glm53$")
@@ -564,8 +569,18 @@ def _call_id_profile() -> str:
     return name or "default"
 
 
+def _entry_wants_call_id(agent) -> bool:
+    try:
+        from hermes_cli.config_providers import custom_provider_wants_call_id
+        return custom_provider_wants_call_id(str(getattr(agent, "base_url", "") or ""))
+    except Exception:  # health: allow BLE001 -- a correlation id never stops a request
+        logger.debug("send_call_id lookup failed; no call id sent", exc_info=True)
+        return False
+
+
 def stamp_call_id(agent, api_kwargs):
-    """Stamp a FRESH call id into ``api_kwargs['extra_headers']`` for bridge lanes.
+    """Stamp a FRESH call id into ``api_kwargs['extra_headers']`` for bridge lanes
+    and custom endpoints that ask for it.
 
     Call once per HTTP attempt, before the request is sent; the ledger row for
     that attempt reads it back with :func:`call_id_of`. Returns the id, or None
@@ -591,7 +606,8 @@ def stamp_call_id(agent, api_kwargs):
     from agent.message_sanitization import provider_owns_transcript
 
     if not (_plain_box_face(provider, "b") or _SESSION_PROVIDER_RE.fullmatch(provider)
-            or provider_owns_transcript(provider, getattr(agent, "model", None))):
+            or provider_owns_transcript(provider, getattr(agent, "model", None))
+            or _entry_wants_call_id(agent)):
         if CALL_ID_HEADER in eh:
             eh.pop(CALL_ID_HEADER)
             changed = True
@@ -1490,7 +1506,6 @@ def note_fork_first_response(agent, headers, usage) -> None:
     read, write, fresh = usage.cache_read_tokens, usage.cache_write_tokens, usage.input_tokens
     total = read + write + fresh
     share = f"{read / total:.4f}" if total else "n/a"
-    import logging
 
     # t_c503c92a: a direct lane with no prompt cache has nothing to miss; the line says so instead of a cold read.
     note = ' lane_cache=none ("no cache on this lane")' if getattr(agent, "_fork_lane_cache", None) == "none" else ""

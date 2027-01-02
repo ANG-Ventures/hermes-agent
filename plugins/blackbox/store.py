@@ -276,8 +276,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             -- has no safe sub-key mapping, so sub_key stays NULL. NULL elsewhere.
             served_by_receipt TEXT,
             cpa_trace_id TEXT, cpa_request_id TEXT,  -- X-Cpa-Trace-Id: see insert_api_call
-            -- x-hermes-call-id sent on this attempt (bridge lanes only; the
-            -- bridge journal logs it, cachehop joins on it). NULL elsewhere.
+            -- x-hermes-call-id sent on this attempt (bridge lanes, and endpoints with
+            -- send_call_id; the receiver logs it, readers join on it). NULL elsewhere.
             call_id TEXT,
             -- Composite sub-harness calls (MoA, card t_02323499). A composite
             -- call (provider 'moa') is ONE virtual row plus one child row per

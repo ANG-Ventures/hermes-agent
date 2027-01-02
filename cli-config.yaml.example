@@ -230,6 +230,10 @@ model:
   #   my-proxy:
   #     base_url: "http://127.0.0.1:4000/v1"
   #     session_affinity_header: x-litellm-session-id
+  #
+  # send_call_id: true sends x-hermes-call-id: <profile>:<16 hex>, fresh per HTTP
+  # attempt, on main-turn requests to that provider. Blackbox stores the same id,
+  # so an endpoint that logs it can be joined to turn_api_calls. Off unless set.
 # providers:
 #   meta:
 #     base_url: https://api.meta.ai/v1
