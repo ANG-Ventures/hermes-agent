@@ -21,13 +21,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import contextvars
 import json
 import math
 import os
 import shlex
 import subprocess
-import threading
 import time
 from contextvars import ContextVar
 from pathlib import Path
@@ -96,17 +94,17 @@ def _waited(run: Callable[[], dict], what: str, limit: float) -> dict:
     so past the limit it is left behind and its answer is unknown. Only for steps that hold the new home's lock
     (``kanban_coordinator._taking``): the question that follows waits for the one left behind, and a process that ends
     under it is the kill they are made for."""
+    from agent.memory_provider import spawn_context_thread
     wait, answer, failed = left(limit), [], []
     if not wait:
         raise MoveRefused(f"{what} was not started: the steps before it used up the time")
-    context = contextvars.copy_context()
 
     def work() -> None:
         try:
-            answer.append(context.run(run))
-        except BaseException as exc:        # raised again below, in the thread that waits
+            answer.append(run())
+        except BaseException as exc:        # health: allow BLE001 -- raised again below, in the thread that waits
             failed.append(exc)
-    worker = threading.Thread(target=work, name=f"kanban-move {what}", daemon=True)
+    worker = spawn_context_thread(work, name=f"kanban-move {what}")
     worker.start()
     worker.join(wait)
     if failed:
