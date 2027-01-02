@@ -15,7 +15,7 @@ from hermes_cli.nous_subscription import (
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS_REGISTRY
 from hermes_cli.toolset_scope import (
     _TOOLSET_PLATFORM_RESTRICTIONS, toolset_allowed_for_platform as _toolset_allowed_for_platform)
-from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value
+from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value, row_shuts_off_mcp
 # Re-exports: keep ``hermes_cli.tools_config.X`` callers and test patch targets resolving.
 from hermes_cli.tools_config_cua import (
     _post_setup_no_window_flags, _cua_driver_cmd, _cua_version_summary, _resolved_cua_driver_cmd, _cua_driver_env,
@@ -394,11 +394,10 @@ def toolsets_partially_stripped(config: dict, enabled_toolsets: set[str]) -> dic
     return report
 
 
-def _mcp_servers_let_in(config: dict, platform: str) -> set[str]:
-    """MCP servers the resolver gives ``platform``, had every configured one been enabled and one more been added."""
-    servers = {**dict.fromkeys(config.get("mcp_servers") or {}, {}), "<any other server>": {}}
-    probe = {**config, "mcp_servers": servers}
-    return _get_platform_tools(probe, platform) & enabled_mcp_server_names(probe)
+def _gets_every_mcp_server(config: dict, platform: str) -> bool:
+    """Whether ``platform`` gets MCP servers its list does not name: asks the resolver about one added for the check."""
+    added = "<any other server>"
+    return added in _get_platform_tools({**config, "mcp_servers": {**(config.get("mcp_servers") or {}), added: {}}}, platform)
 
 
 def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[str]):
@@ -424,12 +423,12 @@ def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[
         drop |= presets
     preserved_entries = {str(e) for e in existing_toolsets or [] if str(e) not in drop}
     new_row = enabled_toolset_keys | preserved_entries
-    # Under a "*" row, a save must not let in an MCP server this platform did not have: a list that names no server
-    # gets every enabled one, and ``no_mcp`` was dropped above.
+    # Under a "*" row, a save must not let in an MCP server this platform did not have. A list that shut MCP off still
+    # does (``no_mcp`` was dropped above), and one that named its servers must not end up naming none: that means all.
     has_default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)[1] is not None
-    had = _mcp_servers_let_in(config, platform) if has_default_row else set()
+    shut_off, had_every = row_shuts_off_mcp(existing_toolsets), _gets_every_mcp_server(config, platform)
     config["platform_toolsets"][platform] = sorted(new_row)
-    if has_default_row and _mcp_servers_let_in(config, platform) - had - _configurable_keys() - plugin_keys:
+    if has_default_row and new_row and (shut_off or (not had_every and _gets_every_mcp_server(config, platform))):
         config["platform_toolsets"][platform] = sorted(new_row | {"no_mcp"})
     # Record which plugin toolsets this platform "knows" (distinguishes "new plugin, default enabled" from
     # "user disabled it"). _cfg_section normalizes a present-but-null key that setdefault alone would not replace.

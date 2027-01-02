@@ -156,6 +156,16 @@ def test_saving_keeps_a_platforms_own_mcp_lock_when_the_default_row_has_the_serv
     assert _get_platform_tools(config, "telegram") == {"web", "vision"}
 
 
+@pytest.mark.parametrize("locked", ["*", "telegram"])
+def test_saving_keeps_the_mcp_lock_when_a_server_is_named_like_a_toolset(locked):
+    """``mcp-browser`` names the server ``browser``, which is a toolset name too."""
+    config = {"platform_toolsets": {"*": ["web", "no_mcp"], locked: ["web", "mcp-browser", "no_mcp"]},
+              "mcp_servers": {"browser": {"command": "b"}}}
+    for toolset in ("vision", "file"):  # the first save and a later one
+        _apply_toolset_change(config, "telegram", [toolset], "enable")
+    assert _get_platform_tools(config, "telegram") == {"web", "vision", "file"}
+
+
 @pytest.mark.parametrize("own, saved", [
     (None, ["vision"]), (["web", "no_mcp"], ["vision"]), (["debugging", "github"], ["debugging", "github", "vision"]),
     (["all"], ["all", "vision"]), ([], ["vision"])])
