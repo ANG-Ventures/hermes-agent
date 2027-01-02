@@ -44,8 +44,8 @@ from hermes_cli import kanban_diagnostics as kd
 from hermes_cli import kanban_board_read as kbr
 from hermes_cli.kanban_db import _safe_attachment_name
 from hermes_cli.kanban_status_move import (
-    _REVIEW_EXIT_REFUSAL, _StatusRejected, _apply_status, _claimed_review_exit_refused, _open_parent_refusal,
-    _parents_blocking_ready, _review_exit_refused, _set_status_direct)  # the last one: read here by tests
+    _REVIEW_EXIT_REFUSAL, MoveRefused, _StatusRejected, _apply_status, _claimed_review_exit_refused, _open_parent_refusal,
+    _review_exit_refused, _set_status_direct, check_patch, move_conflict)  # the last one: read here by tests
 
 log = logging.getLogger(__name__)
 
@@ -834,7 +834,7 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
         with _map_errors(409, ValueError):  # ClosedUnmergedPrError (t_a1550189): card's PR closed unmerged
             ok = kanban_db.archive_task(conn, task_id)
     else:
-        with _map_errors(400, _StatusRejected, ValueError):
+        with _map_errors(409, kanban_studio_browser_pin.StudioPinRefused), _map_errors(400, _StatusRejected, ValueError):
             ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
             ok = kanban_db.assign_task(conn, task_id, None)
@@ -843,19 +843,13 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     remaining = kanban_db.get_task(conn, task_id)
     if remaining and _review_exit_refused(remaining.status, s):
         raise _conflict(_REVIEW_EXIT_REFUSAL)
-    blockers = _parents_blocking_ready(conn, task_id) if s == "ready" else []
-    if blockers:
-        names = ", ".join(f"{p['title']!r} ({p['id']}, status={p['status']})" for p in blockers)
-        raise _conflict(f"Cannot move to 'ready': blocked by parent(s) not done — {names}")
-    raise _conflict(_open_parent_refusal(conn, task_id, s) or f"status transition to {s!r} not valid from current state")
+    raise _conflict(move_conflict(conn, task_id, s))
 
 
-def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody) -> None:
+def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody) -> None:    # ``check_patch`` refused an empty title
     with kanban_db.write_txn(conn, allow_nested=True):    # inside ``assign_task``'s when the patch also assigns
         old = kanban_db.body_before(conn, task_id)
         new = {f: v for f, v in (("title", payload.title and payload.title.strip()), ("body", payload.body)) if v is not None}
-        if new.get("title") == "":
-            raise HTTPException(status_code=400, detail="title cannot be empty")
         conn.execute(f"UPDATE tasks SET {', '.join(f'{f} = ?' for f in new)} WHERE id = ?", (*new.values(), task_id))
         if payload.body is not None:
             kanban_db.sync_body(conn, task_id, payload.body, old)
@@ -868,8 +862,9 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         task = _require_task(conn, task_id)
         if _review_exit_refused(task.status, payload.status) or _claimed_review_exit_refused(conn, task_id, payload.status):
             raise _conflict(_REVIEW_EXIT_REFUSAL)
-        with _value_error_400():    # before any other field of this patch is written
+        with _map_errors(409, MoveRefused), _map_errors(400, _StatusRejected, ValueError):    # before the first write
             kanban_studio_browser_pin.check_body(payload.body, task.body)
+            check_patch(conn, task, payload)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
@@ -879,6 +874,8 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         if payload.assignee is not None and not review_assignee_deferred:
             with _map_errors(409, RuntimeError):    # one transaction: a Studio pin this patch takes out refuses nobody
                 _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None, new_body=payload.body, write_edit=edit))
+            if edit:    # committed with the assignee; field names only, values never leave the DB via this payload
+                kanban_db.notify_task_updated(conn, task_id, edited, board=board)
             edit = None
         if payload.status is not None:
             _patch_status(conn, task_id, payload, review_assignee_deferred)
@@ -891,7 +888,6 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
             _set_priority(conn, task_id, payload.priority, board)
         if edit:
             edit()
-        if edited:    # after the commit; field names only, values never leave the DB via this payload
             kanban_db.notify_task_updated(conn, task_id, edited, board=board)
         updated = kanban_db.get_task(conn, task_id)
         body: dict[str, Any] = {"task": _task_dict(

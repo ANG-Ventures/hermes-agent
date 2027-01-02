@@ -266,8 +266,9 @@ def check_worker_target(
             f"assigning worker {profile!r} needs --worker-ok on the same call "
             "(clears the flag)"
         )
-    if not sends_back:    # a send-back returns the card to the worker that had it
-        check_assign(conn, task_id, profile, body)
+    # Only the worker that built the handoff gets it back unasked; a send-back may name another one.
+    if not (sends_back and kb._review_handoff_implementer(conn, task_id) == profile):
+        check_assign(conn, task_id, profile, body, sends_back=sends_back)
     return flagged
 
 

@@ -7880,7 +7880,7 @@ def is_worker_assignee(assignee: Optional[str]) -> bool:
 
 
 from hermes_cli.model_policy import FlagshipAssigneeRefused
-from hermes_cli.kanban_studio_browser_pin import StudioPinRefused, worker_or_kept as _worker_or_kept
+from hermes_cli.kanban_studio_browser_pin import StudioPinRefused, review_refusal as _review_pin_refusal, worker_or_kept as _worker_or_kept
 
 
 def authorize_flagship(
@@ -16423,6 +16423,7 @@ def _request_review_txn(
             reviewer, reviewer_error = resolve_reviewer(
                 None, implementer, allow_same_actor=allow_same_actor
             )
+        reviewer_error = reviewer_error or _review_pin_refusal(conn, task_id, reviewer, trow["current_run_id"])
         if reviewer_error is not None:
             return _ret(False, reviewer_error)
         # Keep the lane in the review event (including for delayed delivery),
@@ -18194,7 +18195,7 @@ def specify_triage_task(
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
     txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
-    gating still applies; the audit comment is written only when a field changed.
+    gating still applies; the audit comment is written only when a field changed or the assignee was refused.
     """
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
@@ -18233,11 +18234,12 @@ def specify_triage_task(
             return False
         if "body" in changed_fields:
             sync_body(conn, task_id, body, old)
-        if changed_fields and author and author.strip():
+        if (changed_fields or kept) and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
+            updated = f"updated {', '.join(changed_fields)} and " if changed_fields else ""
             _insert_comment(
                 conn, task_id, author.strip(),
-                "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo." + kept,
+                f"Specified — {updated}promoted to todo.{kept}",
                 int(time.time()),
             )
         _append_event(

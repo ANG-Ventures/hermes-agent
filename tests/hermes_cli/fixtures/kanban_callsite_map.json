@@ -970,12 +970,6 @@
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_db.set_no_worker",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
      "callee": "hermes_cli.kanban_db.set_task_boomerang_wake",
      "count": 1,
      "kind": "handle",
@@ -1073,6 +1067,14 @@
      "callee": "hermes_cli.kanban_db.edit_task",
      "count": 1,
      "kind": "store"
+    }
+   ],
+   "_cmd_edit.set_flag": [
+    {
+     "callee": "hermes_cli.kanban_db.set_no_worker",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
     }
    ],
    "_cmd_heartbeat": [

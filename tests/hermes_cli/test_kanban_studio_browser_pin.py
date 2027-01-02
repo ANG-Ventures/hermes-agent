@@ -402,10 +402,132 @@ def test_decompose_does_not_mint_a_pinned_worker_card(board):
     from hermes_cli.kanban_db_graph import decompose_triage_task
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="t", body="split me", triage=True)
-        with pytest.raises(ValueError, match="reach: studio"):
+        with pytest.raises(ksbp.StudioPinRefused, match="reach: studio"):
             decompose_triage_task(conn, tid, root_assignee="default",
                                   children=[{"title": "c", "body": PINNED, "assignee": "peer"}])
     assert _ids() == [tid]
+
+
+def test_a_refused_decompose_blocks_the_root_and_asks_the_model_once(board, monkeypatch):
+    from hermes_cli import kanban_decompose as kd
+    calls = []
+
+    def model(*args, **kwargs):
+        calls.append(args)
+        return json.dumps({"fanout": True, "tasks": [{"title": "split", "body": PINNED, "assignee": None}]}), ""
+
+    monkeypatch.setattr(kd, "_call_aux", model)
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", body="split me", triage=True)
+    for _tick in range(3):
+        for waiting in kd.list_triage_ids(board="default"):
+            assert not kd.decompose_task(waiting, author="auto-decomposer", board="default").ok
+    assert len(calls) == 1 and _ids() == [tid]
+    with kbc.connect_closing() as conn:
+        card = kb.get_task(conn, tid)
+        assert (card.status, card.block_kind) == ("blocked", "needs_input")
+        [blocked] = _events(tid, "blocked")
+        assert "`reach: studio`" in blocked["reason"] and "'split'" in blocked["reason"]
+        assert blocked["reason"] in _comments(tid)
+        assert kb.unblock_task(conn, tid) and kb.get_task(conn, tid).status == "ready"
+
+
+def test_specify_says_why_when_the_assignee_was_the_only_change(board):
+    tid = _human_card()
+    _to_triage(tid, None)
+    with kbc.connect_closing() as conn:
+        assert kb.specify_triage_task(conn, tid, assignee="peer", author="specifier")
+    assert _assignee(tid) is None and "Not assigned to peer" in _comments(tid)
+
+
+def _in_review(tid, reviewer="human:ace"):
+    with kbc.connect_closing() as conn:
+        kb.recompute_ready(conn)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+        assert kb.request_review(conn, tid, summary="s", reviewer=reviewer, force=True)
+
+
+def _send_back(tid, profile, **kwargs):
+    with kbc.connect_closing() as conn:
+        return kb.assign_task(conn, tid, profile, request_changes_reason="please redo", operator="apollo", **kwargs)
+
+
+def test_a_send_back_to_another_worker_is_checked(board):
+    """An operator-only card that names a worker: lifting the flag hands it to one."""
+    tid = _create(POOL)
+    assert kc._cmd_edit(_parse("edit", tid, "--no-worker")) == 0
+    assert kc._cmd_edit(_parse("edit", tid, "--body", PINNED, "--studio-pin-ok", "the tablet is here")) == 0
+    _in_review(tid)
+    with pytest.raises(ksbp.StudioPinRefused):
+        _send_back(tid, "other", worker_ok=True)
+    with kbc.connect_closing() as conn:
+        card = kb.get_task(conn, tid)
+    assert (card.status, card.assignee, card.no_worker) == ("review", "human:ace", True)
+    assert _send_back(tid, "peer", worker_ok=True) and _assignee(tid) == "peer"      # the worker that had it
+
+
+def test_a_send_back_of_a_human_card_to_a_worker_is_checked(board):
+    tid = _human_card()
+    with kbc.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))
+    with pytest.raises(ksbp.StudioPinRefused):
+        _send_back(tid, "peer")
+    assert _assignee(tid) == "human:apollo"
+
+
+@pytest.mark.parametrize("reviewer", ["human:ace", "reviewer"])
+def test_a_pin_added_in_review_does_not_reach_another_worker(board, monkeypatch, reviewer):
+    monkeypatch.setattr(kb, "resolve_reviewer", lambda reviewer, implementer, **kw: (reviewer, None))
+    tid = _create(POOL)
+    _in_review(tid)
+    assert kc._cmd_edit(_parse("edit", tid, "--body", PINNED, "--studio-pin-ok", "the tablet is here")) == 0
+    if reviewer != "human:ace":       # a worker that reviews is not the one that built it
+        assert _send_back(tid, "peer")
+        _in_review(tid, reviewer)
+    with pytest.raises(ksbp.StudioPinRefused):
+        _send_back(tid, "other")
+    assert _send_back(tid, "peer") and _assignee(tid) == "peer"
+
+
+@pytest.mark.parametrize("holder", ["default", "aegis"])
+def test_a_card_an_operator_profile_holds_is_checked_when_it_moves_on(board, holder):
+    """``default`` and ``aegis`` took a plain reason before they counted as workers."""
+    tid = _human_card()
+    with kbc.connect_closing() as conn:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (holder, tid))
+        with pytest.raises(ksbp.StudioPinRefused):
+            kb.assign_task(conn, tid, "peer")
+        assert kb.assign_task(conn, tid, holder) and kb.assign_task(conn, tid, "human:apollo")
+
+
+def test_a_review_does_not_hand_a_human_pin_to_a_worker(board, monkeypatch):
+    monkeypatch.setattr(kb, "resolve_reviewer", lambda reviewer, implementer, **kw: (reviewer, None))
+    tid = _human_card()
+    assert kc._cmd_assign(_parse("assign", tid, "none")) == 0
+    with kbc.connect_closing() as conn:
+        kb.recompute_ready(conn)
+        ok, why = kb.request_review(conn, tid, summary="s", reviewer="default", force=True, with_reason=True)
+        assert not ok and "ssh cannot:" in why
+        assert (kb.get_task(conn, tid).status, _assignee(tid)) == ("ready", None)
+        assert kb.request_review(conn, tid, summary="s", reviewer="human:ace", force=True)
+        # A run's handback goes to its reviewer: a worker had the card.
+        ran = kb.create_task(conn, title="t", body=PINNED, assignee="default")
+        claimed = kb.claim_task(conn, ran)
+        assert kb.request_review(conn, ran, summary="s", reviewer="peer", expected_run_id=claimed.current_run_id, force=True)
+
+
+def test_a_person_who_claimed_the_review_does_not_hand_it_to_a_worker(board, monkeypatch):
+    monkeypatch.setattr(kb, "resolve_reviewer", lambda reviewer, implementer, **kw: (reviewer, None))
+    tid = _human_card()
+    assert kc._cmd_assign(_parse("assign", tid, "none")) == 0
+    with kbc.connect_closing() as conn:
+        kb.recompute_ready(conn)
+        assert kb.request_review(conn, tid, summary="s", reviewer="human:ace", force=True)
+        assert kb.claim_review_task(conn, tid, claimer="human:ace", operator_claim=True)
+        ok, why = kb.request_review(conn, tid, summary="s", reviewer="peer", force=True, with_reason=True)
+        assert not ok and "ssh cannot:" in why and _assignee(tid) == "human:ace"
 
 
 @pytest.mark.parametrize("extra, rc", [
@@ -424,6 +546,20 @@ def test_worker_ok_on_an_operator_only_card_asks_again(board, capsys, extra, rc)
     assert ("ssh cannot:" in capsys.readouterr().err) is (rc == 2)
     with kbc.connect_closing() as conn:
         assert kb.get_task(conn, tid).no_worker is (rc == 2)
+
+
+def test_worker_ok_lifts_the_flag_only_after_the_body_is_written(board, monkeypatch):
+    tid = _create(POOL)
+    assert kc._cmd_edit(_parse("edit", tid, "--no-worker")) == 0
+    assert kc._cmd_edit(_parse("edit", tid, "--body", PINNED, "--studio-pin-ok", "the tablet is here")) == 0
+    assert kc._cmd_edit(_parse("edit", tid, "--worker-ok", "--body", POOL, "--result", "premature")) == 1
+    with kbc.connect_closing() as conn:
+        card = kb.get_task(conn, tid)
+    assert card.no_worker and "studio-host" in card.body
+    seen, lift = [], kb.set_no_worker
+    monkeypatch.setattr(kb, "set_no_worker", lambda conn, *a, **k: seen.append(_body(tid)) or lift(conn, *a, **k))
+    assert kc._cmd_edit(_parse("edit", tid, "--worker-ok", "--body", POOL)) == 0
+    assert len(seen) == 1 and "studio-host" not in seen[0]
 
 
 def test_worker_ok_on_a_human_card_waits_for_its_worker(board):

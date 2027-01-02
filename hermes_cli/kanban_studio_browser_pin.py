@@ -23,7 +23,8 @@ The dashboard's create and body edit run the check too, with no override.
 ``kanban edit --body`` runs the same check, same override, but only on an edit that ADDS the pin: a card whose old
 body is already refused keeps editing (t_5ef4be2f).
 A card no worker runs takes any reason, so giving it to a worker asks again (:func:`assign_refusal`, t_f450885e):
-assign, reassign, ``edit --worker-ok``, ``kanban.default_assignee`` and the triage writers (t_ccac4ce6).
+assign, reassign, a send-back, a review handed to a worker, ``edit --worker-ok``, ``kanban.default_assignee`` and the
+triage writers (t_ccac4ce6).
 
 Switch: ``kanban.studio_pin_guard`` in config.yaml, read on every create (default True; non-bool ->
 default).
@@ -158,16 +159,26 @@ def _after_edit(rows, old_body, body, by_hand=frozenset()):
     return None if rows is None else attrs.from_attrs(attrs.after_edit(rows, old_body, body, by_hand))
 
 
-def assign_refusal(conn, task_id: str, profile: Optional[str], body: Optional[str] = None) -> Optional[str]:
+def _had_by_worker(card, profile: str) -> bool:
+    """Whether ``profile`` takes the card over from a worker. ``default`` and ``aegis`` took any reason before they
+    counted as workers, so a card they hold is judged when it goes to another one."""
+    from hermes_cli import kanban_db as kb
+    if not card.assignee or _no_worker_runs(card):
+        return False
+    return card.assignee == profile or card.assignee not in kb.OPERATOR_PROFILES
+
+
+def assign_refusal(conn, task_id: str, profile: Optional[str], body: Optional[str] = None, *,
+                   sends_back: bool = False) -> Optional[str]:
     """Why ``profile`` may not have the card: it is a worker, no worker holds the card yet, and the Studio pin has no
     recorded reason that counts for a worker. Else None. ``body``: the text the same write stores. A move from one
-    worker to another is not judged again."""
+    worker to another is not judged again, unless the card ``sends_back``: then its holder is the reviewer."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_records import placement_edit_view
     if not profile or _no_worker_runs(SimpleNamespace(assignee=profile)):
         return None
     card = kb.get_task(conn, task_id)
-    if card is None or (card.assignee and not _no_worker_runs(card)):
+    if card is None or (not sends_back and _had_by_worker(card, profile)):
         return None
     text = card.body if body is None else body
     try:
@@ -185,10 +196,20 @@ def assign_refusal(conn, task_id: str, profile: Optional[str], body: Optional[st
             f"override: the same body and {OVERRIDE_FLAG}).")
 
 
-def check_assign(conn, task_id: str, profile: Optional[str], body: Optional[str] = None) -> None:
+def check_assign(conn, task_id: str, profile: Optional[str], body: Optional[str] = None, *,
+                 sends_back: bool = False) -> None:
     """Raise :class:`StudioPinRefused` with :func:`assign_refusal`."""
-    if why := assign_refusal(conn, task_id, profile, body):
+    if why := assign_refusal(conn, task_id, profile, body, sends_back=sends_back):
         raise StudioPinRefused(f"cannot assign {task_id} to {profile}: {why} Then assign again.")
+
+
+def review_refusal(conn, task_id: str, reviewer: Optional[str], run_id: Optional[int]) -> Optional[str]:
+    """:func:`assign_refusal` for a card handed to ``reviewer``. The handback of a worker's run (``run_id``) is not
+    judged: a refusal would strand its work. A run that claimed a review may be a person's (``operator_claim``)."""
+    from hermes_cli import kanban_db as kb
+    if run_id is not None and kb._retry_status_for_run(conn, task_id, run_id) != "review":
+        return None
+    return assign_refusal(conn, task_id, reviewer)
 
 
 def worker_or_kept(conn, task_id: str, profile: Optional[str], body: Optional[str] = None) -> tuple[Optional[str], str]:
@@ -199,10 +220,11 @@ def worker_or_kept(conn, task_id: str, profile: Optional[str], body: Optional[st
     return profile, ""
 
 
-def check_child_body(conn, root_id: str, body: Optional[str]) -> None:
-    """Raise ``ValueError`` for a decomposed card that pins the Studio, unless its root has a worker's reason."""
-    if (why := refusal(body)) and not _worker_reason(conn, root_id):
-        raise ValueError(why)
+def check_child(conn, root_id: str, child: dict) -> None:
+    """Raise :class:`StudioPinRefused` for a decomposed card that pins the Studio, unless its root has a worker's
+    reason."""
+    if (why := refusal(child.get("body"))) and not _worker_reason(conn, root_id):
+        raise StudioPinRefused(f"child card {child['title']!r}: {why}")
 
 
 def edit_preflight(conn, card, body: Optional[str], reason: Optional[str],

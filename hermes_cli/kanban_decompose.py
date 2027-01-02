@@ -23,13 +23,14 @@ from dataclasses import dataclass
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_graph import decompose_triage_task
+from hermes_cli.kanban_db_graph import block_refused_root, decompose_triage_task
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import profiles as profiles_mod
 from hermes_cli.kanban_specify import (
     _call_aux, _extract_json_blob, _load_triage_task, _task_prompt_fields, _title_body,
 )
 from hermes_cli.kanban_specify import _profile_author as _specify_author
+from hermes_cli.kanban_studio_browser_pin import StudioPinRefused
 
 logger = logging.getLogger(__name__)
 
@@ -284,15 +285,19 @@ def _apply_fanout(
         return DecomposeOutcome(task_id, False, reason)
     try:
         with kbc.connect_closing(board=board) as conn:
-            child_ids = decompose_triage_task(
-                conn,
-                task_id,
-                root_assignee=routing.orchestrator,
-                children=children,
-                author=author,
-                auto_promote=routing.auto_promote,
-                board=board,
-            )
+            try:
+                child_ids = decompose_triage_task(
+                    conn,
+                    task_id,
+                    root_assignee=routing.orchestrator,
+                    children=children,
+                    author=author,
+                    auto_promote=routing.auto_promote,
+                    board=board,
+                )
+            except StudioPinRefused as exc:
+                block_refused_root(conn, task_id, str(exc), author)
+                return DecomposeOutcome(task_id, False, f"blocked, not decomposed: {exc}")
     except ValueError as exc:
         return DecomposeOutcome(task_id, False, f"DB rejected graph: {exc}")
     except Exception as exc:

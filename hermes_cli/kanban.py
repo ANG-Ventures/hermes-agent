@@ -4179,15 +4179,14 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             print(f"{args.task_id}: started by: {_ksb.show_line(_krs.card_origin(conn, args.task_id))}")
         if new_priority is not None and not _set_priority(conn, args.task_id, new_priority):
             return 1
-        if no_worker is not None:
-            if not kb.set_no_worker(
-                conn, args.task_id, no_worker, operator=_profile_author(),
-            ):
+        def set_flag() -> int:
+            if not kb.set_no_worker(conn, args.task_id, bool(no_worker), operator=_profile_author()):
                 return _err(f"cannot edit {args.task_id} (unknown id)")
-            print(
-                f"{args.task_id}: dispatch: "
-                + ("operator-only (no-worker)" if no_worker else "worker-ok")
-            )
+            print(f"{args.task_id}: dispatch: " + ("operator-only (no-worker)" if no_worker else "worker-ok"))
+            return 0
+
+        if no_worker and set_flag():
+            return 1
         if boomerang_arg is not None:
             if not kb.set_task_boomerang_wake(
                 conn, args.task_id, bool(boomerang_arg), operator=_profile_author(),
@@ -4263,7 +4262,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             print(f"Edited {args.task_id}")
             for clash in overrides.get("notes", ()):
                 print(clash)
-    return rc
+        # Last: a worker may start at once, and the Studio-pin check judged the card this edit leaves (Prism 64ac2141a8ea).
+        return set_flag() if no_worker is False else rc
 
 
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
