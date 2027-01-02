@@ -7,6 +7,7 @@
 - ``prompts``: the continuation prompts of the turns the loop starts.
 - ``pre_turn_probe``: the script the gateway asks before it starts such a turn, and the quiet schedule.
 - ``status_due``: the goal status the owner is owed: the prompts that ask for it, how a sent one is seen.
+- ``held_wakes``: what ``hermes pause`` holds of a goal until the resume.
 - ``freeze``: the digest of a path a frozen gate pins.
 - ``gate_scope``: where a gate runs and with which environment.
 - ``rotation``: a judged goal or loop write that raced a rotating compression lands on the continuation.

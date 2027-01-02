@@ -24,7 +24,7 @@ from uuid import uuid4
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from hermes_cli.goals import pre_turn_probe, rotation, status_due
+from hermes_cli.goals import held_wakes, pre_turn_probe, rotation, status_due
 from hermes_cli.goals.freeze import freeze_digest
 from hermes_cli.goals.gate_scope import gate_env, gate_workspace
 from hermes_cli.goals.pre_turn_probe import RECHECK, PreTurnProbe, ProbeAnswer, ProbeMemory, WakeStart
@@ -402,6 +402,7 @@ class GoalState:
     idle_wakes: int = 0
     last_idle_wake_at: float = 0.0
     wake_held_at: float = 0.0  # when the emergency stop last held a wake: only the stale gate reads it
+    held_continuation: Optional[dict[str, Any]] = None  # the continuation the emergency stop holds (``held_wakes``)
     # Per-goal check-in interval in minutes (-1 = use goals.checkin_minutes; 0 = off for this goal). Also
     # how long a pid/session park may hold before the gateway checks on the process.
     checkin_minutes: int = -1
@@ -499,7 +500,7 @@ class GoalState:
             report_quiet=bool(data.get("report_quiet", False)),
             incomplete_retry_wait=bool(data.get("incomplete_retry_wait", False)),
             idle_wake_attempt=data.get("idle_wake_attempt"),
-            woken_from=data.get("woken_from"),
+            woken_from=data.get("woken_from"), held_continuation=data.get("held_continuation"),
             probe=ProbeMemory.from_dict(data.get("probe")),
             checkin_minutes=int(data["checkin_minutes"]) if data.get("checkin_minutes") is not None else -1,
             blocker_verify_pending=bool(data.get("blocker_verify_pending")),
@@ -538,7 +539,7 @@ class GoalState:
 _IDLE_WAKE_FIELDS = (
     "idle_wakes", "last_idle_wake_at", "waiting_on_pid", "waiting_on_session", "waiting_until",
     "waiting_on_delegations", "waiting_reason", "waiting_since", "incomplete_retry_wait", "idle_wake_attempt",
-    "last_report_at", "woken_from", "waiting_on_events", "waiting_on_owner", "owner_asked", "probe",
+    "last_report_at", "woken_from", "waiting_on_events", "waiting_on_owner", "owner_asked", "probe", "held_continuation",
 )
 
 
@@ -2824,15 +2825,11 @@ class GoalManager:
         if (not status_due.report_due(s, now) or s.incomplete_retry_wait
                 or not status_due.within_idle_horizon(now, idle_since + status_due.extra_report_s(s))
                 or (s.idle_wake_attempt or "").startswith("retry:")):
-            return self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins,
+            return held_wakes.take(self, now) or self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins,
                                              probe=self._probe_for(probe), answer=answer)
         s.idle_wake_attempt, s.woken_from, s.last_report_at = "idle:" + uuid4().hex, None, now  # ty: ignore[invalid-assignment]
         prompt = GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal) + status_due.owner_status_line(s)
         return prompt if self._claim_wake() else None
-
-    def hold_wake(self) -> None:
-        if self._state and status_due.hold_wake(self._state, time.time()):
-            self._claim_wake()
 
     def _claim_wake(self) -> bool:
         """Record a wake, compare-and-set against the row it was decided on. Lost (another process replaced,
