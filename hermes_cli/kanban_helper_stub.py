@@ -12,8 +12,9 @@ older numbered run of the same board and card on its host, and that would be the
 
 Right after a deploy the pool hosts are on two commits, the new one and the one before it, and a helper may use either
 (:func:`builds`). Both ends of a run are one commit, so when the allocator picks a host on the other one this process
-starts itself again at that commit (:class:`_OtherCommit`): same pid, same lock, and the same lease, which the allocator
-hands back to the job that holds it.
+starts itself again at that commit (:class:`_OtherCommit`), once: same pid, same lock, and the same lease, which the
+allocator hands back to the job that holds it. Its id is in ``<id>.at`` meanwhile: whoever finds it there and no run
+gives it back.
 
 The request file's directory holds, per helper: ``<id>.json`` (the request, mode 600: it holds the verdict nonce and the grant),
 ``<id>.lock`` (held by this process for as long as it lives, so "is it still there" needs no pid), ``<id>.at`` (host,
@@ -40,7 +41,7 @@ from types import SimpleNamespace
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
-from hermes_cli import kanban_helper_box, kanban_helper_sent, kanban_loop_stub as loop
+from hermes_cli import kanban_helper_box, kanban_helper_github, kanban_helper_sent, kanban_loop_stub as loop
 from hermes_cli.kanban_helper_record import TOOLS, ask
 from session_rules.session_ids import new_session_id
 from utils import atomic_json_write
@@ -51,11 +52,14 @@ HOST_SECONDS = 60           # for a host to be found
 LEASE_SPARE = 120           # the lease outlives the limit by this: the end itself, and a home side that was killed
 FOOTPRINT = {"ram_gb": 1.0, "threads": 1.0, "scratch_gb": 1.0, "gpu_mb": 0.0}
 JOB_CLASS = "kanban-helper"
+GITHUB_READS = 20           # of one run
+GITHUB_SECONDS = 60         # for one, when the board's home is another computer
 RECORD_TRIES = 8            # writes of the record, 2 to 16 s apart, while the board is busy or away
 LOG_NAME = "kanban-helpers.log"
 #: No helper runs at a commit without this file. It came with the grant, which both ends of a run have to know, and after
 #: a helper's credential limits (hermes-agent 3031 and 3054).
 GRANTS_CAME_WITH = "hermes_cli/kanban_helper_box.py"
+ASK_AGAIN = 3.0             # seconds to the second and last look at the grant before a transcript, when the board was away
 WHY_MAX = 300               # characters of the helper's own words on why it has no answer
 
 
@@ -68,7 +72,7 @@ class _Over(Exception):
 
 
 class _OtherCommit(Exception):
-    """The host this helper got runs ``commit``, not this process's: start again there. The lease is held."""
+    """The host this helper got runs ``commit``, not this process's: start again there. The lease is held, and on disk."""
 
     def __init__(self, commit: str):
         super().__init__(commit)
@@ -87,12 +91,14 @@ def line(home: Path, what: str, **fields: Any) -> None:
 def end_line(home: Path, req: dict, record: dict) -> None:
     """The one line at a helper's end, from its own process, or from the gateway for one that was killed."""
     def each(seconds: str, calls: str) -> str:
-        n = record.get(calls) or 0
-        return f"{(record.get(seconds) or 0) / n:.1f}" if n else "-"
+        n = record.get(calls)
+        return f"{record[seconds] / n:.1f}" if n and seconds in record else "-"
+    unsaid = "?" if record.get("started_at") else 0         # it ran, and nobody knows what it did
+    waited = {"waited_on": json.dumps(record["waited_on"])} if record.get("waited_on") else {}
     line(home, "end", event=req["event_id"], card=req["task_id"], delegation=req["delegation_id"],
-         host=record.get("host") or "-", model_calls=record.get("model_calls", 0),
-         s_per_model_call=each("model_s", "model_calls"), tool_calls=record.get("tool_calls", 0),
-         s_per_tool_call=each("tool_s", "tool_calls"), ran_s=record.get("ran_s", "-"),
+         host=record.get("host") or "-", model_calls=record.get("model_calls", unsaid),
+         s_per_model_call=each("model_s", "model_calls"), tool_calls=record.get("tool_calls", unsaid),
+         s_per_tool_call=each("tool_s", "tool_calls"), ran_s=record.get("ran_s", "-"), **waited,
          reason=json.dumps("answered" if record.get("ok") else record.get("why") or "?"))
 
 
@@ -112,6 +118,23 @@ def _named(req: dict, said: Any) -> list[str]:
     return [known[r] for r in (said if isinstance(said, list) else [])[:20] if isinstance(r, str) and r in known]
 
 
+def _counts_of(req: dict, said: dict) -> dict:
+    """What a helper says it did, for its record on the card: calls in whole numbers, seconds, and :func:`_named` routes.
+    One that is no such number is left out: the log then says ``?``, and no reader has to divide by it."""
+    kinds = {"model_calls": (int,), "model_s": (int, float), "tool_calls": (int,), "tool_s": (int, float)}
+    return {k: v for k, kind in kinds.items() if isinstance(v := said.get(k), kind) and not isinstance(v, bool) and 0 <= v < 1e9} | {
+        "routes": _named(req, said.get("routes"))}
+
+
+def _done(req: dict, did: Any) -> dict:
+    """What a run that gave no answer had done, for its record, from its host's word (``kanban_loop_attach.did``). The
+    helper's shell can write in that file: of one in a box the words are marked as its own."""
+    if not isinstance(did, dict):
+        return {}
+    waited = " ".join(str(did.get("waited_on") or "?").split())[:200]
+    return {**_counts_of(req, did), "waited_on": _told(waited) if _boxed(req) else waited}
+
+
 class HelperStub(loop.Stub):
     def __init__(self, commit: str, req: dict):
         self.req = req
@@ -123,6 +146,7 @@ class HelperStub(loop.Stub):
         self.hello_at: Optional[float] = None
         self.side = lambda **_more: None        # keeps what a killed home side must leave behind
         self.limit = False
+        self.github_reads = 0
 
     def named(self) -> str:
         key = f"helper:{os.uname().nodename}:{self.req['board']}:{self.req['delegation_id']}"
@@ -141,12 +165,16 @@ class HelperStub(loop.Stub):
         loop._log(f"refused: a card-event helper asked for {str(msg.get('op'))[:40]!r}")
         return None
 
-    def refusal(self, msg: dict, command: str, card: str) -> Optional[str]:
-        """Why the board's home does not let this request in, by the grant the helper showed; None when it does."""
+    def refusal(self, msg: dict, command: str, card: str, again: float = 0) -> Optional[str]:
+        """Why the board's home does not let this request in, by the grant the helper showed; None when it does.
+        ``again``: a board that could not be asked is asked once more after that many seconds. Its no is final."""
         try:
             return ask("check", self.req["board"], task_id=self.task, event_id=self.req["event_id"],
                        grant=str(msg.get("grant") or ""), command=command, card=card)
         except Exception as exc:  # health: allow BLE001 -- a grant nobody could check opens nothing
+            if again:
+                time.sleep(again)
+                return self.refusal(msg, command, card)
             return f"its grant could not be checked ({type(exc).__name__}: {str(exc)[:160]})"
 
     def on_hello(self, msg: dict) -> None:
@@ -173,20 +201,46 @@ class HelperStub(loop.Stub):
         return {**self.card, "text": text}
 
     def on_tool(self, msg: dict) -> str:
-        """:data:`TOOLS` on the event's card, behind its grant and the gate of this side. Everything else is refused HERE,
-        whatever the helper's own list says; the board argument is always the event's."""
+        """:data:`TOOLS` on the event's card, behind its grant and the gate of this side, and for a box the GitHub reads of
+        that card's pull request. Everything else is refused HERE, whatever the helper's own list says; the board argument
+        is always the event's."""
         from tools.registry import tool_error
-        if msg.get("name") not in TOOLS:
-            return tool_error(f"{msg.get('name')} refused: a card-event helper only reads the board")
-        given = dict(msg.get("args") or {})
-        if why := self.refusal(msg, msg["name"], str(given.get("task_id") or self.task)):
-            return tool_error(f"{msg['name']} refused: {why}")
+        name, given = msg.get("name"), dict(msg.get("args") or {})
+        if name == kanban_helper_github.TOOL and _boxed(self.req):
+            self.github_reads += 1
+            why = kanban_helper_github.refusal(given)
+            if self.github_reads > GITHUB_READS:
+                why = f"the {GITHUB_READS} GitHub reads of this run are used"
+        elif name not in TOOLS:
+            return tool_error(f"{name} refused: a card-event helper only reads the board")
+        else:
+            why = self.refusal(msg, name, str(given.get("task_id") or self.task))
+        if why:
+            return tool_error(f"{name} refused: {why}")
         args = {**given, "task_id": self.task, "board": self.req["board"] or "default"}
-        return super().on_tool({"name": msg["name"], "args": args, "session": self.session})
+        return super().on_tool({"name": name, "args": args, "session": self.session, "grant": msg.get("grant")})
+
+    def board_tool(self, name: str) -> Any:
+        """The GitHub read is no tool of this computer's registry: only a box's model is offered it."""
+        return SimpleNamespace(name=name) if name == kanban_helper_github.TOOL else super().board_tool(name)
 
     def call(self, entry: Any, args: dict, msg: dict) -> str:
         """``kanban_show`` is a view made for a helper: the ordinary one has runs and results of other cards."""
+        if entry.name == kanban_helper_github.TOOL:
+            return self._github({k: v for k, v in args.items() if k not in ("task_id", "board")}, str(msg.get("grant") or ""))
         return ask("show", self.req["board"], task_id=self.task) if entry.name == "kanban_show" else super().call(entry, args, msg)
+
+    def _github(self, args: dict, grant: str) -> str:
+        """One GitHub read of the event's card's pull request, made on the board's home, which checks the grant."""
+        from tools.registry import tool_error
+        from hermes_cli.kanban_coordinator import answer_by
+        try:
+            with answer_by(time.monotonic() + GITHUB_SECONDS):
+                text, why = ask("github", self.req["board"], task_id=self.task, event_id=self.req["event_id"], grant=grant, args=args)
+        except Exception as exc:  # health: allow BLE001 -- a refusal the helper can report, whatever broke here
+            loop._log(f"GitHub read not made: {type(exc).__name__}: {exc}")
+            text, why = "", f"the board's home could not make it ({type(exc).__name__})"
+        return tool_error(f"{kanban_helper_github.TOOL} refused: {why}") if why else text
 
     def strays(self, args: dict) -> Optional[str]:
         if (args.get("task_id"), args.get("board")) != (self.task, self.req["board"] or "default"):
@@ -208,8 +262,10 @@ class HelperStub(loop.Stub):
 
     def on_transcript(self, msg: dict) -> bool:
         """The session of this run: once, after its answer, while the board says its grant is live. What a box says its
-        turns cost is not taken: its shell can write that."""
-        why = "it came before the answer" if self.said is None else "it is a second one" if self.filed else self.refusal(msg, "answer", self.task)
+        turns cost is not taken: its shell can write that. It is sent once, so a board that is busy just then is asked
+        again."""
+        why = ("it came before the answer" if self.said is None else "it is a second one" if self.filed
+               else self.refusal(msg, "answer", self.task, again=ASK_AGAIN))
         if why:
             loop._log(f"refused: a transcript: {why}")
             return False
@@ -269,12 +325,18 @@ def _door(url: Optional[str]) -> int:
     return parts.port or 0 if parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost") else 0
 
 
+def _own_env(req: dict) -> dict[str, str]:
+    """The variables every helper is sent besides its lanes' logins."""
+    return {"HERMES_PROFILE": req["profile"], "HERMES_SESSION_SOURCE": "kanban", "HERMES_GATEWAY_INSTALL_DISABLED": "1",
+            "GH_CALLER": f"card:{req['task_id']}:helper"}
+
+
 def _rebuilt(req: dict, logins: dict[int, loop.Login]) -> dict[int, loop.Login]:
     """Of these lanes, by their place in the request, those a helper that is sent all of them can make the address and
     headers of: the host has nothing else to make them from. Asked again without one that cannot, whose variables are
     then not sent either. A helper in a box is sent one lane, so there each is asked about alone."""
     def good(of: dict[int, loop.Login], box: Optional[dict] = None) -> dict[int, loop.Login]:
-        env = {name: value for login in of.values() for name, value in login.env.items()}
+        env = {name: value for login in of.values() for name, value in login.env.items()} | _own_env(req)
         with loop.sent_home(req["profile"], of.values(), box) as sent:
             there = {n: loop.lane_login(_task(req, req["routes"][n]), (sent, env)) for n in of}
         return {n: login for n, login in of.items()
@@ -286,9 +348,9 @@ def _rebuilt(req: dict, logins: dict[int, loop.Login]) -> dict[int, loop.Login]:
     return logins
 
 
-def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
-    """The routes of the request a pool host can log in to, and the active hosts of :func:`builds` that serve the
-    first of them. Both from what the worker loops' own placement reads."""
+def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any], dict[str, str]]:
+    """The routes of the request a pool host can log in to, the active hosts of :func:`builds` that serve the first of
+    them, and the commit each host was chosen with. All from what the worker loops' own placement reads."""
     from hermes_cli import kanban_db as kb, kanban_loop_host as klh
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
     from hermes_cli.kanban_worker_pool import load_pool
@@ -317,7 +379,7 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
             routes.append({**route, "hosts": here})
     if not routes:
         raise NoHelper("no pool host can log in to any of the helper's model lanes" + (" from a box" if _boxed(req) else ""))
-    return routes, [h for h in hosts if h.name in routes[0]["hosts"]]
+    return routes, [h for h in hosts if h.name in routes[0]["hosts"]], green
 
 
 def _job(req: dict) -> str:
@@ -390,8 +452,7 @@ def _start(req: dict, stub: HelperStub, routes: list[dict], home: Path) -> dict:
     from hermes_cli.kanban_provider_health import _usage_registry_path
     from hermes_cli.model_registry import model_meta_view, plugin_views_to_send, slot_view
     from hermes_constants import hermes_home_key
-    own = {"HERMES_PROFILE": req["profile"], "HERMES_SESSION_SOURCE": "kanban", "HERMES_GATEWAY_INSTALL_DISABLED": "1",
-           "GH_CALLER": f"card:{req['task_id']}:helper"}
+    own = _own_env(req)
     first, *rest = routes
     boxed = _boxed(req)
     rest = [] if boxed else [r for r in rest if stub.host in r["hosts"]]
@@ -426,15 +487,15 @@ def connection(commit: str, task_id: str, reservation: str) -> subprocess.Popen:
 
 
 def _run(req: dict, commit: str, at: Path) -> dict:
-    """The helper from the allocator to its answer. Every way out gives the lease back, but for :class:`_OtherCommit`."""
+    """The helper from the allocator to its answer. Every way out gives the lease back, but for :class:`_OtherCommit`,
+    which leaves it in ``at`` for the process that takes this one's place, and a way out before the allocator answered:
+    :func:`main` then gives back what is there."""
     from hermes_cli.kanban_worker_hosts import apply_placement
     home = Path(os.environ["HERMES_HOME"])
-    routes, hosts = lanes(req, commit)
-    on = builds(commit)
-    host, rid = lease(req, hosts, _counts(on.get(h.name, commit) for h in hosts))
-    if on.get(host.name, commit) != commit:
-        raise _OtherCommit(on[host.name])
-    began, timer = time.monotonic(), None
+    again = at.exists()         # this process was started again already
+    routes, hosts, on = lanes(req, commit)
+    host, rid = lease(req, hosts, _counts(on[h.name] for h in hosts))
+    began, timer, held = time.monotonic(), None, False
 
     def ended(**more: Any) -> dict:
         return {"host": host.name, "ran_s": round(time.monotonic() - began, 1), "started_at": stub.hello_at, **more}
@@ -444,7 +505,12 @@ def _run(req: dict, commit: str, at: Path) -> dict:
         atomic_json_write(at, left)
     left = {"host": host.name, "commit": commit, "rid": rid}
     try:
+        if on[host.name] != commit and again:
+            raise NoHelper(f"{host.name} changed its build while the helper was started there")
         side()
+        if on[host.name] != commit:
+            held = True
+            raise _OtherCommit(on[host.name])
         apply_placement(os.environ, host, str(home))       # type: ignore[arg-type]
         stub = HelperStub(commit, req)
         stub.side = side
@@ -460,12 +526,9 @@ def _run(req: dict, commit: str, at: Path) -> dict:
             loop.serve(lambda: connection(commit, req["task_id"], rid), _start(req, stub, routes, home), stub)
         except (_Over, NoHelper) as exc:
             if stub.said is None:       # an answer that arrived stands, whatever ended the run after it
-                return ended(ok=False, why=str(exc))
+                return ended(ok=False, why=str(exc), **_done(req, stub.did))
         said, card = stub.said or {}, stub.card or {}
-        # The helper's own word, and it goes on the card: numbers, and routes its request named.
-        times: dict[str, Any] = {k: v if type(v := said.get(k)) in (int, float) else 0
-                                 for k in ("model_calls", "model_s", "tool_calls", "tool_s")}
-        times["routes"] = _named(req, said.get("routes"))
+        times = _counts_of(req, said)
         final = str(said.get("final") or "")
         if not final.strip():
             return ended(ok=False, why=_told(said["error"]) if said.get("error") else "its final message was empty", **times)
@@ -473,8 +536,9 @@ def _run(req: dict, commit: str, at: Path) -> dict:
     finally:
         if timer is not None:
             timer.cancel()
-        _release(rid)
-        at.unlink(missing_ok=True)
+        if not held:
+            _release(rid)
+            at.unlink(missing_ok=True)
 
 
 def record(req: dict, result: dict) -> bool:
@@ -521,6 +585,7 @@ def main() -> int:
     """``argv``: the checkout, the commit every import comes from, and the request file. This process holds
     ``<id>.lock`` for as long as it lives: it inherited the descriptor."""
     commit, path = sys.argv[2], Path(sys.argv[3])
+    at = path.with_suffix(".at")
     req = json.loads(path.read_text(encoding="utf-8-sig"))
     started_with = dict(os.environ)     # before the profile's secrets are loaded into it
     signal.signal(signal.SIGTERM, _signalled)
@@ -533,16 +598,20 @@ def main() -> int:
         if not req.get("grant"):        # right after a deploy: that gateway still has its old code in memory
             _give_back(req)
             raise NoHelper("its gateway runs older code, which gives a helper no grant; restart the gateway")
-        result = _run(req, commit, path.with_suffix(".at"))
-    except _OtherCommit as other:
-        loop._log(f"its host runs {other.commit[:12]}, not {commit[:12]}: started again there")
-        os.execve(sys.orig_argv[0], [*sys.orig_argv[:-2], other.commit, str(path)], started_with)
+        try:
+            result = _run(req, commit, at)
+        except _OtherCommit as other:
+            loop._log(f"its host runs {other.commit[:12]}, not {commit[:12]}: started again there")
+            os.execve(sys.orig_argv[0], [*sys.orig_argv[:-2], other.commit, str(path)], started_with)
     except (_Over, NoHelper) as exc:
         result = {"ok": False, "why": str(exc)}
     except Exception as exc:  # health: allow BLE001 -- any fault here is one event with no helper, said to the chat
         logger.exception("helper failed")
         result = {"ok": False, "why": f"{type(exc).__name__}: {str(exc)[:200]}"}
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)       # what is left is the record
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)       # what is left is the lease and the record
+    if at.exists():             # held for a start at the other build that never got as far as a run
+        _release(json.loads(at.read_text(encoding="utf-8-sig"))["rid"])
+        at.unlink()
     record(req, result)
     end_line(Path(req["home"]), req, result)
     return 0

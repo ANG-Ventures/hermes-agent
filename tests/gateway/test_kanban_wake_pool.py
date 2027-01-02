@@ -193,6 +193,45 @@ def test_a_start_that_was_cut_before_it_began_is_made_by_the_next_gateway(rig):
     assert _claim()["outcome"] == "acknowledge"
 
 
+def test_a_second_start_of_one_claim_leaves_the_helper_at_work_its_grant(rig):
+    """It minted a newer grant before it found the lock taken, and the answer of the helper at work was then refused
+    (77db510ac1b4)."""
+    rig["helper"]("wait('go'); answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        entry = _claim()
+        await async_wait_until(lambda: pool._at_work(entry))
+        with contextlib.suppress(OSError):
+            pool._start(entry, ah.BoomerangWakeState(), None)
+        (rig["files"] / "go").touch()
+        await _settle()
+    asyncio.run(go())
+    assert _claim()["outcome"] == "acknowledge"
+    with kb.connect_closing() as conn:
+        assert [e.kind for e in kb.list_events(conn, tid)].count(rec.GRANT) == 1
+
+
+def test_a_start_that_finds_another_ones_helper_waits_for_its_answer(rig):
+    """Both looked before either had started one. The later one closed the event with \"could not be started\"."""
+    rig["helper"]("wait('go'); answer('acknowledge', 'nothing to do')")
+    tid, eid = _start(rig)
+    real = pool._start
+
+    def twice(*args):
+        real(*args)
+        (rig["files"] / "go").touch()
+        real(*args)
+    rig["mp"].setattr(pool, "_start", twice)
+
+    async def go():
+        await _dispatch(rig, tid, eid)
+        await _settle()
+    asyncio.run(go())
+    assert _claim()["outcome"] == "acknowledge"
+
+
 def test_a_helper_that_cannot_be_started_says_why_and_leaves_no_files(rig):
     rig["helper"]("")
     rig["mp"].setattr(pool, "argv", lambda _request: ["/no/such/python"])

@@ -192,6 +192,7 @@ def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) ->
     from hermes_cli.auth_plugin_providers import registry_lookup
     from hermes_cli.config import load_config
     from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.config_env_refs import refs_read_from
     from hermes_cli.config_providers import find_provider_entry
     from hermes_cli.kanban_db_dispatch import _worker_profile_scope
     from hermes_cli.kanban_provider_health import effective_provider, model_override
@@ -209,8 +210,10 @@ def lane_login(task: Any, there: Optional[tuple[str, dict[str, str]]] = None) ->
 
         def resolve() -> Optional[Login]:
             # ``env`` is bound as another home's: a name that is not in it is missing, not read from this process.
+            # So is one every process has its own of (``USER``): the host's value is not known here.
             with (_worker_profile_scope(home) if env is None
-                  else bind_state(scope_for_profile(home), secrets=env, hydrate_secrets=False)):
+                  else bind_state(scope_for_profile(home), secrets=env, hydrate_secrets=False)), \
+                    (contextlib.nullcontext() if env is None else refs_read_from(env)):
                 door = get_provider_profile(provider)
                 if door is not None and door.keyless_door:
                     wire = door.api_mode_for_model(model or "") or door.api_mode
@@ -688,6 +691,7 @@ class Stub:
         self.code_removed = False
         self.fault: Optional[str] = None    # the host's word on why its loop ended: a write of the run's files failed
         self.why = ""                       # the loop's own word on why it ended itself
+        self.did: Any = None                # the host's word on what a helper had done when its run ended
         self.store: Optional[str] = None    # the run's store on the host, until all of it is here
 
     def named(self) -> str:
@@ -731,10 +735,10 @@ class Stub:
     def on_tool(self, msg: dict) -> str:
         """The registry's own handler, behind the Studio's gate. Only the kanban toolset: the loop must not reach any
         other tool on this host."""
-        from tools.registry import registry, tool_error
+        from tools.registry import tool_error
         name, args = str(msg["name"]), dict(msg["args"])
-        entry = registry.get_entry(name)
-        if entry is None or entry.toolset != "kanban":
+        entry = self.board_tool(name)
+        if entry is None:
             return tool_error(f"{name} is not a board tool")
         os.environ["HERMES_SESSION_ID"] = str(msg.get("session") or "")     # provenance on comments and handbacks
         for gate in self.gates:
@@ -748,6 +752,11 @@ class Stub:
             return self.call(entry, args, msg)
         except Exception as exc:
             return tool_error(f"{name}: {type(exc).__name__}: {exc}")
+
+    def board_tool(self, name: str) -> Any:
+        from tools.registry import registry
+        entry = registry.get_entry(name)
+        return entry if entry is not None and entry.toolset == "kanban" else None
 
     def call(self, entry: Any, args: dict, msg: dict) -> str:
         return entry.handler(args, **({"task_id": msg["task_id"]} if msg.get("task_id") else {}))
@@ -937,6 +946,7 @@ class Line:
                         break
                     frames.put((frame["at"], json.loads(body)))
                 else:
+                    self.stub.did = frame.get("did", self.stub.did)
                     if "dead" in frame:
                         self.said = frame
                         self.stopped.set()
@@ -1017,6 +1027,8 @@ class Line:
             proc, reader = self._open(max(until - time.monotonic(), 0), stop=True)
             while (line := reader.line(max(until - time.monotonic(), 0))) is not None:
                 said = json.loads(line)
+                if isinstance(said, dict):
+                    self.stub.did = said.get("did", self.stub.did)
                 if isinstance(said, dict) and "dead" in said:
                     self.said = said
                     return said
