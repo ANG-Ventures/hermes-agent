@@ -1,5 +1,7 @@
 """A stored /yolo ON counts only with a readable, agreeing record of the owner's own ON; anything else is OFF."""
 import json
+import logging
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -8,8 +10,10 @@ import pytest
 import gateway.run as gateway_run
 import gateway.session_persistence as session_persistence
 from agent.i18n import t
+from approval import gate as approval_gate
 from approval.gate import clear_session, is_session_yolo_enabled
 from gateway.platforms.event import MessageEvent
+from gateway.session import SessionStore
 from gateway.session_busy_controls import busy_config
 from persistence.conversation.sessions import NewSession
 from persistence.core.errors import AuthorityRefusal
@@ -130,13 +134,161 @@ def test_an_off_that_neither_file_takes_holds_after_a_restart(open_store, monkey
     assert not _reopen(open_store, store)._entries[KEY].yolo
 
 
-def test_an_on_from_before_the_records_stands(open_store):
+def _older_ons(open_store, *chats):
+    """What an older release left: each chat is ON in state.db, and no row names a record."""
     store = open_store()
-    store.persistence.sessions.create(NewSession(session_id="a", source="telegram", session_key=KEY))
-    _seed_rows(store, {}, {KEY: _row(KEY, _source("1"), "a", datetime.now(), yolo=True)})
+    for chat in chats:
+        store.persistence.sessions.create(NewSession(session_id=chat, source="telegram", session_key=f"{KEY[:-1]}{chat}"))
+    _seed_rows(store, {}, {f"{KEY[:-1]}{chat}": _row(f"{KEY[:-1]}{chat}", _source(chat), chat, datetime.now(), yolo=True)
+                           for chat in chats})
+    return store
+
+
+def _state_db_row(store, change=None):
+    """state.db's row of the chat, after *change* of it."""
+    routing_rows, scope = store._routing_persistence.routing, store._routing_scope()
+    if change is not None:
+        row = json.loads(routing_rows.load_routing_entries(routing_scope=scope)[KEY])
+        change(row)
+        routing_rows.upsert_routing_entry(KEY, json.dumps(row), routing_scope=scope)
+    return json.loads(routing_rows.load_routing_entries(routing_scope=scope)[KEY])
+
+
+def _unreadable(store, patch):
+    _refuse_state_db(store, patch)
+    patch.setattr(store._routing_persistence.routing, "load_routing_entries", _refuse)
+    patch.setattr(SessionStore, "_promote_session_reset", lambda *_a, **_k: None)
+    patch.setattr(SessionStore, "_create_session_row", lambda *_a, **_k: None)
+
+
+def _off_or_new(store, act, key=KEY):
+    return store.set_session_yolo(key, False) if act == "off" else store.reset_session(key)
+
+
+def test_an_on_from_before_the_records_gets_one_at_the_first_start_only(open_store, caplog):
+    store = _older_ons(open_store, "1", "2")
+    with caplog.at_level(logging.INFO, "gateway.session"):
+        store = _reopen(open_store, store)
+    assert "2 /yolo ON from an older release got a record: telegram 1, telegram 2" in caplog.text
+    store = _reopen(open_store, store)
+    assert [entry.yolo for entry in store._entries.values()] == [True, True]
+    store.set_session_yolo(KEY, False)
+
+    def back_on(row):
+        row.update(yolo=True, yolo_toggle=True)
+        row.pop("yolo_grant", None)
+    _state_db_row(store, back_on)
+    assert _reopen(open_store, store)._entries[KEY].yolo is False
+
+
+def test_an_on_whose_name_an_older_release_dropped_keeps_its_record(open_store, monkeypatch):
+    store = _switched_on(open_store)
+    _state_db_row(store, lambda row: row.pop("yolo_grant"))
+    store = _reopen(open_store, store)
+    assert store._entries[KEY].yolo is True
+    with monkeypatch.context() as full_disk:
+        _refuse_state_db(store, full_disk)
+        full_disk.setattr(session_persistence, "write_routing_file", _refuse)
+        assert store.set_session_yolo(KEY, False)
+    assert _reopen(open_store, store)._entries[KEY].yolo is False
+
+
+@pytest.mark.parametrize("act", ["off", "new"])
+def test_an_off_before_the_first_start_that_reads_state_db_holds(open_store, monkeypatch, act):
+    store = _older_ons(open_store, "1", "2")
+    store = open_store()
+    with monkeypatch.context() as down:
+        _unreadable(store, down)
+        store.get_or_create_session(_source("1"))
+        _off_or_new(store, act)
+        store.close_all_db_handles()
+    _file(store).unlink()
     for _ in range(2):
         store = _reopen(open_store, store)
-        assert store._entries[KEY].yolo is True
+        assert not store._entries[KEY].yolo and store._entries[f"{KEY[:-1]}2"].yolo is True
+
+
+@pytest.mark.parametrize("act", ["off", "new"])
+def test_a_resume_in_an_outage_start_keeps_the_name_of_the_record(open_store, monkeypatch, act):
+    store = _switched_on(open_store, write_sessions_json=True)
+    store.persistence.sessions.create(NewSession(session_id="other", source="telegram", session_key=KEY))
+    store.flush()
+    store.close_all_db_handles()
+    store = open_store(write_sessions_json=True)
+    with monkeypatch.context() as down:
+        _unreadable(store, down)
+        assert store.switch_session(KEY, "other").session_id == "other"
+    _routes(store)
+    assert store._entries[KEY].yolo is True and store._yolo_grants.holds(_state_db_row(store)["yolo_grant"])
+    with monkeypatch.context() as down:
+        _refuse_state_db(store, down)
+        _off_or_new(store, act)
+    _file(store).unlink()
+    assert not _reopen(open_store, store)._entries[KEY].yolo
+
+
+@pytest.mark.parametrize("name", routing.MOVES)
+@pytest.mark.parametrize("act", ["off", "new"])
+def test_an_off_in_an_outage_start_finds_the_record_of_a_chat_that_moved(open_store, monkeypatch, name, act):
+    """state.db cannot be read and sessions.json is deleted later: the OFF is in the record alone."""
+    key, origin, move, new_key = routing.MOVES[name]
+    store = open_store()
+    store.persistence.sessions.create(NewSession(session_id="s", source=origin.platform.value, session_key=key))
+    _seed_rows(store, {}, {key: _row(key, origin, "s", datetime.now() - timedelta(hours=1))})
+    store = _reopen(open_store, store)
+    store.set_session_yolo(new_key if name == "alias at load" else key, True)
+    move(store)
+    store.flush()
+    assert store._entries[new_key].yolo is True
+    store = _reopen(open_store, store)
+    assert store._entries[new_key].yolo is True
+    store.close_all_db_handles()
+    store = open_store(multiplex_profiles=name == "profile rename")  # the message is to the renamed profile's chat
+    with monkeypatch.context() as down:
+        _unreadable(store, down)
+        now = routing._slack("T1") if name == "slack workspace" else store._entries[new_key].origin if (
+            new_key in _routes(store)) else replace(origin, profile="new") if name == "profile rename" else origin
+        assert store.get_or_create_session(now).session_key == new_key
+        _off_or_new(store, act, new_key)
+        store.close_all_db_handles()
+    _file(store).unlink(missing_ok=True)
+    store = _reopen(open_store, store)
+    assert not any(entry.yolo for entry in store._entries.values())
+
+
+def test_an_automatic_reset_in_an_outage_start_takes_the_record_back(open_store, monkeypatch):
+    store = _switched_on(open_store)
+    store.close_all_db_handles()
+    store = open_store()
+    with monkeypatch.context() as down:
+        _unreadable(store, down)
+        store.get_or_create_session(_source("1")).suspended = True
+        assert not store.get_or_create_session(_source("1")).yolo
+        store.close_all_db_handles()
+    _file(store).unlink()
+    assert not _reopen(open_store, store)._entries[KEY].yolo
+
+
+def test_a_record_name_from_a_row_deletes_nothing_else(open_store, tmp_path):
+    store, other = _switched_on(open_store), tmp_path / "other"
+    other.touch()
+    store._yolo_grants.revoke(KEY, str(other), "../../other")
+    assert other.exists()
+
+
+def test_an_on_beside_an_unreadable_file_that_could_not_be_replaced_says_so(open_store, monkeypatch):
+    store = _switched_on(open_store)
+    _file(store).write_bytes(b"torn")
+    store.close_all_db_handles()
+    store = open_store()
+    with monkeypatch.context() as full_disk:
+        full_disk.setattr(session_persistence, "write_routing_file", _refuse)
+        _routes(store)
+        store.set_session_yolo(KEY, True)
+        assert not store.yolo_on_is_stored()
+    store.set_session_yolo(KEY, True)
+    assert store.yolo_on_is_stored()
+    assert _reopen(open_store, store)._entries[KEY].yolo is True
 
 
 @pytest.fixture
@@ -191,11 +343,40 @@ async def test_the_reply_says_what_was_stored(chat, monkeypatch, fault, on, off)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("was_on", [False, True])
+@pytest.mark.parametrize("words, reply, on", [
+    ("on", "enabled", True), ("OFF", "disabled", False), ("status", None, None), ("of", "usage", None),
+    ("on please", "usage", None)])
+async def test_only_a_bare_yolo_toggles(chat, words, reply, on, was_on):
+    runner, event = chat
+    if was_on:
+        await runner._handle_yolo_command(event)
+    event.text = f"/yolo {words}"
+    expected = reply or ("status_on" if was_on else "status_off")
+    assert await runner._handle_yolo_command(event) == t(f"gateway.yolo.{expected}")
+    on = was_on if on is None else on
+    assert is_session_yolo_enabled(KEY) is on and (runner.session_store._entries[KEY].yolo is True) is on
+
+
+@pytest.mark.asyncio
+async def test_an_off_is_done_also_when_no_save_of_the_chat_works(chat, monkeypatch):
+    runner, event = chat
+    await runner._handle_yolo_command(event)
+    monkeypatch.setattr(runner.session_store, "get_or_create_session", _refuse)
+    _refuse_state_db(runner.session_store, monkeypatch)
+    monkeypatch.setattr(session_persistence, "write_routing_file", _refuse)
+    assert await runner._handle_yolo_command(event) == t("gateway.yolo.disabled")
+    assert is_session_yolo_enabled(KEY) is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("value", ["1", None])
 async def test_a_client_is_refused_an_on_that_was_not_stored(chat, monkeypatch, value):
     """The terminal and desktop clients show only on or off."""
     runner, event = chat
     _refuse_state_db(runner.session_store, monkeypatch)
+    armed = []
+    monkeypatch.setattr(approval_gate, "enable_session_yolo", armed.append)
     authority = SimpleNamespace(authorize=lambda *_a: None, profile_id="p", runner=runner,
                                 sessions={"sid": SimpleNamespace(route=KEY, source=event.source)})
     connection, ref = SimpleNamespace(actor="a", authority=authority), SimpleNamespace(session_id="sid")
@@ -203,3 +384,4 @@ async def test_a_client_is_refused_an_on_that_was_not_stored(chat, monkeypatch, 
     with pytest.raises(AuthorityRefusal, match="storage_unavailable"):
         await busy_config(connection, ref, params, write=True)
     assert is_session_yolo_enabled(KEY) is False and runner.session_store._entries[KEY].yolo is False
+    assert not armed, "not even for a moment"

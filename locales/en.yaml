@@ -718,6 +718,9 @@ gateway:
     enable_refused: "⚠️ YOLO mode is still **OFF**: turning it on could not be saved. Dangerous commands will require approval."
     admin_only: "Only gateway admins can turn on YOLO mode."
     shared_refused: "YOLO mode can't be turned on in a shared chat or thread — other members would inherit it. Use a DM."
+    status_on: "⚡ YOLO mode is **ON** for this session."
+    status_off: "⚠️ YOLO mode is **OFF** for this session."
+    usage: "Usage: `/yolo [on|off|status]`. Nothing was changed."
   shared:
     fallback_model_suffix: " — fallback for `{primary}`"
     session_db_unavailable: "Session database not available."

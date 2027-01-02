@@ -19,6 +19,13 @@ logger = logging.getLogger(__name__)
 Persist = Optional[Callable[[bool], Any]]
 
 
+def yolo_request(args: str) -> Optional[str]:
+    """What the words behind a typed ``/yolo`` ask for: ``toggle`` (none), ``on``, ``off`` or ``status``. None for
+    anything else, which changes nothing."""
+    word = " ".join(args.split()).lower() or "toggle"
+    return word if word in ("toggle", "on", "off", "status") else None
+
+
 def _persist(persist: Persist, enabled: bool, session_key: str) -> None:
     # Best-effort: the live flag is authoritative for this process; a failed write only costs the restore.
     if persist is None:
@@ -44,10 +51,10 @@ def toggle_session_yolo(session_key: str, enabled: Optional[bool] = None, *, per
     return enabled
 
 
-def switch_gateway_yolo(session_key: str, enabled: bool, store: Any) -> str:
+def switch_gateway_yolo(session_key: str, enabled: bool, store: Any, *, stored_only: bool = False) -> str:
     """Set the bypass of a route of the gateway's session *store* (None: there is none). Returns what to tell the
     owner, a ``gateway.yolo`` message: ``enabled``, ``disabled``; with ``_unsaved``: only until the next restart;
-    ``enable_refused``: still off, because nothing took the ON. As in ``toggle_session_yolo`` the write runs before
+    ``enable_refused``: still off, because nothing took the ON, or with *stored_only* only until then. As in ``toggle_session_yolo`` the write runs before
     the live flip."""
     outcome = "enabled" if enabled else "disabled"
     if store is not None:
@@ -55,6 +62,9 @@ def switch_gateway_yolo(session_key: str, enabled: bool, store: Any) -> str:
             routed = store.set_session_yolo(session_key, enabled)
             if enabled and not (routed and store.yolo_on_is_stored()):
                 outcome = "enabled_unsaved"
+                if stored_only:
+                    outcome = "enable_refused"
+                    store.set_session_yolo(session_key, False)
         except Exception:
             logger.warning("failed to persist session yolo=%s for %s", enabled, session_key, exc_info=True)
             outcome = "enable_refused" if enabled else "disabled_unsaved"

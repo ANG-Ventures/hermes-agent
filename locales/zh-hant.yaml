@@ -714,6 +714,9 @@ gateway:
     enable_refused: "⚠️ YOLO 模式仍為 **關閉**：開啟操作未能儲存。危險指令將需要批准。"
     admin_only: "只有閘道管理員可以開啟 YOLO 模式。"
     shared_refused: "無法在共享聊天或討論串中開啟 YOLO 模式——其他成員也會繼承它。請使用私訊。"
+    status_on: "⚡ 本工作階段的 YOLO 模式目前為 **開啟**。"
+    status_off: "⚠️ 本工作階段的 YOLO 模式目前為 **關閉**。"
+    usage: "用法：`/yolo [on|off|status]`。未做任何變更。"
   shared:
     fallback_model_suffix: " — 備援，原為 `{primary}`"
     session_db_unavailable: "工作階段資料庫無法使用。"

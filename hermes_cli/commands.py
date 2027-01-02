@@ -227,7 +227,7 @@ COMMAND_REGISTRY: list[CommandDef] = [
                "Session", gateway_only=True, args_hint="[duration]",
                busy_policy="dispatch", desktop="messaging"),
     CommandDef("yolo", "Toggle YOLO mode (skip all dangerous command approvals)",
-               "Configuration", busy_policy="dispatch"),
+               "Configuration", args_hint="[on|off|status]", subcommands=("on", "off", "status"), busy_policy="dispatch"),
     CommandDef("approvals", "Show or set the persistent dangerous-command approval mode",
                "Configuration", args_hint="[manual|smart|off|preapproved]",
                subcommands=("manual", "smart", "off", "preapproved")),

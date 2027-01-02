@@ -717,6 +717,9 @@ gateway:
     enable_refused: "⚠️ A YOLO mód továbbra is **KI** van kapcsolva: a bekapcsolást nem sikerült menteni. A veszélyes parancsok jóváhagyást igényelnek."
     admin_only: "A YOLO módot csak a gateway adminisztrátorai kapcsolhatják be."
     shared_refused: "A YOLO mód nem kapcsolható be megosztott csevegésben vagy szálban — a többi tag is örökölné. Használj közvetlen üzenetet."
+    status_on: "⚡ A YOLO mód **BE** van kapcsolva ebben a munkamenetben."
+    status_off: "⚠️ A YOLO mód **KI** van kapcsolva ebben a munkamenetben."
+    usage: "Használat: `/yolo [on|off|status]`. Semmi sem változott."
   shared:
     fallback_model_suffix: " — tartalék ehhez: `{primary}`"
     session_db_unavailable: "A munkamenet-adatbázis nem érhető el."

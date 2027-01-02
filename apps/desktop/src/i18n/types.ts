@@ -4715,6 +4715,7 @@ export interface Translations extends NoticeTranslations, BillingTranslations {
     yoloSystem: (active: boolean) => string
     yoloTitle: string
     yoloToggleFailed: string
+    yoloUsage: string
     profileStatus: (current: string) => string
     unknownProfile: string
     noProfileNamed: (target: string, available: string) => string

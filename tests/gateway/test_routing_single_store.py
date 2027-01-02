@@ -291,7 +291,7 @@ def test_a_yolo_set_during_the_outage_stays(open_store, unread):
     broken = open_store()
     recover = unread(broken)
     _routes(broken)
-    broken._entries[key].yolo = True
+    broken.set_session_yolo(key, True)
     recover()
     _routes(broken)
     assert broken._entries[key].yolo is True
@@ -311,6 +311,8 @@ def _outage_store(open_store, unread, *, file=None, durable=None):
     _routes(store)
     for name, value in (durable or {}).items():
         setattr(store._entries[entry.session_key], name, value)
+    if (durable or {}).get("yolo"):  # an ON is the owner's only with its record
+        store.set_session_yolo(entry.session_key, True)
     store.flush()
     store.close_all_db_handles()
     broken = open_store()
@@ -1410,12 +1412,13 @@ def test_a_yolo_off_before_a_restart_in_the_outage_outranks_the_slack_row_under_
 @pytest.mark.parametrize("durable, sent, restarts, recovered, kept", [
     (True, [False], 1, "after the start", False), (True, [False], 1, "before it", False),
     (None, [False], 1, "after the start", False), (None, [False], 1, "before it", False),
-    (True, [True, False], 2, "after the start", False), (True, [False, True], 1, "after the start", True),
+    (True, [True, False], 2, "after the start", False), (True, [False, True], 1, "after the start", False),
     (True, [], 2, "after the start", True), (True, [], 1, "before it", True), (None, [], 2, "before it", None)])
 def test_a_yolo_off_before_a_restart_in_the_outage_holds_for_a_route_that_never_moved(
         open_store, unread, durable, sent, restarts, kept, recovered):
     """Telegram. The file has the off then, state.db's row does not: also when the next start can read state.db again. An
-    off that the start only assumed is not one, and the file's on is not believed: state.db's own value stands then."""
+    off that the start only assumed is not one, and the file's on is not believed: state.db's own value stands then. An on
+    after an off is in the file alone: the reply said that it lasts until the next restart."""
     store, key, session, recover = _outage_store(
         open_store, unread, file={"yolo": durable}, durable={"yolo": durable, "reasoning_override": {"effort": "high"}})
     store.get_or_create_session(_source("1"))

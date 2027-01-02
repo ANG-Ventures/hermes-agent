@@ -861,7 +861,14 @@ registry.register(
     icon: Zap,
     keywords: ['yolo', 'approvals', 'auto-approve', 'bypass', 'dangerous', 'commands'],
     get: () => $yoloActive.get(),
-    set: enabled => void setYoloEnabled(enabled).catch(() => undefined)
+    set: enabled =>
+      void setYoloEnabled(enabled).catch(() =>
+        notify({
+          kind: 'error',
+          title: translateNow('desktop.yoloTitle'),
+          message: translateNow('desktop.yoloToggleFailed')
+        })
+      )
   })
 )
 

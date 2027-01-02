@@ -448,11 +448,12 @@ class GatewayChatView:
             return True
         if command == "/yolo":
             # This session's approval bypass on the owner (same verb as the TUI's /yolo and Desktop).
-            word = rest.strip().lower()
-            if word not in {"", "on", "off"}:
-                raise GatewayClientError("Usage: /yolo [on|off]")
-            result = await self.client.rpc("config.set", session_id=self.session_id, key="yolo",
-                                           **({"value": "1" if word == "on" else "0"} if word else {}))
+            from approval.yolo import yolo_request
+            if (request := yolo_request(rest)) is None:
+                raise GatewayClientError("Usage: /yolo [on|off|status]")
+            value = {"on": {"value": "1"}, "off": {"value": "0"}}.get(request, {})
+            result = await self.client.rpc("config.get" if request == "status" else "config.set",
+                                           session_id=self.session_id, key="yolo", **value)
             print(f"YOLO {'on' if result.get('value') == '1' else 'off'} for this session")
             return True
         from hermes_cli import gateway_chat_commands

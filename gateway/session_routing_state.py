@@ -79,12 +79,12 @@ def moved_route(entry: SessionEntry, key: str, origin: Optional[SessionSource]) 
 def reconciled_route(live: SessionEntry, durable: SessionEntry, loaded: dict[str, Any]) -> SessionEntry:
     """*live*, its key's route, after an outage start, now that state.db answers with *durable*. *loaded*: the row
     that start took from sessions.json (empty: it had none)."""
-    touched = live.touched
-    if touched is None:
+    if live.touched is None:
         if live.yolo_unconfirmed:
-            live.yolo = durable.yolo
+            live.yolo, live.yolo_grant = durable.yolo, durable.yolo_grant  # in this order: an ON without its record is off
         return live  # a /new, /resume or the like made here: the user's newest word on this chat
     same_start = durable.session_id == loaded.get("session_id")
+    touched = frozenset(live.touched)  # as it is now: what is set below is not the user's
     moved_on = "session_id" in touched and same_start  # compressed here: still that conversation
     if live.session_id != durable.session_id and not moved_on:
         if same_start:
@@ -133,8 +133,8 @@ def _switched_off(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _agreed(found: dict[str, dict[str, Any]], newest: str) -> dict[str, Any]:
-    """The *newest* of one chat's rows (*found*), without a /yolo ON that another of them does not have."""
-    return _switched_off(found[newest]) if {True} < {_yolo_choice(row) for row in found.values()} else found[newest]
+    """The *newest* of one chat's rows (*found*), with /yolo off unless all of them have the same choice."""
+    return _switched_off(found[newest]) if len({_yolo_choice(row) for row in found.values()}) > 1 else found[newest]
 
 
 def _scope(row: dict[str, Any]) -> Optional[str]:
@@ -198,6 +198,7 @@ class RoutingIndexState:
     staged_routes: set[str] = field(default_factory=set)  # local sessions this process created, until reconciled
     receipt_entries: list[SessionEntry] = field(default_factory=list)  # ``assume_yolo_off_locked``'s, until reconciled
     broken_rows: set[str] = field(default_factory=set)  # keys whose row was there and could not be parsed
+    grants: Optional[YoloGrants] = None  # the store's ``_yolo_grants``
     lost_routes_unread: bool = False  # the record of the lost routes (``_note_file_only_routes``) could not be read
     routing_generation: int = 0  # one counter for fast AND full saves: they are totally ordered
     last_full_snapshot_generation: int = 0
@@ -270,6 +271,8 @@ class RoutingIndexState:
         its row for that route is still under an old key. A key one route has left is not the row of the next route to
         use that name. Noted for the next start too, until state.db has taken a save with it."""
         old_keys = list(old_keys)
+        if self.grants is not None:
+            self.grants.moved(old_keys, key)
         for old, (now, _) in list(self.unsaved_moves.items()):
             if now in old_keys:
                 self.unsaved_moves[old] = (key, self.routing_generation)
@@ -569,7 +572,8 @@ class RoutingIndexState:
 
     @staticmethod
     def owners_row(raw: str, grants: YoloGrants) -> str:
-        """state.db's row *raw* as read: its /yolo ON is off if the owner took it back since (``yolo_grants``)."""
+        """state.db's row *raw* as read: its /yolo ON is off if the owner took it back since (``yolo_grants``). One that
+        names no record is judged once the routes are complete (``YoloGrants.settle``)."""
         row = _json_object(raw)
         if row is None or not _yolo_choice(row) or "yolo_grant" not in row or grants.holds(row["yolo_grant"]):
             return raw
@@ -624,8 +628,6 @@ class RoutingIndexState:
         if failed:
             self.db_retirements.update(retired_keys)
             self.routing_db_retry_at = time.monotonic() + ROUTING_DB_RETRY_INTERVAL_S
-        else:
-            self.file_unread = False  # the save that state.db took has replaced the file too
 
     def replaces_file(self, retired_keys: Collection[str], path: Path) -> bool:
         """Whether a save that state.db took rewrites an existing sessions.json also with mirroring off: once when
@@ -733,7 +735,10 @@ class SessionStoreHost:
 
     @property
     def _yolo_grants(self) -> YoloGrants:
-        return self._lazy("_yolo_grants_kept", lambda: YoloGrants(self.sessions_dir))
+        state = self._state
+        if state.grants is None:
+            state.grants = YoloGrants(self.sessions_dir)
+        return state.grants
 
     def _lazy(self, name: str, factory: Callable[[], _T]) -> _T:
         """``self.<name>``, created via *factory* when missing or None (bare ``object.__new__`` stores)."""

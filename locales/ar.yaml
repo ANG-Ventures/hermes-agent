@@ -714,6 +714,9 @@ gateway:
     enable_refused: "⚠️ وضع YOLO ما زال **مُعطّلًا**: تعذّر حفظ تشغيله. ستتطلّب الأوامر الخطيرة موافقة."
     admin_only: "يمكن لمسؤولي البوابة فقط تشغيل وضع YOLO."
     shared_refused: "لا يمكن تشغيل وضع YOLO في محادثة أو سلسلة مشتركة — سيرثه الأعضاء الآخرون. استخدم رسالة مباشرة."
+    status_on: "⚡ وضع YOLO **مُفعّل** لهذه الجلسة."
+    status_off: "⚠️ وضع YOLO **مُعطّل** لهذه الجلسة."
+    usage: "الاستخدام: `/yolo [on|off|status]`. لم يتغيّر شيء."
   shared:
     fallback_model_suffix: " — بديل عن `{primary}`"
     session_db_unavailable: "قاعدة بيانات الجلسات غير متاحة."

@@ -893,7 +893,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 return
         deferred_reopens: list[tuple[str, str]] = []
         # After the baseline: a folded alias reads as a local edit, so recovery cannot bring it back.
-        retired_keys, conflicted = self._settle_loaded_routes(loaded_entries)
+        retired_keys, conflicted = self._settle_loaded_routes(loaded_entries, loaded_held, db_load_succeeded)
         pre_prune_entries = dict(loaded_entries)
         stale_keys, recovered_keys = ([], 0) if conflicted else self._prune_stale_entries_dict(
             loaded_entries, loaded_held, defer_reopens=deferred_reopens)
@@ -1095,6 +1095,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             {key for key, _, _ in parsed}, current, self._routing_file.only_here, finished_file=finished_file)
         for entry in self._entries.values():
             entry.stop_tracking()
+        self._yolo_grants.settle(self._entries, held)
         retired_ids.clear()
         state.routing_db_loaded, state.routing_fallback_baseline = True, None
         state.forget_moves_locked()
@@ -1154,12 +1155,12 @@ class SessionPersistenceMixin(SessionStoreHost):
 
     def _load_routing_rows_into(self, entries: dict[str, Any], held: dict[str, Any]) -> bool:
         """Load state.db routing entries into *entries*/*held*; False when unavailable or failed."""
-        store = self._routing_persistence
+        store, grants = self._routing_persistence, self._yolo_grants
         if store is None:
             return False
         try:
             for key, entry_json in store.routing.load_routing_entries(routing_scope=self._routing_scope()).items():
-                entry_json = self._state.owners_row(entry_json, self._yolo_grants)
+                entry_json = self._state.owners_row(entry_json, grants)
                 entry = self._routing_entry_from_json(key, entry_json)
                 if entry is not None:
                     entries[key] = entry
@@ -1244,7 +1245,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         # would then keep the stale mirror entry over the newer DB row.
         self._heal_missing_origins(self._entries.values())
         self._state.routing_fallback_baseline = None if db_load_succeeded else self._routing_data_locked()
-        retired_keys, conflicted = self._settle_loaded_routes(self._entries)
+        retired_keys, conflicted = self._settle_loaded_routes(self._entries, self._unparsed_routes, db_load_succeeded)
         self._track_outage_load_locked(self._entries)
         if not conflicted and (retired_keys or (mirror_retired and db_load_succeeded)):
             # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
@@ -1260,13 +1261,15 @@ class SessionPersistenceMixin(SessionStoreHost):
         self._conversations_took(0)
         self._routes_saved()
 
-    def _settle_loaded_routes(self, entries: dict[str, Any]) -> tuple[set, bool]:
-        """What every load does to the index it read, *entries*, before anyone can route by it: seed the
-        chat model pins, then fold the legacy spellings the resolver already retires (Discord ``channel``
-        -> ``group``) into their canonical keys. The adapter-driven migration runs only after every
-        platform connects (76s live on 2026-09-09) while the startup-restore gate releases inbound
-        replay at 30s, so an alias still loaded then made the write guard refuse the user's own chat.
+    def _settle_loaded_routes(self, entries: dict[str, Any], held: dict[str, Any], db_read: bool) -> tuple[set, bool]:
+        """What every load does to the index it read, *entries* and *held*, before anyone can route by it: let each
+        ``/yolo`` ON of state.db stand only with its record, seed the chat model pins, then fold the legacy spellings
+        the resolver already retires (Discord ``channel`` -> ``group``) into their canonical keys. The adapter-driven
+        migration runs only after every platform connects (76s live on 2026-09-09) while the startup-restore gate
+        releases inbound replay at 30s, so an alias still loaded then made the write guard refuse the user's own chat.
         Returns the retired alias keys, and whether two spellings of one chat are still left."""
+        if db_read:
+            self._yolo_grants.settle(entries, held)
         self._seed_chat_model_pins(entries)
         retired_keys: set = set()
         try:
@@ -1383,11 +1386,12 @@ class SessionPersistenceMixin(SessionStoreHost):
 
     def _finish_routing_file(self, db_saved: bool = True) -> None:
         """After a full save state.db took (*db_saved*), record there that it holds every route of sessions.json
-        as the file is now. Nothing rewrites the file after that, so a route dropped later (an idle prune
-        leaves no fence and ends no session) stays in it, and the next start would import it back. Each
-        version is recorded once."""
+        as the file is now. Nothing rewrites it after that, so a route dropped later (an idle prune leaves no fence
+        and ends no session) stays in it, and the next start would import it back. Each version is recorded once."""
         file = self._routing_file
         store = self._routing_persistence
+        if db_saved and file.on_disk not in (None, file.loaded):
+            self._state.file_unread = False  # the file that could not be read is replaced, and state.db has the routes
         if (not db_saved or store is None or getattr(self, "_write_sessions_json", False)
                 or (version := file.on_disk) in (None, file.finished)):
             return
@@ -1672,7 +1676,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                     mirror_written = False  # the mirror already written lacks this route: rewrite it
                 if write_mirror and not mirror_written:
                     if db_failed:
-                        state.mark_db_sync(failed=True)  # before a mirror failure can raise
+                        state.mark_db_sync(failed=True, retired_keys=retired_keys - data.keys())  # before a mirror failure can raise
                     self._write_routing_mirror(data, db_saved, retired_keys=retired_keys)
                     mirror_written = True
             if db_due:

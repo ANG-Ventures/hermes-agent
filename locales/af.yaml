@@ -714,6 +714,9 @@ gateway:
     enable_refused: "⚠️ YOLO-modus is steeds **AF**: die aanskakeling kon nie gestoor word nie. Gevaarlike opdragte sal goedkeuring vereis."
     admin_only: "Slegs gateway-administrateurs kan YOLO-modus aanskakel."
     shared_refused: "YOLO-modus kan nie in 'n gedeelde klets of draad aangeskakel word nie — ander lede sou dit erf. Gebruik 'n direkte boodskap."
+    status_on: "⚡ YOLO-modus is **AAN** vir hierdie sessie."
+    status_off: "⚠️ YOLO-modus is **AF** vir hierdie sessie."
+    usage: "Gebruik: `/yolo [on|off|status]`. Niks is verander nie."
   shared:
     fallback_model_suffix: " — terugval vir `{primary}`"
     session_db_unavailable: "Sessie-databasis is nie beskikbaar nie."

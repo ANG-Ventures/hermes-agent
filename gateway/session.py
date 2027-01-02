@@ -1446,7 +1446,7 @@ class SessionStore(
             create_kwargs = self._route_create(
                 decision, session_key, source, now, force_new, observed
             )
-        if observed is not None and observed.yolo_grant and not getattr(decision.entry, "yolo", None):
+        if observed is not None and (observed.yolo_grant or decision.reset_reason) and not getattr(decision.entry, "yolo", None):
             self._yolo_grants.revoke(session_key, observed.yolo_grant)  # a reset chat starts without it
         try:
             if decision.needs_save:
@@ -2530,7 +2530,7 @@ class SessionStore(
         """Collapse ``{canonical: [(key, entry), ...]}`` onto the canonical key in ``entries``.
 
         Newest routing entry stays primary; the most recently updated pinned entry's model preference survives.
-        A ``/yolo`` ON needs all of them to agree: nothing says which spelling had the owner's last word.
+        ``/yolo`` is off unless all of them agree: nothing says which spelling had the owner's last word.
         The caller persists with the returned ``retired_keys`` so the guard accepts the rewrite.
         """
         merged = 0
@@ -2546,7 +2546,7 @@ class SessionStore(
             elif origin and origin.chat_type == "dm":
                 origin.thread_id = origin.prospective_thread_id = None
             primary = moved_route(newest, canonical, origin)
-            if {True} < {entry.yolo for _, entry in aliases if not entry.yolo_unconfirmed}:
+            if len({entry.yolo for _, entry in aliases if not entry.yolo_unconfirmed}) > 1:
                 primary.yolo = False
             # Preserve the most recently updated pinned entry when the newer, accidentally-created session has none.
             for _, entry in aliases:

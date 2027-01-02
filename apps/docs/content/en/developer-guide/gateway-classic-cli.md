@@ -32,8 +32,8 @@ generation, not a locally reconstructed waiter. `/discard ID` acknowledges an
 admission lost across an owner restart (`prompt.resolve_unknown`). `/branch [title]`,
 `/model <model> [--provider name]` and `/compress [here [N] | <focus>] [--preview]`
 are revision-fenced `session.mutate` operations (`hermes_cli/gateway_mutations.py`);
-`/yolo [on|off]` toggles this session's approval bypass on the owner (`config.set`
-key `yolo`). `/title [name]` (`session.mutate rename`), `/undo [N]` and `/retry`
+`/yolo [on|off|status]` toggles this session's approval bypass on the owner (`config.set`
+key `yolo`; `status` is `config.get`). `/title [name]` (`session.mutate rename`), `/undo [N]` and `/retry`
 (`session.mutate rewind`; `/undo` puts the removed message back in the composer),
 `/new [title]` / `/reset` (`session.create` with this session's frozen launch
 request), `/usage` (the owner's report plus the last committed turn) and `/tools`

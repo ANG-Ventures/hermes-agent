@@ -56,6 +56,11 @@ def _squash(text: str, limit: int = 120) -> str:
     return text[: limit - 1] + "…" if len(text) > limit else text
 
 
+def _plain_yolo(name: str) -> str:
+    """The gateway's ``/yolo`` message *name* without its chat markup."""
+    return t(f"gateway.yolo.{name}").replace("**", "").replace("`", "")
+
+
 def _dim_notice(cli, msg: str, quiet: bool) -> None:
     """Print a dim notice — raw to stderr on quiet (pre-TUI) paths. Module-level so tests can
     call the resume helpers unbound against a minimal stand-in."""
@@ -1114,8 +1119,8 @@ class CLISessionMixin:
         # swallow exceptions but would lose every field after the failure.
         return is_session_yolo_enabled(getattr(self, "session_id", None) or "default")
 
-    def _toggle_yolo(self):
-        """Toggle per-session YOLO mode (skip dangerous-command approvals).
+    def _toggle_yolo(self, command: str = "/yolo"):
+        """``/yolo [on|off|status]``: per-session YOLO mode (skip dangerous-command approvals).
 
         Mirrors the gateway/TUI ``/yolo`` handlers. Deliberately does NOT touch
         ``HERMES_YOLO_MODE``: that env var is frozen into ``approval.gate._YOLO_MODE_FROZEN``
@@ -1125,7 +1130,8 @@ class CLISessionMixin:
         """
         from cli import _cprint
         from hermes_cli.colors import Colors as _Colors
-        from approval.gate import _YOLO_MODE_FROZEN
+        from hermes_cli.gateway_side import connection_for
+        from approval.gate import _YOLO_MODE_FROZEN, disable_session_yolo, is_session_yolo_enabled
 
         # A frozen process-level bypass short-circuits the approval gate ahead of the session
         # check — toggling "OFF" would be a false safety claim. Say so instead.
@@ -1134,12 +1140,43 @@ class CLISessionMixin:
             _cprint(f"  {t('cli.session.yolo_locked', state=state)}")
             return
 
-        from approval.yolo import toggle_session_yolo
+        from approval.yolo import toggle_session_yolo, yolo_request
         session_key = self.session_id or "default"
+        request = yolo_request(command.strip().partition(" ")[2])
+        connection = connection_for(self)  # approvals run on the gateway then, and its answer is the session's
+        if request is None:
+            _cprint("  " + _plain_yolo("usage"))
+            return
+        if request == "status":
+            on = is_session_yolo_enabled(session_key)
+            if connection is not None:
+                try:
+                    on = connection.call("config.get", session_id=session_key, key="yolo").get("value") == "1"
+                except Exception as exc:
+                    _cprint(f"  /yolo status: {exc}")
+                    return
+            _cprint("  " + _plain_yolo("status_on" if on else "status_off"))
+            return
         db = getattr(self, "_session_db", None)  # getattr: tests call this unbound against a stand-in
         # The row is created lazily on the first turn; until then with_session_yolo records the toggle.
-        persist = (lambda on: db.set_session_yolo(session_key, on)) if db and session_key != "default" else None
-        if toggle_session_yolo(session_key, persist=persist):
+        refused = []
+
+        def persist(on):
+            try:
+                db.set_session_yolo(session_key, on)
+            except Exception:
+                refused.append(on)
+                raise
+
+        enabled = toggle_session_yolo(session_key, {"on": True, "off": False}.get(request),
+                                      persist=persist if db and session_key != "default" else None)
+        if refused:
+            outcome = "enabled_unsaved" if enabled else "disabled_unsaved"
+            if enabled and connection is not None:
+                disable_session_yolo(session_key)
+                outcome = "enable_refused"
+            _cprint("  " + _plain_yolo(outcome))
+        elif enabled:
             state = f"{_Colors.BOLD}{_Colors.GREEN}{t('cli.shared.label_on_upper')}{_Colors.RESET}"
             _cprint(f"  {t('cli.session.yolo_on', state=state)}")
         else:

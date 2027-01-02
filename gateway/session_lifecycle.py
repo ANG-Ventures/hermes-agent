@@ -278,12 +278,14 @@ class SessionLifecycleMixin(SessionStoreHost):
     def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
         entry yet or an OFF is unchanged. Raises when nothing durable took it. A failed ON is OFF then; an OFF is
-        stored as soon as the ON's record is gone (``yolo_grants``), whichever save fails."""
+        stored as soon as the record its route names is gone (``yolo_grants``), whichever save fails."""
         self._ensure_loaded()
         grants = self._yolo_grants
         with self._lock:
             held = entry.yolo_grant if (entry := self._entries.get(session_key)) is not None else None
-        given = grants.give(session_key) if enabled and entry is not None else None
+        if enabled and entry is None:
+            return False
+        given = grants.give(session_key) if enabled else None
         revoked = not enabled and grants.revoke(session_key, held)
 
         def _apply(entry: SessionEntry):
@@ -305,14 +307,14 @@ class SessionLifecycleMixin(SessionStoreHost):
                         entry.yolo = False
             raise
         if enabled:
-            grants.revoke(session_key, held, keep=given)
+            grants.revoke(session_key, held, keep=given if saved else None)  # not saved: the route went meanwhile
         return saved
 
     def yolo_on_is_stored(self) -> bool:
         """Whether an ON just set outlives a restart: one that only sessions.json has reads as OFF there."""
         state = self._state
         return (self._routing_persistence is not None
-                and not state.awaits_db_reconcile and not state.routing_db_sync_pending)
+                and not state.awaits_db_reconcile and not state.routing_db_sync_pending and not state.file_unread)
 
     def _update_entry_metadata(self, session_key: str, mutate) -> bool:
         """``_update_entry`` that saves only the key's current row after releasing ``_lock``, as

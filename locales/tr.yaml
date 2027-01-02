@@ -714,6 +714,9 @@ gateway:
     enable_refused: "⚠️ YOLO modu hâlâ **KAPALI**: açılması kaydedilemedi. Tehlikeli komutlar onay gerektirecek."
     admin_only: "YOLO modunu yalnızca gateway yöneticileri açabilir."
     shared_refused: "YOLO modu paylaşılan bir sohbette veya ileti dizisinde açılamaz — diğer üyeler de devralır. Doğrudan mesaj kullanın."
+    status_on: "⚡ Bu oturumda YOLO modu **AÇIK**."
+    status_off: "⚠️ Bu oturumda YOLO modu **KAPALI**."
+    usage: "Kullanım: `/yolo [on|off|status]`. Hiçbir şey değiştirilmedi."
   shared:
     fallback_model_suffix: " — yedek, asıl model `{primary}`"
     session_db_unavailable: "Oturum veritabanı kullanılamıyor."

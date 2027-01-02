@@ -474,6 +474,7 @@ export const arChat = {
     yoloSystem: active => (active ? 'YOLO مفعل للنظام' : 'YOLO معطل للنظام'),
     yoloTitle: 'وضع YOLO',
     yoloToggleFailed: 'فشل تبديل YOLO',
+    yoloUsage: 'الاستخدام: /yolo [on|off|status]. لم يتغيّر شيء.',
     profileStatus: current => `الملف الحالي: ${current}`,
     unknownProfile: 'ملف شخصي غير معروف',
     noProfileNamed: (target, available) => `لا يوجد ملف باسم ${target}. المتاح: ${available}`,

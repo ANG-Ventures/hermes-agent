@@ -4377,6 +4377,7 @@ export const ruOverrides = {
     yoloSystem: active => `YOLO ${active ? 'включён' : 'выключен'} для этого сеанса`,
     yoloTitle: 'YOLO',
     yoloToggleFailed: 'Не удалось переключить YOLO',
+    yoloUsage: 'Использование: /yolo [on|off|status]. Ничего не изменено.',
     profileStatus: current =>
       `Профиль: ${current}. Используйте /profile <name> или выборку «Новый сеанс», чтобы начать чат в другом профиле.`,
     unknownProfile: 'Неизвестный профиль',

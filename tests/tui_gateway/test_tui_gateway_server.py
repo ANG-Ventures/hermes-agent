@@ -8570,6 +8570,11 @@ def test_config_set_yolo_global_scope_writes_approvals_mode(tmp_path, monkeypatc
     assert resp_on["result"]["scope"] == "global"
     assert yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig"))["approvals"]["mode"] == "off"
 
+    refused = server.handle_request(
+        {"id": "3", "method": "config.set", "params": {"key": "yolo", "scope": "global", "value": "status"}})
+    assert "usage" in refused["error"]["message"]
+    assert yaml.safe_load(cfg_path.read_text(encoding="utf-8-sig"))["approvals"]["mode"] == "off"
+
     resp_off = server.handle_request(
         {
             "id": "2",

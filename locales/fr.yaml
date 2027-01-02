@@ -803,6 +803,9 @@ gateway:
     enable_refused: "⚠️ Le mode YOLO est toujours **DÉSACTIVÉ** : son activation n'a pas pu être enregistrée. Les commandes dangereuses nécessiteront une approbation."
     admin_only: "Seuls les administrateurs du gateway peuvent activer le mode YOLO."
     shared_refused: "Le mode YOLO ne peut pas être activé dans une discussion ou un fil partagé — les autres membres en hériteraient. Utilisez un message privé."
+    status_on: "⚡ Le mode YOLO est **ACTIVÉ** pour cette session."
+    status_off: "⚠️ Le mode YOLO est **DÉSACTIVÉ** pour cette session."
+    usage: "Utilisation : `/yolo [on|off|status]`. Rien n'a été modifié."
   shared:
     fallback_model_suffix: " — secours pour `{primary}`"
     session_db_unavailable: "Base de données de sessions indisponible."

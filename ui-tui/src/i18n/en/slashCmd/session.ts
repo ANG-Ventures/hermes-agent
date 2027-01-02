@@ -125,7 +125,8 @@ export const slashCmdSessionEn = {
     },
     yolo: {
       off: 'yolo off',
-      on: 'yolo on'
+      on: 'yolo on',
+      usage: 'usage: /yolo [on|off|status]'
     }
   },
   subscription: {

@@ -714,6 +714,9 @@ gateway:
     enable_refused: "⚠️ YOLO 모드가 여전히 **꺼져** 있습니다. 켜기를 저장하지 못했습니다. 위험한 명령은 승인이 필요합니다."
     admin_only: "게이트웨이 관리자만 YOLO 모드를 켤 수 있습니다."
     shared_refused: "공유 채팅이나 스레드에서는 YOLO 모드를 켤 수 없습니다 — 다른 멤버에게도 적용됩니다. DM을 사용하세요."
+    status_on: "⚡ 이 세션의 YOLO 모드는 **켜져** 있습니다."
+    status_off: "⚠️ 이 세션의 YOLO 모드는 **꺼져** 있습니다."
+    usage: "사용법: `/yolo [on|off|status]`. 변경된 것은 없습니다."
   shared:
     fallback_model_suffix: " — 대체 모델, 기본: `{primary}`"
     session_db_unavailable: "세션 데이터베이스를 사용할 수 없습니다."
