@@ -183,7 +183,8 @@ class GrantRefused(host_pin.PinnedHostUnavailable):
 
 
 class Owed(NamedTuple):
-    """One line the owner is owed. ``id`` is the entry's own, and no later entry gets it; ``what``: a computer
+    """One line the owner is owed. ``id`` is the entry's own, and no later entry gets it (but one of the
+    same ``DROPPED`` message, whose id it is); ``what``: a computer
     the session left without its word, ``REPLACED`` + a computer, ``LOST``, ``UNSEEN`` + a computer, ``LATE`` +
     a count and a computer, or ``DROPPED`` + a computer."""
     id: str

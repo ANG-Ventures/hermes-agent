@@ -501,7 +501,7 @@
    "placement:NewSession"
   ]
  },
- "placed write: fabric/session/stub.py:_owe -> note_placed(home, session_id, {**_ledger(home, session_id), uuid.uuid4().hex: host}, SILENT_FILE)": {
+ "placed write: fabric/session/stub.py:_owe -> note_placed(home, session_id, {**_ledger(home, session_id), entry or uuid.uuid4().hex: host}, SILENT_FILE)": {
   "actions": [
    "placement:LeaveAnswer",
    "placement:LeaveUnheard",
@@ -617,6 +617,10 @@
  "placed write: fabric/session/stub.py:note_late -> note_placed(home, session_id, noted, LATE_FILE)": {
   "none": "The count of rows a line is owed of, written after the entry: a gateway that dies between the two says the line twice. No model action yet: see the finding.",
   "finding": "The model has no action for the late line. LateTail files the rows (the sync loop's push answered `tail`); nothing in the model has the gateway ask the central copy for its tails, or owe the chat a line of them (`LATE`, card t_cae48aee F2). The line leaves the ledger as every owed line does (`said`: TurnDone, HereDone). To add: an action of a turn's end, here or placed, that owes one line per tail that grew, and leaves out the tail of the computer the turn ran on only when that turn ran (a turn that failed may not have pulled, Prism 478793462a9c)."
+ },
+ "placed write: gateway/fabric_turn.py:_tell_dropped -> stub._owe(home, session_id, stub.DROPPED + entry['to'], entry['owner'])": {
+  "none": "One more entry in the owed-lines ledger, of a message that was sent to a computer the chat has left and is not sent again. No model action owes it yet: see the finding.",
+  "finding": "The model has no action for the dropped line. It has no message that waits in the gateway: a kill between a send and its begin, then a move, is no state of it (`DROPPED`, card t_eb992c66). The line leaves the ledger as every owed line does (`said`: TurnDone, HereDone). Its entry has the message's own id, so a kill between the entry and the release of the message owes it once. To add: a message that was sent and not heard to begin, and an action of the send of the next turn that owes one line of it when that turn is on another computer."
  },
  "placed write: fabric/session/stub.py:_late -> asyncio.to_thread(note_late, config, home, session_id, host)": {
   "none": "The call of `note_late` off the loop; its two writes are mapped at `note_late`.",
