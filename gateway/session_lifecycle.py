@@ -109,13 +109,42 @@ def auto_continue_freshness_window() -> float:
         return float(_AUTO_CONTINUE_FRESHNESS_SECS_DEFAULT)
 
 
-def awaits_unanswered_notice(entry: SessionEntry) -> bool:
-    """A breaker suspended this chat while its cut turn was still marked to resume: the turn will not run, and its
-    sender has not been told yet (``stuck_loop_counts.tell_unanswered`` clears the mark once the notice is stored).
-    Bounded like a resume, so a mark left by an older build is not answered days later."""
-    marked_at, window = entry.last_resume_marked_at, auto_continue_freshness_window()
-    return bool(entry.suspended and entry.resume_pending and entry.user_stopped_at is None and marked_at is not None
-                and (window <= 0 or time.time() - marked_at.timestamp() <= window))
+# A cut turn older than this is not told to its chat any more. A ledger row lives as long.
+UNANSWERED_NOTICE_WITHIN_S = 24 * 60 * 60
+# The metadata of a chat whose suspended conversation was replaced before its notice was stored: what ``CutTurn`` holds.
+UNANSWERED_KEY = "unanswered_cut_turn"
+
+
+@dataclass(frozen=True)
+class CutTurn:
+    """A turn that was cut and will not run again, whose sender has not been told yet."""
+
+    session_id: str
+    marked_at: float
+    replaced: bool = False  # a newer conversation has the chat
+
+    @property
+    def expired(self) -> bool:
+        return time.time() - self.marked_at > UNANSWERED_NOTICE_WITHIN_S
+
+
+def untold_cut_turns(entry: SessionEntry) -> list[CutTurn]:
+    """The cut turns this chat still has to be told about (``stuck_loop_counts.tell_unanswered``): the one a breaker
+    suspended it in while it was marked to resume, and the one of a suspended conversation a new message replaced."""
+    found = []
+    kept = entry.metadata.get(UNANSWERED_KEY)
+    if isinstance(kept, dict) and isinstance(kept.get("marked_at"), (int, float)) and kept.get("session_id"):
+        found.append(CutTurn(str(kept["session_id"]), kept["marked_at"], replaced=True))
+    marked_at = entry.last_resume_marked_at
+    if entry.suspended and entry.resume_pending and entry.user_stopped_at is None and marked_at is not None:
+        found.append(CutTurn(entry.session_id, marked_at.timestamp()))
+    return found
+
+
+def kept_for_successor(ended: SessionEntry) -> dict[str, Any]:
+    """The metadata with which the conversation that replaces *ended* still owes the notice."""
+    untold = [turn for turn in untold_cut_turns(ended) if not turn.expired]
+    return {UNANSWERED_KEY: {"session_id": untold[-1].session_id, "marked_at": untold[-1].marked_at}} if untold else {}
 
 
 def _reset_resume(entry: SessionEntry) -> None:
@@ -446,10 +475,11 @@ class SessionLifecycleMixin(SessionStoreHost):
         return suspended
 
     def owes_unanswered_notice(self, platform_message_id: str) -> bool:
-        """Whether a suspended chat holds this message and its sender has been told nothing yet
-        (``awaits_unanswered_notice``): its row alone does not finish it."""
+        """Whether a cut turn that will not run holds this message and its sender has been told nothing yet
+        (``untold_cut_turns``): its row alone does not finish it."""
         with self._lock:
-            held = [entry.session_id for entry in self._entries.values() if awaits_unanswered_notice(entry)]
+            held = [turn.session_id for entry in self._entries.values() for turn in untold_cut_turns(entry)
+                    if not turn.expired]
         return any(self.has_platform_message_id_answerable(sid, platform_message_id)[1] for sid in held)
 
     def recover_interrupted_turns(self, max_age_seconds: int = 60 * 60) -> int:

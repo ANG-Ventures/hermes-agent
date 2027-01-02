@@ -937,6 +937,60 @@ async def test_a_command_killed_while_it_waited_runs_once_at_the_next_start(home
     assert _texts(adapter) == ["/status"]
 
 
+@pytest.mark.parametrize("typed", ["heard live", "while away"])
+@pytest.mark.parametrize("killed, runs_again", [("before it acts", True), ("as it acts", False), ("by a power cut", False)])
+@pytest.mark.asyncio
+async def test_a_command_counts_as_finished_only_when_it_acts(home, monkeypatch, typed, killed, runs_again):
+    """It was on disk as finished 45 to 200 ms before a busy event loop let it act: 11 of 711 were lost to a kill there."""
+    adapter, _store, _db = _build_adapter_with_store(home)
+    dm = _Chat(987172, dm_with=PERSON)
+    _finished(adapter._restart_recovery, dm.say(_id(600), "seen"))
+    command = dm.say(_id(20), "/status")
+    adapter._ready_event.set()
+    at_the_kill = {}
+
+    async def disk_then_loop(write, *args, _to_thread=asyncio.to_thread):
+        result = await _to_thread(write, *args)
+        at_the_kill.setdefault("before it acts", _files(home))  # written; the loop has not come back to it yet
+        return result
+
+    async def begins(msg):
+        with monkeypatch.context() as patched:
+            patched.setattr(restart_backfill_sweep.asyncio, "to_thread", disk_then_loop)
+            assert await adapter.note_command_starts(SimpleNamespace(message_id=str(msg.id)))
+        at_the_kill["as it acts"] = _files(home)
+        return True
+    adapter._dispatch_incoming_message = begins
+    if typed == "heard live":
+        await adapter._heard_message(command)
+    else:
+        _restarted(adapter)
+        _client(adapter, [], dms=[dm])
+        at_the_kill.clear()
+        await adapter._backfill_missed_messages()
+        at_the_kill.setdefault("as it acts", None)
+
+    adapter._restart_recovery._writer.wait_idle()
+    _put_back(at_the_kill["before it acts" if killed == "by a power cut" else killed])
+    if killed == "by a power cut":  # the line that says it began may be lost with the page cache
+        monkeypatch.setattr("psutil.boot_time", lambda: time.time() + 1)
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    _admits(adapter)
+    _client(adapter, [], dms=[dm])
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["/status"] * runs_again
+
+
+def _files(home):
+    return {path: path.read_bytes() for path in home.rglob("discord_restart_recovery.*")}
+
+
+def _put_back(files):
+    for path, content in files.items():
+        path.write_bytes(content)
+
+
 @pytest.mark.asyncio
 async def test_a_message_discord_skipped_between_two_heard_ones_runs_at_the_next_start(home):
     """The range from one heard message to the next counted as heard, so one Discord never delivered in between was

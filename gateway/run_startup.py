@@ -714,6 +714,13 @@ class GatewayStartupMixin:
         calls the halves separately so the DB half runs inline before the abandonable send task."""
         return await self._redeliver_claimed_obligations(await self._claim_pending_obligations())
 
+    async def _send_what_boot_could_not(self) -> None:
+        """An adapter came up after boot's claim, which leaves the rows of an absent one alone: claim what earlier
+        processes owe (and this start's notices) again. Queues the sends, does not wait for them."""
+        bots = {owed.key[:2] for owed in self._queue_claimed_obligations(await self._claim_pending_obligations())}
+        for bot in bots:
+            chat_resends(self).fill(bot)
+
     async def _redeliver_failed_obligations_for_platform(
         self, platform: Platform, *, profile: Optional[str] = None, relay_adapter=None,
     ) -> int:
@@ -1066,7 +1073,8 @@ class GatewayStartupMixin:
                 (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
                  e.transport_profile)
                 for e in store._entries.values()
-                if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
+                if e.active_turn_token and e.active_turn_started_at and e.origin
+                and not (e.suspended and e.user_stopped_at)  # a breaker's suspension drops no stored reply
             ]
         ledgered = 0
         for key, session_id, token, started_at, origin, profile in marked:
@@ -1108,12 +1116,12 @@ class GatewayStartupMixin:
         from gateway.run_turn import _unexpected_silence_reply
         from gateway.warning_notifications import diagnostic_turn_muted
         from hermes_cli.timefmt import coerce_epoch
-        from session_rules.turns import is_interrupted_fragment as _interrupted_fragment
+        from session_rules.turns import is_interim_draft, is_interrupted_fragment as _interrupted_fragment
         visible = [m for m in history if m.get("role") not in ("session_meta", "system")]
         last = visible[-1] if visible else {}
         if (last.get("role") != "assistant" or last.get("tool_calls") or not isinstance(last.get("content"), str)
-                or _interrupted_fragment(last) or (coerce_epoch(last.get("timestamp")) or 0) < started):
-            return None  # an interrupted fragment (handle_api_interrupt) is never delivered as the answer
+                or is_interim_draft(last) or _interrupted_fragment(last) or (coerce_epoch(last.get("timestamp")) or 0) < started):
+            return None  # an interrupted fragment (handle_api_interrupt) or a draft is never delivered as the answer
         # The interrupt-close row ("Operation interrupted.", or the partial text the kill caught) is
         # the placeholder the shutdown wrote to keep the transcript valid, not a reply the turn
         # produced: the live path discards it as noise (run_turn: "Operation interrupted." is noise).
@@ -1532,6 +1540,11 @@ class GatewayStartupMixin:
         _clean_marker = _hermes_home / ".clean_shutdown"
         if _clean_marker.exists():
             logger.info("Previous gateway exited cleanly — skipping session suspension")
+            # A turn the stop cancelled can have stored its reply after the last adapter closed (rig: m019, t_fc476a64).
+            with _log_suppressed(logging.WARNING, "Reply recovery after a clean stop failed: %s"):
+                from gateway.session_lifecycle import crash_turn_max_age
+                if owed := await self._ledger_crash_left_replies(crash_turn_max_age()):
+                    logger.info("The last stop left %d stored reply(ies) unsent; they are owed delivery", owed)
             try:
                 discarded = await self._consume_clean_shutdown_marker(_clean_marker)
             except Exception as exc:
@@ -1556,8 +1569,9 @@ class GatewayStartupMixin:
             if stuck:
                 logger.warning("Auto-suspended %d stuck-loop session(s)", stuck)
         with _log_suppressed(logging.WARNING, "Unanswered-message notices failed: %s"):
-            from gateway.stuck_loop_counts import tell_unanswered
-            await tell_unanswered(self)
+            from gateway.stuck_loop_counts import keep_telling_unanswered, tell_unanswered
+            if await tell_unanswered(self):
+                self._retain_background_task(asyncio.create_task(keep_telling_unanswered(self)))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         # Reap F2 restart-initiator breadcrumbs from a prior boot or past the TTL: a crumb whose boot_id
         # != current is from a restart that already happened, and a turn whose gate never ran would
         # otherwise leave its crumb on disk.
