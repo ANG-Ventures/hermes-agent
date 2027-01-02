@@ -9,6 +9,7 @@ import json
 import logging
 import threading
 import time
+from functools import partial
 from agent.turn_context import extract_api_content_sidecar
 from gateway import host_pin
 from gateway.session_routing_state import SessionStoreHost
@@ -31,8 +32,57 @@ class TranscriptReadError(RuntimeError):
         super().__init__(f"transcript read failed for session {session_id}")
 
 
-#: ``input_state`` could not look.
-UNREAD = "unread"
+#: On a message of the retry queue: no row, but the input it names is taken out of the conversation.
+TAKEN_BACK = "taken_back"
+
+
+def input_mark(message: dict[str, Any]) -> Optional[str]:
+    """The mark of the accepted input *message* is the row of (``gateway_input_owner``), by which it is one row
+    whoever writes it. None for any other row."""
+    meta = message.get("display_metadata")
+    return meta.get("gateway_input_owner") or None if message.get("role") == "user" and isinstance(meta, dict) else None
+
+
+def write_row(persistence: Any, session_id: str, message: dict[str, Any], append: Any, written: Any = None) -> None:
+    """The one place where a waiting message becomes a row: *append*(session_id, message), but for an accepted input
+    only where its mark is not there yet (*written*: ``SessionStore.has_input_owner``, or *persistence* is asked), and
+    one that was ``TAKEN_BACK`` is taken out of the conversation instead. Raises what the store raised, and then
+    nothing is written: the message goes on waiting."""
+    owner = input_mark(message)
+    if owner and message.get(TAKEN_BACK):
+        if (located := _live_row(persistence, session_id, owner)) is not None:
+            persistence.messages.deactivate_message(*located)
+    elif not owner or not (written or partial(_has_owner, persistence))(session_id, owner, taken_back=True):
+        append(session_id, message)
+
+
+def _has_owner(persistence: Any, session_id: str, owner: str, *, taken_back: bool = False) -> bool:
+    """``SessionStore.has_input_owner`` in the store *persistence*."""
+    current, seen = persistence.lineage.tip(session_id) or session_id, set()
+    while current and current not in seen:
+        seen.add(current)
+        if persistence.messages.has_gateway_input_owner(current, owner, taken_back=taken_back):
+            return True
+        row = persistence.sessions.get(current)
+        if not row or not persistence.lineage.is_compression_child(row):
+            break
+        current = row.parent_session_id
+    return False
+
+
+def _live_row(persistence: Any, session_id: str, owner: str) -> Optional[tuple[str, int]]:
+    """``SessionStore.live_input_row`` in the store *persistence*."""
+    current = persistence.lineage.tip(session_id) or session_id
+    row_id = persistence.messages.gateway_input_owner_row(current, owner)
+    return None if row_id is None else (current, row_id)
+
+
+def _answered(rows: list[dict[str, Any]], owner: str, before: str) -> bool:
+    """Whether a reply follows the input *owner* in *rows*, before the input *before* if that comes later. One that
+    comes after *before* was still waiting for its row, without a reply, when that one ran."""
+    at = next((place for place, row in enumerate(rows) if input_mark(row) == owner), None)
+    until = next((place for place, row in enumerate(rows) if input_mark(row) == before), len(rows))
+    return at is not None and any(row.get("role") == "assistant" for row in rows[at + 1:until])
 
 
 def _spool_dropped(session_id: str, message: dict[str, Any]):
@@ -185,49 +235,91 @@ class SessionTranscriptMixin(SessionStoreHost):
             return True
         if message.get("observed") and (home := self._placing_home(session_id)) is not None:
             return self._append_observed(home, session_id, message)
+        if input_mark(message):
+            return self.append_input_once(session_id, message)[0]
         with self._get_transcript_drain_lock():
             return self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
 
-    def append_input_once(self, session_id: str, message: dict[str, Any]) -> tuple[bool, bool]:
-        """``append_to_transcript`` for a row that names its accepted input (``gateway_input_owner``) and may have
-        been given to this store before: one that is a row, or waits to become one, is not added again. Whether
-        the row is in the store now, and whether this call added it. TranscriptReadError, and nothing added, when
-        it cannot be told whether it is a row."""
-        owner = message["display_metadata"]["gateway_input_owner"]
+    def append_input_once(self, session_id: str, message: dict[str, Any], *, now: bool = True) -> tuple[bool, bool]:
+        """The one way an accepted input (a row with an ``input_mark``) gets into the record: ``append_to_transcript``
+        comes here with each, whoever calls it. Whether the row is in the store now (also one taken out of the
+        conversation since), and whether this call added it. One that waits in the retry queue or its spool already
+        is not added again. Nothing is raised for a database that cannot be read or written: the row joins the
+        queue, in its place before what follows it, and the queue looks for the mark again before it writes
+        (``write_row``). *now* False: it only joins the queue, whose writes fail at present."""
+        owner = input_mark(message)
+        assert owner
+        if message.get(TAKEN_BACK):
+            return self.take_back_inputs(session_id, [owner]), False
         with self._get_transcript_drain_lock():
-            state = self.input_state(session_id, owner)
-            if state == UNREAD:
-                raise TranscriptReadError(session_id)
-            if state:
-                return state == "written", False
-            return self.append_to_transcript(session_id, message), True
-
-    def input_state(self, session_id: str, owner: str) -> str:
-        """Where this store has the accepted input *owner*: ``"written"`` (a row, also one taken out of the
-        conversation since), ``"queued"`` (in the retry queue or its spool, after one more try to write
-        those), ``UNREAD`` (its rows cannot be read), or "" (nowhere). Only on "" may a caller add the row."""
-        with self._get_transcript_drain_lock():
-            written = self._input_written(session_id, owner)
-            if written is None:
-                return UNREAD
-            if written:
-                return "written"
+            if self._input_written(session_id, owner):
+                return True, False
             current = self._follow_reroutes(session_id)
             if not self._input_waits(current, owner):
-                return ""
-            if pending := self._dirty_transcripts.get(current):
-                self._drain_transcript_queue(current, pending)
-            else:
-                self._drain_spooled_drops(current)
-            return "written" if self._input_written(session_id, owner) else "queued"
+                return self._append_to_transcript_serialized(current, message, now=now), True
+            if now:
+                if pending := self._dirty_transcripts.get(current):
+                    self._drain_transcript_queue(current, pending)
+                else:
+                    self._drain_spooled_drops(current)
+            return now and self._input_written(session_id, owner), False
 
-    def _input_written(self, session_id: str, owner: str) -> Optional[bool]:
-        """None: it could not be looked at."""
+    def take_back_inputs(self, session_id: str, owners: list[str]) -> bool:
+        """Take these accepted inputs out of the conversation (a row is kept, inactive): a turn on a pool computer
+        wrote them when it was sent, and the turn ended as one that must leave no message (``gateway.fabric_turn``).
+        One that is no row yet becomes none. Whether that is done; if not, it waits in the retry queue, behind
+        the row it is of."""
+        done = True
+        with self._get_transcript_drain_lock():
+            for owner in owners:
+                current = self._follow_reroutes(session_id)
+                with self._transcript_retry_lock:
+                    if pending := self._dirty_transcripts.get(current):
+                        pending[:] = [message for message in pending if input_mark(message) != owner]
+                    pending = self._enqueue_transcript_message(current, {
+                        "role": "user", "content": "", TAKEN_BACK: True, "display_metadata": {"gateway_input_owner": owner}})
+                done = self._drain_transcript_queue(current, pending)
+        return done
+
+    def take_back_unanswered(self, session_id: str, owner: str, before: str) -> Optional[bool]:
+        """The input *owner* runs again, as the input *before*: take it back unless an answer follows it. True: it is
+        not in the conversation now. False: it stays, as it was answered (or was taken back before). None: that
+        cannot be told or done yet."""
+        from gateway.shutdown_flush import spooled_transcript
+        with self._get_transcript_drain_lock():
+            try:
+                current = self._follow_reroutes(session_id)
+                unwritten = [*spooled_transcript(current), *self._dirty_transcripts.get(current, ())]
+                if _answered(unwritten, owner, before):     # also when the rest cannot be read
+                    return False
+                rows = [*self.load_transcript(session_id, repair_alternation=False), *unwritten]
+                if _answered(rows, owner, before):
+                    return False
+                if not any(input_mark(row) == owner for row in rows):
+                    return not self.has_input_owner(session_id, owner, taken_back=True)
+                return self.take_back_inputs(session_id, [owner]) or None
+            except Exception:   # health: allow BLE001 -- whatever could not be read: asked again later
+                logger.warning("Session %s cannot be read for an input that runs again", session_id, exc_info=True)
+                return None
+
+    def _input_written(self, session_id: str, owner: str) -> bool:
+        """False also where it could not be looked at: the writer of the row looks again."""
         try:
             return self.has_input_owner(session_id, owner, taken_back=True)
         except TranscriptReadError:
             logger.warning("Session %s cannot be read for an input's row", session_id, exc_info=True)
-            return None
+            return False
+
+    def _write_row(self, session_id: str, message: dict[str, Any]) -> None:
+        """Write one message of the retry queue or its spool (``write_row``)."""
+        try:
+            write_row(self._persistence_for_session_id(session_id), session_id, message,
+                      self._append_transcript_message, self.has_input_owner)
+        except TranscriptReadError as error:
+            from persistence.core.errors import StoreQuarantined, StoreReplaced
+            if isinstance(error.__cause__, (StoreReplaced, StoreQuarantined)):
+                raise error.__cause__      # no later look works either: the queue is diverted, as for a write
+            raise
 
     def session_deleted(self, session_id: str) -> bool:
         """Whether the store that the session's rows go to has no such session, so that no row of it can be written.
@@ -244,8 +336,7 @@ class SessionTranscriptMixin(SessionStoreHost):
         from gateway.shutdown_flush import transcript_spool_names
         with self._transcript_retry_lock:
             pending = list(self._dirty_transcripts.get(session_id, ()))
-        return any((message.get("display_metadata") or {}).get("gateway_input_owner") == owner
-                   for message in pending) or transcript_spool_names(owner)
+        return any(input_mark(message) == owner for message in pending) or transcript_spool_names(owner)
 
     def _placing_home(self, session_id: str) -> Optional[Path]:
         """The home of the profile the session is of, when its chats can be placed (``placement.sessions:
@@ -387,9 +478,9 @@ class SessionTranscriptMixin(SessionStoreHost):
         self._persist_routing_data(*save)
         self._session_owner_hints.pop(child_id, None)
 
-    def _append_to_transcript_serialized(self, session_id: str, message: dict[str, Any]) -> bool:
+    def _append_to_transcript_serialized(self, session_id: str, message: dict[str, Any], now: bool = True) -> bool:
         """Append a message to a session's transcript (SQLite), draining the per-session retry
-        queue. True when the queue, and so the message, is written.
+        queue (*now*). True when the queue, and so the message, is written.
 
         Args: skip_db: When True, skip the SQLite write. Used when the agent already persisted messages to
         SQLite via its own _flush_messages_to_session_db(), preventing the duplicate-write bug (#860).
@@ -403,7 +494,7 @@ class SessionTranscriptMixin(SessionStoreHost):
                     on_user_message_appended(session_id)
                 except Exception as e:
                     logger.debug("redo clear on user append failed: %s", e)
-        return self._drain_transcript_queue(session_id, pending)
+        return now and self._drain_transcript_queue(session_id, pending)
 
     def _drain_transcript_queue(self, session_id: str, pending: list) -> bool:
         """Write the session's retry queue *pending* (not empty; drain lock held), oldest first. True when all
@@ -432,7 +523,7 @@ class SessionTranscriptMixin(SessionStoreHost):
                 spool_exc = self._drain_spooled_drops(session_id)
                 if spool_exc is not None:
                     raise spool_exc
-                self._append_transcript_message(session_id, msg)
+                self._write_row(session_id, msg)
             # health: allow BLE001 -- moved unchanged: classified below, then queued, spooled or logged
             except Exception as exc:
                 from persistence.core.errors import CompressionClosed, StoreQuarantined, StoreReplaced
@@ -449,7 +540,7 @@ class SessionTranscriptMixin(SessionStoreHost):
                         if _owner_key:
                             self._session_owner_hints[child_id] = _owner_key
                         try:
-                            self._append_transcript_message(child_id, msg)
+                            self._write_row(child_id, msg)
                         # health: allow BLE001 -- moved unchanged: takes the retry path below, which logs it
                         except Exception as reroute_exc:
                             exc = reroute_exc
@@ -477,7 +568,7 @@ class SessionTranscriptMixin(SessionStoreHost):
                     if spool_exc is not None:
                         continue  # repaired: drain the older spool again before ``msg``
                     try:
-                        self._append_transcript_message(session_id, msg)
+                        self._write_row(session_id, msg)
                     # health: allow BLE001 -- moved unchanged: takes the retry path below, which logs it
                     except Exception as retry_exc:
                         exc = retry_exc
@@ -542,10 +633,7 @@ class SessionTranscriptMixin(SessionStoreHost):
 
         def replay(message: dict[str, Any]) -> None:
             try:
-                # Its row can be there: written, and the process ended before the file was removed.
-                owner = (message.get("display_metadata") or {}).get("gateway_input_owner")
-                if not owner or not self.has_input_owner(session_id, owner):
-                    self._append_transcript_message(session_id, message)
+                self._write_row(session_id, message)
             except Exception as exc:
                 failures.append(exc)
                 raise
@@ -577,7 +665,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             self._lazy("_spooled_drop_sessions", set).update(session_ids)
 
     def _append_transcript_message(self, session_id: str, message: dict[str, Any]) -> None:
-        """Write one transcript row. Caller handles retry queuing."""
+        """Write one transcript row. Only ``write_row`` calls it, which looks for an input's mark first."""
         store = self._persistence_for_session_id(session_id)
         if store is None:
             # Named profile with no resolvable home yet: defer (caller queues) instead of writing
@@ -848,18 +936,7 @@ class SessionTranscriptMixin(SessionStoreHost):
         """
         try:
             current = self._follow_reroutes(session_id)
-            store = self._persistence_for_session_id(current)
-            current = store.lineage.tip(current) or current
-            seen = set()
-            while current and current not in seen:
-                seen.add(current)
-                if store.messages.has_gateway_input_owner(current, owner, taken_back=taken_back):
-                    return True
-                row = store.sessions.get(current)
-                if not row or not store.lineage.is_compression_child(row):
-                    break
-                current = row.parent_session_id
-            return False
+            return _has_owner(self._persistence_for_session_id(current), current, owner, taken_back=taken_back)
         except Exception as e:
             raise TranscriptReadError(session_id) from e
 
@@ -871,26 +948,7 @@ class SessionTranscriptMixin(SessionStoreHost):
         mid-turn correction."""
         current = self._follow_reroutes(session_id)
         store = self._persistence_for_session_id(current)
-        if not store:
-            return None
-        current = store.lineage.tip(current) or current
-        row_id = store.messages.gateway_input_owner_row(current, owner)
-        return None if row_id is None else (current, row_id)
-
-    def take_back_inputs(self, session_id: str, owners: list[str]) -> int:
-        """Take the active rows of these accepted inputs out of the conversation (kept, inactive): a turn on a
-        pool computer wrote them when it was sent, and the turn ended as one that must leave no message
-        (``gateway.fabric_turn``). The number taken back."""
-        taken = 0
-        with self._get_transcript_drain_lock():
-            for owner in owners:
-                located = self.live_input_row(session_id, owner)
-                if located is not None:
-                    live, row_id = located
-                    taken += int(bool(self._persistence_for_session_id(live).messages.deactivate_message(live, row_id)))
-            if taken:
-                self._clear_dirty_transcript(session_id)
-        return taken
+        return _live_row(store, current, owner) if store else None
 
     def load_transcript(self, session_id: str, *, repair_alternation: bool = True) -> list[dict[str, Any]]:
         """Load all messages from a session's transcript (state.db is canonical). Reads follow the

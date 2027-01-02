@@ -19,7 +19,7 @@ from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, 
 from agent.session_activity import format_iteration_progress
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
-from gateway import inbound_record
+from gateway import fabric_turn, inbound_record
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
 from storage_user_copy import error_type_name
@@ -31,7 +31,7 @@ from gateway.session import (
     build_session_context,
 )
 from gateway.session_detached import detached_route_of
-from gateway.session_transcript import UNREAD, TranscriptReadError
+from gateway.session_transcript import TranscriptReadError
 from gateway.turn_context import TurnContext
 from gateway.warning_notifications import diagnostic_wake_muted
 from gateway.turn_lease import DEFAULT_LEASE_WAIT, TurnLeaseTimeoutError
@@ -733,14 +733,6 @@ class GatewayTurnPersistenceMixin:
             # agent's own live dict, which it flushed itself.
             if row is _user_row and _row_written:
                 return  # a turn on a pool computer: its message was written when it was sent (fabric_turn)
-            _mark = (row.get("display_metadata") or {}).get("gateway_input_owner")
-            # Whoever writes the row of a placed message looks for its mark first (fabric_turn.WAITING_DIR).
-            _placed = not agent_persisted and "user_row_written" in agent_result and _mark
-            if _placed and (_state := await store.input_state(sid, _placed)):
-                if _state == UNREAD:
-                    logger.warning("session %s cannot be read: the message of this turn is not added to its record, "
-                                   "where it may be; a copy on disk, if there is one, waits for its row", sid)
-                return
             await store.append_to_transcript(sid, row, skip_db=agent_persisted)
             if row.get("role") == "user":
                 appended_user_rows.append(row)
@@ -759,6 +751,9 @@ class GatewayTurnPersistenceMixin:
         # A turn on a pool computer wrote its message when it was sent (fabric_turn), into the session it was sent
         # for: an auto-reset before this step made ``sid`` another one.
         _row_written, _placed_sid = bool(agent_result.get("user_row_written")), agent_result.get("input_session_id") or sid
+        # The messages a refusal is of, of which a copy on disk can wait for its row: those a pool computer was sent,
+        # or the one that was sent there before and ran here after all.
+        _refused = agent_result.get("input_owners") or [o for o in (getattr(event, "placed_input_owner", None),) if o]
         if agent_result.get("failure_reason") == "oversized_user_message":
             from agent.message_metadata import OVERSIZED_USER_PROMPT, WITHHELD_PROMPT
 
@@ -768,16 +763,19 @@ class GatewayTurnPersistenceMixin:
             _user_row["content"] = OVERSIZED_USER_PROMPT  # sidecar-exempt: a user row, written here for the first time
             if agent_result.get("input_owners"):
                 # A turn on a pool computer wrote the full text when it was sent: the row above takes its place,
-                # here, as the look for the message's id below would find the row that was taken back.
-                await store.take_back_inputs(_placed_sid, agent_result["input_owners"])
+                # here, as the look for the message's id below would find the row that was taken back. It is a row of
+                # its own: under the mark of the text it would count as written with that.
+                await asyncio.to_thread(fabric_turn.take_back, self.session_store, _placed_sid, _refused)
+                _user_row["display_metadata"]["gateway_input_owner"] = f"{_refused[-1]}-withheld"
                 await store.append_to_transcript(_placed_sid, _user_row)
                 appended_user_rows.append(_user_row)
+                _row_written = True
 
         if is_context_overflow_failure:
             # Skip all transcript writes — don't grow a broken session. A turn on a pool computer wrote its
             # message when it was sent (fabric_turn): that row is taken back.
-            if agent_result.get("input_owners"):
-                await store.take_back_inputs(_placed_sid, agent_result["input_owners"])
+            if _refused:
+                await asyncio.to_thread(fabric_turn.take_back, self.session_store, _placed_sid, _refused)
         elif agent_result.get("failure_reason") == "content_policy_blocked":
             # A safety refusal is deterministic for the unchanged conversation (the filter judges the
             # whole thread), so a persisted refused turn re-trips the filter on every later message and
@@ -793,10 +791,9 @@ class GatewayTurnPersistenceMixin:
             elif agent_result.get("input_owners"):
                 # A turn on a pool computer: the row is the one written here when the turn was sent, and it
                 # locks the chat the same way once the chat runs in the gateway again.
-                located = await store.live_input_row(_placed_sid, agent_result["input_owners"][0])
-                if located is not None:
-                    await self._hmwa_retain_content_policy_refused_turn(
-                        located[0], session_key, located[1], source=source, event=event)
+                await self._hmwa_retain_refused_input(_placed_sid, _refused[0], session_key, source, event)
+            if _refused:
+                await asyncio.to_thread(fabric_turn.take_back, self.session_store, _placed_sid, _refused)
         else:
             if not history and source.platform != Platform.LOCAL:
                 # Fresh session: the tool definitions (as sent in the API request) make the transcript
@@ -1140,7 +1137,10 @@ class GatewayTurnPersistenceMixin:
         status_code = getattr(e, "status_code", None)
         from gateway.run_turn_context_overflow import is_content_policy_exception, is_context_overflow_exception
         last_prompt_tokens = getattr(session_entry, "last_prompt_tokens", 0)
+        placed = getattr(event, "placed_input_owner", None)
         if is_context_overflow_exception(e, prepared.history, last_prompt_tokens):
+            if placed and session_entry is not None:    # written when it was sent
+                await asyncio.to_thread(fabric_turn.take_back, self.session_store, session_entry.session_id, [placed])
             # Context overflow / payload too large: a deterministic rejection (#107567), and the same
             # no-grow rule as the persist path (#1630) — nothing is written into an oversized session.
             from gateway.run import _context_overflow_reply
@@ -1199,35 +1199,48 @@ class GatewayTurnPersistenceMixin:
 
     async def _hmwa_record_input_once(self, event, session_entry, prepared) -> tuple[str, Optional[str]]:
         """The row of a turn that ended in an error, unless the record has it. The session and the mark it is under:
-        a turn on a pool computer wrote it when it was sent, under the mark its event names. That row can still be
-        in the store's retry queue, which the next append writes; where the store cannot be read, none is added."""
+        a turn on a pool computer wrote it when it was sent, under the mark its event names."""
         store = self.async_session_store  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         placed = getattr(event, "placed_input_owner", None)
         sid, owner = ((session_entry.session_id, placed) if placed
                       else (prepared.persistence_session_id, prepared.persistence_owner))
-        if not (await store.input_state(sid, owner) if placed else await store.has_input_owner(sid, owner)):
-            await store.append_to_transcript(
-                session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()))
+        if sid != session_entry.session_id:     # the append looks in its own session only
+            try:
+                if await store.has_input_owner(sid, owner):
+                    return sid, owner
+            except TranscriptReadError:
+                logger.warning("Session %s cannot be read for the input of a failed turn", sid, exc_info=True)
+        await store.append_to_transcript(
+            session_entry.session_id, await self._hmwa_masked_user_entry(event, prepared, time.time()))
         return sid, owner
+
+    async def _hmwa_retain_refused_input(self, sid, owner, session_key, source, event) -> bool:
+        """``_hmwa_retain_content_policy_refused_turn`` of the turn whose input is *owner*; False when it has no row
+        in the conversation, or none that can be found now."""
+        try:
+            located = await self.async_session_store.live_input_row(sid, owner)
+        except Exception:   # health: allow BLE001 -- the refusal is answered all the same
+            logger.warning("Session %s cannot be read for its refused input", sid, exc_info=True)
+            return False
+        if located is not None:
+            await self._hmwa_retain_content_policy_refused_turn(
+                located[0], session_key, located[1], source=source, event=event)
+        return located is not None
 
     async def _hmwa_content_policy_error_reply(self, e, event, source, session_entry, session_key, prepared):
         """An escaped safety-filter block: the same outcome as a refusal the agent stamps itself. The
         user's message stays in the chat as the greyed refused notice but leaves the model's replay
         (``_hmwa_retain_content_policy_refused_turn``); a replayed refused message re-trips the filter
         on every later turn. The reply is the refusal copy, not a /retry offer."""
-        store = self.async_session_store
         try:
             if prepared.message_text is not None and session_entry is not None:
                 recorded = await self._hmwa_record_input_once(event, session_entry, prepared)
                 # This input's own row on the live continuation, never the newest user turn: that can
                 # be an earlier exchange, a mid-turn correction, or sit on a parent compression closed.
-                located = await store.live_input_row(*recorded)
-                if located is None:
-                    logger.warning("content-policy refusal: no active row for the refused input in %s; "
-                                   "the chat may stay locked until the user runs /undo", session_entry.session_id)
-                else:
-                    await self._hmwa_retain_content_policy_refused_turn(
-                        located[0], session_key, located[1], source=source, event=event)
+                if not await self._hmwa_retain_refused_input(*recorded, session_key, source, event):
+                    logger.warning("content-policy refusal: no active row for the refused input in %s", session_entry.session_id)
+                if recorded[1]:     # also one that still waits to become a row
+                    await asyncio.to_thread(fabric_turn.take_back, self.session_store, recorded[0], [recorded[1]])
         except Exception:
             logger.debug("Failed to retain the refused user message after agent exception", exc_info=True)
         from agent.api_error_summary import ApiErrorSummaryMixin

@@ -532,7 +532,7 @@ def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
     class Store:
         rows: list = []
 
-        def append_input_once(self, _session_id, row):
+        def append_input_once(self, _session_id, row, now=True):
             if row["content"] == "two":
                 raise RuntimeError("the store is gone")
             self.rows.append(row)
@@ -701,15 +701,16 @@ def test_append_to_transcript_says_whether_the_row_is_in_the_store(tmp_path, mon
 
 
 def refuses_rows(monkeypatch, times):
-    """The store raises for the next *times* inputs it is given: it has them nowhere, not in its retry queue."""
-    give, left = SessionStore.append_input_once, [None] * times
+    """The next *times* sent messages that are given to the store are not taken: it has them nowhere, not in its retry
+    queue. The writer of the turn's result has the store itself."""
+    give, left = fabric_turn._write_held, [None] * times
 
-    def append(self, session_id, row):
+    def write(*args):
         if left:
             left.pop()
             raise RuntimeError("the store is gone")
-        return give(self, session_id, row)
-    monkeypatch.setattr(SessionStore, "append_input_once", append)
+        return give(*args)
+    monkeypatch.setattr(fabric_turn, "_write_held", write)
     return left.clear
 
 
@@ -885,10 +886,10 @@ def test_new_does_not_call_a_message_unsent_whose_row_is_being_written(tmp_path,
     removed the copy on disk and told the user to send it again."""
     writing, write, give = threading.Event(), threading.Event(), SessionStore.append_input_once
 
-    def held_up(self, session_id, row):
+    def held_up(self, session_id, row, **how):
         writing.set()
         write.wait(30)      # a hang guard: set below
-        return give(self, session_id, row)
+        return give(self, session_id, row, **how)
     monkeypatch.setattr(SessionStore, "append_input_once", held_up)
 
     async def steps(rig, store, _key, session_id, turn):
@@ -1046,7 +1047,7 @@ def test_a_message_noted_as_sent_by_a_gateway_that_died_is_sent_again(tmp_path, 
     chat(tmp_path, monkeypatch, steps)
 
 
-# ---- a look that fails is an answer of its own: nobody writes a row on it
+# ---- a look that fails: the row waits in the store's retry queue, which looks again before it writes
 
 
 def looks_fail(monkeypatch, times):
@@ -1097,9 +1098,9 @@ def test_a_later_turn_that_cannot_look_adds_no_second_row(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("times", [1, 99], ids=["the next look works", "no look works"])
-def test_a_message_with_no_copy_on_disk_is_not_added_on_a_failed_look(tmp_path, monkeypatch, times, caplog):
-    """The disk took no copy and the database cannot be read: the turn is answered, and a later try of the same turn
-    writes the row. When none can look, the gateway's record is without the message, and the log says so."""
+def test_a_message_with_no_copy_on_disk_is_written_once_after_failed_looks(tmp_path, monkeypatch, times):
+    """The disk took no copy and the database cannot be read: the turn is answered, and its message waits in the
+    store's retry queue, before its reply."""
     async def steps(rig, store, key, session_id, turn):
         (tmp_path / fabric_turn.WAITING_DIR).write_text("no folder")
         works = looks_fail(monkeypatch, times)
@@ -1107,9 +1108,9 @@ def test_a_message_with_no_copy_on_disk_is_not_added_on_a_failed_look(tmp_path, 
         assert result["final_response"] == "bought"
         await persisted(store, key, session_id, result)
         works()
-        want = [("user", "buy one ticket")] if times == 1 else []
-        assert stored(store, session_id) == [*want, ("assistant", "bought")]
-        assert ("is not added to its record" in caplog.text) is (times == 99)
+        store.append_to_transcript(session_id, {"role": "assistant", "content": "and a later row"})
+        assert stored(store, session_id) == [("user", "buy one ticket"), ("assistant", "bought"),
+                                             ("assistant", "and a later row")]
     chat(tmp_path, monkeypatch, steps)
 
 

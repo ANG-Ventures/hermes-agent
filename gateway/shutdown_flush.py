@@ -26,7 +26,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 from gateway import host_pin
 from hermes_dir_acl import make_user_dir
 from persistence.core.errors import PersistenceError
@@ -609,23 +609,35 @@ def transcript_spool_names(owner: str) -> bool:
     """Whether a spooled transcript message is the accepted input *owner* (``gateway_input_owner``, unique). Only a
     look: nothing is created, and a spool that cannot be read names nobody, as a row the database can take does
     not wait for it."""
+    return any(True for _ in _spooled_with(owner))
+
+
+def spooled_transcript(session_id: str) -> list[dict[str, Any]]:
+    """The transcript messages of *session_id* in the spool, in drop order. A look, as ``transcript_spool_names``."""
+    found = [(_spool_sort_key(payload, name), payload["data"]["message"]) for name, payload in _spooled_with(session_id)
+             if payload.get("session_key") == session_id and isinstance((payload.get("data") or {}).get("message"), dict)]
+    return [message for _key, message in sorted(found, key=lambda entry: entry[0])]
+
+
+def _spooled_with(text: str) -> Iterator[tuple[str, dict[str, Any]]]:
+    """``(file name, payload)`` of each spooled transcript message that holds *text* anywhere."""
     from hermes_constants import get_hermes_home
     fence_spool_lane()
     try:
         files = list((get_hermes_home() / "pending_messages").glob("pending-*.json"))
     except OSError as exc:
         logger.warning("The transcript spool cannot be read: %s", exc)
-        return False
+        return
     for path in files:
         if path in _REPLAYED_UNREMOVABLE:
             continue
         try:
-            text = path.read_text(encoding="utf-8-sig")
-            if owner in text and json.loads(text).get("reason") == TRANSCRIPT_CAP_DROP_REASON:
-                return True
-        except (OSError, ValueError, AttributeError):   # gone since the listing, or no payload
+            held = path.read_text(encoding="utf-8-sig")
+            payload = json.loads(held) if text in held else None
+        except (OSError, ValueError):   # gone since the listing, or no payload
             continue
-    return False
+        if isinstance(payload, dict) and payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
+            yield path.name, payload
 
 
 def drain_transcript_spool(session_id: str, replay, *, db_known_failing: bool = False) -> tuple[int, int]:
@@ -926,7 +938,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
     # Cap-dropped transcript payloads carry the full message dict keyed by session_id: replay it
     # directly (#78182). This handles spool files that were never drained before a restart.
     if payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
-        from gateway.session_transcript import transcript_append_kwargs
+        from gateway.session_transcript import transcript_append_kwargs, write_row
         data = payload.get("data", {}) or {}
         spooled_sid, message = data.get("session_id", ""), data.get("message")
         if not spooled_sid or not isinstance(message, dict):
@@ -942,10 +954,8 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
         try:
             fields = transcript_append_kwargs(spooled_sid, message, fallback_ts=payload.get("ts"))
             del fields["session_id"]
-            # Its row can be there: written, and the process ended before the file was removed.
-            owner = (message.get("display_metadata") or {}).get("gateway_input_owner")
-            if not owner or not persistence.messages.has_gateway_input_owner(spooled_sid, owner):
-                persistence.messages.append(spooled_sid, NewMessage(**fields))
+            write_row(persistence, spooled_sid, message,
+                      lambda session_id, _message: persistence.messages.append(session_id, NewMessage(**fields)))
         except Exception as exc:
             if is_row_rejection(exc):  # no retry can write it, so it must not hold the session back
                 _quarantine_spool_file(path, spooled_sid, exc)
