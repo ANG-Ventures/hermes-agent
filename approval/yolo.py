@@ -96,7 +96,8 @@ def clear_gateway_yolo(session_key: str, store: Any, arrival: int) -> bool:
 
 def off_status(session_key: str, store: Any) -> str:
     """The ``gateway.yolo`` message that is true of a chat whose bypass reads as off."""
-    doubt = store.yolo_off_doubt(session_key) if store is not None else ""
+    ask = getattr(store, "yolo_off_doubt", None)  # None: no store, or one that keeps no records
+    doubt = ask(session_key) if ask is not None else ""
     return {"unread": "status_unread", "unsaved": "disabled_unsaved"}.get(doubt, "status_off")
 
 
