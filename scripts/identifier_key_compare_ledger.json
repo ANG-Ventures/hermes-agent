@@ -57,6 +57,11 @@
   }
  ],
  "sites": {
+  "hermes_cli/kanban_records_landing.py::PrStates.repo_exists::fold::slug::return slug.lower() in {key.rpartition(\"#\")[0] for key in self.known}": {
+   "verdict": "kept",
+   "why": "GitHub owner/repository names are case-insensitive; the PR states file is keyed by lower-cased owner/repo#N",
+   "where": "hermes_cli/kanban_records_landing.py:65 PrStates.repo_exists"
+  },
   "hermes_cli/kanban_worktree_port.py::read_overrides::fold::slug::out[slug.lower()] = (val.get(\"*\"), {h.lower(): p for h, p in val.items() if h != \"*\"})": {
    "verdict": "kept",
    "why": "GitHub owner/repository names are case-insensitive; mirror override keys intentionally share GitHub identity semantics.",

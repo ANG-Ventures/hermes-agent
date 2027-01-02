@@ -5,6 +5,8 @@ The steps run as real child processes on a real copy; only the PR states come fr
 import argparse
 import json
 import os
+import sys
+import venv
 
 import pytest
 
@@ -91,7 +93,7 @@ def test_both_modes_release_the_same_children_and_the_undo_is_whole(board, rehea
     assert on == f"kept as after-merge, released (parent_closed_without_pr), {to_ready}"
     assert told(said, old, held)[1:] == ("kept as derived-from, child blocked -> ready (promoted)",
                                          "rewritten to after-merge, released (legacy), child blocked -> ready (promoted)")
-    assert "ok: differences=0 named=0 not_undone=0" in said
+    assert "ok: differences=0 named=0 not_undone=0 unread=0" in said
     assert "on: rows written:" in said and "task_link_releases +3" in said
     assert "changed: 3 released edges, 3 release rows" in said
 
@@ -120,7 +122,7 @@ def test_named_differences_are_listed_and_pass(board, rehearse, tmp_path):
     assert rc == 0, said
     assert f"difference the design names: {child}: {rehearsal.MORE_PRS}" in said
     assert f"difference the design names: {held}: {rehearsal.LOST_EDGE}" in said
-    assert "ok: differences=0 named=2 not_undone=0" in said
+    assert "ok: differences=0 named=2 not_undone=0 unread=0" in said
     assert not list(tmp_path.glob("*landing-rehearsal*"))
 
 
@@ -134,8 +136,38 @@ def test_an_unreadable_record_is_a_difference_nothing_names(board, rehearse, tmp
     assert f"DIFFERENCE: {child}: off: ready, on: todo; {parent} holds it only with 'on'" in said and "REFUSED" in said
 
 
-def board_of(edges, status, releases=(), released_before=()):
-    return rehearsal.Board(dict(edges), dict.fromkeys(releases, "merged"), status, frozenset(released_before))
+def test_the_steps_run_on_a_python_without_packages(rehearse, tmp_path, monkeypatch):
+    """A PM install: the interpreter is bare, and only this process's import path has the dependencies."""
+    venv.create(tmp_path / "bare", symlinks=os.name != "nt")
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "bare" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")))
+    rc, said = rehearse({})
+    assert rc == 0, said
+
+
+def test_a_bare_number_gate_is_resolved_from_the_file(board, rehearse, tmp_path, monkeypatch):
+    """Its repo is one the file has a PR of; GitHub is not asked."""
+    asked = tmp_path / "gh-asked"
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "gh").write_text(f"#!/bin/sh\necho \"$@\" >> '{asked}'\nexit 1\n")
+    (tmp_path / "bin" / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    card = kb.create_task(board, title="waits", body="Work in ANG-Ventures/hermes-agent", assignee="daedalus")
+    assert kb.block_task(board, card, reason="Wait for #12 to merge", kind="needs_input")
+    rc, said = rehearse({f"{REPO}12": "MERGED"})
+    assert rc == 0, said
+    assert said.count(f"cards the PR gate acted on: {card} unblocked") == 2
+    assert not asked.exists()
+
+
+def test_a_pr_state_it_does_not_have_is_not_an_ok(board, rehearse):
+    child_of(board, _parent_with_pr(board, f"{URL}5"))
+    rc, said = rehearse({})
+    assert rc == 2 and f"NOT READ, so neither mode could act on them: {REPO.lower()}5" in said
+    assert "INCOMPLETE: differences=0 named=0 not_undone=0 unread=1" in said
+
+
+def board_of(edges, status, releases=(), released_before=(), closed=()):
+    return rehearsal.Board(dict(edges), dict.fromkeys(releases, "merged"), status, frozenset(released_before), frozenset(closed))
 
 
 def test_only_a_longer_wait_is_named():
@@ -149,6 +181,28 @@ def test_only_a_longer_wait_is_named():
     assert set(early.unnamed) == {"c"} and not early.named
     status_only = rehearsal.compare(before, before, board_of({edge: "after-merge"}, freed), fewer, fewer)
     assert status_only.unnamed == {"c": "off: todo, on: ready"}
+
+
+def test_triage_is_named_only_when_the_extra_pr_sent_it_there():
+    edge = ("p", "c")
+    before = board_of({edge: "after-merge"}, {"c": "todo"})
+    fewer, more = {"p": ["o/r#1"]}, {"p": ["o/r#1", "O/r#2"]}
+    for closed, named in (((), False), ([("c", "p", "o/r#1")], False), ([("c", "p", "o/r#2")], True)):
+        on = board_of({edge: "after-merge"}, {"c": "triage"}, closed=closed)
+        for off in (before, board_of({edge: "derived-from"}, {"c": "ready"})):
+            assert bool(rehearsal.compare(before, off, on, fewer, more).named) is named
+
+
+def test_a_named_difference_excuses_nothing_else_of_the_card():
+    edge, other = ("p", "c"), ("q", "c")
+    before = board_of({edge: "after-merge", other: "blocks"}, {"c": "todo"})
+    off = board_of({edge: "derived-from", other: "blocks"}, {"c": "ready"})
+    diff = rehearsal.compare(before, off, before, {"p": []}, {"p": ["o/r#2"]})
+    assert set(diff.named) == {"c"} and rehearsal.not_undone(off, before, before, diff) == []
+    lost = board_of({edge: "after-merge"}, {"c": "todo"})
+    assert rehearsal.not_undone(off, before, lost, diff) == ["edge q -> c: expected blocks, undone None"]
+    moved = board_of(before.edges, {"c": "done"})
+    assert rehearsal.not_undone(off, before, moved, diff) == ["card c: expected todo, undone done"]
 
 
 def _symlink(tmp_path, monkeypatch):

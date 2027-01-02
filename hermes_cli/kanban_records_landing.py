@@ -53,23 +53,24 @@ class PrStates:
         self.path, self.offline = path, offline
         self.known = parse_states(path.read_text(encoding="utf-8-sig"))
 
-    def _entry(self, repo: str, number: int) -> Optional[dict]:
+    def pr(self, repo: str, number: int) -> Optional[dict]:
         key = f"{repo}#{number}".lower()
-        if key not in self.known and not self.offline:
-            self.known[key] = gate.query_pr(repo, number)
+        if key not in self.known:   # kept as unreadable too: the run must say what it did not know
+            self.known[key] = None if self.offline else gate.query_pr(repo, number)
             self._keep()
-        return self.known.get(key)
+        return self.known[key]
+
+    def repo_exists(self, slug: str) -> bool:
+        """``offline``: what a bare ``#N`` may mean. GitHub is not asked, so a repo is one the file has a PR of."""
+        return slug.lower() in {key.rpartition("#")[0] for key in self.known}
 
     def _keep(self) -> None:
         self.path.write_text(json.dumps(self.known, indent=1, sort_keys=True), encoding="utf-8")
 
-    def pr(self, repo: str, number: int) -> Optional[dict]:
-        return self._entry(repo, number)
-
     def thread(self, repo: str, number: int) -> Optional[dict]:
         from hermes_cli.kanban_superseded_open import pr_thread
 
-        entry = self._entry(repo, number)
+        entry = self.pr(repo, number)
         if entry is None:
             return None
         if "thread" not in entry:
@@ -115,6 +116,8 @@ def _step(spec: dict) -> dict[str, Any]:
         if spec["step"] == "open":
             return {}
         states = PrStates(Path(spec["states"]), offline=spec["offline"])
+        if states.offline:
+            gate.repo_exists = states.repo_exists   # ty: ignore[invalid-assignment]  -- this process is the one sweep, nothing else
         return _sweep(conn, states, spec["now"], spec["failure_limit"])
 
 
@@ -133,6 +136,7 @@ class Board:
     releases: dict[Edge, str]
     status: dict[str, str]
     released_before: frozenset[str] = frozenset()   # cards with an ``after_merge_released`` event
+    closed: frozenset[tuple[str, str, str]] = frozenset()   # child, parent, PR: sent to triage because it closed unmerged
 
     def gates(self, edge: Edge) -> bool:
         return self.edges.get(edge) == kb.LINK_KIND_AFTER_MERGE and edge not in self.releases
@@ -146,54 +150,63 @@ def read_board(path: Path) -> Board:
                 "SELECT parent_id, child_id, released_why FROM task_link_releases WHERE substr(released_why,1,7) != 'shadow:'")},
             dict(tuple(row) for row in conn.execute("SELECT id, status FROM tasks")),
             frozenset(row[0] for row in conn.execute(
-                "SELECT DISTINCT task_id FROM task_events WHERE kind='after_merge_released'")))
+                "SELECT DISTINCT task_id FROM task_events WHERE kind='after_merge_released'")),
+            frozenset((row[0], told["parent"], pr.lower()) for row in conn.execute(
+                "SELECT task_id, payload FROM task_events WHERE kind='after_merge_prerequisite_closed'")
+                for told in (json.loads(row[1]),) for pr in told["prs"]))
 
 
 @dataclass
 class Difference:
     named: dict[str, str] = field(default_factory=dict)      # card -> which difference of the design it is
     unnamed: dict[str, str] = field(default_factory=dict)    # card -> what differs
+    held: set[Edge] = field(default_factory=set)             # the edges of a named card that only ``on`` still waits for
 
 
 def compare(before: Board, off: Board, on: Board, refs_off: dict, refs_on: dict) -> Difference:
     """Every card that ends in another status, or behind another gate, in the two modes."""
-    def more_prs(parent: str) -> bool:
-        old, new = refs_off.get(parent), refs_on.get(parent)
-        return old is not None and new is not None and {pr.lower() for pr in old} < {pr.lower() for pr in new}
+    def more_prs(parent: str) -> set[str]:
+        old, new = ({pr.lower() for pr in refs.get(parent) or ()} for refs in (refs_off, refs_on))
+        return new - old if refs_off.get(parent) is not None and old < new else set()
 
     out = Difference()
     edges = {e for e in off.edges.keys() | on.edges.keys() if off.gates(e) != on.gates(e)}
     cards = {c for _, c in edges} | {c for c in off.status.keys() | on.status.keys() if off.status.get(c) != on.status.get(c)}
+    # The sweep's own event says which PR sent a card to triage: only one that ``on`` alone knows explains it.
+    triaged = {c for c, p, pr in on.closed - before.closed if on.gates((p, c)) and pr in more_prs(p)}
     for card in sorted(cards):
-        differ = [e for e in edges if e[1] == card]
-        if differ:
-            # ``on`` may only hold what ``off`` lets go.
-            named = MORE_PRS if all(on.gates(e) and more_prs(e[0]) for e in differ) else ""
-        elif on.status.get(card) == "triage" and any(more_prs(p) for p, c in before.edges if c == card):
-            named = MORE_PRS   # held in both, and with ``on`` the extra PR was closed unmerged
-        elif (before.status.get(card) == on.status.get(card) == "blocked" and card in before.released_before
+        differ = {e for e in edges if e[1] == card}
+        named, was, now = "", before.status.get(card), on.status.get(card)
+        if now == "triage" and now != off.status.get(card):
+            explained = card in triaged
+        else:
+            explained = bool(differ) and now in (was, off.status.get(card))
+        # ``on`` may only hold what ``off`` lets go.
+        if explained and all(on.gates(e) and more_prs(e[0]) for e in differ):
+            named = MORE_PRS
+        elif (not differ and was == now == "blocked" and card in before.released_before
                 and not any(c == card for _, c in on.releases)):
             named = LOST_EDGE
-        else:
-            named = ""
         if named:
             out.named[card] = named
+            out.held |= differ
         else:
-            out.unnamed[card] = (f"off: {off.status.get(card)}, on: {on.status.get(card)}"
+            out.unnamed[card] = (f"off: {off.status.get(card)}, on: {now}"
                                  + "".join(f"; {p} holds it only with '{'on' if on.gates((p, c)) else 'off'}'"
                                            for p, c in sorted(differ)))
     return out
 
 
-def not_undone(off: Board, undone: Board, skip: set[str]) -> list[str]:
-    """What still tells the ``on`` copy from the ``off`` copy after ``landing-undo``."""
-    edges = [f"edge {p} -> {c}: off {off.edges.get((p, c))}, undone {undone.edges.get((p, c))}"
-             for p, c in sorted(off.edges.keys() | undone.edges.keys())
-             if c not in skip and off.edges.get((p, c)) != undone.edges.get((p, c))]
-    return edges + [f"card {c}: off {off.status.get(c)}, undone {undone.status.get(c)}"
-                    for c in sorted(off.status.keys() | undone.status.keys())
-                    if c not in skip and off.status.get(c) != undone.status.get(c)] + [
-                        f"release row {p} -> {c}" for p, c in sorted(undone.releases)]
+def not_undone(off: Board, on: Board, undone: Board, diff: Difference) -> list[str]:
+    """What still tells the ``on`` copy from the ``off`` copy after ``landing-undo``. Where the design names a difference,
+    that edge and that card's status must be as ``on`` left them; everything else of the card as with ``off``."""
+    edges = {**off.edges, **{e: on.edges[e] for e in diff.held}}
+    status = {**off.status, **{c: on.status[c] for c in diff.named}}
+    return [f"edge {p} -> {c}: expected {edges.get((p, c))}, undone {undone.edges.get((p, c))}"
+            for p, c in sorted(edges.keys() | undone.edges.keys()) if edges.get((p, c)) != undone.edges.get((p, c))] + [
+                f"card {c}: expected {status.get(c)}, undone {undone.status.get(c)}"
+                for c in sorted(status.keys() | undone.status.keys()) if status.get(c) != undone.status.get(c)] + [
+                    f"release row {p} -> {c}" for p, c in sorted(undone.releases)]
 
 
 def rows_written(before: Path, after: Path) -> dict[str, str]:
@@ -262,9 +275,10 @@ class _Rehearsal:
         spec, answer = home / "step.json", home / "answer.json"
         spec.write_text(json.dumps({**self.spec, "step": step}), encoding="utf-8")
         env = {k: v for k, v in os.environ.items() if not k.startswith("HERMES_KANBAN_")}
-        env.update(HERMES_HOME=str(home), HERMES_KANBAN_SANDBOX="1", PYTHONPATH=project_root_str())
-        if self.offline:   # a bare ``#N`` makes the PR gate ask GitHub whether its repo exists
-            env.update(dict.fromkeys(("HTTPS_PROXY", "https_proxy"), "http://127.0.0.1:1"))
+        # PM's Python has no packages of its own, and ``hermes_bootstrap`` looks for the dependency environment under
+        # the home, which here is a throwaway one: the child gets the import path this process runs on.
+        path = os.pathsep.join([project_root_str(), *(p for p in sys.path if os.path.isabs(p))])
+        env.update(HERMES_HOME=str(home), HERMES_KANBAN_SANDBOX="1", PYTHONPATH=path)
         done = subprocess.run([sys.executable, "-P", "-m", "hermes_cli.kanban_records_landing", str(spec), str(answer)],
                               env=env, cwd=project_root_str(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               encoding="utf-8", errors="replace", timeout=_STEP_TIMEOUT_S, check=False)
@@ -318,8 +332,6 @@ def _rehearse(source: Path, run: _Rehearsal) -> int:
         acted = ", ".join(f"{t} {a}" for t, a in answer["gates"].items() if a in ("unblocked", "closed_unmerged")) or "none"
         print(f"{mode}: promoted {answer['promoted']}; cards the PR gate acted on: {acted}")
         print(f"{mode}: rows written: " + (", ".join(f"{t} {n}" for t, n in wrote[mode].items()) or "none"))
-    for (parent, child), why in sorted(on.releases.items()):
-        print(f"on: task_link_releases {parent} -> {child}: {why}")
 
     diff = compare(before, off, on, refs_off, refs_on)
     for card, why in diff.named.items():
@@ -330,17 +342,21 @@ def _rehearse(source: Path, run: _Rehearsal) -> int:
         print("UNREADABLE: with 'on' the after-merge releases of this board cannot be read")
 
     print(f"landing-undo on the 'on' copy: {run.run('on', 'undo', 'off')['said']}")
-    left = not_undone(off, read_board(run.board("on")), set(diff.named))
+    left = not_undone(off, on, read_board(run.board("on")), diff)
     for what in left:
         print(f"NOT UNDONE: {what}")
     bad = bool(diff.unnamed or left or answers["on"]["unreadable"])
-    print(f"{'REFUSED' if bad else 'ok'}: differences={len(diff.unnamed)} named={len(diff.named)} not_undone={len(left)}")
-    return int(bad)
+    unread = [pr for pr, state in states.items() if state is None]
+    if unread:
+        print(f"NOT READ, so neither mode could act on them: {', '.join(unread)}")
+    print(f"{'REFUSED' if bad else 'INCOMPLETE' if unread else 'ok'}: differences={len(diff.unnamed)} "
+          f"named={len(diff.named)} not_undone={len(left)} unread={len(unread)}")
+    return 1 if bad else 2 if unread else 0
 
 
 @contextlib.contextmanager
-def _work_dir(source: Path, parent: Optional[Path], keep: bool) -> Iterator[Path]:
-    prefix, where = f"{source.name}.landing-rehearsal-", parent or source.parent
+def _work_dir(source: Path, keep: bool) -> Iterator[Path]:
+    prefix, where = f"{source.name}.landing-rehearsal-", source.parent
     if not keep:
         with tempfile.TemporaryDirectory(prefix=prefix, dir=where, ignore_cleanup_errors=True) as work:
             yield Path(work).resolve()
@@ -353,11 +369,11 @@ def _work_dir(source: Path, parent: Optional[Path], keep: bool) -> Iterator[Path
 
 
 def cmd(args: argparse.Namespace) -> int:
-    """0: the modes agree and the undo is whole. 1: they do not. 2: nothing was compared."""
+    """0: the modes agree and the undo is whole. 1: they do not. 2: nothing was compared, or a PR state is missing."""
     try:
         source = args.db.expanduser().resolve(strict=True)
         refuse_live(args.db.expanduser())
-        with _work_dir(source, args.work_dir, args.keep) as work:
+        with _work_dir(source, args.keep) as work:
             return _rehearse(source, _Rehearsal(work, args.pr_states))
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"landing-rehearse: {exc}", file=sys.stderr)
@@ -368,10 +384,10 @@ def setup_parser(sub: Any) -> None:
     p = sub.add_parser("landing-rehearse", help="Before records.landing goes to 'on': run the landing sweeps of one dispatcher "
                                                 "tick on a copy of a board with the switch off and on, and compare. Exit 1 "
                                                 "when a card ends differently")
-    p.add_argument("--db", type=Path, required=True, metavar="COPY", help="A copy of a board file; it is only read. A live board is refused")
+    p.add_argument("--db", type=Path, required=True, metavar="COPY", help="A copy of a board file; it is only read. The working copies go beside it, "
+                                                                        "five times its size. A live board is refused")
     p.add_argument("--pr-states", type=Path, metavar="FILE",
                    help='Read no GitHub: JSON {"owner/repo#N": "OPEN"|"CLOSED"|"MERGED"|null}, or a pr-states.json that --keep left')
-    p.add_argument("--work-dir", type=Path, metavar="DIR", help="Where the working copies go, five times the size of the board (default: beside COPY)")
     p.add_argument("--keep", action="store_true", help="Keep the working copies and the PR states that were read")
     p.set_defaults(records_run=cmd)
 
