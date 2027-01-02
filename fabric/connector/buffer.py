@@ -237,6 +237,16 @@ class Buffer:
     def get(self, buffer_id: str) -> Optional[Entry]:
         return self._entries.get(buffer_id)
 
+    def rewrite(self, entry: Entry, event: Mapping[str, Any]) -> None:
+        """Keep *event* in place of what *entry* held. A file that refuses the write has the old one still, for the
+        next start; this process has the new one."""
+        entry.event = event
+        try:
+            with self._db:
+                self._db.execute("UPDATE entry SET event = ? WHERE id = ?", (json.dumps(event), int(entry.buffer_id)))
+        except sqlite3.OperationalError as refused:
+            logger.warning("connector: event %s stays as it was in %s: %s", entry.buffer_id, self.path, refused)
+
     def ack(self, buffer_id: str) -> bool:
         """Forget an entry its chat's host has taken. False for an id that is not held (a repeated ack)."""
         if self._entries.pop(buffer_id, None) is None:

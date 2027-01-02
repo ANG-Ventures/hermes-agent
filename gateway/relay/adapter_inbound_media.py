@@ -22,10 +22,12 @@ async def localize_inbound_media(event, get_media_client) -> None:
         types = list(getattr(event, "media_types", None) or []) + [""] * len(urls)
         names = list(getattr(event, "media_filenames", None) or []) + [""] * len(urls)
         flags = pad_inline_flags(event)
+        # From a sealed link (a Discord holder): each file's SHA-256, "" for one it did not name. None: another relay.
+        sealed = getattr(event, "_relay_media_sha256", None)
         client = get_media_client()
         localized: list[tuple[str, str, str, Optional[bool]]] = []
         here: dict[str, str] = {}   # a file's address -> where it is now; one that is lost is in neither
-        for url, mime, name, inlined in zip(urls, types, names, flags):
+        for url, mime, name, inlined, sha256 in zip(urls, types, names, flags, sealed or [""] * len(urls)):
             if not isinstance(url, str) or not url:
                 continue
             if client is None:
@@ -35,12 +37,17 @@ async def localize_inbound_media(event, get_media_client) -> None:
                     localized.append((url, mime, name, inlined))
                     here[url] = url
                 continue
+            if sealed is not None and not sha256 and "/relay/media/" in url:
+                logger.error("relay media: the holder named no SHA-256 for a file, which is not taken. It is of an "
+                             "older version: update the gateway and the holder together")
+                continue
             # The path is a random temp name; the original name rides beside it.
-            got = await client.download_with_name(url, suggested_name=name or None)
+            got = await client.download_with_name(url, suggested_name=name or None,
+                                                  **({"sha256": sha256, "mime": mime} if sha256 else {}))
             if got:
                 localized.append((got[0], mime, got[1], inlined))
                 here[url] = got[0]
-            elif not client.is_relay_media_url(url):
+            elif not sha256 and not client.is_relay_media_url(url):
                 # A public URL still has value as a URL; a dead re-host does not.
                 localized.append((url, mime, name, inlined))
                 here[url] = url

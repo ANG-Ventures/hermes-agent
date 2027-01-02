@@ -736,7 +736,7 @@ On the link to the in-repo connector (`fabric/connector`, the Discord holder) bo
 socket (`gateway/relay/link_seal.py`). A bearer is good for 300 s and any number of uses, and the gateway shows it to
 whoever listens on the port it dials, so a bearer alone opens no link there. After a good upgrade:
 
-1. connector: `{"type": "link_challenge", "nonce": …}`
+1. connector: `{"type": "link_challenge", "nonce": …, "version": 2}`. A connector that names no version is an older one.
 2. gateway, within 10 s: `{"type": "link_proof", "nonce": …, "link": …, "proof": …}`. `link` is the TCP connection as the
    gateway sees it, `<its address>><the address it dialled>`, or `forwarded` (`platforms.discord.holder.forwarded`).
 3. connector: `{"type": "link_proven", "proof": …}`, when the proof is good and `link` is what the connector sees too.
@@ -750,7 +750,17 @@ seal ends the link.
 
 The connector closes 4401 for a proof of another secret, and 4408 for none in time, one of another connection, or a line
 without a good seal, and logs each. The gateway retries after any of them: whoever took the port can send any close
-code. Nothing is encrypted: on a `forwarded` link, a program that passes the whole socket on can read it and cut it.
+code.
+
+Files do not pass the socket (`/relay/media`, §4), so the sealed line names each by its SHA-256 (hex): `sha256` in a
+`send_media` action whose `source_url` is an upload (sent on every relay link; a connector that does not know it can
+ignore it), and in each entry of an inbound event's `media` array. The side that
+takes the file refuses other bytes, and refuses a file named without it. The name and type it uses are the line's, not
+the HTTP answer's. The gateway uploads only while the link is proven, and only to a connector whose `descriptor` frame
+has `"link_version": 2` or higher: the challenge's `version` has no seal, and one that does not check files is sent text
+only. A connector names the files of messages it kept from before version 2 when it starts.
+
+Nothing is encrypted: on a `forwarded` link, a program that passes the whole socket on can read it and cut it.
 
 This is the **channel** authenticator — distinct from platform crypto, which the
 relay path still sheds entirely (§6). The gateway holds zero platform secrets;

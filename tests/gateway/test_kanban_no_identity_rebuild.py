@@ -365,6 +365,27 @@ def test_a_resumed_import_lists_a_board_whose_counter_only_its_checkpoint_has(re
         assert bw.BoomerangWakeState().retries(tid) == 1
 
 
+def test_a_resumed_import_lists_a_board_whose_open_claim_only_its_rows_have(request):
+    """As above, for a helper that still runs and for a report still to send: no file has them, only the board's rows."""
+    board = request.getfixturevalue("rig")
+    running, reported = _named_board("ops"), _named_board("lab")
+    state = bw.BoomerangWakeState()
+    still = _claim_on(board, "ops", running, 2)
+    for claim in (_claim_on(board, "ops", running), still, _claim_on(board, "lab", reported)):
+        assert state.claim(claim["key"], claim)
+        if claim is not still:
+            state.update_claim(claim["key"], state="terminal", outcome="approve")
+    report = dict(claim_key=claim["key"], parts=["turn"], turn="undelivered")
+    state.update_claim(claim["key"], state="terminal", handback=("report", report))
+    assert still["key"] in state.claims() and set(state.handbacks()) == {"report"}
+    board.sql("DELETE FROM boomerang_imports")
+    board.sql("DELETE FROM wake_checkpoints")
+    state.path.unlink()
+    for _ in range(2):   # the import, and a start after it
+        fresh = bw.BoomerangWakeState()
+        assert still["key"] in fresh.claims() and set(fresh.handbacks()) == {"report"}
+
+
 def test_a_failed_claim_on_a_named_board_spends_no_retry(request):
     """An older counter of the card is on ``default``: what a claim spends is still written with the claim."""
     import pytest

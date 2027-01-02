@@ -16,6 +16,7 @@ import pytest
 from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_headroom as kh
 from hermes_cli import kanban_home_files as khf
+from hermes_cli import kanban_move_fit as fitness
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli.fleet_placement import placement
 
@@ -117,7 +118,7 @@ def test_a_move_judges_the_new_home_by_the_state_it_was_sent(homes):
     (moved / "state").mkdir()
     (moved / "state" / "fleet-roles-runtime.json").write_text("{its own, damaged", encoding="utf-8")
     use(moved)
-    with kco._fleet_as_sent(moved, "tok") as fleet:
+    with fitness._fleet_as_sent(moved, "tok") as fleet:
         assert [(h.name, h.state) for h in kwp.read_pool(fleet).pool_hosts] == [("ace-ai", "draining")]
 
 
@@ -178,14 +179,14 @@ def test_a_move_is_refused_before_it_starts_when_the_new_home_would_book_outside
     use(moved)
     kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=0))     # before a move: no origin
     (moved / "config.yaml").write_text("", encoding="utf-8")                           # allocd is off by default
-    asked = kco.fit(moved)
+    asked = fitness.fit(moved)
     assert asked["pool_off"] == "" and "kanban.placement.allocd is off" in asked["guest_off"]
     old = {"host": "the-studio", "commit": "1" * 40, "pool_hosts": 1, "problems": []}
     new = {"host": "gpu", "commit": "1" * 40, "pool_hosts": 1, "pool_off": "", "problems": []}
     with pytest.raises(kco.MoveRefused, match="would place no card once the board is there: kanban.placement.allocd"):
-        kco._refuse_unfit(old, {**new, "guest_off": asked["guest_off"]})
-    kco._refuse_unfit(old, {**new, "guest_off": ""})
-    kco._refuse_unfit({**old, "host": "gpu"}, {**new, "host": "the-studio", "guest_off": asked["guest_off"]},
+        fitness.refuse_unfit(old, {**new, "guest_off": asked["guest_off"]})
+    fitness.refuse_unfit(old, {**new, "guest_off": ""})
+    fitness.refuse_unfit({**old, "host": "gpu"}, {**new, "host": "the-studio", "guest_off": asked["guest_off"]},
                       "the-studio")                                                     # home again: its own ledger
 
 

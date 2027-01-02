@@ -16,7 +16,7 @@ import sys
 
 from gateway.config import Platform, load_gateway_config
 from gateway.relay import relay_connection_auth
-from gateway.relay.holder_switch import discord_holder, keep_secret_private
+from gateway.relay.holder_switch import NOWHERE, discord_holder, keep_secret_private
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_constants import get_hermes_home
 
@@ -31,7 +31,8 @@ async def hold() -> int:
     config = load_gateway_config()
     holder, discord = discord_holder(), config.platforms.get(Platform.DISCORD)
     if holder is None or discord is None:
-        if discord is not None and discord.enabled and discord.extra.get("connection", "local") != "local":
+        if discord is not None and (discord.extra.get(NOWHERE) or (
+                discord.enabled and discord.extra.get("connection", "local") != "local")):
             return 2  # load_gateway_config logged the reason
         print("platforms.discord.connection is not holder, or Discord is off: nothing to do")
         return 0
