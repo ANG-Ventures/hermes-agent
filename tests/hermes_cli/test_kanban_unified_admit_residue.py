@@ -18,6 +18,7 @@ import pytest
 
 from gateway import kanban_gate_tick as kgt
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_board_ref import swept
 from hermes_cli.fleet_placement import admission as ad
 from hermes_cli.fleet_placement import alloc_client
 from hermes_cli.fleet_placement import placement
@@ -164,7 +165,7 @@ def test_failed_demand_publish_is_logged_and_retried_next_tick(board, door, monk
 
 def test_unreadable_board_is_logged_not_silently_dropped(board, door, caplog):
     def connect(board=None):
-        if board == "broken":
+        if board.slug == "broken":
             raise RuntimeError("database disk image is malformed")
         return kb.connect()
 
@@ -182,8 +183,8 @@ def test_quarantined_or_unopenable_board_is_zero_demand_and_not_reopened(board, 
     opened = []
 
     def connect(board=None):
-        opened.append(board)
-        if board == "broken":
+        opened.append(board.slug)
+        if board.slug == "broken":
             raise RuntimeError("file is not a database")
         return kb.connect()
 
@@ -195,7 +196,7 @@ def test_quarantined_or_unopenable_board_is_zero_demand_and_not_reopened(board, 
     assert "quarantined" not in opened
     opened.clear()
     with pytest.raises(RuntimeError):
-        b._tick_connect(board="broken")                                # an earlier probe this tick hit it
+        b._tick_connect(board=next(swept([{"slug": "broken"}])))       # an earlier probe this tick hit it
     assert b.publish_demand([{"slug": "default"}, {"slug": "broken"}]) == 2
     assert opened == ["broken", "default"]                             # not re-opened by the demand read
     door.clear()

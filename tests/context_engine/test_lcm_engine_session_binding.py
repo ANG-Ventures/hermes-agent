@@ -110,30 +110,35 @@ def test_a_session_without_an_engine_is_stored_under_its_own_id(build, caplog):
     assert stored() == {A: texts(chat("a", 5)), B: texts(chat("b", 5))}
 
 
-def test_a_turn_end_does_not_take_the_one_call_engine_of_another_turn_end(build, monkeypatch):
-    """Two turn ends of one session without an engine: the second has its engine when the first closes its own."""
+def test_two_turn_ends_of_a_session_without_an_engine_store_each_message_once(build, monkeypatch):
+    """The host leaves a turn-end hook that is too slow running and ends the session's next turn beside it. The second
+    one starts here when the first knows what to store and has not stored it yet."""
+    from plugins.context_engine import lcm
     from plugins.context_engine.lcm.engine import LCMEngine
     build(B)
-    ingest, engines = LCMEngine.ingest, []
-    second_has_its_engine, first_is_over = threading.Event(), threading.Event()
+    store, rows_to_store, second_has_no_engine = lcm._store_without_engine, LCMEngine._rows_to_store, threading.Event()
     second = threading.Thread(target=contextvars.copy_context().run, args=(fire_turn_end, A, chat("a", 4)))
 
-    def paused(engine, messages):
-        engines.append(engine)
-        if len(engines) == 1:
-            second.start()
-            assert second_has_its_engine.wait(30)
-        else:
-            second_has_its_engine.set()
-            assert first_is_over.wait(30)
-        ingest(engine, messages)
+    def noted(*args, **kwargs):
+        if threading.current_thread() is second:  # it did not take the engine the first turn end is about to close
+            second_has_no_engine.set()
+        store(*args, **kwargs)
 
-    monkeypatch.setattr(LCMEngine, "ingest", paused)
+    def paused(engine, *args, **kwargs):
+        rows = rows_to_store(engine, *args, **kwargs)
+        if second.ident is None:
+            second.start()
+            assert second_has_no_engine.wait(30)
+            second.join(1)
+        return rows
+
+    monkeypatch.setattr(lcm, "_store_without_engine", noted)
+    monkeypatch.setattr(LCMEngine, "_rows_to_store", paused)
     fire_turn_end(A, chat("a", 2))
-    first_is_over.set()
     second.join(30)
-    assert len(engines) == 2 and engines[0] is not engines[1]
+    assert second_has_no_engine.is_set() and not second.is_alive()
     assert stored() == {A: texts(chat("a", 4))}
+    assert not lcm._TURN_END_LOCKS
 
 
 def test_a_gateway_turn_without_an_engine_is_found_by_its_lane(build):
@@ -160,6 +165,20 @@ def test_the_built_in_compressor_does_not_make_a_session_without_an_engine_store
     for n in (8, 10, 12):
         fire_turn_end(A, [summary, *chat("a", n)[4:]])
     assert sorted(stored()[A]) == sorted([*texts(chat("a", 12)), "a summary"])
+
+
+@pytest.mark.parametrize("with_id", [(), ("user",)])
+def test_messages_without_an_id_are_not_stored_again_every_turn(build, caplog, with_id):
+    """After the built-in compressor has shortened such a history, nothing says which of it is stored."""
+    def sent(messages):
+        return [m if m["role"] in with_id else {k: v for k, v in m.items() if k != MESSAGE_UID} for m in messages]
+
+    build(B)
+    fire_turn_end(A, sent(chat("a", 6)))
+    for n in (8, 10, 12):
+        fire_turn_end(A, sent([{"role": "assistant", "content": "a summary"}, *chat("a", n)[4:]]))
+    assert stored().get(A, []) == [m["content"] for m in chat("a", 12) if m["role"] in with_id]
+    assert caplog.text.count("messages have no host id") == 1
 
 
 def test_what_has_no_engine_on_purpose_is_not_stored(build):

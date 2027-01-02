@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.message_metadata import OVERSIZED_USER_PROMPT
+from fabric.session import stub
 from fabric.session.deliveries import left_to_run
 from gateway import fabric_turn, host_pin
 from gateway.config import GatewayConfig
@@ -47,12 +48,9 @@ LOOKS_FAIL_LATE = "written, then unread"
 #: What the user sees in the cases that go wrong, by the number the limit has in the document.
 LIMITS = {
     1: "its row waited in memory for a database that took none: the gateway's record never has the message",
-    2: "it had not begun on the old computer and the new one is not sent it: no answer, and nobody is told",
     3: "the platform delivers it again and it runs again, on the new computer or in the gateway: done twice",
-    4: "the record did not say that the old computer was sent it, so the new one is sent it too: done twice",
-    5: "the look for its row found none though it is there or waits: the model reads the message twice",
+    5: "the platform delivers it again and it runs in the gateway, which looks for no row: the model reads it twice",
     6: "its row could not be found to take it out: the refused or too long text is sent to the model again",
-    7: "the error reply could not look for its row and wrote none: the model never reads the message",
 }
 
 
@@ -71,7 +69,8 @@ class Faults(set):
     def __init__(self, monkeypatch, store):
         kind = type(store.persistence.messages)
         for fault, names in {"reads": ("has_gateway_input_owner", "gateway_input_owner_row"),
-                             "writes": ("append", "deactivate_message", "retain_refused_turn_for_display")}.items():
+                             "writes": ("append", "append_unless_input_owner", "deactivate_message",
+                                        "retain_refused_turn_for_display")}.items():
             for name in names:
                 self.fail(monkeypatch, kind, name, fault)
 
@@ -109,6 +108,11 @@ class Chat:
 
     def rows(self):
         return placed.spoken_rows(self.store.load_transcript(self.session_id, repair_alternation=False))
+
+    def owed(self):
+        """What the chat is told beside its replies, of its messages."""
+        owed = stub.all_owed(self.home, self.session_id)
+        return stub.owed_line([entry for entry in owed if entry.what.startswith(stub.DROPPED)]).strip("()")
 
     def refuses(self, record):
         self.faults |= REFUSES.get(record, set())
@@ -230,9 +234,7 @@ def limit_of_an_end(end, record, place, then):
         return 6 if record not in ("written", "nowhere") else None
     if gone and end != "answered":      # an answered turn writes more rows, and the third that fails moves all to disk
         return 1
-    if raised and place == POOL:
-        return 5 if record in ("queued", "spooled") else None
-    return 7 if raised and record == "unread" else None
+    return None
 
 
 @pytest.mark.parametrize("end, record, place, then", cells(
@@ -272,16 +274,12 @@ def test_an_accepted_input_is_one_row_before_its_answer(tmp_path, monkeypatch, e
 
 
 def limit_of_a_kill(killed, record, place, then):
-    again, late = then == "it is delivered again", record == LOOKS_FAIL_LATE
+    again = then == "it is delivered again"
     if again and place != SAME and killed != "before it began":
         return 3
-    if late and (again or killed == "before it began") or again and place == HERE:
+    if again and place == HERE:
         return 5
-    if late and killed == "it began, unheard":
-        return 4 if place == MOVED else 5
-    if record == "queued" and not again and killed != "before it began":
-        return 1 if killed == "it began" else 4 if place == MOVED else None
-    return 2 if place == MOVED and killed == "before it began" and record != "queued" and not again else None
+    return 1 if record == "queued" and not again and killed == "it began" else None
 
 
 @pytest.mark.parametrize("killed, record, place, then", cells(
@@ -291,7 +289,8 @@ def limit_of_a_kill(killed, record, place, then):
 def test_a_message_runs_once_when_the_gateway_is_killed_in_its_turn(tmp_path, monkeypatch, killed, record, place, then):
     """host-b has the message when the gateway is killed. *killed*: whether its turn began there, and whether the
     gateway heard so. *place*: where the chat's next turn runs. One that runs in the gateway reads a message that did
-    not begin in the record, before the new one."""
+    not begin in the record, before the new one. One that runs on another computer is not sent a message the gateway
+    did not hear begin: only the old computer knows, and the chat is told so."""
     async def steps(one):
         one.refuses(record)
         first = one.turn(PAY, [])
@@ -311,9 +310,26 @@ def test_a_message_runs_once_when_the_gateway_is_killed_in_its_turn(tmp_path, mo
         await one.run(PAY if again else "one more", "m1" if again else "m2", "ok", record="")
         one.faults.clear()
         holds([text for role, text in one.rows() if role == "user"], [PAY] if again else [PAY, "one more"])
-        holds(one.runs[PAY], 0 if place == HERE and not again and killed == "before it began" else 1)
+        holds(one.runs[PAY], 0 if place != SAME and not again and killed == "before it began" else 1)
+        dropped = place == MOVED and not again and killed != "it began"
+        holds(one.owed(), ("1 message of this chat had been sent to host-b before the chat moved. It is not known whether "
+                           "it ran there, and it was not sent again.") if dropped else "")
         if place == HERE and not again:
             assert placed.users(one.history) == [PAY], "the turn in the gateway reads it before the new one"
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_look_that_fails_is_logged_and_made_again_by_the_write(tmp_path, monkeypatch, caplog):
+    async def steps(one):
+        row = {"role": "user", "content": PAY, "display_metadata": {"gateway_input_owner": "m1"}}
+        assert one.store.append_input(one.session_id, row, unless="m1")
+        assert not one.store.append_input(one.session_id, row, unless="m1") and not caplog.records
+        one.faults.add("reads")
+        one.store.append_input(one.session_id, row, unless="m1")
+        assert one.rows() == [("user", PAY)]
+        [line] = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert one.session_id in line.getMessage() and PAY not in line.getMessage()
+    caplog.set_level("WARNING", logger="gateway.session")
     chat(tmp_path, monkeypatch, steps)
 
 

@@ -35,6 +35,7 @@ lifecycle channel tagged ``[suppressed:<reason>]``; only the chat turn is withhe
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -528,13 +529,14 @@ def home_record_suppressed(board: Optional[str], task_id: str, event: dict, reas
     whose board is here."""
     from types import SimpleNamespace
     return record_suppressed(board, task_id, SimpleNamespace(**{key: event.get(key) for key in _RECEIPT_EVENT_FIELDS}),
-                             reason, path)
+                             reason, path, claimed_here=False)
 
 
 def record_suppressed(board: Optional[str], task_id: str, event: Any, reason: str,
-                      path: str) -> bool:
+                      path: str, *, claimed_here: bool = True) -> bool:
     """Append one ``notify_suppressed`` task event for ``event`` (idempotent per
-    event id + path). Blocking; worker thread only. Never raises."""
+    event id + path). Blocking; worker thread only. Never raises. ``claimed_here``: this process's sweep named the
+    board, so a pin outranks the name."""
     try:
         from hermes_cli import kanban_coordinator as kco
         from hermes_cli import kanban_db as kb
@@ -552,7 +554,8 @@ def record_suppressed(board: Optional[str], task_id: str, event: Any, reason: st
             # Whose hand-off was withheld: a later hand-off to someone else is another event (t_9fc68c9f).
             "reviewer": _s((getattr(event, "payload", None) or {}).get("reviewer")) or None,
         }
-        conn = kbc.connect(board=board)
+        with kb.pin_first_board_resolution() if claimed_here else contextlib.nullcontext():
+            conn = kbc.connect(board=board)
         try:
             with kbc.write_txn(conn):
                 dup = conn.execute(

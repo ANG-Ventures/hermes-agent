@@ -1873,7 +1873,8 @@ disk, containers, services, files) runs from a pool host: write `requires: none`
 `requires: studio-host` pins the card to the Studio. Create, `edit --body`/`--body-file`
 and the dashboard refuse it. On a card a worker runs, the CLI override is
 `--studio-pin-ok "ssh cannot: <why>"`, for work ssh cannot do, such as data that must
-not leave the Studio; any other reason is refused. When `CARD_NEEDS` already identifies
+not leave the Studio; any other reason is refused. Giving a pinned card from a human
+to a worker needs that reason too, recorded with `edit --body-file <file> --studio-pin-ok`. When `CARD_NEEDS` already identifies
 Studio relay, launchd, Obsidian vault, skills tree or live Studio tree work, the
 entry path adds `requires: studio-state` and create reports the derivation.
 `kanban.studio_pin_requires_reason` accepts `notice` (default), `refuse` (opt-in

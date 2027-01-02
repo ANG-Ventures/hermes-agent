@@ -5003,10 +5003,10 @@ Write only the summary body. Do not include any preamble or prefix."""
             and user_anchored_cut < cut_idx
             # The handoff can restate text, but cannot replace an audio, image,
             # or unknown structured input with its text-only projection.
-            and _is_text_only_content(messages[last_user_idx].get("content"))
+            and _is_text_only_content((request := self._request_alone(messages[last_user_idx])).get("content"))
             # A single oversized user message is indivisible and must stay verbatim in the tail; this
             # exception is only for aggregate turn growth after a normally sized opening request.
-            and _estimate_msg_budget_tokens(messages[last_user_idx]) <= soft_ceiling
+            and _estimate_msg_budget_tokens(request) <= soft_ceiling
             # The token ceiling is the only size guard: the request is restated verbatim after the
             # handoff, so a character cap only pinned long requests (e.g. /goal prompts) in place.
             # Only split when there is real turn body to summarize: if the oversized weight is the
@@ -5349,7 +5349,7 @@ Write only the summary body. Do not include any preamble or prefix."""
         inflight = self._task_for_restatement(messages, task)
         if inflight is not None and inflight is not task:
             stamp_origin(inflight, "continuation")  # the stand-in for a pinned brief
-        compressed = self._reappend_inflight_user_task(compressed, inflight)
+        compressed = self._reappend_inflight_user_task(compressed, self._request_to_restate(inflight))
         self.compression_count += 1
         # Replace image parts in all compressed messages before the newest image-bearing user turn with a short text
         # placeholder. Without this, tail messages keep their original multi-MB base-64 image payloads forever, which can

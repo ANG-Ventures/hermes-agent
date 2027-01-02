@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.kanban_wake_freshness import on_board
 from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger("gateway.kanban_boomerang_wake")
@@ -278,7 +279,7 @@ def _at_work(entry: dict) -> Optional[int]:
 def _record(entry: dict) -> Optional[dict]:
     from hermes_cli.kanban_helper_record import ask
     try:
-        return ask("read", entry.get("board"), task_id=entry["task_id"], event_id=int(entry["event_id"]))
+        return on_board(entry, ask, "read", entry.get("board"), task_id=entry["task_id"], event_id=int(entry["event_id"]))
     except Exception as exc:  # health: allow BLE001 -- busy, moving or away: asked again on the next tick
         raise _Unread(f"{type(exc).__name__}: {exc}") from exc
 
@@ -445,9 +446,9 @@ async def run(runner: Any, entry: dict, state: Any) -> None:
         except ah.VerdictError:
             verdict = None              # the executor names what is wrong with it
         applied = live.get("state") == ah.STATE_EXECUTING and await asyncio.to_thread(
-            ah.board_has_receipt, live.get("board"), live["task_id"], live["delegation_id"])
+            on_board, live, ah.board_has_receipt, live.get("board"), live["task_id"], live["delegation_id"])
         why = None if verdict is None or applied else await asyncio.to_thread(
-            moved, seen, live.get("board"), live["task_id"])
+            on_board, live, moved, seen, live.get("board"), live["task_id"])
         if verdict is not None and why:
             await _moved_since(runner, live, state, {**verdict, **ah._finding(verdict)}, why)
         else:

@@ -1644,7 +1644,8 @@ def test_a_fallback_time_that_is_no_count_is_the_default(root, raw, minutes):
 
 
 def test_the_wake_names_no_admit_for_a_card_routed_to_the_studio(root, load1, monkeypatch):
-    """Prism 7c8776a8af22: its wait names no host either, and the wake took that for a portable card."""
+    """Prism 7c8776a8af22: its wait names no host either, and the wake took that for a portable card. The admit it
+    names comes after the edit that lifts the pin (t_e448fb9e)."""
     _switch(root, monkeypatch, "ci-box", "ace-ai")
     load1[0] = 90.0
     with kb.connect_closing() as conn:
@@ -1653,7 +1654,8 @@ def test_the_wake_names_no_admit_for_a_card_routed_to_the_studio(root, load1, mo
         _age_events(conn, tid, 2400)
         _held_dispatch(conn)
     wake, = _events(tid, "mechanical_wake")
-    assert "--host" not in wake["text"]
+    assert "does not help as the card stands" in wake["text"] and "If it cannot wait" not in wake["text"]
+    assert wake["text"].index("edit ") < wake["text"].index("--host any")
 
 
 def test_the_wake_names_admit_while_a_host_the_card_can_use_is_left(root, load1, monkeypatch):

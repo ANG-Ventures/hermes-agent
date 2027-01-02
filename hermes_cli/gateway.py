@@ -4420,7 +4420,7 @@ def _shadow_cwd_forbidden_roots() -> list[Path]:
 
     roots = [Path("/Volumes/fleet-scratch")]
     try:
-        roots.append(get_default_hermes_root() / "kanban" / "workspaces")
+        roots += [get_default_hermes_root() / "kanban" / name for name in ("workspaces", "boards")]  # named boards
     except Exception:
         logger.debug("shadow-cwd guard: fleet root probe failed", exc_info=True)
     return roots
@@ -4465,7 +4465,7 @@ def _install_root_without_cwd(cwd: Path) -> Path | None:
     import importlib.machinery
 
     def _dropped(entry: str) -> bool:
-        if entry in ("", "."):
+        if not isinstance(entry, str) or entry in ("", "."):  # import skips an entry that is not a str
             return True
         try:
             return Path(entry).resolve() == cwd
@@ -4620,7 +4620,7 @@ def _guard_shadow_cwd() -> None:
         cwd = os.getcwd()
     except OSError:
         cwd = ""
-    candidates = [("sys.path[0]", _startup_fast.START_SYS_PATH0 or cwd), ("cwd", cwd)]  # as it was before plugins
+    candidates = [*_startup_fast.leading_sys_path_entries(cwd), ("cwd", cwd)]
     refused = False
     for label, candidate in candidates:
         if not candidate:

@@ -472,6 +472,31 @@ def test_import_without_a_pin(rig):
     assert len(rig.adapter.handled) == 1 and rig.states() == [("delivered",)]
 
 
+def test_a_wake_deferred_while_the_board_was_away_is_imported_when_it_is_back(rig, monkeypatch):
+    """Prism cb72325ca39d: the pin of then named a file of this computer, and the wake was another computer's board's."""
+    from hermes_cli import kanban_coordinator as coordinator
+
+    add = defer.PendingWakes.add
+
+    def add_away(*args, **kwargs):
+        with monkeypatch.context() as m:
+            m.setattr(coordinator, "away",
+                      lambda *_a: coordinator.Pointer(state=coordinator.AWAY, home="b-host", ssh="b"))
+            return add(*args, **kwargs)
+
+    rec.switch(rig.home, owed_wakes="off")
+    with monkeypatch.context() as then:
+        then.setenv("HERMES_KANBAN_DB", str(pinned_copy(rig, then)))
+        then.setattr(defer.PendingWakes, "add", add_away)
+        rig.tick(paused=True)
+    rec.switch(rig.home, owed_wakes="on")
+    runner = rig.runner()       # restarted without the pin, and the board is here again
+    row, = defer._state(runner).rows.values()
+    assert "db_pin" not in row
+    assert asyncio.run(defer.tick(runner)) == 1 and not defer._state(runner).rows
+    assert len(rig.adapter.handled) == 1 and rig.states() == [("delivered",)]
+
+
 @pytest.mark.parametrize("pinned", [False, True])
 def test_away_import_uses_gateway_store(rig, monkeypatch, pinned):
     import json

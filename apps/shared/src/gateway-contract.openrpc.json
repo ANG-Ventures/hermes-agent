@@ -11498,6 +11498,30 @@
         "title": "CanonicalResumeParams",
         "type": "object"
       },
+      "CanonicalRetryTarget": {
+        "additionalProperties": false,
+        "properties": {
+          "row_id": {
+            "title": "Row Id",
+            "type": "integer"
+          },
+          "content": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Content"
+          }
+        },
+        "required": [
+          "row_id"
+        ],
+        "title": "CanonicalRetryTarget",
+        "type": "object"
+      },
       "CanonicalRoomApproveParams": {
         "additionalProperties": false,
         "properties": {
@@ -12483,6 +12507,17 @@
             ],
             "default": null,
             "title": "Display Messages"
+          },
+          "retry_target": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CanonicalRetryTarget"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "message_count": {
             "title": "Message Count",

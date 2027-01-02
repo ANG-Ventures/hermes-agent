@@ -177,8 +177,8 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
 
 def _note_sent(home: Path, session_id: str, held: list[dict], host: str) -> None:
     """The entries *held* were sent to *host*: each says so on disk (``to``), whichever computer it was queued for or
-    sent to before. Called before their rows are written: a row with another computer's name beside it would read as
-    sent there (``_not_sent_elsewhere``). Blocking."""
+    sent to before. By that name a later turn knows which of them it must not send to another computer
+    (``_not_sent_elsewhere``). Blocking."""
     owners = {entry["owner"] for entry in held}
     with _waiting_lock:
         before = waiting(home, session_id)
@@ -767,25 +767,33 @@ def _end_writes_row(home: Path, session_id: str, own: Optional[dict], recorded: 
         logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
 
 
-def _not_sent_elsewhere(store: Any, home: Any, session_id: str, held: list, own: Optional[dict], host: str) -> list:
-    """*held* without the messages that were sent (the gateway's record holds their mark) to another computer than
-    *host* (``to``, by ``_note_sent``; an entry without it is of older code, and not known to be *host*'s); those wait
-    no more. Whether one ran is known on the computer it was sent to (``began``) and nowhere else, so *host* could run
-    it a second time. One that was sent to *host* stays: it may not have begun there, and is left
-    out if it did. So does the turn's own message (*own*): it is delivered now. Blocking."""
-    from gateway.session_transcript import TranscriptReadError
+def _not_sent_elsewhere(held: list[dict], own: Optional[dict], host: str) -> tuple[list[dict], list[dict]]:
+    """*held* without the messages that were sent to another computer than *host*, and those. Where one was sent is in
+    its waiting line (``to``, by ``_note_sent``), and in no database: a look there can fail. Whether one ran is known
+    on the computer it was sent to (``began``) and nowhere else, so *host* could run it a second time. One that was
+    sent to *host* stays: it may not have begun there, and is left out if it did. So does the turn's own message
+    (*own*): it is delivered now."""
+    gone = [entry for entry in held
+            if (own is None or entry["owner"] != own["owner"]) and entry.get("to") not in (None, host)]
+    return [entry for entry in held if entry not in gone], gone
+
+
+def _tell_dropped(store: Any, home: Path, session_id: str, dropped: list[dict], host: str) -> None:
+    """The messages *dropped* are not sent to *host* (``_not_sent_elsewhere``): the chat is owed a line of each, each is
+    a row of the record, and they wait no more. After the turn was sent, as the row can wait for the database: until
+    then they wait on, also when the turn is refused. A kill in here does it all again, and owes no line twice.
+    Blocking. Raises nothing: the turn is out."""
+    if not dropped:
+        return
+    from fabric.session import stub
+    logger.warning("fabric session %s: %d message(s) that were sent to %s before are not sent to %s: it is not known "
+                   "whether they ran", session_id, len(dropped), ", ".join(sorted({entry["to"] for entry in dropped})), host)
     try:
-        sent = [entry for entry in held
-                if (own is None or entry["owner"] != own["owner"]) and entry.get("to") != host
-                and store.has_input_owner(session_id, entry["owner"], taken_back=True)]
-    except TranscriptReadError:     # not known: sent again rather than lost
-        return held
-    if sent:
-        try:
-            release(home, session_id, {entry["owner"] for entry in sent})
-        except OSError:
-            logger.exception("fabric session %s: its sent messages still wait in %s", session_id, WAITING_DIR)
-    return [entry for entry in held if entry not in sent]
+        for entry in dropped:
+            stub._owe(home, session_id, stub.DROPPED + entry["to"], entry["owner"])
+        _write_held(store, session_id, dropped, lambda owners: release(home, session_id, owners))
+    except Exception:   # health: allow BLE001 -- they wait on, and the next turn tells it
+        logger.exception("fabric session %s: what is said of its dropped messages is not done", session_id)
 
 
 def _has_earlier(store: Any, session_id: str, held: list) -> bool:
@@ -842,6 +850,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     # or it waits on disk (``held``) when the gateway was killed before it was sent.
     held: list[dict] = []
     wrote: list[dict] = []      # those of *held* whose row this turn wrote
+    dropped: list[dict] = []    # those that waited and were sent to another computer before
     own = None
     let_go = _LetGo(home, session_id)
     recorded: dict[str, Any] = {"user_row_written": not message}
@@ -851,14 +860,17 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         is in this gateway's record now, as the message of a turn that runs here is from that turn's start: a
         gateway that is stopped or killed before the turn ends would have no row of it, and the chat would be
         without it once it runs here again. On the thread that sent it: a stop of the turn does not end it."""
-        if not held:
+        if not (held or dropped):
             return
         try:
             _note_sent(home, session_id, held, str(pinned))
+            _tell_dropped(store, home, session_id, dropped, str(pinned))    # first: they are the older rows
             wrote[:] = _write_held(store, session_id, held, let_go.written)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
             # It waits on: a stop may have ended the turn, and then no end of it writes the row.
             logger.exception("fabric session %s: its message is not in the gateway's record yet", session_id)
+            return
+        if not held:
             return
         recorded.update(user_row_written=True, input_owners=[entry["owner"] for entry in held],
                         input_session_id=session_id)
@@ -898,7 +910,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             except (OSError, TypeError, ValueError):
                 logger.exception("fabric session %s: its message is not kept while it waits for %s", session_id, pinned)
                 held[:] = [own] if own is not None else []
-            held[:] = await asyncio.to_thread(_not_sent_elsewhere, store, home, session_id, held, own, pinned)
+            held[:], dropped[:] = _not_sent_elsewhere(held, own, str(pinned))
             has_history = has_history and await asyncio.to_thread(_has_earlier, store, session_id, held)
             recorded["user_row_written"] = not held
         result = await hosts.run(

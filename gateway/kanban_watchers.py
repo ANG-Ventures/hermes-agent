@@ -693,14 +693,14 @@ class _WorkspaceRefusalOutageNotifier:
 def _claim_refusal_pages(board: str, entries):
     from hermes_cli import kanban_db as kb
 
-    with kb.connect_closing(board=board) as conn:
+    with kb.pin_first_board_resolution(), kb.connect_closing(board=board) as conn:
         return kb.claim_workspace_refusal_pages(conn, entries)
 
 
 def _release_refusal_pages(board: str, event_ids) -> None:
     from hermes_cli import kanban_db as kb
 
-    with kb.connect_closing(board=board) as conn:
+    with kb.pin_first_board_resolution(), kb.connect_closing(board=board) as conn:
         kb.release_workspace_refusal_pages(conn, event_ids)
 
 
@@ -862,7 +862,7 @@ def _guard_stuck_cards(results) -> tuple[list[tuple[str, dict]], set[str]]:
         if result is None or getattr(result, "skipped_locked", False):
             continue
         try:
-            with kb.connect_closing(board=board) as conn:
+            with kb.pin_first_board_resolution(), kb.connect_closing(board=board) as conn:
                 cards.extend(
                     (board, item)
                     for item in kb.respawn_guard_stuck_tasks(conn, board=board)
@@ -1304,7 +1304,7 @@ def _needs_input_cards(results, include_dependency: bool = False
         if result is None or getattr(result, "skipped_locked", False):
             continue
         try:
-            with kb.connect_closing(board=board) as conn:
+            with kb.pin_first_board_resolution(), kb.connect_closing(board=board) as conn:
                 cards.extend(
                     (board, item) for item in kb.needs_input_page_candidates(
                         conn, include_dependency=include_dependency)
@@ -3265,7 +3265,7 @@ class GatewayKanbanWatchersMixin:
                                           _fresh.META_KEY: [_fresh.card_entry(
                                     board_slug, sub["task_id"], _wake_kinds,
                                     max((ev.created_at for ev in d["events"]), default=None),
-                                    _synth,
+                                    _synth, db_pin=_kb.claim_pin(),
                                     events=[i for i, kind in _wake_evs.items()
                                             if kind in _wake_kinds and i not in (d.get("suppressed") or ())],
                                 )]},

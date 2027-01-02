@@ -24,6 +24,7 @@ from typing import Callable, Iterable
 
 from agent.terminal_env_provider import ShellPolicy
 from hermes_constants import get_hermes_home
+from terminal_backends.command_wrapper import command_text
 from terminal_backends.teardown_scope import finalizer_must_hand_off, owner_scope, start_finalizer_worker
 from tools.context import consume_yield, is_interrupted, is_thread_interrupted
 from terminal_backends.environment_foreground import (
@@ -826,7 +827,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
             spawned = None
             kill_mode = ""
             try:
-                spawned = self._run_bash(wrapped, login=login, timeout=effective_timeout, stdin_data=effective_stdin)
+                with command_text(command):
+                    spawned = self._run_bash(wrapped, login=login, timeout=effective_timeout, stdin_data=effective_stdin)
             finally:
                 kill_mode = _leave_foreground_spawn(self, spawned, entered_epoch)
             proc_holder.append(spawned)

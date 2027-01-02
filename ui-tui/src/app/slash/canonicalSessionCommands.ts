@@ -55,9 +55,14 @@ export function retryText(content: unknown): null | string {
   return text.trim() ? text : ''
 }
 
-/** /retry's rewind payload: validated on the CAS snapshot, so a refusal archives nothing. */
+/** /retry's rewind payload: validated on the CAS snapshot, so a refusal archives nothing. The owner's own
+ * reading of the request wins over these rows: it knows a wake's, and one a compaction joined to its summary. */
 export function retryTurnRewind(snapshot: MutationSnapshot): null | { target_message_id: number } {
-  const target = (snapshot.stored_messages ?? snapshot.messages ?? []).findLast(isUserTurn)
+  const target =
+    snapshot.retry_target === undefined
+      ? (snapshot.stored_messages ?? snapshot.messages ?? []).findLast(isUserTurn)
+      : snapshot.retry_target
+
   const text = target ? retryText(target.content) : ''
 
   if (text === null) {
@@ -254,12 +259,20 @@ export async function canonicalRedo(arg: string, ctx: SlashRunCtx) {
   }
 }
 
+// sid → the request the owner named to the newest /retry that read a snapshot. A /retry repeated after a lost reply
+// reads none: it re-presents that one's rewind, so it sends that one's text.
+const askedAgain = new Map<string, MutationSnapshot['retry_target']>()
+
 /** `/retry`: rewind to before the newest user turn, then resubmit its text. */
 export function canonicalRetry(ctx: SlashRunCtx) {
   const sid = ctx.sid!
 
-  void mutateCanonical(ctx.gateway.gw, sid, 'rewind', retryTurnRewind, ctx.stale)
-    .then(mutation => {
+  const onRead = (snapshot: MutationSnapshot) => {
+    askedAgain.set(sid, snapshot.retry_target)
+  }
+
+  void mutateCanonical(ctx.gateway.gw, sid, 'rewind', retryTurnRewind, ctx.stale, onRead)
+    .then(async mutation => {
       if (!mutation || ctx.stale()) {
         return
       }
@@ -271,10 +284,24 @@ export function canonicalRetry(ctx: SlashRunCtx) {
         return ctx.transcript.sys(t('slashCmd.core.retry.nothing'))
       }
 
-      ctx.transcript.setHistoryItems(prev => ctx.transcript.trimLastExchange(prev))
+      const target = askedAgain.get(sid)
 
-      // Main's /retry: the rewound user turn's own text, not whatever this view typed last.
-      const text = retryText((result.target_message as undefined | { content?: unknown })?.content)
+      if (target !== undefined) {
+        // The view may not show that request (a wake's is nobody's message): cutting the last one shown would
+        // take an older exchange off the screen.
+        await repaint(sid, ctx)
+
+        // The turn is gone by now, so a newer command does not drop the resend; only leaving the session does.
+        if (getUiState().sid !== sid) {
+          return
+        }
+      } else {
+        ctx.transcript.setHistoryItems(prev => ctx.transcript.trimLastExchange(prev))
+      }
+
+      // The text `retryTurnRewind` validated. Without one, main's /retry: the rewound user turn's own text, not
+      // whatever this view typed last.
+      const text = retryText((target ?? (result.target_message as undefined | { content?: unknown }))?.content)
 
       return text ? ctx.transcript.send(text) : ctx.transcript.sys(t('slashCmd.core.retry.nothing'))
     })

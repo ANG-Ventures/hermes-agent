@@ -255,3 +255,51 @@ def test_only_a_card_no_worker_runs_takes_a_plain_override(board):
     assert kc._cmd_create(_parse("create", "flash", *flags, "--assignee", "human:apollo")) == 0
     [tid] = _ids()
     assert len(_events(tid, ksbp.OVERRIDE_EVENT)) == 1
+
+
+# t_f450885e: the reason that was enough for a human's card does not follow it to a worker.
+def _assignee(tid):
+    with kbc.connect_closing() as conn:
+        return kb.get_task(conn, tid).assignee
+
+
+def _human_card(reason="the board is on the Studio's USB port"):
+    assert kc._cmd_create(_parse("create", "flash", "--body", PINNED, "--unhomed", "--assignee", "human:apollo",
+                                 "--studio-pin-ok", reason)) == 0
+    return _ids()[-1]
+
+
+@pytest.mark.parametrize("verb", ["assign", "reassign"])
+@pytest.mark.parametrize("unassign_first", [False, True])
+def test_a_human_card_given_to_a_worker_is_checked_again(board, capsys, verb, unassign_first):
+    tid = _human_card()
+    run = {"assign": kc._cmd_assign, "reassign": kc._cmd_reassign}[verb]
+    assert run(_parse(verb, tid, "human:ace")) == 0
+    if unassign_first:
+        assert run(_parse(verb, tid, "none")) == 0
+    held_by = _assignee(tid)
+    capsys.readouterr()
+    assert run(_parse(verb, tid, "peer")) == 1
+    err = capsys.readouterr().err
+    assert "`reach: studio`" in err and "ssh cannot:" in err and f"kanban edit {tid}" in err
+    assert _assignee(tid) == held_by
+
+
+@pytest.mark.parametrize("edit", [(POOL,), (PINNED, "--studio-pin-ok", WHY)])
+def test_either_edit_the_refusal_names_lets_the_worker_have_it(board, edit):
+    tid = _human_card()
+    assert kc._cmd_edit(_parse("edit", tid, "--body", *edit)) == 0
+    assert kc._cmd_assign(_parse("assign", tid, "peer")) == 0
+    assert _assignee(tid) == "peer"
+
+
+def test_a_reason_that_counts_for_a_worker_follows_the_card(board):
+    tid = _human_card(WHY)
+    assert kc._cmd_assign(_parse("assign", tid, "peer")) == 0
+    assert kc._cmd_assign(_parse("assign", tid, "other")) == 0
+
+
+def test_a_pinned_card_moves_between_workers(board):
+    with kbc.connect_closing() as conn:      # admitted before the rule: no override on record
+        tid = kb.create_task(conn, title="t", body=PINNED, assignee="peer")
+        assert kb.assign_task(conn, tid, "other")

@@ -241,7 +241,8 @@ def _record_migration(home: Path, feature: LeftCoreFeature) -> None:
         saved = saved if isinstance(saved, dict) else {}
         selections = {str(p): parse_platform_toolsets_value(v) for p, v in saved.items()}
         for platform in feature.off_platforms:
-            selections.setdefault(platform, selections.get(DEFAULT_PLATFORM_ROW))
+            if selections.get(platform) is None:  # no row, or one that is not a list: the "*" row serves it
+                selections[platform] = selections.get(DEFAULT_PLATFORM_ROW)
         known = config.get("known_plugin_toolsets")
         known = known if isinstance(known, dict) else {}
         for platform, selection in selections.items():

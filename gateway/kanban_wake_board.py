@@ -6,6 +6,7 @@ import dataclasses
 import logging
 from typing import Any, Optional
 
+from gateway.kanban_wake_freshness import on_board
 from hermes_cli.kanban_board_home import on_board_home
 
 logger = logging.getLogger("gateway.kanban_boomerang_wake")
@@ -25,7 +26,7 @@ def surfaced_comment(entry: dict, summary: str) -> Optional[int]:
     from gateway import kanban_boomerang_wake as ah
     from hermes_cli import kanban_db as kb
 
-    conn = kb.connect(board=entry.get("board"))
+    conn = on_board(entry, kb.connect, board=entry.get("board"))
     try:
         if ah._surfaced_summary(kb, conn, entry["task_id"], entry["delegation_id"]) is not None:
             return None

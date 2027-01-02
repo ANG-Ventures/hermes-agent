@@ -6,7 +6,7 @@ another. Board resolution (S7): ``board=`` arg / the context board > ``HERMES_KA
 file path; the dispatcher injects it into workers) > ``default``. There is no current-board file and
 no board env var. A pin that contradicts an explicit board REFUSES (``KanbanPinDivergenceError``)
 when it is the inherited / production pin; board-enumerating machine flows (gateway notifier,
-watcher, dispatcher: ``pin_first_board_resolution`` / ``enumerating_boards``) always resolve through
+watcher, dispatcher: board handles, ``pin_first_board_resolution``) always resolve through
 the pin, so workers never see other boards.
 Concurrency: WAL + ``BEGIN IMMEDIATE`` + compare-and-swap on ``tasks.status``/``claim_lock`` —
 SQLite serializes writers so one claimer wins, losers see zero rows (no retries, no distributed
@@ -747,9 +747,9 @@ def pin_first_board_resolution():
 
     Fork: the pin already outranks ``board=`` for every caller here
     (:func:`kanban_db_path`); what this context switches off is the refusal of
-    :func:`_refuse_if_pin_contradicts_board_arg`, exactly like
-    :func:`enumerating_boards`. That one is a thread-local extent; this is a
-    ContextVar, so it follows ``asyncio.to_thread``.
+    :func:`_refuse_if_pin_contradicts_board_arg`. It is a ContextVar, so it
+    follows ``asyncio.to_thread``. A sweep that can hold on to its boards opens
+    them by handle instead (``kanban_board_ref.swept``).
     """
     token = _PIN_FIRST_BOARD_RESOLUTION.set(True)
     try:
@@ -763,6 +763,25 @@ def claim_pin() -> str:
     Empty without a pin, and then it is not kept."""
     pin = _kanban_path_override("HERMES_KANBAN_DB")
     return str(Path(pin).expanduser().resolve(strict=False)) if pin else ""
+
+
+@contextlib.contextmanager
+def claimed_board_resolution(record: dict):
+    """:func:`pin_first_board_resolution` for the board a stored ``record`` names, while the pin is the one it was
+    claimed under (:func:`claim_pin`). Under another one, or none, the name may mean another file now: refused, unless
+    it opens the recorded file. A record without a pin opens its name by the ordinary rules."""
+    pin = record.get("db_pin") or ""
+    if pin == claim_pin():
+        with pin_first_board_resolution():
+            yield
+        return
+    if pin:
+        named, claimed = (p.expanduser().resolve(strict=False)
+                          for p in (kanban_db_path(board=record.get("board") or None), Path(pin)))
+        if not _pin_file_agrees(named, claimed):
+            raise KanbanPinDivergenceError(
+                f"kanban: board {record.get('board')!r} was claimed on {claimed}, and its name now opens {named}")
+    yield
 
 
 @contextlib.contextmanager
@@ -962,156 +981,6 @@ def _refuse_if_override_escapes_hermes_home(override: Path) -> None:
 # just the first, or a caller could retry its way onto the live board.
 _CHECKED_PIN_BOARD_CONTRADICTIONS: set[tuple[str, str]] = set()
 
-# Depth of the innermost ``enumerating_boards()`` scope on THIS thread. Thread-
-# local because the dispatcher ticks boards in parallel via ``asyncio.to_thread``
-# (``_tick_once_for_board``), and a module-global counter would let one thread's
-# enumeration silence another thread's genuine single-board contradiction.
-_ENUMERATION_DEPTH = threading.local()
-
-
-def _enumeration_depth() -> int:
-    return getattr(_ENUMERATION_DEPTH, "value", 0)
-
-
-@contextlib.contextmanager
-def enumerating_boards():
-    """Mark a dynamic extent as ENUMERATING boards rather than ADDRESSING one.
-
-    The pin-contradiction guard exists for a caller that names ONE board and
-    gets another. A caller sweeping every board on disk is a different shape:
-    under a ``HERMES_KANBAN_DB`` pin every non-active slug trivially disagrees
-    with the pin, so an unscoped sweep would refuse on the first board and take
-    down every legitimate enumerator in the process (measured before this
-    extent existed: 64 contradiction reports on a single dispatcher sweep
-    across 65 live boards).
-
-    This is a DYNAMIC EXTENT, not a per-call flag, and that distinction is the
-    whole fix. The first cut passed ``warn_on_pin_contradiction=False`` at each
-    ``kanban_db_path()`` call site, which cannot work: enumerators also call
-    ``connect(board=slug)`` / ``connect_closing(board=slug)``, which re-resolve
-    the path internally with no flag to thread through. Measured on that design,
-    ``_board_task_counts`` still reported 8 contradictions over 8 boards
-    *despite* its call site being flagged. Wrapping the LOOP covers every nested
-    resolution, however deep, including ones added later.
-
-    Scoped to the current thread, and re-entrant.
-    """
-    _ENUMERATION_DEPTH.value = _enumeration_depth() + 1
-    try:
-        yield
-    finally:
-        _ENUMERATION_DEPTH.value = max(0, _enumeration_depth() - 1)
-
-
-class EnumeratedBoardSlug(str):
-    """A board slug DISCOVERED by sweeping ``boards/``, not named by a caller.
-
-    The pin-contradiction guard exists to catch a caller that *names* one board
-    and silently gets another. An enumerator never names a board — it reports
-    what is on disk — so its slugs must not trip the guard.
-
-    :func:`enumerating_boards` expresses that as a DYNAMIC EXTENT, and an extent
-    is the wrong shape for this data. It is bound to one thread and to one
-    moment, but an enumerated slug is a VALUE that outlives both: the notifier
-    sweeps boards in ``_collect()``, stores ``{"board": slug}`` in a delivery
-    dict, returns it (extent exits), then addresses that slug from a worker
-    thread via ``asyncio.to_thread``. Both axes were measured on this branch:
-
-        collect-then-address, SAME thread   -> REFUSED   (extent exited in TIME)
-        extent held, asyncio.to_thread      -> REFUSED   (extent lost by THREAD)
-
-    Marking the VALUE fixes both, because the value is what travels. Note that
-    a ``ContextVar`` would NOT have been enough for the second axis:
-    ``gateway/kanban_watchers.py::_run_in_fresh_context`` runs the offloaded
-    call in an empty ``Context()`` precisely to drop inherited ContextVars.
-
-    Verified to survive every hop on the real path: a ``dict`` entry, an
-    ``asyncio.to_thread`` argument, a list/queue, sqlite parameter binding,
-    f-strings, equality and dict-key use against plain ``str``.
-
-    This is deliberately structural. The alternative — re-entering the extent
-    at each point of use — works (measured: ALLOWED) but has to be *remembered*
-    at all ten board-scoped offload sites in ``gateway/kanban_watchers.py``, and
-    silently re-arms the outage the moment an eleventh is added. Marking at the
-    enumerator is one choke point that no call site can forget.
-
-    A ``str`` subclass, so every existing consumer keeps working unchanged.
-    Provenance deliberately does NOT survive serialization: a slug that
-    round-trips through JSON comes back a plain ``str`` and re-arms the guard,
-    which is the fail-CLOSED direction.
-    """
-
-    __slots__ = ()
-
-
-def _is_enumerated(board: Optional[str]) -> bool:
-    """True when this slug came from an enumerator rather than a caller."""
-    return isinstance(board, EnumeratedBoardSlug)
-
-
-def enumerated_slug(board):
-    """Stamp ``board`` as enumerator-produced, preserving ``None``.
-
-    Idempotent, and never raises on an odd value — provenance marking must not
-    become its own failure mode on a path whose whole job is not to fail open.
-    """
-    if board is None:
-        return None
-    if isinstance(board, EnumeratedBoardSlug):
-        return board
-    try:
-        return EnumeratedBoardSlug(board)
-    except Exception:  # pragma: no cover - defensive
-        return board
-
-
-def enumerating_each(boards):
-    """Iterate ``boards`` with :func:`enumerating_boards` held for each BODY.
-
-    ``for meta in enumerating_each(boards):`` puts the whole loop body inside
-    the extent, which is the shape that cannot half-apply. Wrapping only the
-    path resolve inside a per-board loop does not work: the body then calls
-    ``connect(board=slug)`` / ``count_notify_subs(board=slug)``, which
-    re-resolve internally and land OUTSIDE the extent. Measured on a simulated
-    dispatcher tick with the fingerprint scoped and the ``connect`` not: the
-    sweep still emitted warnings, and a genuine single-board contradiction
-    probed straight afterwards went silent. With the body inside the extent the
-    same sweep emitted 0 and the probe stayed loud.
-
-    The generator is suspended inside the context manager while the consumer
-    runs the body, so ``continue``, ``break``, ``return`` and exceptions all
-    unwind it correctly.
-
-    The yielded board also carries its ENUMERATED PROVENANCE on the slug value
-    itself (:class:`EnumeratedBoardSlug`), which is what covers the consumer
-    that stores the slug and addresses it later — after this extent has exited,
-    possibly from another thread. The extent alone could not: it is scoped to
-    one thread and one moment, and the notifier's slugs outlive both.
-    """
-    for board in boards:
-        with enumerating_boards():
-            yield _mark_board_meta(board)
-
-
-def _mark_board_meta(board: Any) -> Any:
-    """Stamp an enumerated board's ``slug`` (and any mapping copy) in place.
-
-    Board entries are ``dict``s from :func:`read_board_metadata`; consumers do
-    ``board_meta.get("slug")`` and carry that value onward. Stamping here means
-    every one of them inherits the provenance without changing a line — which
-    also covers the degraded ``except: boards = [read_board_metadata(DEFAULT)]``
-    fallback that never went through :func:`list_boards` at all.
-    """
-    try:
-        if isinstance(board, dict) and board.get("slug") is not None:
-            board["slug"] = enumerated_slug(board["slug"])
-            return board
-        if isinstance(board, str):
-            return enumerated_slug(board)
-    except Exception:  # pragma: no cover - defensive
-        pass
-    return board
-
 
 def _refuse_if_pin_contradicts_board_arg(board: Optional[str], override: Path) -> None:
     """Refuse when an EXPLICIT ``board`` arg disagrees with the pinned DB.
@@ -1133,20 +1002,14 @@ def _refuse_if_pin_contradicts_board_arg(board: Optional[str], override: Path) -
     Silent by design in the shapes that are not contradictions: ``board`` is
     None (the pin is then the intended source of truth), the pin already
     resolves to the requested board's DB (the normal worker case), the call
-    happens inside an :func:`enumerating_boards` extent (a sweep over every
-    board on disk is not a claim to be addressing any one of them), and the
+    runs under :func:`pin_first_board_resolution` (a sweep over every board on
+    disk is not a claim to be addressing any one of them), and the
     divergence is not hazardous per :func:`_pin_divergence_is_a_hazard` (the
     caller chose its own pin and is not being silently put on production).
     """
     if board is None:
         return
-    if _is_enumerated(board):
-        # Provenance travels with the VALUE, so this holds in any thread and at
-        # any later time — including the notifier's collect-in-the-loop,
-        # deliver-from-a-worker-thread shape, which the dynamic extent alone
-        # could not reach.
-        return  # sweeping every board, not addressing the one named.
-    if _enumeration_depth() > 0 or _PIN_FIRST_BOARD_RESOLUTION.get():
+    if _PIN_FIRST_BOARD_RESOLUTION.get():
         return  # sweeping every board, not addressing the one named.
     try:
         slug = _normalize_board_slug(board)
@@ -1179,8 +1042,8 @@ def _refuse_if_pin_contradicts_board_arg(board: Optional[str], override: Path) -
         f"board argument, so this caller would read (and write) a different "
         f"board than it asked for. Refusing. Set HERMES_KANBAN_SANDBOX=1 (or "
         f"unset the HERMES_KANBAN_* path pins) if you meant to address the "
-        f"board you named; if this call site sweeps every board, wrap its loop "
-        f"in kanban_db.enumerating_boards()."
+        f"board you named; if this call site sweeps every board, open each by "
+        f"its handle (kanban_board_ref.swept)."
     )
 
 # Slug validator: lowercase alphanumerics, digits, hyphens; 1–64 chars.
@@ -1789,11 +1652,9 @@ def kanban_db_path(board: Optional[str] = None) -> Path:
     board the caller did not ask for.
 
     A caller that sweeps every board on disk is not addressing any one of them,
-    and under a pin every non-active slug trivially disagrees — so wrap such a
-    loop in :func:`enumerating_boards`, which suppresses the board-argument
-    check for the whole dynamic extent (including the nested ``connect()``
-    resolutions a per-call flag could never reach). Do NOT wrap a single-board
-    lookup: that is exactly the case the guard exists to catch.
+    and under a pin every non-active slug trivially disagrees — so such a loop
+    opens boards by handle (``kanban_board_ref.swept``). A single-board lookup
+    passes its name: that is exactly the case the guard exists to catch.
     """
     override = _kanban_path_override("HERMES_KANBAN_DB")
     if override:
@@ -8026,25 +7887,27 @@ def is_worker_assignee(assignee: Optional[str]) -> bool:
     return bool(value) and not is_human_reviewer(value)
 
 
-def _no_worker_refusal(
-    conn: sqlite3.Connection, task_id: str, profile: Optional[str],
-) -> Optional[str]:
-    """One-line refusal when ``profile`` is a worker and the card is flagged."""
+def _check_worker_target(
+    conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, worker_ok: bool, sends_back: bool,
+) -> bool:
+    """Refuse a worker ``profile`` for a card kept from workers; True when ``worker_ok`` lifts its ``no_worker`` flag."""
     if not is_worker_assignee(profile):
-        return None
-    row = conn.execute(
-        "SELECT no_worker FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    if row is None or not row["no_worker"]:
-        return None
-    return (
-        f"refused: {task_id} is no-worker (dispatch: operator-only); "
-        f"assigning worker {profile!r} needs --worker-ok on the same call "
-        "(clears the flag)"
-    )
+        return False
+    row = conn.execute("SELECT no_worker FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    flagged = row is not None and bool(row["no_worker"])
+    if flagged and not worker_ok:
+        raise NoWorkerFlagSet(
+            f"refused: {task_id} is no-worker (dispatch: operator-only); "
+            f"assigning worker {profile!r} needs --worker-ok on the same call "
+            "(clears the flag)"
+        )
+    if not sends_back:    # a send-back returns the card to the worker that had it
+        _check_studio_pin(conn, task_id, profile)
+    return flagged
 
 
 from hermes_cli.model_policy import FlagshipAssigneeRefused
+from hermes_cli.kanban_studio_browser_pin import StudioPinRefused, check_assign as _check_studio_pin
 
 
 def authorize_flagship(
@@ -8377,15 +8240,12 @@ def assign_task(
     ``worker_ok=True`` does, and it clears the flag (``no_worker_cleared``).
     """
     profile = dispatchable_assignee(profile)
-    refusal = _no_worker_refusal(conn, task_id, profile)
-    if refusal and not worker_ok:
-        raise NoWorkerFlagSet(refusal)
-    clear_no_worker = bool(refusal)
+    changes_reason = str(request_changes_reason or "").strip()
+    sends_back = bool(changes_reason)
+    clear_no_worker = _check_worker_target(conn, task_id, profile, worker_ok=worker_ok, sends_back=sends_back)
     # ``operator`` (the CLI's verified author) is the actor; authority is
     # judged in here before any write or reclaim (fast refusal; the
     # authoritative judge runs again on the locked row below).
-    changes_reason = str(request_changes_reason or "").strip()
-    sends_back = bool(changes_reason)
     _assignee_flagship_reason(
         conn, task_id, profile, flagship_override_reason, operator,
         releases_dispatch=clear_no_worker, sends_back=sends_back,
@@ -10487,12 +10347,12 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
 
 
 def _legacy_has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when ``task_id`` has an active block event, or the newest
-    ``gave_up`` says the block must wait for an operator.
+    """True when ``task_id`` has an active block event that only an operator
+    lifts, or the newest ``gave_up`` says the block must wait for one.
 
-    Creation-time holds are sticky while parentless, but unlike explicit
-    worker/operator blocks they may be released by ``recompute_ready`` after a
-    real ``blocks`` parent reaches a terminal state (:func:`_latest_block_source`).
+    An explicit worker/operator block is always sticky. A creation-time hold is
+    sticky until its parents release it (:func:`_parents_release_hold`), which a
+    parentless one never sees: the same rule as the wait rows.
 
     A breaker trip ``_record_task_failure`` stamped ``sticky`` — the clean-exit
     protocol-violation budget or a systemic same-error wave — trips on a policy
@@ -10503,8 +10363,9 @@ def _legacy_has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     ``failure_limit`` or ``assign_task`` to a fresh profile still releases it; a
     task with no such event at all (direct DB edit) auto-recovers.
     """
-    if _legacy_latest_block_source(conn, task_id) is not None:
-        return True
+    source = _legacy_latest_block_source(conn, task_id)
+    if source is not None:
+        return source != "initial_status" or not _parents_release_hold(conn, task_id)
     trip = conn.execute(
         "SELECT payload FROM task_events "
         "WHERE task_id = ? AND kind = 'gave_up' AND id > COALESCE("
@@ -10676,13 +10537,11 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
         f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
+    # Explicit worker/operator blocks always require an unblock. Parentless creation holds are the
+    # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
+    # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
     if cur_status == "blocked" and _has_sticky_block(conn, task_id):
-        # Explicit worker/operator blocks always require an unblock. Parentless creation holds are the
-        # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
-        # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
-        if _kwaits.mode() == "on" or _latest_block_source(conn, task_id) != "initial_status" or not (
-                parents or _creation_dependency_released(conn, task_id)):
-            return None
+        return None
     # An unreleased after-merge edge is open even past a done parent.
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
         return None
@@ -12248,20 +12107,19 @@ def reassign_task(
     an irreversible effect that already fired must not take its own receipt
     down with it.
 
-    The ``no_worker`` and unknown-assignee refusals are checked BEFORE the
+    The ``no_worker``, Studio-pin and unknown-assignee refusals are checked BEFORE the
     reclaim, so a refused reassign never signals a live worker.
     """
-    refusal = _no_worker_refusal(conn, task_id, dispatchable_assignee(profile))
-    if refusal and not worker_ok:
-        raise NoWorkerFlagSet(refusal)
+    sends_back = bool(str(request_changes_reason or "").strip())
+    lifts_flag = _check_worker_target(
+        conn, task_id, dispatchable_assignee(profile), worker_ok=worker_ok, sends_back=sends_back)
     # Flagship assignee gate BEFORE the reclaim, for the same reason: a refused
     # reassign must never signal a live worker (t_9e7ba884). ``--worker-ok``
     # clearing no_worker is judged here exactly as assign_task judges it
     # (Prism 5df499a16242).
     _assignee_flagship_reason(
         conn, task_id, _canonical_assignee(profile), flagship_override_reason, operator,
-        releases_dispatch=bool(refusal),
-        sends_back=bool(str(request_changes_reason or "").strip()),
+        releases_dispatch=lifts_flag, sends_back=sends_back,
     )
     if reclaim_first:
         # Safe to call even if nothing to reclaim.
@@ -12476,20 +12334,7 @@ class ExternalCloseError(ValueError):
         )
 
 
-# Event kinds that take a card OUT of review (or end the review cycle). An ``assigned`` event while the latest
-# review cycle is open (after its ``review_requested``, before an exit, or after a resume back INTO review) is a
-# reviewer swap.
-# ``descendant_invalidated``: a reopened parent demotes the card to todo (Prism f696ae12d330).
-# ``gave_up``: the failure breaker blocks the card, untyped path without a ``blocked`` event (f696ae12d330).
-# ``scheduled``: a deferred review waits outside review (8b9c9d5fc015).
-_REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "blocked", "completed", "unblocked",
-                      "reopened", "requeued", "archived", "triage_resolved", "descendant_invalidated", "gave_up", "scheduled",
-                      "block_loop_detected")
-# Of those, the kinds that can also put the card BACK in review, and the payload key naming the destination:
-# ``unblocked`` / ``promoted`` with ``status: review`` (a parked or dependency-held review card resuming its review
-# phase; Prism 2a08733c4d2a); ``reopened`` with ``to_status: review`` (``reopen_task(to_status="review")``, no new
-# ``review_requested``; Prism 3ad3e981f866).
-_REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
+_REVIEW_EXIT_KINDS, _REVIEW_RESUME_KINDS = _krs.REVIEW_EXIT_KINDS, _krs.REVIEW_RESUME_KINDS
 
 
 def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize, stamp: Optional[tuple] = None):
@@ -12504,6 +12349,11 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys
     A review that goes on keeps that answer: the trigger's ``review_requested`` of a wake or a retry assigns nobody.
     ``(None, True)`` when the card was never reviewed. Events from ``before`` on are not read.
     ``stamp``: start at this event instead: ``(event, last_assignment_in_review, in review at the event)``."""
+    return _review_answer(task_id, "steps", lambda: _event_cycle_scan(conn, task_id, before, stamp),
+                          lambda: _krv.cycle_steps(conn, task_id, before, stamp))
+
+
+def _event_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int, stamp: Optional[tuple] = None):
     rr, last_in_review, in_review = stamp or (conn.execute(
         # ``+kind``: by the index on kind SQLite reads every event of the board of that kind (41 ms a card).
         "SELECT COALESCE(max(CASE WHEN json_valid(payload) AND json_extract(payload, '$.source') = "

@@ -684,7 +684,7 @@ import contextvars  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes, kanban_wake_board as wake_board  # noqa: E402
-from gateway import kanban_wake_land_note as _land_note, kanban_wake_timer  # noqa: E402
+from gateway import kanban_wake_freshness as _fresh, kanban_wake_land_note as _land_note, kanban_wake_timer  # noqa: E402
 from gateway.kanban_wake_board import _owner_candidates  # noqa: E402
 from gateway.kanban_wake_rules import rules_text, verdict_rules  # noqa: E402
 from hermes_cli.kanban_board_home import on_board_home, row_off, stopped  # noqa: E402
@@ -1661,7 +1661,7 @@ def _closed_news(entry: dict) -> bool:
     from hermes_cli import kanban_db as kb
 
     try:
-        conn = _readonly(kb, entry.get("board"))
+        conn = _fresh.on_board(entry, _readonly, kb, entry.get("board"))
         try:
             return _owner_notice_event(conn, entry)
         finally:
@@ -1935,7 +1935,7 @@ def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool
     # newest handback AFTER the send-back event (t_1b52b3e0: #12764 merged, the read of #12782 was refused).
     sendback = row == "changes_requested" and entry.get("event_id") is not None
     now = _time.time()
-    conn = _readonly(kb, entry.get("board"))
+    conn = _fresh.on_board(entry, _readonly, kb, entry.get("board"))
     try:
         task = kb.get_task(conn, entry["task_id"])
         event_id = entry.get("event_id")
@@ -2109,7 +2109,7 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     done = wake_board.without_the_board({**entry, **live}, action, summary, finding, child_final_message, handback, wake_home)
     if done is not None:
         return done
-    conn = kb.connect(board=live.get("board"))
+    conn = _fresh.on_board(live, kb.connect, board=live.get("board"))
     try:
         def on_board() -> dict:
             state.update_claim(key, state=STATE_TERMINAL, outcome=action, reason=wake_queue.ON_BOARD,
@@ -2193,20 +2193,19 @@ def _review_entry_id(kb: Any, conn: Any, task_id: str, trigger: int) -> Optional
     """Id of the event that last put the card into review at or before ``trigger``: a ``review_requested``, or a
     resume into review with no new one (kanban_db._REVIEW_RESUME_KINDS: ``unblocked``/``promoted`` with ``status:
     review``, ``reopened`` with ``to_status: review``). None when there is none."""
+    from hermes_cli import record_switch
+    from hermes_cli.kanban_records_reviews import entered_review
+
+    if record_switch.mode("reviews") == "on":
+        return entered_review(conn, task_id, trigger)
     resume = kb._REVIEW_RESUME_KINDS  # noqa: SLF001
     marks = ",".join("?" for _ in resume)
-    for r in conn.execute(
-            f"SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id <= ? "
-            f"AND kind IN ('review_requested', {marks}) ORDER BY id DESC", (task_id, trigger, *resume)):
-        if r["kind"] == "review_requested":
-            return int(r["id"])
-        try:
-            payload = json.loads(r["payload"] or "{}")
-        except ValueError:
-            payload = {}
-        if isinstance(payload, dict) and payload.get(resume[r["kind"]]) == "review":
-            return int(r["id"])
-    return None
+    rows = conn.execute(
+        f"SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id <= ? "
+        f"AND kind IN ('review_requested', {marks}) ORDER BY id DESC", (task_id, trigger, *resume))
+    found = next((int(r["id"]) for r in rows if r["kind"] == "review_requested"
+                  or kb._json_dict(r["payload"]).get(resume[r["kind"]]) == "review"), None)  # noqa: SLF001
+    return kb._review_answer(task_id, "entered", lambda: found, lambda: entered_review(conn, task_id, trigger))  # noqa: SLF001
 
 
 @on_board_home()
@@ -2223,7 +2222,7 @@ def deadman_owner_acted(entry: dict) -> bool:
     from hermes_cli import kanban_db as kb
     from gateway.kanban_wake_defer import owner_acted
 
-    conn = _readonly(kb, entry.get("board"))
+    conn = _fresh.on_board(entry, _readonly, kb, entry.get("board"))
     try:
         task = kb.get_task(conn, entry["task_id"])
         review = conn.execute(
@@ -2279,7 +2278,7 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "task_id": entry["task_id"], "board": entry.get("board"), "route": dict(entry.get("route") or {}),
         "home_sid": entry.get("home_sid") or "", "title": entry.get("title"), "kind": entry.get("kind"),
         "event_ts": entry.get("event_ts"), "event_id": entry.get("event_id"),
-        "assignee": entry.get("assignee"), "pr": entry.get("pr"),
+        "assignee": entry.get("assignee"), "pr": entry.get("pr"), **_fresh.pin_of(entry),
         "claim_key": entry.get("key"), "path": entry.get("path"), "parts": parts, "action": result.get("action"),
         "merged_open": bool(result.get("merged")),   # t_c9540659: the deliver-stage guard re-reads with surfaced=True
         "merge_held": bool(result.get("merge_held")),   # t_6586667c: read from the row by the deliver-stage guard
@@ -2317,7 +2316,7 @@ def _breadcrumb(entry: dict, result: dict) -> None:
     if result.get("ok") and result.get("action") == wake_wide.DROP:   # its one comment is on the card
         return
     try:
-        conn = kb.connect(board=entry.get("board"))
+        conn = _fresh.on_board(entry, kb.connect, board=entry.get("board"))
         try:
             comments = kb.list_comments(conn, entry["task_id"])
             if not _verdict_on_card(comments, summary, tag) and not any(
@@ -2411,7 +2410,7 @@ _DISCORD_UNKNOWN_CHANNEL = re.compile(r"(?<!\d)404\D{1,20}?(?<!\d)10003(?!\d)")
 def _dead_letter_comment(row: dict, delegation_id: str, body: str) -> Optional[Exception]:   # why it was not written
     from hermes_cli import kanban_db as kb
     try:
-        conn = kb.connect(board=row.get("board"))
+        conn = _fresh.on_board(row, kb.connect, board=row.get("board"))
         try:
             if not any(c.author == AUTHOR and c.body == body for c in kb.list_comments(conn, row["task_id"])):
                 with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
@@ -2583,7 +2582,7 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
         done = {*done, part}
         sent += 1
         try:
-            await asyncio.to_thread(_mark_delivered, row.get("board"), row["task_id"], delegation_id, part)
+            await asyncio.to_thread(_fresh.on_board, row, _mark_delivered, row.get("board"), row["task_id"], delegation_id, part)
         except Exception as exc:   # the state row below still records it
             logger.warning("kanban boomerang-wake: delivered marker for %s not written: %s", row["task_id"], exc)
         if part == PART_TURN and row.get("claim_key"):
@@ -2804,8 +2803,8 @@ def _settle_receipt(state: BoomerangWakeState, delegation_id: str) -> bool:
     if not isinstance(row, dict) or not row.get(TURN_RECEIPT):
         return True
     try:
-        if PART_TURN not in _board_delivered(row.get("board"), row["task_id"], delegation_id):
-            _mark_delivered(row.get("board"), row["task_id"], delegation_id, PART_TURN)
+        if PART_TURN not in _fresh.on_board(row, _board_delivered, row.get("board"), row["task_id"], delegation_id):
+            _fresh.on_board(row, _mark_delivered, row.get("board"), row["task_id"], delegation_id, PART_TURN)
     except Exception as exc:
         logger.warning("kanban boomerang-wake: turn receipt for %s not written yet (%s); retried next drain",
                        row.get("task_id"), exc)
@@ -3090,7 +3089,7 @@ def record_stale_read(entry: dict, result: dict) -> bool:
         logger.warning("kanban boomerang-wake: stale-read comment on %s not written: body outside the grammar",
                        entry.get("task_id"))
         return False
-    conn = kb.connect(board=entry.get("board"))
+    conn = _fresh.on_board(entry, kb.connect, board=entry.get("board"))
     try:
         for c in kb.list_comments(conn, entry["task_id"]):
             tag = _STALE_READ_TAG_RE.search(c.body) if (
@@ -3186,7 +3185,7 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
     try:
         home_sid = entry.get("home_sid") or ""
         if entry.get("kind") == "blocked":
-            current = await asyncio.to_thread(wake_board.card_now, entry.get("board"), entry["task_id"])
+            current = await asyncio.to_thread(_fresh.on_board, entry, wake_board.card_now, entry.get("board"), entry["task_id"])
             # Never fall back to a former owner when a card was rehomed or lost its home.
             home_sid = (current or {}).get("session_id") or ""
         home = await asyncio.to_thread(_entry_home, getattr(runner, "session_store", None),
@@ -3214,7 +3213,7 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
         cards = []
         for e in batch or [entry]:
             cards.append({
-                "board": e.get("board"), "task_id": e["task_id"], "title": e.get("title"),
+                "board": e.get("board"), "task_id": e["task_id"], "title": e.get("title"), **_fresh.pin_of(e),
                 # Prism 914ed5501793 r3: main-train's owner notice on a closed card is news, not stale at release.
                 "closed_news": await asyncio.to_thread(_closed_news, e),
                 "delegation_id": e.get("delegation_id"),   # t_a5b60f4b: release log + redundant check
@@ -3273,7 +3272,7 @@ def _card_status(entry: dict) -> str:
     from hermes_cli import kanban_db as kb
 
     try:
-        conn = kb.connect(board=entry.get("board"))
+        conn = _fresh.on_board(entry, kb.connect, board=entry.get("board"))
         try:
             return str(getattr(kb.get_task(conn, entry["task_id"]), "status", None) or "?")
         finally:
@@ -3882,7 +3881,7 @@ def _store_read_attachment(entry: dict, text: str) -> tuple:
     """``(filename, attachment id)`` of the child's read stored on its card."""
     from hermes_cli import kanban_db as kb
 
-    conn = kb.connect(board=entry.get("board"))
+    conn = _fresh.on_board(entry, kb.connect, board=entry.get("board"))
     try:
         with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
             aid = kb.store_attachment_bytes(conn, entry["task_id"], f"boomerang-read-{entry['delegation_id']}.md",
@@ -4309,26 +4308,26 @@ async def _state_off_loop() -> BoomerangWakeState:
 async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: int, kind: str, event_ts: Any,
                    disposition: Any, wake_text: str, home_sid: Optional[str], route: dict, path: str,
                    state: Optional[BoomerangWakeState] = None, key: Optional[str] = None,
-                   queued_at: Optional[float] = None, replaces=None, held=None) -> bool:
+                   queued_at: Optional[float] = None, replaces=None, held=None, db_pin: Optional[str] = None) -> bool:
     """Claim ``(board, task, event)`` and start its child.
 
     True: accepted, the caller withholds the wake and may advance its cursor. False: another
     path already owns the event, the caller does nothing. Raises when the dispatch itself
     fails; the caller then posts the warning line and surfaces the wake (INV-6).
     ``key`` overrides the claim key (the restart redispatch, which already spent the retry),
-    ``queued_at`` its place in the wake queue."""
+    ``queued_at`` its place in the wake queue, ``db_pin`` the pin it was claimed under."""
     if disposition.verdict != "auto":   # explicit equality ONLY (pass-3 RC-B)
         raise ValueError(f"not an auto disposition: {disposition.verdict!r}")
     state = state or await _state_off_loop()
     task_id = _field(task, "id")
-    redispatch = key is not None
-    key = key or claim_key(board, task_id, event_id)
+    redispatch, key = key is not None, key or claim_key(board, task_id, event_id)
+    claimed = {"board": board, "db_pin": db_pin} if redispatch else _fresh.claimed_now(board)
     if held and getattr(state, 'mode', None):
         state.held[key] = held
     if not (redispatch and _row_mode(state)) and await asyncio.to_thread(state.has_claim, key):
         return False
     if (disposition.row == ROW_REVIEW_DEADMAN and not redispatch
-            and await asyncio.to_thread(review_episode_answered, state, board, task_id, event_id)):
+            and await asyncio.to_thread(_fresh.on_board, claimed, review_episode_answered, state, board, task_id, event_id)):
         # t_efb6f435: one review episode gets one child. The handoff child already surfaced its read
         # (or acted), so this deadman page is owned here: no second child, no turn.
         skip = {"key": key, "board": board, "task_id": task_id, "event_id": int(event_id), "kind": kind,
@@ -4340,7 +4339,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
                     "handoff child answered this episode", task_id, disposition.row, path)
         return True
     if (disposition.row == ROW_REVIEW_DEADMAN and not redispatch
-            and await asyncio.to_thread(review_episode_running, state, board, task_id, event_id)):
+            and await asyncio.to_thread(_fresh.on_board, claimed, review_episode_running, state, board, task_id, event_id)):
         # t_ff6f4be4 B: the episode's first-read child is still reading the same head. The page waits here as
         # a ``deferred`` claim (owned, so neither wake path turns it into a turn); reconcile re-fires it as
         # today's deadman child once that child ends without answering, or closes it when it answered.
@@ -4348,7 +4347,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         wait = {"key": key, "board": board, "task_id": task_id, "title": str(_field(task, "title") or "")[:160],
                 "event_id": int(event_id), "kind": kind, "event_ts": event_ts, "row": disposition.row,
                 "mode": disposition.mode or "fork", "wake_text": wake_text, "home_sid": home_sid or "",
-                "route": dict(route or {}), "path": path, "state": STATE_DEFERRED, "claimed_at": now}
+                "route": dict(route or {}), "path": path, "state": STATE_DEFERRED, "claimed_at": now, **_fresh.pin_of(claimed)}
         if not await asyncio.to_thread(state.claim, key, wait):
             return False
         logger.info("kanban notifier: boomerang-wake %s disposition=auto row=%s path=%s deferred: the review "
@@ -4356,7 +4355,7 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         return True
     from gateway.kanban_wake_child_route import card_wake_effort, card_wake_model
 
-    snap = await asyncio.to_thread(card_snapshot, board, task_id)
+    snap = await asyncio.to_thread(_fresh.on_board, claimed, card_snapshot, board, task_id)
     entry = {
         "key": key, "board": board, "task_id": task_id, "event_id": int(event_id), "kind": kind,
         "event_ts": event_ts, "row": disposition.row, "mode": disposition.mode or "fork",
@@ -4370,13 +4369,13 @@ async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: in
         "wake_model": card_wake_model((snap["card_text"] or [None, None])[1]),
         "wake_effort": card_wake_effort((snap["card_text"] or [None, None])[1]),
         "child_session": None, "subagent_id": None, "state": STATE_CLAIMED,
-        "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False,
+        "claimed_at": _time.time(), "max_minutes": MAX_MINUTES, "resurfaced": False, **_fresh.pin_of(claimed),
     }
     straight = None if await wake_wide.at_dispatch(runner, entry) else await asyncio.to_thread(
-        wake_route.straight_event, board, task_id, event_id, disposition.row)
+        _fresh.on_board, claimed, wake_route.straight_event, board, task_id, event_id, disposition.row)
     pooled = None
     if straight is None:
-        pooled = await asyncio.to_thread(wake_pool.claim_fields, board, task_id, int(event_id), kind)
+        pooled = await asyncio.to_thread(_fresh.on_board, claimed, wake_pool.claim_fields, board, task_id, int(event_id), kind)
         entry.update(pooled or await wake_queue.claim_fields(runner, entry, redispatch, queued_at))
     if redispatch:
         entry["restart_redispatch"] = True
@@ -4612,10 +4611,10 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
                   _cancel_then_resurface(runner, dict(entry, state=STATE_CANCELLED), state, cancel_wait_s))
             handled += 1
             continue
-        if wake_queue.never_started(entry):
-            continue   # it changed since ``claims`` was read; the next tick has it
-        if st == STATE_EXECUTING and await asyncio.to_thread(
-                board_has_receipt, entry.get("board"), entry["task_id"], entry["delegation_id"]):
+        landed = st == STATE_EXECUTING and await wake_queue.write_landed(entry)
+        if landed is None or wake_queue.never_started(entry):
+            continue   # its board was not read, or it changed since ``claims`` was read; the next tick has it
+        if landed:
             # The write landed before the exit: its handback is owed too, in the same state write.
             await asyncio.to_thread(state.update_claim, key, state=STATE_TERMINAL, outcome=entry.get("action"),
                                     reason=wake_queue.ON_BOARD, handback=handback_row(entry, {"action": entry.get("action")}))
@@ -4646,8 +4645,8 @@ async def _release_deferred(runner: Any, claims: dict, state: BoomerangWakeState
         board, tid, eid = entry.get("board"), entry["task_id"], entry["event_id"]
         try:
             waiting = (now - float(entry.get("claimed_at") or now) < DEADMAN_WAIT_MAX_S
-                       and await asyncio.to_thread(review_episode_running, state, board, tid, eid))
-            answered = not waiting and await asyncio.to_thread(review_episode_answered, state, board, tid, eid)
+                       and await asyncio.to_thread(_fresh.on_board, entry, review_episode_running, state, board, tid, eid))
+            answered = not waiting and await asyncio.to_thread(_fresh.on_board, entry, review_episode_answered, state, board, tid, eid)
         except Exception as exc:   # unreadable board: the page dispatches as today; a busy one is asked next tick
             waiting, answered = is_busy_error(exc), False
             logger.warning("kanban boomerang-wake: deferred deadman page %s unread (%s); waits=%s", key, exc, waiting)
@@ -4662,7 +4661,7 @@ async def _release_deferred(runner: Any, claims: dict, state: BoomerangWakeState
             continue
         new_key = key if _row_mode(state) else f"{key}#deferred"
         try:
-            await dispatch(runner, board=board, key=new_key, task={"id": tid, "title": entry.get("title")},
+            await dispatch(runner, board=board, db_pin=entry.get("db_pin"), key=new_key, task={"id": tid, "title": entry.get("title")},
                            event_id=eid, kind=str(entry.get("kind") or ""), event_ts=entry.get("event_ts"),
                            disposition=Disposition(AUTO, entry.get("mode") or "fork", 0, ROW_REVIEW_DEADMAN),
                            wake_text=str(entry.get("wake_text") or ""), home_sid=entry.get("home_sid"),
@@ -4698,7 +4697,7 @@ def _closed_verdict(entry: dict) -> Optional[tuple]:
     this delegation's verdict is on the board, else None."""
     from hermes_cli import kanban_db as kb
 
-    conn = _readonly(kb, entry.get("board"))
+    conn = _fresh.on_board(entry, _readonly, kb, entry.get("board"))
     try:
         status = getattr(kb.get_task(conn, entry["task_id"]), "status", None)
         if status not in _CLOSED_STATUSES:
@@ -4777,7 +4776,7 @@ async def _restart_redispatch_or_lost(runner: Any, entry: dict, state: Boomerang
     from gateway.kanban_wake_disposition import AUTO, MAX_AUTO_RETRIES, Disposition
 
     try:
-        why = await asyncio.to_thread(_restart_refusal, entry, state, now)
+        why = await asyncio.to_thread(_fresh.on_board, entry, _restart_refusal, entry, state, now)
     except Exception as exc:
         why = f"card unread ({type(exc).__name__})"
     if why == 'superseded':
@@ -4791,7 +4790,7 @@ async def _restart_redispatch_or_lost(runner: Any, entry: dict, state: Boomerang
         spent = await asyncio.to_thread(state.bump_restart_retry, entry["task_id"])
         new_key = f"{entry['key']}#restart{spent}"
     try:
-        await dispatch(runner, board=entry.get("board"), key=new_key,
+        await dispatch(runner, board=entry.get("board"), db_pin=entry.get("db_pin"), key=new_key,
                        task={"id": entry["task_id"], "title": entry.get("title")},
                        event_id=entry["event_id"], kind=str(entry.get("kind") or ""), event_ts=entry.get("event_ts"),
                        disposition=Disposition(AUTO, entry.get("mode") or "fork", 0, str(entry.get("row") or "")),
