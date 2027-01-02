@@ -259,6 +259,37 @@ def test_a_file_that_could_not_be_sent_before_the_move_is_sent_after_it(tmp_path
     chat(tmp_path, monkeypatch, steps)
 
 
+def test_a_send_its_waiting_line_could_not_say_is_known_after_a_move(tmp_path, monkeypatch):
+    """The disk refused the rewrite of the waiting file. Where the message was sent was noted nowhere then, and the next
+    computer was sent it too."""
+    async def steps(rig, store, key, session_id, turn):
+        note_sent, refused = fabric_turn._note_sent, threading.Event()
+
+        def refuse(*_a):
+            refused.set()
+            raise OSError("disk")
+        monkeypatch.setattr(fabric_turn, "_note_sent", refuse)
+        first = turn("buy one ticket", [])
+        await sent_to(rig, first)
+        await async_wait_until(refused.is_set, what="the note in the waiting file to be refused")
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        monkeypatch.setattr(fabric_turn, "_note_sent", note_sent)
+        [waited] = fabric_turn.waiting(tmp_path, session_id)
+        assert "to" not in waited
+        assert fabric_turn.sent_where(tmp_path, session_id) == {waited["owner"]: "host-b"}
+
+        rig.computer("host-c")
+        host_pin.set_session_pin(store, key, "host-c")
+        rig.now[0] += 1000      # host-b's grant ran out
+        following = turn("and a coffee", store.load_transcript(session_id), message_id="m2")
+        sent = await sent_to(rig, following, host="host-c")
+        assert [delivery["message"] for delivery in sent["deliveries"]] == ["and a coffee"]
+        await async_wait_until(lambda: owed(tmp_path, session_id) == [(waited["owner"], stub.DROPPED + "host-b")])
+        following.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
 def test_where_a_message_was_sent_keeps_the_newest_and_a_damaged_file_holds_no_turn(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(fabric_turn, "WHERE_KEPT", 3)
 

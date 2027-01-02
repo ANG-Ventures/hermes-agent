@@ -987,8 +987,8 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         if not (held or dropped):
             return
         try:
+            _note_where(home, session_id, out, str(pinned))     # before ``_note_sent``, which can raise
             _note_sent(home, session_id, held, str(pinned))
-            _note_where(home, session_id, out, str(pinned))
             _tell_dropped(store, home, session_id, dropped, held, str(pinned))      # first: they are the older rows
             wrote[:] = _write_held(store, session_id, held, let_go.written)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
