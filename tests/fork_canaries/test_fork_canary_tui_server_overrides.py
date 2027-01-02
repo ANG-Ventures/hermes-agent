@@ -19,7 +19,7 @@ _READ_AGAINST = {
     "compute_host_bridge.py::_submit_prompt_to_compute_host": "6d46160689f76c4b",
     "methods_slash.py::_mirror_slash_side_effects": "8a086a49dbebb96a",
     "model_switch.py::_sync_bot_capabilities": "56abf978c9dce19c",
-    "prompt_turn.py::_run_prompt_submit": "a4c3b57e3d1e44a3",
+    "prompt_turn.py::_run_prompt_submit": "cc441dde85539a39",
     "rpc_dispatch.py::handle_request": "5d0df3882a3c43ec",
     "session_auto_continue.py::_enqueue_prompt": "b9ad85c967704cd1",
     "session_auto_continue.py::_handle_busy_submit": "e47970068b330fd8",
