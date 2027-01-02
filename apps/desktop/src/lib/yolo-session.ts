@@ -26,7 +26,10 @@ export async function setSessionYolo(
 
   const active = result?.value === '1'
 
-  setYoloActive(active)
+  // The user may have gone to a draft or another session meanwhile: an ON shown there would arm the draft.
+  if ($activeSessionId.get() === sessionId) {
+    setYoloActive(active)
+  }
 
   return active
 }

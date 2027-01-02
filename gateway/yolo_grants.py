@@ -250,9 +250,10 @@ class YoloGrants:
         if given:
             logger.info("gateway.session: %d /yolo ON from an older release got a record: %s", len(given), ", ".join(given))
         switched = None in standing
-        self._missed = self._missed or (self._lost and switched)
+        lost = self.doubted() and self._lost  # looked up now: with no ON nothing was so far
+        self._missed = self._missed or (lost and switched)
         try:
-            if given is not None or (self._lost and not self._missed):
+            if given is not None or (lost and not self._missed):
                 # There from the first start on, so that a missing one is a lost one; lost with no ON, it is made anew.
                 self.folder.mkdir(parents=True, exist_ok=True)
                 self._lost = False

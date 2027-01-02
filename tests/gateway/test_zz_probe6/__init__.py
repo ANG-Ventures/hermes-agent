@@ -1,9 +1,14 @@
 """What the /yolo probes 8, 9 and 10 (``test_zz_probe*.py``) share: the owner's words, restarts and the record files."""
+import asyncio
 import json
 import pathlib
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
+from agent.i18n import t
 from approval.gate import clear_session
 from approval.yolo import switch_gateway_yolo
+from gateway.slash_yolo import unsaved_off_note
 from tests.gateway.test_routing_single_store import _routes
 from tests.gateway.test_zz_probe4 import KEY, nxt, seed
 
@@ -17,13 +22,16 @@ def reply(store, on, key=KEY):
 
 
 def new(store, key=KEY):
-    """As /new: the reset, then the boundary's clear; returns what the reply adds when that was not stored."""
+    """As /new: the reset, then the boundary's clear; returns what the reply to /new then adds (``_handle_reset_command``)."""
     for call in (lambda: store.reset_session(key), lambda: store.set_session_yolo(key, None)):
         try:
             call()
         except Exception as exc:
             print("NEW FAILED", type(exc).__name__, exc)
-    return "disabled_unsaved" if store.yolo_off_doubt(key) else None
+    runner = SimpleNamespace(session_store=store)
+    with ThreadPoolExecutor(1) as own_loop:  # some callers have a loop running
+        note = own_loop.submit(lambda: asyncio.run(unsaved_off_note(runner, key))).result()
+    return "disabled_unsaved" if note == "\n\n" + t("gateway.yolo.disabled_unsaved") else note or None
 
 
 def folder(store):

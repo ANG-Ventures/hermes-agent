@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 
 import gateway.run as gateway_run
 import gateway.session_persistence as session_persistence
+import gateway.session_routing_state as routing_state
 from agent.i18n import t
 from approval import gate as approval_gate
 from approval.gate import clear_session, is_session_yolo_enabled
@@ -22,6 +24,7 @@ from gateway.session_busy_controls import busy_config
 from persistence.conversation.sessions import NewSession
 from persistence.core.errors import AuthorityRefusal
 from tests.gateway import test_routing_single_store as routing
+from tests.gateway.test_manual_reset_sticky_route import _runner_for_manual_reset
 from tests.gateway.test_routing_single_store import _discord, _file, _refuse_saves, _routes, _row, _seed_rows, _source
 
 open_store = routing.open_store  # the fixture
@@ -737,3 +740,141 @@ def test_a_backup_leaves_the_records_out_so_a_restored_home_is_off(open_store, t
     for record in store._yolo_grants.folder.iterdir():
         record.unlink()
     assert _reopen(open_store, store)._entries[KEY].yolo is False
+
+
+def _without_search(folder, aside):
+    folder.chmod(0o600)  # its names can be listed, but no file in it can be looked up
+    yield
+    folder.chmod(0o700)
+
+
+def _away(folder, aside):
+    folder.rename(aside)
+    yield
+    if folder.exists():
+        for file in folder.iterdir():
+            file.unlink()
+        folder.rmdir()
+    aside.rename(folder)
+
+
+def _away_for_a_link(folder, aside):
+    folder.rename(aside)
+    folder.symlink_to(folder.parent / "nowhere")
+    yield
+    folder.unlink()
+    aside.rename(folder)
+
+
+_record_folder = contextmanager(lambda fault, store: fault(store._yolo_grants.folder, store.sessions_dir / "aside"))
+LOST = pytest.mark.parametrize("fault", [_without_search, _away, _away_for_a_link])
+
+
+@pytest.mark.asyncio
+@LOST
+async def test_an_off_while_the_records_cannot_be_looked_up_holds_when_they_are_back(chat, open_store, fault):
+    """state.db is fine, and its row is still ON."""
+    runner, _event, store = _started_again(chat, open_store)
+    with _record_folder(fault, store):
+        assert await _say(runner, "status") == t("gateway.yolo.status_unread")
+        assert await _say(runner, "off") == t("gateway.yolo.disabled")
+        assert await _say(runner, "status") == t("gateway.yolo.status_off")
+    for _ in range(2):
+        store = _reopen(open_store, store)
+        assert store._entries[KEY].yolo is False
+
+
+@pytest.mark.asyncio
+async def test_an_off_noted_only_in_a_folder_that_was_lost_is_not_called_saved(chat, open_store, monkeypatch):
+    """The folder that comes back in its place does not have the note."""
+    runner, _event, store = _started_again(chat, open_store)
+    with _record_folder(_away, store), monkeypatch.context() as down:
+        _unreadable(store, down)
+        _refuse_state_db(store, down)
+        assert await _say(runner, "off") == await _say(runner, "status") == t("gateway.yolo.disabled_unsaved")
+
+
+def test_an_on_found_without_its_record_stays_off_when_the_record_is_put_back(open_store):
+    store = _switched_on(open_store)
+    store.close_all_db_handles()
+    with _record_folder(_away, store):
+        store = _reopen(open_store, store)
+        store._yolo_grants.folder.mkdir()  # as the ON of another chat does
+        store = _reopen(open_store, store)
+        assert store.yolo_off_doubt(KEY) == ""
+        _routes(store)
+    for _ in range(2):
+        store = _reopen(open_store, store)
+        assert store._entries[KEY].yolo is False
+
+
+def test_a_lost_folder_with_no_on_to_bring_back_is_made_anew(open_store):
+    store = open_store()
+    store.get_or_create_session(_source("1"))
+    store.close_all_db_handles()
+    store._yolo_grants.folder.rmdir()
+    store = _reopen(open_store, store)
+    assert store._yolo_grants.folder.is_dir() and not store._yolo_grants.doubted()
+
+
+def test_every_spelling_of_a_stored_on_reads_as_off_beside_an_unreadable_file():
+    state = routing_state.RoutingIndexState(file_unread=True)
+    row = json.dumps({"yolo_toggle": True, "yolo_grant": "0123456789abcdef-0123456789abcdef"})
+    [(_key, _entry, raw)] = state.file_offs_over_rows([(KEY, None, row)])
+    assert json.loads(raw)["yolo_toggle"] is False
+
+
+@pytest.mark.parametrize("recovers", ["after a restart", "in the same process"])
+def test_a_move_state_db_has_taken_is_not_made_again_by_a_later_outages_file(open_store, monkeypatch, recovers):
+    """A profile rename in an outage; its file, then finished, stays. The route goes, and a new chat has the old name."""
+    old, new = "agent:old:telegram:dm:1", "agent:new:telegram:dm:1"
+
+    def full_outage(store, patch):
+        _unreadable(store, patch)
+        patch.setattr(store._routing_persistence.state_meta, "get", _refuse)
+    store = open_store(multiplex_profiles=True)
+    store.get_or_create_session(replace(_source("1"), profile="old"))
+    with monkeypatch.context() as down:
+        _refuse_state_db(store, down)
+        assert store.rekey_profile_routing("old", "new") == 1
+    store._save_index()
+    with store._lock:
+        store._state.drop_routes_locked([new])
+    store._save_index()
+    other = store.get_or_create_session(replace(_source("1"), profile="old"))
+    assert store.set_session_yolo(old, True)
+    store.close_all_db_handles()
+    store = open_store(multiplex_profiles=True)
+    with monkeypatch.context() as down:
+        full_outage(store, down)
+        store._ensure_loaded()
+        store._save_index()
+        if recovers == "after a restart":  # which writes the file once more
+            store.close_all_db_handles()
+            store = open_store(multiplex_profiles=True)
+            full_outage(store, down)
+            store._ensure_loaded()
+            store._save_index()
+    if recovers == "after a restart":
+        store = _reopen(open_store, store, multiplex_profiles=True)
+    store._state.routing_db_retry_at = 0.0
+    _routes(store)
+    assert store._entries[old].session_id == other.session_id
+    assert new not in store._entries or not store._entries[new].yolo
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [True, False])
+async def test_the_whole_of_new_tells_the_chat_when_its_clear_was_not_stored(open_store, monkeypatch, stored):
+    store = _switched_on(open_store)
+    runner = _runner_for_manual_reset(store)
+    del runner._clear_session_boundary_security_state
+    with monkeypatch.context() as full_disk:
+        if not stored:
+            _refuse_state_db(store, full_disk)
+            full_disk.setattr(store._yolo_grants, "_touch", _refuse)
+            full_disk.setattr(store._yolo_grants, "drop", lambda _name: False)
+        reply = str(await runner._handle_reset_command(MessageEvent(text="/new", source=_source("1"))))
+    assert (t("gateway.yolo.disabled_unsaved") in reply) is not stored
+    if stored:
+        assert not _reopen(open_store, store)._entries[KEY].yolo
