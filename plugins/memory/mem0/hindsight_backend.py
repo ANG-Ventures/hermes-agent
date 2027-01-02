@@ -32,6 +32,7 @@ from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _er
                register_credential_redaction_value)
 from .capture_pipeline import default_queue_path
 from .capture_queue import KIND_CONCLUDE, conclude_idem_key, held_by_delete
+from .turn_search import TurnEnded
 
 logger = logging.getLogger(__name__)
 
@@ -1017,6 +1018,8 @@ class RecallClient(_DirectRestMem0Client):
                 for row in response["results"]:
                     row["id"] = row["metadata"].get("mem_id") or f"{self._ONLY}{row['id']}"
                 return response
+            except TurnEnded:   # nobody waits any more: no fault of Hindsight's, and mem0 need not be asked
+                raise
             except Exception as e:
                 self._breaker._record_failure()
                 logger.warning("hindsight recall failed, this one reads mem0: %s", _error_fields(e))

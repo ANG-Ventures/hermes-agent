@@ -323,3 +323,34 @@ def test_a_step_with_no_amount_says_why(no_watcher):
     owed["cut"] = [_late(4, 0.5, "chan_lost")]   # known after all
     sweep()
     assert row("cut") == ("partial", pytest.approx(0.5)) and _reasons("cut") == ["in_later_turn", dr.CARRIED, None]
+
+
+def test_a_worker_turn_that_came_home_gets_its_late_amount_from_the_root_homes_watcher(ledger, tmp_path, monkeypatch):
+    """The worker's process is gone, and its turn came home long after it ended. One ledger that cannot be read does not
+    keep the others back. (t_738fa86f: $60.39 on 2026-12-31)"""
+    from plugins.blackbox import duet_late, move, store
+    end, row, sweep, owed = ledger
+    profile, run = tmp_path / "profiles" / "daedalus", tmp_path / "run" / "profiles" / "daedalus"
+    with monkeypatch.context() as there:
+        there.setattr(duet_late, "watch", lambda record: None)
+        there.setenv("HERMES_HOME", str(run))
+        end("unsettled", _step(1))
+        end("settled", _step(2, "1.0"))
+        _ended_long_ago("unsettled", "settled")
+        sent = move.pack(run)
+        there.setenv("HERMES_HOME", str(profile))
+        assert move.take(sent, "pool-1") == 2
+    torn = tmp_path / "profiles" / "a-torn-one" / "blackbox" / "turns.db"
+    torn.parent.mkdir(parents=True)
+    torn.write_bytes(b"no database" * 99)
+    owed.update(unsettled=[_late(1, 4.2372)], settled=[_late(3, 0.5)])
+
+    def booked():
+        with store._connect(profile / "blackbox" / "turns.db") as conn:
+            return [tuple(r) for r in conn.execute("SELECT turn_id, cost_status, round(cost_usd, 4) FROM turns ORDER BY 1")]
+    end("root", _step(9, "1.0"))
+    want = [("settled", "estimated", 1.5), ("unsettled", "estimated", 4.2372)]
+    _until(booked, want)
+    duet_late.sweep_profiles(dr.shim_url())     # once: the shim gives the same amounts again
+    assert booked() == want
+    assert store.get_turn("unsettled") is None

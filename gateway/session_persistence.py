@@ -1791,7 +1791,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 path = self.sessions_dir / "sessions.json"
                 existing = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
                 assert_unique_routing_entries(data, existing, retired_keys=owed)
-                version = write_routing_file(path, {"_README": _SESSIONS_JSON_README, **self._state.outage_note(), **data})
+                version = write_routing_file(path, {**self._state.readme(_SESSIONS_JSON_README), **data})
                 owed.clear()
                 return version
             finally:
