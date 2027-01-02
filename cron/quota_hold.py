@@ -189,13 +189,16 @@ def _slot_between(job: dict[str, Any], since: Optional[str], until: datetime) ->
 
 def _keeps_failed_slot(job: dict[str, Any], failed_expr: str) -> bool:
     """The slot whose run failed, the last one of *failed_expr* up to ``_failed_at``, is also one of the edited
-    schedule. Wall clocks without an offset, as in ``compute_next_run``."""
+    schedule. Of an unknown expression only the slot on record tells. Wall clocks without an offset, as in
+    ``compute_next_run``."""
     from cron import jobs
 
     failed = jobs._parse_aware(_failed_at(job) or "")
     if failed is None or not jobs._ensure_croniter() or jobs.croniter is None:
         return False
     wall = jobs._ensure_aware(failed, jobs.jobs_time.zone_for_job(job)).replace(tzinfo=None)
+    if failed_expr == UNKNOWN_EXPR:
+        return bool((job.get(DEADLINE_KEY) or {}).get("slot")) and jobs._cron_next_run_matches_expr(job["schedule"], wall)
     try:
         slot = jobs.croniter(failed_expr, wall + timedelta(seconds=1)).get_prev(datetime)
     except ValueError:  # croniter's errors; the old expression came from the registry

@@ -361,6 +361,24 @@ def test_the_first_load_settles_which_slot_a_job_waits_for(home, clock, now, slo
     assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) == datetime.fromisoformat(want + ":00+00:00")
 
 
+@pytest.mark.parametrize("failed, want", [("09:00", ["04 11:02"]), ("10:00", [])],
+                         ids=["the edited schedule has the failed slot", "it has not"])
+def test_an_edit_before_the_first_load_keeps_the_recovery_it_owes(home, clock, failed, want):
+    """Edited from hourly to daily at 09:00; the record of the hold names the slot that failed."""
+    clock["now"] = datetime.fromisoformat("2026-12-04T10:46:00+00:00")
+    hold = _held("04T12:00", "04T11:01")
+    hold["quota_hold_deadline"]["slot"] = f"2026-12-04T{failed}:00+00:00"
+    jid = _legacy(home, "2026-12-04T12:00:00+00:00", schedule={"kind": "cron", "expr": "0 9 * * *"}, **hold)
+    fired = []
+    while clock["now"] <= datetime.fromisoformat("2026-12-04T13:00:00+00:00"):
+        if _dispatch():
+            assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+            fired.append(clock["now"].strftime("%d %H:%M"))
+        clock["now"] += timedelta(minutes=2)
+    assert fired == want
+    assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) == datetime.fromisoformat("2026-12-05T09:00:00+00:00")
+
+
 # --- rows that were lost or fell behind ---
 
 
