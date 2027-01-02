@@ -47,8 +47,8 @@ def file_of(action: Mapping[str, Any], path: Path) -> Path:
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != action["sha256"]:
         raise NotTheFile("the uploaded file is not the one the gateway sent")
-    name = filename_from_header(action.get("filename"))
-    if not name or name == path.name:
+    name = filename_from_header(action.get("filename")) or "file"  # the upload's own name is nobody's word
+    if name == path.name:
         return path
     named = path.parent / "named" / name
     named.parent.mkdir(exist_ok=True)

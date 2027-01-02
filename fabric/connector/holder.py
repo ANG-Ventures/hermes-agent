@@ -52,7 +52,7 @@ from fabric.connector.core.server import ConnectorServer
 from fabric.connector.discord.inbound import DiscordInbound, InboundEvent, discord_descriptor
 from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
 from fabric.connector.ownership import MAX_OFFERS, ChatOwnership
-from gateway.relay.holder_switch import Holder
+from gateway.relay.holder_switch import Holder, dialled
 from gateway.relay.media import file_sha256
 
 logger = logging.getLogger(__name__)
@@ -136,7 +136,7 @@ class DiscordHolder:
         adapter.heartbeat_race_rules = True  # no reply waits on this process's reconnect; its restart costs a link
         self._failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.server = ConnectorServer(lambda gateway_id: [secret] if gateway_id == holder.gateway_id else [],
-                                      public_url=holder.url, forwarded=holder.forwarded)
+                                      public_url=dialled(holder.url), forwarded=holder.forwarded)
         self.server.media = KeptShelf(buffer)
         self.server.front(holder.bot_id, discord_descriptor(adapter.MAX_MESSAGE_LENGTH, DISCORD_OPS))
         out = DiscordOutbound(adapter, self.server, chats=buffer)
@@ -188,18 +188,22 @@ class DiscordHolder:
                 await asyncio.gather(*paging, return_exceptions=True)  # each ends the pager it runs
 
     async def _name_kept_files(self) -> None:
-        """Give each file of a message kept by a holder of an older version the SHA-256 the gateway asks for: of the
-        file as this computer has it. One that is gone gets none, and the gateway refuses it."""
+        """Give each file of a message kept by a holder of an older version the SHA-256 the gateway asks for, of the
+        file as this computer has it, and the address the gateway dials now (it shows its bearer to no other). One
+        that is gone gets neither, and the gateway refuses it."""
         for entry in self._buffer.unacked(self._buffer.chats()):
-            files = []
+            files, moved = [], {}
             for file in entry.event.get("media") or ():
-                path = None
-                if not file.get("sha256") and "/relay/media/" in file["url"]:
-                    path = self.server.media.get(file["url"].rpartition("/")[2])
-                sha256 = await asyncio.to_thread(file_sha256, path) if path is not None else None
-                files.append({**file, "sha256": sha256} if sha256 else file)
+                _, shelf, media_id = file["url"].rpartition("/relay/media/")
+                path = self.server.media.get(media_id) if shelf else None
+                if path is not None:
+                    moved[file["url"]] = url = f"{self.server.public_url}{shelf}{media_id}"
+                    sha256 = file.get("sha256") or await asyncio.to_thread(file_sha256, path)
+                    file = {**file, "url": url, **({"sha256": sha256} if sha256 else {})}
+                files.append(file)
             if files != list(entry.event.get("media") or ()):
-                self._buffer.rewrite(entry, {**entry.event, "media": files})
+                urls = [moved.get(url, url) for url in entry.event.get("media_urls") or ()]
+                self._buffer.rewrite(entry, {**entry.event, "media": files, "media_urls": urls})
 
     def _on_link_replaced(self, older: Any, newer: Any) -> None:
         """Two gateways with one identity swap the link back and forth, and each gets some of the messages:

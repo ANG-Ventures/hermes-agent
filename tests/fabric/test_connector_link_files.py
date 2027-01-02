@@ -179,7 +179,8 @@ async def test_a_holder_that_does_not_check_files_is_given_none_and_still_posts_
 @pytest.mark.asyncio
 async def test_a_file_an_older_holder_kept_is_named_by_the_next_one(held, monkeypatch, tmp_path):
     """Prism 99ee669e9318: the message waited in the holder's file from before the update, with no SHA-256 for its
-    attachment. The gateway dropped the attachment and acknowledged the message. One whose file is gone stays refused."""
+    attachment. The gateway dropped the attachment and acknowledged the message. One whose file is gone stays refused. dc152b91258c: its address was
+    kept as ``localhost`` too, which is not where the gateway dials."""
     from unittest.mock import AsyncMock
 
     with socket.create_server(("127.0.0.1", 0)) as free:
@@ -188,7 +189,8 @@ async def test_a_file_an_older_holder_kept_is_named_by_the_next_one(held, monkey
     buffer = Buffer(path=tmp_path / "holder-999.db")
     for media_id, path in {"aa": tmp_path / "a.pdf", "bb": tmp_path / "gone.pdf"}.items():
         buffer.note_file(media_id, str(path))
-    files = [{"url": f"{url}/relay/media/{media_id}", "kind": "document", "mime": "application/pdf", "filename": name}
+    named = url.replace("127.0.0.1", "localhost")
+    files = [{"url": f"{named}/relay/media/{media_id}", "kind": "document", "mime": "application/pdf", "filename": name}
              for media_id, name in {"aa": "a.pdf", "bb": "gone.pdf"}.items()]
     buffer.add(("discord", "key", "12"), {
         "text": "look", "message_type": "document", "message_id": "7", "media": files,
@@ -196,7 +198,7 @@ async def test_a_file_an_older_holder_kept_is_named_by_the_next_one(held, monkey
             "platform": "discord", "chat_id": "12", "chat_type": "group", "user_id": "42", "scope_id": "1"}})
     held.connect, held.disconnect = AsyncMock(return_value=True), AsyncMock()
     buffer = Buffer(path=buffer.path)  # the next process
-    running = asyncio.ensure_future(DiscordHolder(held, HolderSettings(url, "999", HOST), SECRET, buffer).run())
+    running = asyncio.ensure_future(DiscordHolder(held, HolderSettings(named, "999", HOST), SECRET, buffer).run())
     try:
         await async_wait_until(lambda: held.connect.await_count or running.done(), what="the holder")
         [kept] = Buffer(path=buffer.path).unacked({("discord", "key", "12")})  # and for the one after it
@@ -262,6 +264,8 @@ async def test_what_the_line_says_of_a_file_is_its_hash(server, tmp_path):
     assert file_of({"sha256": sha256, "filename": "one.txt"}, path) == path
     named = file_of({"sha256": sha256, "filename": "../two.txt"}, path)  # the name is the line's, and only a name
     assert named.read_bytes() == b"data" and named.parent == tmp_path / "named"
+    unnamed = file_of({"sha256": sha256}, path)  # Prism afeb567c8851: nor is it the upload's own
+    assert unnamed.read_bytes() == b"data" and unnamed.name == "file"
     for refused in ({}, {"sha256": ""}, {"sha256": "0" * 64}):
         with pytest.raises(NotTheFile):
             file_of(refused, path)

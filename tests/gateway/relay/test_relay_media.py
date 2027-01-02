@@ -128,7 +128,7 @@ async def test_local_path_lanes_upload_first(tmp_path: Path):
     assert str(f) not in str(action)
     from fabric.connector.core.media import file_of
     # Our connectors refuse an upload named without its hash, whatever kind of link it came on (Prism 756064773a99).
-    assert file_of(action, f) == f and "filename" not in action
+    assert file_of(action, f).read_bytes() == b"oggbytes" and "filename" not in action
 
 
 @pytest.mark.asyncio

@@ -27,7 +27,7 @@ from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.session import SessionSource
 from gateway.relay.descriptor import CapabilityDescriptor
-from gateway.relay.holder_switch import discord_holder
+from gateway.relay.holder_switch import dialled, discord_holder
 from gateway.relay.link_seal import FORWARDED, GATEWAY, LINK_VERSION, PROOF_WAIT_S, LinkSeal, NotSealed, tcp_link
 from gateway.relay.redial_backoff import DEFAULT_FIRST_WINDOW_S, DEFAULT_MAX_WINDOW_S, RedialBackoff
 from gateway.relay.transport import InboundHandler, RedeliveryNeeded, RelayCredentialsMissing
@@ -430,7 +430,8 @@ class WebSocketRelayTransport:
                 "WebSocketRelayTransport requires the 'websockets' package "
                 "(a hermes-agent core dependency)."
             )
-        self._url = _ws_dial_url(url)
+        self._named_url = _ws_dial_url(url)  # as configured: what queued turns are bound to
+        self._url = dialled(self._named_url) if to_holder else self._named_url
         # The other end is a Discord holder: both prove themselves on each link before anything else is said on
         # it (``link_seal``). *forwarded*: an ssh forward or a proxy carries the link.
         self._to_holder, self._forwarded = to_holder, forwarded

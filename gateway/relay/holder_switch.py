@@ -45,7 +45,6 @@ import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
-from urllib.parse import urlsplit
 
 from hermes_cli.urllib_security import require_tls_or_loopback
 
@@ -108,17 +107,15 @@ def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
     forwarded = block.get("forwarded", False)
     if not isinstance(forwarded, bool):
         raise ValueError(f"holder.forwarded must be true or false, not {forwarded!r}")
-    return Holder(_dialled(str(block["url"]).strip().rstrip("/")), str(block["bot_id"]).strip(),
+    return Holder(str(block["url"]).strip().rstrip("/"), str(block["bot_id"]).strip(),
                   str(block["gateway_id"]).strip(), forwarded)
 
 
-def _dialled(url: str) -> str:
+def dialled(url: str) -> str:
     """*url* with the address a holder listens on for the name ``localhost``: that name is two addresses, and a program
-    on ``[::1]`` could answer for one of them, for the link or for a file beside it. TLS says itself who answers."""
-    at = urlsplit(url)
-    if at.scheme not in {"http", "ws"} or at.hostname != "localhost":
-        return url
-    return at._replace(netloc="127.0.0.1" + (f":{at.port}" if at.port is not None else "")).geturl()
+    on ``[::1]`` could answer for one of them, for the link or for a file beside it. TLS says itself who answers. For
+    the dial alone: the turns a gateway has queued are bound to the URL as the settings have it."""
+    return re.sub(r"^(http|ws)://localhost(?=[:/]|$)", r"\1://127.0.0.1", url, flags=re.IGNORECASE)
 
 
 def keep_secret_private() -> None:
@@ -297,7 +294,6 @@ def _read_last_answer(path: Path) -> Optional[Holder]:
         if not (all(isinstance(value, str) for value in (kept.url, kept.bot_id, kept.gateway_id))
                 and isinstance(kept.forwarded, bool)):
             raise TypeError("its values must be text, and forwarded true or false")
-        kept = replace(kept, url=_dialled(kept.url))
     except (ValueError, TypeError) as exc:
         # There, and not an answer (empty, cut short, other keys, not text): read as "none", a start that cannot read
         # config.yaml either connected from the token beside the holder, with no line. The next load that

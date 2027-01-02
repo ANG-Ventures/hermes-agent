@@ -120,6 +120,11 @@ PROMPT_RESOLVERS = {
 }
 
 
+def press_key(adapter, event, prompt_id: str) -> str:
+    """What a press given again is known by. One from a Discord holder names no message of its own."""
+    return adapter._inbound_dedupe_key(event) or f"prompt:{prompt_id}"
+
+
 async def carry_out(adapter, event, prompt_id: str, state: dict, actor: Optional[dict],
                     option_id: str, chat_id: str) -> bool | asyncio.Task:
     """Resolve the prompt *prompt_id*, popped as *state*, with *actor*'s answer: True once that is done, or the
@@ -148,6 +153,6 @@ async def carry_out(adapter, event, prompt_id: str, state: dict, actor: Optional
     if kind == "slash_confirm" and has_session_authority(adapter):
         # Its answer runs the command it was asked for (a /new resets the session, which takes as long as
         # it takes): off the read loop, in the chat's turn. The other kinds only wake who waits.
-        return start_relay_confirm(adapter, event, adapter._inbound_dedupe_key(event), resolve, unanswered)
+        return start_relay_confirm(adapter, event, press_key(adapter, event, prompt_id), resolve, unanswered)
     await resolve()
     return True

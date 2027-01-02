@@ -1956,14 +1956,14 @@ class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMix
             return False
         if not self._minted_here(prompt_id):
             return await self._press_of_a_card_not_minted_here(event, prompt_id, option_id)
+        from gateway.relay.prompt_resolvers import press_key, prompt_actor, prompt_refusal
         if prompt_id in self._resolved_prompts:
             logger.debug(
                 "relay prompt_response %s (option=%s) already resolved — ignoring repeat", prompt_id, option_id
             )
             # The same press, given again while its command waits: ACKed when that has run, as the first is.
-            return self._admission_lanes.commands.get(self._inbound_dedupe_key(event)) or True
+            return self._admission_lanes.commands.get(press_key(self, event, prompt_id)) or True
         pending = self._pending_prompts.get(str(prompt_id)) or {}
-        from gateway.relay.prompt_resolvers import prompt_actor, prompt_refusal
         actor = prompt_actor(self, event) if pending.get("kind") in ("exec_approval", "slash_confirm", "clarify") else None
         if actor and (refusal := prompt_refusal(pending, actor, option_id)):
             # Left pending: only the requester (or an approver) can consume it.

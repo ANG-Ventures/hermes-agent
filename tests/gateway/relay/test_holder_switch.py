@@ -131,15 +131,31 @@ def test_a_status_read_shows_no_connection_of_a_home_whose_holder_cannot_be_used
 
 
 @pytest.mark.parametrize("url, dialled", [
-    ("http://localhost:18840", URL), ("ws://LocalHost:18840/relay", "ws://127.0.0.1:18840/relay"),
-    ("http://localhost", "http://127.0.0.1"), ("http://[::1]:18840", "http://[::1]:18840"),
-    ("https://localhost:18840", "https://localhost:18840")])
-def test_the_name_localhost_is_dialled_at_the_address_a_holder_listens_on(load, tmp_path, url, dialled):
-    """The reader of PR 2867, F8: a program that listened on ``[::1]`` answered for the files of the link."""
-    load({"connection": "holder", "holder": {**HOLDER, "url": url}})
-    assert relay.relay_url() == dialled
-    (tmp_path / holder_switch.LAST_ANSWER_FILE).write_text(json.dumps({**HOLDER, "url": url}))  # an older version's
-    assert holder_switch._read_last_answer(tmp_path / holder_switch.LAST_ANSWER_FILE).url == dialled
+    ("http://localhost:18840", "ws://127.0.0.1:18840/relay"), ("ws://LocalHost:18840/relay", "ws://127.0.0.1:18840/relay"),
+    ("http://localhost", "ws://127.0.0.1/relay"), ("http://[::1]:18840", "ws://[::1]:18840/relay"),
+    ("https://localhost:18840", "wss://localhost:18840/relay")])
+def test_the_name_localhost_is_dialled_at_the_address_a_holder_listens_on(load, no_relay_registered, url, dialled):
+    """The reader of PR 2867, F8: a program that listened on ``[::1]`` answered for the files of the link. Prism
+    525e9a28530d: the turns already queued stay bound to the URL as it was configured."""
+    import hashlib
+    import hmac
+    from types import SimpleNamespace
+
+    from gateway.platform_registry import platform_registry
+    from gateway.relay.media import client_of
+    from gateway.relay.ws_transport import _ws_dial_url
+    from gateway.session_ingress_context import _relay_connector
+
+    config = load({"connection": "holder", "holder": {**HOLDER, "url": url}})
+    assert relay.register_relay_adapter()
+    made = platform_registry.create_adapter("relay", config.platforms[Platform.RELAY])
+    made._transport.is_platform_ready = lambda _platform: True
+    assert made._transport._url == dialled
+    assert client_of(made._transport)._base_url == dialled.replace("ws", "http", 1).removesuffix("/relay")
+    secret = os.environ["GATEWAY_RELAY_SECRET"].encode()
+    before = json.dumps([_ws_dial_url(url), "aegis", [["discord", "999"]]], sort_keys=True, separators=(",", ":"))
+    assert _relay_connector(made, SimpleNamespace(platform=Platform.DISCORD))[1] == hmac.new(
+        secret, before.encode(), hashlib.sha256).hexdigest()
 
 
 @pytest.mark.parametrize("forwarded", [None, False, True])
@@ -764,10 +780,8 @@ def test_a_read_that_fails_under_a_secret_scope_before_the_answer_is_kept_stays_
 
 
 @pytest.mark.parametrize("damage", ["", '{"url": "http://127.0.0.1:18840", "bot_', "not json", '{"holder": 1}', "[1, 2]",
-                                    '{"url": 1, "bot_id": 2, "gateway_id": 3}', b"\x80\x81\xfe garbage",
-                                    '{"url": "http://localhost:bad", "bot_id": "2", "gateway_id": "a"}'],
-                         ids=["empty", "cut-short", "not-json", "other-keys", "a-list", "not-text", "not-utf-8",
-                              "bad-port"])
+                                    '{"url": 1, "bot_id": 2, "gateway_id": 3}', b"\x80\x81\xfe garbage"],
+                         ids=["empty", "cut-short", "not-json", "other-keys", "a-list", "not-text", "not-utf-8"])
 def test_a_damaged_kept_answer_is_said_and_connects_nowhere_until_a_read_writes_it_anew(
         load, monkeypatch, tmp_path, caplog, damage):
     """The sixth reader's d: read as "no holder was ever named", with no log line; with config.yaml unreadable

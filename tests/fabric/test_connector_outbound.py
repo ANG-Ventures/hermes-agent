@@ -1763,7 +1763,8 @@ async def test_a_file_discord_refused_is_posted_by_the_next_try_of_its_key(held,
     send, channel.send = channel.send, AsyncMock(side_effect=RuntimeError("500 Internal Server Error"))
     uploaded = out._store("report.txt", b"data")
     action = {"op": "send_media", "chat_id": CHAT, "media_kind": "document", "content": "", "metadata": {},
-              "source_url": "http://holder/relay/media/id", "send_key": "k", "sha256": hashlib.sha256(b"data").hexdigest()}
+              "source_url": "http://holder/relay/media/id", "send_key": "k", "filename": "report.txt",
+              "sha256": hashlib.sha256(b"data").hexdigest()}
     out._server.media = {"id": uploaded}
     refused = await out._send_media(action)
     assert not refused["success"] and not refused.get("delivery_uncertain")

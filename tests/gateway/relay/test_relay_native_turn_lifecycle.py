@@ -1182,12 +1182,15 @@ async def test_a_waiting_command_runs_once_however_many_newer_ones_came_before_i
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('ends, text', [('runs', '/once'), ('cancelled', '/once'), ('runs', 'Approve'),
-                                        ('cancelled', 'Approve')])
-async def test_an_approved_new_does_not_stop_the_reader_and_keeps_its_place(tmp_path, monkeypatch, ends, text):
+@pytest.mark.parametrize('ends, text, message_id', [
+    ('runs', '/once', '1700000000.002010'), ('cancelled', '/once', '1700000000.002010'),
+    ('runs', 'Approve', '1700000000.002010'), ('cancelled', 'Approve', '1700000000.002010'), ('runs', '/once', None)])
+async def test_an_approved_new_does_not_stop_the_reader_and_keeps_its_place(
+        tmp_path, monkeypatch, ends, text, message_id):
     """Prism 2646ab891755: the press on /new's card ran the reset on the socket reader. Every other chat waited for it,
     and a send inside it waited for a result only that reader could read. dd4df62de2a4: a press whose text is no slash
-    command was acknowledged, and the same press given again too, while the reset still waited."""
+    command was acknowledged, and the same press given again too, while the reset still waited.
+    49772ad657f6: a press from a Discord holder has no message id."""
     from approval import slash_confirm
     async with _gateway(tmp_path, 'relay-confirm') as (runner, _authority, send, outgoing, adapter):
         executed, gate, began, sent = _stub_model(runner, monkeypatch), asyncio.Event(), asyncio.Event(), []
@@ -1203,7 +1206,7 @@ async def test_an_approved_new_does_not_stop_the_reader_and_keeps_its_place(tmp_
 
         async def press():
             await send.links[-1].send(json.dumps({'type': 'inbound', 'bufferId': 'buf-press', 'event': {
-                'text': text, 'message_id': '1700000000.002010',
+                'text': text, 'message_id': message_id,
                 'source': {'platform': 'slack', 'chat_type': 'dm', 'chat_id': 'D5', 'user_id': 'U-D5'},
                 'prompt_response': {'prompt_id': prompt_id, 'option_id': 'once'}}}) + '\n')
         if ends == 'cancelled':  # before its turn: it was not answered, and comes again
