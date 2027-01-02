@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Optional
 
 from persistence.core.errors import LockWait
+from process_identity import describe_this_process
 from sqlite_support import name_holder_pid
 
 logger = logging.getLogger("hermes_state_lockowners")
@@ -788,11 +789,12 @@ def log_write_lock_waiter(db_path, waited_s: float, *, lock: str) -> str:
         return ""
 
 
-def log_write_lock_holders(db_path, patience_s: float) -> str:
-    """One WARNING naming the write-lock holders at the moment a writer gave up waiting; returns the detail."""
+def log_write_lock_holders(db_path, patience_s: float, *, log_refusal: bool = True) -> str:
+    """One WARNING naming the write-lock holders at the moment a writer gave up waiting; returns the detail.
+    ``log_refusal=False``: the detail only (``writer_mutex_until``)."""
     detail = describe_write_lock_holders(db_path, patience_s + 5.0)
-    with contextlib.suppress(Exception):
-        logger.warning(
-            "state.db write lock unavailable for %.0fs (%s): %s", patience_s, Path(db_path).name, detail
-        )
+    if log_refusal:
+        with contextlib.suppress(Exception):
+            logger.warning("state.db write lock unavailable for %.0fs (%s, %s): %s",
+                           patience_s, Path(db_path).name, describe_this_process(), detail)
     return detail

@@ -312,7 +312,7 @@ def _append_chunk(holder: StoreHolder, session_id: SessionId, messages: list[dic
                     msg.update({"_row_id": int(row["id"]), "timestamp": row["timestamp"], DB_ROW_SNAPSHOT: transcript_row_snapshot(row)})
                     _restore_row_identity(row, msg)
         return inserted
-    return _execute_transcript_write(holder, _do, messages, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+    return _execute_transcript_write(holder, _do, messages, mask_session=session_id, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
 
 
 def _row_outcomes(rows: Sequence[Mapping[str, Any]], count: int) -> tuple[RowOutcome, ...]:

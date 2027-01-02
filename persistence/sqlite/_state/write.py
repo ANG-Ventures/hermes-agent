@@ -7,6 +7,7 @@ import threading
 import time
 from typing import Optional
 
+from process_identity import describe_this_process
 from utils.gc_hold import automatic_collection_held
 from hermes_cli.kanban_lock_priority import Lift
 
@@ -199,11 +200,11 @@ def _log_writer_owner(db, waiter_site, holder: str) -> None:
             return
         _owner_logged_at[key] = now
     logger.warning(
-        "%s: in-process writer mutex unavailable within write patience for %s on thread %r; held by %s. "
+        "%s: in-process writer mutex unavailable within write patience for %s on thread %r (%s); held by %s. "
         "Not a foreign SQLite writer; the refused write is retried or deferred by its caller. "
         "Logged at most once per %.0fs per database.",
         getattr(getattr(db, "db_path", None), "name", key), describe_site(waiter_site),
-        threading.current_thread().name, holder, _OWNER_LOG_INTERVAL_S,
+        threading.current_thread().name, describe_this_process(), holder, _OWNER_LOG_INTERVAL_S,
     )
 
 

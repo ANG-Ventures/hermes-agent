@@ -21,9 +21,10 @@ from persistence.sqlite._last_active import _bump_effective_last_active_for_mess
 from persistence.sqlite._state.keys import prefix_range
 from persistence.sqlite.conversation._store.compression import _compression_tip_on, _session_turn_lease_key_on_conn
 from persistence.sqlite.conversation._store.messages import (
-    _bump_session_counters, _check_transcript_write_guards, _mask_served_secrets, _message_row_params,
+    _bump_session_counters, _check_transcript_write_guards, _message_row_params,
 )
 from persistence.sqlite.conversation._store.messages_sql import _INSERT_MESSAGE_SQL, _TURN_LEASE_ROW_SQL, _stale_holder
+from persistence.sqlite.conversation._store.served_mask import _mask_served_secrets
 from session_rules.turns import stamp_message_uid
 
 logger = logging.getLogger("hermes_state")

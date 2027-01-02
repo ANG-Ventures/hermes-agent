@@ -20,9 +20,8 @@ import pytest
 
 from agent import secret_served
 from agent.secret_served import MASK
-from persistence.sqlite.conversation._store.messages import (
-    _mask_served_secrets, append_messages_batch, replace_messages,
-)
+from persistence.sqlite.conversation._store.messages import append_messages_batch, replace_messages
+from persistence.sqlite.conversation._store.served_mask import _mask_served_secrets
 from tests.fixtures.storage_holder import raw_holder
 
 SID = "20261209_170000_abcdef"
@@ -329,7 +328,7 @@ def test_fleet_roots_compare_by_realpath_with_a_symlinked_home(tmp_path, monkeyp
 
 def test_a_masking_fault_never_fails_the_row_write(fleet, db, monkeypatch, caplog):
     """Item 4: the masker raising does not raise out of append_message; the row is written unmasked."""
-    from persistence.sqlite.conversation._store import messages as vsm
+    from persistence.sqlite.conversation._store import served_mask as vsm
     _serve(fleet, VALUE)
     _tool_output_pass()
 
@@ -343,6 +342,27 @@ def test_a_masking_fault_never_fails_the_row_write(fleet, db, monkeypatch, caplo
     assert _stored(db) == [REPLY, REPLY]
     assert vsm._SERVED_MASK_FAULTS[0] == 2
     assert sum("masking an assistant row failed" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_a_batch_append_reads_the_served_values_before_it_holds_the_writer_mutex(fleet, db, monkeypatch):
+    """The read takes a lock every log line also takes; under the mutex all writers waited for it (t_985f22c7)."""
+    from persistence.sqlite.conversation.messages import _append_chunk
+    _serve(fleet, VALUE)
+    _tool_output_pass()
+    holder, real, under_mutex = _holder(db), secret_served.stored_reply_values, []
+
+    def read(*args):
+        under_mutex.append(holder._writer_owner is not None)
+        return real(*args)
+    monkeypatch.setattr(secret_served, "stored_reply_values", read)
+    append_messages_batch(holder, SID, [{"role": "assistant", "content": REPLY}, {"role": "assistant", "content": REPLY}])
+    _append_chunk(holder, SID, [{"role": "assistant", "content": REPLY}])
+    assert under_mutex == [False, False]
+    assert _stored(db) == [MASKED] * 3
+    _serve(fleet, "OtherHex77")  # the next write reads again
+    secret_served.served_values()
+    append_messages_batch(holder, SID, [{"role": "assistant", "content": "now OtherHex77"}])
+    assert _stored(db)[-1] == f"now {MASK}"
 
 
 def test_values_under_eight_characters_are_not_masked(fleet):

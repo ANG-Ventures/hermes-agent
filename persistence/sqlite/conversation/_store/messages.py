@@ -3,9 +3,7 @@
 from __future__ import annotations
 import hashlib
 import json
-import os
 import sqlite3
-import sys
 import time
 from typing import Any, MutableMapping, Optional
 from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY, steer_origin_names
@@ -53,14 +51,12 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _coerce_timestamp, _lineage_rows_sql, clone_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
     _stamp_compaction_summary_timestamps, _tool_calls_count, _tool_calls_len, logger,
 )
+from persistence.sqlite.conversation._store.served_mask import _mask_served_secrets, served_values_read
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID,
     _sanitize_surrogates, coerce_epoch, lift_data_use,
 )
 from persistence.sqlite.conversation._store.tool_preview import build_tool_preview_select
-
-
-_SERVED_MASK_FAULTS = [0]  # t_6561e4ed: served-value masking faults (row written unmasked)
 
 
 def _bump_conversation_generation(holder: StoreHolder, conn, session_id: str, end_reason: str) -> None:
@@ -208,40 +204,6 @@ def _check_transcript_write_guards(holder: StoreHolder, conn, session_id: str, c
                 (conversation_id, lease["holder"]))
     if _ended_by_compression(conn.execute(_ENDED_ROW_SQL, (session_id,)).fetchone()) and not allow_closed_compression_parent:
         raise CompressionSessionClosedError(session_id)
-
-
-def _mask_served_secrets(holder: StoreHolder, session_id: str, msg: dict[str, Any]) -> None:
-    """t_6561e4ed: an assistant row never STORES a value scripts/op-cached-read served to its session
-    (``agent/secret_served.py``, switch ``security.redact_served_in_replies_and_logs``). Masks content,
-    api_content and the string fields of the Responses-API ``codex_message_items`` copy in place, so the
-    dict and the row stay identical for the identity/digest checks. What a platform already showed
-    is not changed. Never fails a write: any fault leaves the row unmasked and is counted (logged once).
-    Read from ``sys.modules``: the store imports nothing from the agent, and a process that never loaded
-    the module served nothing."""
-    served = sys.modules.get("agent.secret_served")
-    if served is None:
-        return
-    try:
-        values = served.stored_reply_values(session_id, os.path.dirname(os.path.abspath(str(holder.db_path))))
-        if not values:
-            return
-        updates = {}
-        for key in ("content", "api_content"):
-            value = msg.get(key)
-            masked = served.mask_text(value, values)
-            if masked is not value:
-                updates[key] = masked
-        items = msg.get("codex_message_items")
-        masked = served.mask_stored_items(items, values)
-        if masked is not items:
-            updates["codex_message_items"] = masked
-    except Exception:  # health: allow BLE001 -- masking never fails a transcript write
-        _SERVED_MASK_FAULTS[0] += 1
-        if _SERVED_MASK_FAULTS[0] == 1:
-            logger.warning("secret-served: masking an assistant row failed; written unmasked "
-                           "(further faults counted silently)")
-        return
-    msg.update(updates)
 
 
 def _message_row_params(holder: StoreHolder, session_id: str, role: str, msg: dict[str, Any], tool_calls: Any,
@@ -436,7 +398,7 @@ def append_messages_batch(
         conn, session_id, messages, compression_lock_holder=compression_lock_holder,
         turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
         batch_index=_batch_index, seed_tail=_seed_tail, recompute_last_active=recompute_last_active),
-        messages, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
+        messages, mask_session=session_id, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
     if row_ids_out is not None:  # after the commit: a retried or rolled-back attempt leaves no phantom ids
         row_ids_out.extend(rid if isinstance(rid := msg.get("_row_id"), int) else None for msg in messages)
     return inserted
@@ -462,32 +424,39 @@ def _append_messages_in_transaction(holder: StoreHolder, conn, session_id, messa
         _new_occurrence_slot(conn, msg["_row_id"])
     _bump_session_counters(conn, session_id, inserted, tool_calls_total, unit=False)
     if recompute_last_active and not _recompute_last_active_best_effort(conn, session_id) and inserted_rows:
-        _bump_effective_last_active_for_message(conn, session_id, max(m["timestamp"] for m in inserted_rows), inserted)
+        newest = max(m["timestamp"] for m in inserted_rows)
+        _last_active_in_savepoint(conn, lambda: _bump_effective_last_active_for_message(conn, session_id, newest, inserted))
     return inserted
 
 
 def _recompute_last_active_best_effort(conn, session_id: str) -> bool:
-    """Denorm recompute inside the caller's txn; a failure rolls back only itself (savepoint) and returns False."""
+    return _last_active_in_savepoint(conn, lambda: _recompute_effective_last_active_for_session(conn, session_id))
+
+
+def _last_active_in_savepoint(conn, update) -> bool:
+    """*update* the denormalized recency inside the caller's txn; a failure rolls back only itself and returns False."""
     done = True
-    conn.execute("SAVEPOINT recompute_last_active")
+    conn.execute("SAVEPOINT last_active")
     try:
-        _recompute_effective_last_active_for_session(conn, session_id)
+        update()
     except Exception as e:  # health: allow BLE001 -- the rows matter more than the list order
         done = False
-        conn.execute("ROLLBACK TO recompute_last_active")
-        logger.warning("Session DB effective_last_active recompute failed: %s", e)
-    conn.execute("RELEASE recompute_last_active")
+        conn.execute("ROLLBACK TO last_active")
+        logger.warning("Session DB effective_last_active update failed: %s", e)
+    conn.execute("RELEASE last_active")
     return done
 
 
 _ROW_STATE_KEYS = ("_row_id", DB_ROW_SNAPSHOT, "timestamp")
 
 
-def _execute_transcript_write(holder: StoreHolder, fn, messages: list[dict[str, Any]], **kwargs):
+def _execute_transcript_write(holder: StoreHolder, fn, messages: list[dict[str, Any]], *,
+                              mask_session: Optional[str] = None, **kwargs):
     """``_execute_write(fn)`` for callbacks that stamp row state onto the caller's *messages* (every
     :meth:`_insert_message_rows` caller that passes caller-owned dicts; rewind and import insert fresh copies). Each attempt, and a final failure, restores the caller's
     ``_row_id`` / digest / timestamp: a rolled-back insert's id is reused by SQLite, so a stale stamp
-    would make a later flush adopt another writer's row and drop this message."""
+    would make a later flush adopt another writer's row and drop this message. ``mask_session``: the session whose
+    served secrets *fn* masks; they are read here, before the write lock (``served_values_read``)."""
     _absent = object()
     pre_state = [tuple(m.get(k, _absent) for k in _ROW_STATE_KEYS) for m in messages]
 
@@ -504,7 +473,8 @@ def _execute_transcript_write(holder: StoreHolder, fn, messages: list[dict[str, 
         _restore()
         return fn(conn)
     try:
-        return holder._execute_write(_attempt, **kwargs)
+        with served_values_read(holder, mask_session):
+            return holder._execute_write(_attempt, **kwargs)
     except BaseException:
         _restore()
         raise
@@ -948,7 +918,7 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
         watermark=watermark, lock_holder=lock_holder, tail_count=tail_count,
         carried_messages=carried_messages, covered_ids=covered_ids,
         unresolved_held=unresolved_held, held_for_cas=held_for_cas,
-        display_prescan=display_prescan, display_plan=display_plan), compacted_messages)
+        display_prescan=display_prescan, display_plan=display_plan), compacted_messages, mask_session=session_id)
 
 
 def _archive_and_compact_on_conn(
