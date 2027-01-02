@@ -436,17 +436,18 @@ def _forget_moved(moved, session_ids, budget_s: float, still_deleted) -> bool:
 def _store_without_engine(session_id: str, history: list, hermes_home: str, *, platform: str, conversation_id: str) -> None:
     """Store a turn of a session that has no LCM engine, under its own id, with an engine that lives for this call only
     (t_843e8f7c). Another agent's engine is never used for it: that mixed two chats (t_5bf22b96)."""
-    from plugins.context_engine import configured_engine
+    from hermes_cli.config import load_config_readonly
 
     from .aux_session import _delegate_child
-    from .config import LCMConfig, _hermes_config_yaml, one_config_read
+    from .config import LCMConfig, one_config_read
     from .engine import LCMEngine
     from .host_uid import first_time
 
+    # The hook outlives the engine that registered it: LCM can be switched off by now. A delegate child is not stored.
+    selected = (load_config_readonly().get("context") or {}).get("engine")
+    if str(selected or "").strip() != "lcm" or _delegate_child() is not None:
+        return
     with one_config_read():
-        # The hook outlives the engine that registered it: LCM can be switched off by now. A delegate child is not stored.
-        if configured_engine(_hermes_config_yaml()) != "lcm" or _delegate_child() is not None:
-            return
         # By id: each turn compares the history anew, and after the built-in compressor has shortened it, a comparison by
         # text finds no start and stores the whole of it again every turn.
         engine = LCMEngine(config=replace(LCMConfig.from_env(), replay_identity="uid"), hermes_home=hermes_home)
