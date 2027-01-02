@@ -282,6 +282,30 @@ def test_retry_last_durably_preserves_composite_carrier_scaffold(tmp_path):
     assert cli.agent._db_flush_scan_prefix == cli.conversation_history
 
 
+@pytest.mark.parametrize("mode", ["off", "on"])
+def test_retry_last_sends_the_recovery_note_without_the_prompt_saved_before_it(tmp_path, monkeypatch, mode):
+    """The note repeats the prompt a reload joined it to. Switched off both are still sent."""
+    from session_rules import origin
+
+    monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
+    cli = _make_cli()
+    cli._session_db.close()
+    store = storage_handle(tmp_path)
+    cli._session_db = store.messages
+    cli.session_id = "cli-recovery-note"
+    seed_session(store, cli.session_id, "cli")
+    seed_messages(store, cli.session_id, {"role": "user", "content": "ship X", "origin": "human"},
+                  {"role": "user", "content": "interrupted: ship X", "origin": "continuation",
+                   "display_kind": "auto_continue"},
+                  {"role": "assistant", "content": "failed"})
+    cli.conversation_history = conversation(store, cli.session_id, ConversationRequest(repair_alternation=True))
+
+    sent = cli.retry_last()
+
+    assert sent == ("interrupted: ship X" if mode == "on" else "ship X\n\ninterrupted: ship X")
+    assert [m["content"] for m in cli.conversation_history] == (["ship X"] if mode == "on" else [])
+
+
 def test_retry_last_rejects_media_before_db_or_memory_mutation():
     cli = _make_cli()
     db = MagicMock()
