@@ -158,6 +158,9 @@ class _ForkedPytest:
 # A fleet worker's own temp area: TMPDIR=/wtmp/<card>-<run id>, a size-capped tmpfs whose sweep removes
 # the folder once the worker's runs have ended.
 _WORKER_RAM_MOUNT = "/wtmp"
+# The same for a run the fleet's test-gate ships to a pool host: in its sandbox /tmp is the run's own
+# folder on a tmpfs, removed with the run, and TMPDIR is this folder in it (PRIVATE_TMPDIR there).
+_GATE_RAM_DIR = "/tmp/t"  # no-tmp: ok — used only when /tmp is the sandbox's own tmpfs
 # Room the RAM area must have, both of them; with less, temp roots go to disk.
 _RAM_MIN_FREE_BYTES = 8 * 1024**3
 _RAM_MIN_FREE_SHARE = 0.25
@@ -176,14 +179,16 @@ def _is_tmpfs_mount(mount: str) -> bool:
 
 
 def _worker_ram_root() -> str | None:
-    """``/wtmp/<card>-<run id>/hermes-pytest`` when TMPDIR is in a worker's RAM area with room, else None.
+    """``/wtmp/<card>-<run id>/hermes-pytest`` (test-gate: ``/tmp/t/hermes-pytest``) when TMPDIR is in
+    a worker's RAM area with room, else None.
 
     Always directly under the worker's folder: a runner nested in a test inherits that test's
     TMPDIR, and roots stacked inside roots would push AF_UNIX test sockets past sun_path. The
     subfolder is the runner's alone, because the sweep of idle roots deletes what it finds there.
     """
-    mount = _WORKER_RAM_MOUNT
     tmpdir = os.path.realpath(os.environ.get("TMPDIR") or os.sep)
+    in_gate = (tmpdir + os.sep).startswith(_GATE_RAM_DIR + os.sep)
+    mount = os.path.dirname(_GATE_RAM_DIR) if in_gate else _WORKER_RAM_MOUNT
     if not tmpdir.startswith(mount + os.sep) or not _is_tmpfs_mount(mount):
         return None
     worker_dir = os.path.join(mount, tmpdir[len(mount) + 1:].split(os.sep, 1)[0])
