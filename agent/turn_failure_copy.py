@@ -87,6 +87,11 @@ LATE_REPLY_NOTICE = (
     "Hermes finished your last message but has not been able to deliver the reply yet. It keeps trying, and the "
     "messages you queued behind it wait for it. /queue run runs them now, /queue clear drops them."
 )
+# The record of sent replies cannot be read, or was lost: whether a reply is still owed is not known.
+UNKNOWN_REPLY_NOTICE = (
+    "Hermes cannot read its record of the replies it sent here, so it does not know whether your last reply arrived. "
+    "The messages you queued wait. /queue run runs them now, /queue clear drops them."
+)
 
 
 def lost_chat_turn_text(messages: int) -> str:

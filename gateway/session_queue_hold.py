@@ -40,6 +40,7 @@ is enqueued: a Stop holds it through the row it replaces, and the Stop's write s
 committed; a replacement whose write runs after the Stop's inherits the stored hold in its own
 admission write. A refused replacement was never held: its id stays out of the view and the store.
 """
+import asyncio
 from contextlib import contextmanager
 from dataclasses import asdict
 from functools import partial
@@ -205,6 +206,20 @@ async def next_claimable(authority, ref, live, pending):
     return None, first
 
 
+async def begin_ledger(runner):
+    """Before a gateway on the saved queue uses the delivery ledger: one that is gone is made again, and remembered as
+    such (``delivery_ledger.whole_since``), so the messages saved before that do not pass for owed nothing."""
+    from gateway.delivery_ledger import ledger_enabled, whole_since
+    if getattr(runner, 'chat_queue_in_process', False) is True:
+        return
+    try:
+        if await asyncio.to_thread(ledger_enabled):
+            await asyncio.to_thread(whole_since)
+    except Exception:  # health: allow BLE001 -- not swallowed: logged, and every claim asks again
+        import logging
+        logging.getLogger(__name__).warning('The delivery ledger cannot be read at start', exc_info=True)
+
+
 def saved_chat(authority, live):
     """A messaging chat whose queue is this FIFO: never a desktop/API session, nor one on the in-process queue."""
     from gateway.run_busy import chat_queue_in_process
@@ -315,8 +330,10 @@ async def resume_queue(connection, ref, params):
     from gateway.session_runtime_workers import tracked_write
     authority = connection.authority
     authority.authorize(connection.actor, ref, 'session:control')
-    stops = authority.sessions[ref.session_id].hold_stops  # captured before the write is enqueued
+    live = authority.sessions[ref.session_id]
+    stops = live.hold_stops  # captured before the write is enqueued
+    asked = live.source is not None and saved_chat(authority, live)  # only such a chat waits for owed replies
     await tracked_write(authority, partial(authority_persistence(authority).admissions.release_queue_hold,
-                                           epoch=authority.epoch, session_id=ref.session_id),
+                                           epoch=authority.epoch, session_id=ref.session_id, asked=asked),
                         lambda stored: release(authority, ref, stops=stops, stored=stored), ordered=True)
     return asdict(authority._handle(ref))

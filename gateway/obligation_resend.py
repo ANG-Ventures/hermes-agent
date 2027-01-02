@@ -113,9 +113,11 @@ class ChatResends:
         self._going_first: dict[str, tuple[Chat, asyncio.TimerHandle]] = {}  # new replies being sent; older ones wait
         self._closed = False
         self._moved = asyncio.Event()
-        # By session key: the saved row that waits for what its chat is owed, and the view's count of Stops then
+        # By session id: the live view that waits for what its chat is owed, its saved row, and its count of Stops then
         # (``session_settlement_recovery.wait_for_replies``).
-        self.waiting_rows: dict[str, tuple[dict, int]] = {}
+        self.waiting_rows: dict[str, tuple[Any, dict, int]] = {}
+        # Session ids whose chat was told that the ledger cannot be read; a read that works again forgets it.
+        self.told_unreadable: set[str] = set()
         # Failed rows that only a reconnect or the next boot sends, while their adapter is up: neither may ever come.
         self.left_over: set[str] = set()
 

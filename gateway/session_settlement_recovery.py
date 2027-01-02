@@ -386,7 +386,8 @@ _OWED_REREAD_S = 60.0
 _LATE_AFTER_S = 15 * 60.0
 # A notice that could not be delivered either is tried again after this long.
 _TELL_AGAIN_S = 10 * 60.0
-_LOST, _LATE = 'lost-reply:', 'late-reply:'  # a notice's row in the ledger: the kind, then the reply it is about
+# A notice's row in the ledger: the kind, then the replies it is about (or when the message that waits was sent).
+_LOST, _LATE, _UNKNOWN = 'lost-reply:', 'late-reply:', 'unknown-reply:'
 
 
 def _ledger(key):
@@ -415,47 +416,84 @@ def _sent_at(authority, live, row):
 async def replies_before(authority, ref, live, row):
     """The one rule for when a saved message may run, asked at every claim of one, held by a /stop or plainly queued:
     the replies it still waits for, oldest first, as ``(obligation id, 'owed' or 'lost', when saved)``. Empty: it may
-    run. It waits for each reply that was saved after it was sent, until the ledger says that the reply is delivered or
-    that the chat was told it is lost. A person's ``/queue run`` ends the wait for the replies saved before it."""
+    run. It waits for each reply that was saved after it was sent, until the ledger says that this reply is delivered or
+    that the chat was told that this one is lost. A ledger that was lost since the message was sent, or that
+    cannot be read, may owe one: that is a wait too, the first, ``(None, 'unknown' or 'unreadable', when the message was
+    sent)``. A person's ``/queue run`` ends the wait for the replies saved before it, and for such an unknown one."""
+    from gateway.delivery_ledger import ledger_enabled, whole_since
     from gateway.obligation_resend import chat_resends
     store, since = authority_persistence(authority), _sent_at(authority, live, row)
+    resends = chat_resends(authority.runner)
 
     def read():
-        waits = [(reply, fate, saved) for reply, (fate, saved) in _ledger(live.route)[0].items()
-                 if fate != 'delivered' and saved >= since]
+        unknown = None
+        try:
+            if ledger_enabled() and whole_since() > since:
+                unknown = 'unknown'
+            waits = [(reply, fate, saved) for reply, (fate, saved) in _ledger(live.route)[0].items()
+                     if fate != 'delivered' and saved >= since]
+            told = _told_lost({notice: seen for notice, seen in _ledger(_notices(live.route))[1].items()
+                               if seen[0] == 'delivered'}) if waits else ()
+        except Exception:  # health: allow BLE001 -- not swallowed: logged, and the message waits for a read that works
+            logger.warning('The delivery ledger cannot be read; chat %s waits', ref.session_id, exc_info=True)
+            unknown, waits, told = 'unreadable', [], ()
+        else:
+            resends.told_unreadable.discard(ref.session_id)
+        if unknown and since < math.inf:
+            waits.insert(0, (None, unknown, since))
         if not waits:
             return waits
-        told = [saved for notice, (fate, saved) in _ledger(_notices(live.route))[1].items()
-                if notice.startswith(_LOST) and fate == 'delivered']
-        done = max([*told, store.admissions.queue_release(session_id=ref.session_id).asked_at or 0.0])
-        return [wait for wait in waits if wait[2] > done]
-    waits = await store.aio.call(read)
-    left_over = chat_resends(authority.runner).left_over if waits else ()
+        asked = store.admissions.queue_release(session_id=ref.session_id).asked_at or -math.inf
+        return [wait for wait in waits if wait[2] > asked and wait[0] not in told]
+    waits, left_over = await store.aio.call(read), resends.left_over
     return [(reply, 'lost' if reply in left_over else fate, saved) for reply, fate, saved in waits]
+
+
+def _told_lost(notices):
+    """The replies that *notices* say are lost: each such notice names all of its own."""
+    return {reply for notice in notices if notice.startswith(_LOST) for reply in notice.removeprefix(_LOST).split(',')}
 
 
 def _owe_notice(runner, live, waits, late):
     """Put in the ledger what the chat must be told about *waits*: once nothing but lost replies is left, that they are
-    lost, or (*late*) that a reply is overdue, once. The ledger sends it as it sends a reply, across restarts. True when
-    a notice was added."""
-    from agent.turn_failure_copy import LATE_REPLY_NOTICE, LOST_REPLY_NOTICE
+    lost, or (*late*) that a reply is overdue or that what is owed is not known, once. The ledger sends it as it sends a
+    reply, across restarts. True when a notice was added."""
+    from agent.turn_failure_copy import LATE_REPLY_NOTICE, LOST_REPLY_NOTICE, UNKNOWN_REPLY_NOTICE
     from gateway.delivery_ledger import record_boot_notice
+    notices, now = _ledger(_notices(live.route))[1], time.time()
+    notices = {notice: seen for notice, seen in notices.items() if seen[0] != 'lost' or now - seen[1] < _TELL_AGAIN_S}
+    oldest, fate, since = waits[0]
     if all(fate == 'lost' for _reply, fate, _saved in waits):
-        kind, (reply, _fate, since), text = _LOST, waits[-1], LOST_REPLY_NOTICE
-    elif late and time.time() - waits[0][2] > _LATE_AFTER_S:
-        kind, (reply, _fate, since), text = _LATE, waits[0], LATE_REPLY_NOTICE
+        named = _told_lost(notices)
+        kind, about, text = _LOST, ','.join(reply for reply, *_ in waits if reply not in named), LOST_REPLY_NOTICE
+        told = not about
+    elif late and (fate == 'unknown' or now - since > _LATE_AFTER_S):
+        kind, about, text = ((_UNKNOWN, str(since), UNKNOWN_REPLY_NOTICE) if fate == 'unknown'
+                             else (_LATE, oldest, LATE_REPLY_NOTICE))
+        told = any(notice.startswith(kind) and saved >= since for notice, (_fate, saved) in notices.items())
     else:
         return False
-    for notice, (fate, saved) in _ledger(_notices(live.route))[1].items():
-        if notice.startswith(kind) and saved >= since and (fate != 'lost' or time.time() - saved < _TELL_AGAIN_S):
-            return False
+    if told:
+        return False
     source, adapter = live.source, runner._adapter_for_source(live.source)
     record_boot_notice(
-        obligation_id=kind + reply, session_key=_notices(live.route), platform=source.platform.value,
+        obligation_id=kind + about, session_key=_notices(live.route), platform=source.platform.value,
         chat_id=source.chat_id, thread_id=source.thread_id, content=f'⚠️ {text}',
         adapter_profile=runner._adapter_profile_for_source(source),
         routing_metadata=adapter and adapter._final_delivery_metadata(source, {}))
     return True
+
+
+async def _tell_unreadable(resends, ref, live, adapter):
+    """Tell the chat, once, that what it is owed cannot be read. The ledger cannot carry this notice: it is sent as is."""
+    from agent.turn_failure_copy import UNKNOWN_REPLY_NOTICE
+    if ref.session_id in resends.told_unreadable:
+        return
+    async with asyncio.timeout(_OWED_REREAD_S):
+        sent = await adapter.send(live.source.chat_id, f'⚠️ {UNKNOWN_REPLY_NOTICE}', metadata=adapter._final_delivery_metadata(
+            live.source, {'thread_id': live.source.thread_id} if live.source.thread_id else {}))
+    if sent.success:
+        resends.told_unreadable.add(ref.session_id)
 
 
 def tell_reply_late(authority, route):
@@ -488,8 +526,9 @@ def wait_for_replies(authority, ref, live, row):
     from gateway.obligation_resend import chat_resends
     runner = authority.runner
     resends = chat_resends(runner)
-    waiting = live.route in resends.waiting_rows
-    resends.waiting_rows[live.route] = row, live.hold_stops
+    # By the session's own view: a /new gives the chat's route to another session while this one still waits.
+    waiting = resends.waiting_rows.get(ref.session_id, (None,))[0] is live
+    resends.waiting_rows[ref.session_id] = live, row, live.hold_stops
     if not waiting:
         runner._track_task_in(runner._background_tasks, asyncio.create_task(
             _see_replies_out(authority, ref, live, resends), name='owed-to-waiting-chat'))
@@ -502,7 +541,7 @@ async def _see_replies_out(authority, ref, live, resends):
         # A stopping gateway ends its sends too: the next one sends the reply, and its first claim waits for it.
         while authority.sessions.get(ref.session_id) is live and not runner._draining:
             moved = resends.moved()  # before the read: what settles after it wakes this
-            adapter, (row, stops) = runner._adapter_for_source(live.source), resends.waiting_rows[live.route]
+            adapter, (_live, row, stops) = runner._adapter_for_source(live.source), resends.waiting_rows[ref.session_id]
             try:
                 if resend and adapter is not None and getattr(adapter, 'send_path_degraded', False) is not True:
                     # A reply that only a reconnect would send again, on an adapter that reconnects by itself.
@@ -515,7 +554,12 @@ async def _see_replies_out(authority, ref, live, resends):
                     authority._schedule(ref)
                     return
                 late = time.monotonic() - began > _OWED_REREAD_S  # a reply just claimed at boot gets its chance first
-                if adapter is not None and await asyncio.to_thread(_owe_notice, runner, live, waits, late):
+                if adapter is None:
+                    pass
+                elif waits[0][1] == 'unreadable':
+                    if late:
+                        await _tell_unreadable(resends, ref, live, adapter)
+                elif await asyncio.to_thread(_owe_notice, runner, live, waits, late):
                     await runner._redeliver_pending_obligations()
             except Exception:  # health: allow BLE001 -- not swallowed: logged, and asked again after the wait
                 logger.warning('Replies owed to waiting chat %s not read', ref.session_id, exc_info=True)
@@ -524,7 +568,8 @@ async def _see_replies_out(authority, ref, live, resends):
             except TimeoutError:
                 resend = True
     finally:
-        resends.waiting_rows.pop(live.route, None)
+        if resends.waiting_rows.get(ref.session_id, (None,))[0] is live:
+            del resends.waiting_rows[ref.session_id]
 
 
 async def release_hold_of(authority, live, ref, turn):

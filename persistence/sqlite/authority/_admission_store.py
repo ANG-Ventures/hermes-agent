@@ -372,13 +372,14 @@ def hold_session_queue(holder, *, epoch: int, session_id: str, request_ids) -> f
     return holder._execute_write(write)
 
 
-def release_session_queue_hold(holder, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
+def release_session_queue_hold(holder, *, epoch: int, session_id: str, turn: str | None = None,
+                               asked: bool = False) -> bool:
     def write(conn):
         _epoch(conn, epoch)
-        if turn is None:
-            note_asked(conn, session_id)
-        elif turn not in (releaser(conn, session_id), earned(conn, session_id)):
+        if turn is not None and turn not in (releaser(conn, session_id), earned(conn, session_id)):
             return False
+        if asked:
+            note_asked(conn, session_id)
         return release_hold(conn, session_id)
     return holder._execute_write(write)
 

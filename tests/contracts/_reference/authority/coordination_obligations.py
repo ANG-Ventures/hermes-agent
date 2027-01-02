@@ -242,6 +242,9 @@ class ObligationLedger:
             updated_at=row["updated_at"], last_error=row["last_error"], error_kind=row.get("error_kind"), retry_after=row.get("retry_after"))
             for row in sorted(self._obligations().values(), key=lambda row: row["created_at"]) if row["session_key"] == session_key)
 
+    def obligations_since(self) -> float:
+        return 0.0  # a reference table is never missing
+
     def list_pending_obligation_sessions(self) -> dict[str, float]:
         newest: dict[str, float] = {}
         for row in self._obligations().values():

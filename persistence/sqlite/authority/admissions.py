@@ -147,9 +147,9 @@ class SQLiteAdmissionRepository:
             return store.hold_session_queue(self._store.holder(), epoch=epoch, session_id=session_id,
                                             request_ids=request_ids)
 
-    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
+    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None, asked: bool = False) -> bool:
         with refused():
-            return store.release_session_queue_hold(self._store.holder(), epoch=epoch, session_id=session_id, turn=turn)
+            return store.release_session_queue_hold(self._store.holder(), epoch=epoch, session_id=session_id, turn=turn, asked=asked)
 
     def earn_queue_release(self, *, epoch: int, session_id: str, turn: str) -> bool:
         with refused():

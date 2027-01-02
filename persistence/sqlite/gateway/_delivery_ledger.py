@@ -28,6 +28,8 @@ T = TypeVar("T")
 
 # The lock wait, in seconds, of every write and read on the obligations table.
 LEDGER_PATIENCE_S = 10.0
+# When ``obligations_since`` last found the table missing.
+OBLIGATIONS_SINCE_KEY = "gateway.delivery_obligations_since.v1"
 
 
 # Creates the obligations table and adds ``adapter_profile`` to a table that predates it.
@@ -459,6 +461,24 @@ class DeliveryObligationVerbs:
                 rows = self._obligation_read(_read)
         return tuple(SessionObligation(oid, platform, state, RecordedOwner(pid=pid, started_at=started), *rest)
                      for oid, platform, state, pid, started, *rest in rows)
+
+    def obligations_since(self) -> float:
+        def _read(conn):
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='delivery_obligations'").fetchone():
+                return None
+            row = conn.execute("SELECT value FROM state_meta WHERE key=?", (OBLIGATIONS_SINCE_KEY,)).fetchone()
+            return float(row[0]) if row else 0.0
+        def _create(conn):
+            if (since := _read(conn)) is None:
+                _ensure_obligations_table(conn)
+                since = time.time()
+                conn.execute("INSERT OR REPLACE INTO state_meta(key, value) VALUES (?, ?)", (OBLIGATIONS_SINCE_KEY, repr(since)))
+            return since
+        with translated():
+            if (since := self._ledger_read(_read)) is None:
+                since = self._ledger_write(_create)
+            self._ledger_setup(_ensure_obligations_table)  # done once, so no later verb makes a lost table again unnoticed
+            return since
 
     # Non-creating probe read: sessions with an undelivered obligation and the newest one's ``created_at``, keeping
     # the handle's own lock wait.

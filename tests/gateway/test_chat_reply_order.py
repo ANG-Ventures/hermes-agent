@@ -259,6 +259,37 @@ async def test_a_chat_is_told_once_that_its_messages_wait_behind_a_send_that_doe
 
 
 @pytest.mark.asyncio
+async def test_a_new_conversation_during_a_wait_leaves_the_chats_later_waits_working(monkeypatch, durable_chat_queue):
+    monkeypatch.setattr('gateway.session_settlement_recovery._OWED_REREAD_S', 0.3)
+    chat = await _chat(monkeypatch)
+    send, refused = chat.adapter.send, []
+
+    async def refuse_once(chat_id, content, *args, **kwargs):
+        for reply, seconds in (('reply to one', 300), ('reply to three', 3)):
+            if content.endswith(reply) and reply not in refused:
+                refused.append(reply)
+                return SendResult(success=False, error=f'flood_control:{seconds}')
+        return await send(chat_id, content, *args, **kwargs)
+    monkeypatch.setattr(chat.adapter, 'send', refuse_once)
+
+    async def queued_behind(first, second):
+        chat.turns[first] = asyncio.Event()
+        await chat.say(first)
+        await async_wait_until(lambda: first in chat.ran, what='the turn')
+        await chat.say(second)
+        chat.turns[first].set()
+        await async_wait_until(lambda: 'reply to ' + first in refused, what='the refused reply')
+        await asyncio.sleep(1)
+        assert second not in chat.ran
+    await queued_behind('one', 'two')
+    await chat.say('/new')
+    await asyncio.sleep(1)
+    await queued_behind('three', 'four')
+    await async_wait_until(lambda: 'four' in chat.ran, timeout=20, what='the message that waited after /new')
+    assert any(text.endswith('reply to three') for text in chat.adapter.sent)
+
+
+@pytest.mark.asyncio
 async def test_a_reply_that_is_retried_is_not_overtaken(monkeypatch, queue):
     chat = await _chat(monkeypatch)
     chat.adapter.failures['reply to one'] = [

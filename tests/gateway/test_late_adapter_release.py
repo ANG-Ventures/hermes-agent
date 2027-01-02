@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent.turn_failure_copy import LATE_REPLY_NOTICE, LOST_REPLY_NOTICE
+from agent.turn_failure_copy import LATE_REPLY_NOTICE, LOST_REPLY_NOTICE, UNKNOWN_REPLY_NOTICE
 from evals.gateway_queue_switch import replay
 from gateway.config import Platform
 from gateway.platforms._shared import note_send, request_starts
@@ -168,6 +168,79 @@ async def test_plain_queued_messages_wait_for_the_owed_reply_and_the_chat_is_tol
     third = await _boot(monkeypatch, TELEGRAM, late=False)
     before = await _before_held(third.seen[TELEGRAM])
     assert before[0] == f'⚠️ {LATE_REPLY_NOTICE}' and len(before) == 2 and _owed_reply_is_out(before), third.seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+@pytest.mark.parametrize('fate', ['sent', 'lost'])
+async def test_a_later_reply_told_lost_does_not_end_the_wait_for_an_older_one(monkeypatch, durable_chat_queue, fate):
+    """``last`` waits only for the reply to ``later``. The chat is told that this one is lost, and nothing about the older
+    reply, which flood control still holds back: the held messages wait for that one's own end."""
+    monkeypatch.setattr('gateway.session_settlement_recovery._OWED_REREAD_S', 0.3)
+    _owe_a_reply(DISCORD)
+    _refused_for(300)
+    third = await _boot(monkeypatch, DISCORD, late=False)
+    adapter, seen = third.adapters[DISCORD], third.seen[DISCORD]
+    send = adapter.send
+
+    async def refuse_later(chat_id, content, *args, **kwargs):
+        if content.endswith('reply to later'):
+            return SendResult(success=False, error='unknown channel', error_kind='not_found')
+        return await send(chat_id, content, *args, **kwargs)
+    monkeypatch.setattr(adapter, 'send', refuse_later)
+    third.chat.turns['later'] = asyncio.Event()
+    await third.chat.say('later', chat='42')
+    await async_wait_until(lambda: 'later' in seen, timeout=15, what='the later turn')
+    await third.chat.say('last', chat='42')
+    third.chat.turns['later'].set()
+    await async_wait_until(lambda: 'reply to last' in seen, timeout=20, what='the message behind the lost reply')
+    await asyncio.sleep(2)
+    lost = f'⚠️ {LOST_REPLY_NOTICE}'
+    assert seen.count(lost) == 1 and not set(HELD) & set(seen), seen
+    if fate == 'sent':
+        _ledger("update delivery_obligations set last_error = 'flood_control:0.1' where last_error = 'flood_control:300'")
+        await third.chat.runner._redeliver_failed_obligations_for_platform(DISCORD)
+    else:
+        _ledger("update delivery_obligations set state = 'abandoned' where last_error = 'flood_control:300'")
+    before = await _before_held(seen)
+    assert (_owed_reply_is_out(before), before.count(lost)) == ((True, 1) if fate == 'sent' else (False, 2)), seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('posix')
+@pytest.mark.slow_test(280, reason=TWO_GATEWAYS)
+@pytest.mark.parametrize('fault', ['unreadable', 'table-lost-while-down', 'table-lost-while-up'])
+async def test_a_ledger_that_cannot_say_what_is_owed_holds_the_messages_and_the_chat_is_told_once(
+        monkeypatch, durable_chat_queue, fault):
+    monkeypatch.setattr('gateway.session_settlement_recovery._OWED_REREAD_S', 0.3)
+    _owe_a_reply()
+    _refused_for(2)
+    with monkeypatch.context() as broken:
+        if fault == 'unreadable':
+            def unreadable(_key):
+                raise sqlite3.DatabaseError('database disk image is malformed')
+            broken.setattr('gateway.delivery_ledger.replies_of', unreadable)
+        elif fault == 'table-lost-while-down':
+            _ledger('drop table delivery_obligations')
+        else:
+            from gateway.run_runtime import recover_gateway_native_sessions
+
+            async def lost_first(runner):
+                _ledger('drop table delivery_obligations')
+                return await recover_gateway_native_sessions(runner)
+            broken.setattr('gateway.run_runtime.recover_gateway_native_sessions', lost_first)
+        third = await _boot(monkeypatch, TELEGRAM, late=False)
+        seen, notice = third.seen[TELEGRAM], f'⚠️ {UNKNOWN_REPLY_NOTICE}'
+        await async_wait_until(lambda: notice in seen, timeout=20, what='the notice')
+        await asyncio.sleep(2)
+        assert seen.count(notice) == 1 and not set(HELD) & set(seen), seen
+    if fault != 'unreadable':  # that record does not come back: the person decides
+        await third.chat.say('/queue run', chat='42')
+    before = await _before_held(seen)
+    assert seen.count(notice) == 1 and _owed_reply_is_out(before) is (fault == 'unreadable'), seen
+    await third.chat.say('next', chat='42')
+    await async_wait_until(lambda: 'reply to next' in seen, timeout=15, what='a later message, which waits for nothing')
 
 
 @pytest.mark.asyncio

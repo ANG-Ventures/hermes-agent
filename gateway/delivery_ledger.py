@@ -567,6 +567,13 @@ def pending_resume_sessions() -> dict[str, float]:
         return reader.coordination.list_pending_obligation_sessions()
 
 
+def whole_since() -> float:
+    """Since when the ledger holds every reply. A table that is gone took the replies it owed with it: it is made again,
+    and this time says so from then on, also after a restart (0.0: it was never gone)."""
+    with _DB_LOCK, _store() as store:
+        return store.coordination.obligations_since()
+
+
 def replies_of(session_key: str) -> dict[str, tuple[str, float]]:
     """The conversation's replies, oldest first: obligation id -> (fate, when it was saved). The fate is ``delivered``,
     ``owed`` (still to be sent, by this process or the next pass that claims it) or ``lost`` (given up, refused with no

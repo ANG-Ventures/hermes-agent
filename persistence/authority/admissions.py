@@ -164,7 +164,7 @@ class ClaimedAdmission(AdmissionRecord):
 
 @dataclass(frozen=True, slots=True)
 class QueueRelease:
-    """What is stored about letting a session's saved rows run (``queue_release``). ``earned``: the turn whose complete answer is to release the hold (``earn_queue_release``). ``asked_at``: when a person last let the queue run (``release_queue_hold`` without a turn)."""
+    """What is stored about letting a session's saved rows run (``queue_release``). ``earned``: the turn whose complete answer is to release the hold (``earn_queue_release``). ``asked_at``: when a person last let a chat's queue run (``release_queue_hold`` with ``asked``)."""
 
     earned: str | None = None
     asked_at: float | None = None
@@ -618,8 +618,8 @@ class AdmissionRepository(Protocol):
         """Add ``request_ids`` to the session's durable queue hold (a person's Stop): :meth:`claim` refuses ``queue_held`` for a head or sibling it names, across owner restarts, until :meth:`release_queue_hold` or an ``admit`` with ``resumes_hold``. Forgets the hold's releaser. Order: each id (``invalid_params``), epoch, session (``not_found``). Returns the whole hold."""
         ...
 
-    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
-        """Clear the session's queue hold (a person's Resume) and its releaser; epoch first. With ``turn`` (an admission id) only while that admission is the releaser or earned the release; without one the time is kept (``queue_release().asked_at``), also when nothing was held. True when a hold was cleared."""
+    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None, asked: bool = False) -> bool:
+        """Clear the session's queue hold (a person's Resume) and its releaser; epoch first. With ``turn`` (an admission id) only while that admission is the releaser or earned the release. ``asked`` keeps the time (``queue_release().asked_at``), also when nothing was held. True when a hold was cleared."""
         ...
 
     def earn_queue_release(self, *, epoch: int, session_id: str, turn: str) -> bool:

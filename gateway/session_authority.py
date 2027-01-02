@@ -2013,6 +2013,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
         from persistence import StoreUnavailable
         raise StoreUnavailable('the session store has no storage interface handle')
     store_key = persistence.scope.hermes_home_key
+    await session_queue_hold.begin_ledger(runner)
     epoch = await persistence.aio.runtime.begin_epoch(instance_id=instance_id)
     from gateway.session_prompt_restore import reconcile_owner_prompts
     await asyncio.to_thread(reconcile_owner_prompts, persistence, epoch)  # no earlier owner's consent survives

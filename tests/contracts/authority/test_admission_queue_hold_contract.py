@@ -394,7 +394,8 @@ def test_an_earned_release_outlives_a_restart_and_a_later_turn_until_a_stop(back
     release = store.admissions.release_queue_hold
     assert store.admissions.queue_release(session_id=SESSION).earned is None
     assert release(epoch=epoch, session_id=SESSION, turn=fresh.admission_id) is False
-    # CONTRACT: only a person's release stores when it was asked for.
+    # CONTRACT: only a release a person asked for in a chat stores when, also with nothing held.
+    assert release(epoch=epoch, session_id=SESSION) is True
     assert store.admissions.queue_release(session_id=SESSION).asked_at is None
-    assert release(epoch=epoch, session_id=SESSION) is True and release(epoch=epoch, session_id=SESSION) is False
+    assert release(epoch=epoch, session_id=SESSION, asked=True) is False
     assert store.admissions.queue_release(session_id=SESSION).asked_at > 0

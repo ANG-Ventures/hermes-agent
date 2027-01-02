@@ -125,6 +125,7 @@ LEDGER_READS: dict[str, Callable[[Any], Any]] = {
     "list_owned_failed_obligations": lambda c: c.list_owned_failed_obligations(owner=LIVE),
     "list_session_obligations": lambda c: c.list_session_obligations(session_key="k"),
     "list_obligation_owners": lambda c: c.list_obligation_owners(),
+    "obligations_since": lambda c: c.obligations_since(),
     "list_runtime_retry_candidates": lambda c: c.list_runtime_retry_candidates("telegram", owner=LIVE),
 }
 
@@ -193,6 +194,18 @@ def test_a_sessions_obligations_are_read_without_the_writer_and_an_older_table_i
         older.execute("ALTER TABLE delivery_obligations DROP COLUMN retry_after")
     [row] = backend.open(scope_a).coordination.list_session_obligations(session_key="k")
     assert (row.obligation_id, row.state, row.retry_after) == ("a", "failed", None)
+
+
+def test_a_lost_table_is_made_again_and_the_time_is_kept(backend, scope_a):
+    path = store_for(scope_a)
+    seed_rows(path, [ob("a", session_key="k")])
+    assert backend.open(scope_a).coordination.obligations_since() == 0.0
+    with sqlite3.connect(path) as db:
+        db.execute("DROP TABLE delivery_obligations")
+    before = time.time()
+    since = backend.open(scope_a).coordination.obligations_since()
+    assert before <= since <= time.time() and "delivery_obligations" in dump(path, TABLES)
+    assert backend.open(scope_a).coordination.obligations_since() == since
 
 
 def test_the_table_step_runs_once_per_writer_connection_outside_any_transaction(backend, scope_a, monkeypatch):

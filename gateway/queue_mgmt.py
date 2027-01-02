@@ -1167,7 +1167,7 @@ async def _release_chat(runner, authority, key):
         if not session_queue_hold.release(authority, ref, stops=stops, stored=stored):
             authority._schedule(ref)
     await tracked_write(authority, lambda: authority.persistence.admissions.release_queue_hold(
-        epoch=authority.epoch, session_id=ref.session_id), released, ordered=True)
+        epoch=authority.epoch, session_id=ref.session_id, asked=True), released, ordered=True)
     return len(rows)
 
 

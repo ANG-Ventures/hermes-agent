@@ -249,15 +249,15 @@ class AdmissionWritesMixin:
                 staged.authority["meta"].pop(prefix + str(rows._bound_id(session_id)), None)
             return rows.add_held(staged.authority, session_id, request_ids)
 
-    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None) -> bool:
+    def release_queue_hold(self, *, epoch: int, session_id: str, turn: str | None = None, asked: bool = False) -> bool:
         state = self._state()
         with state.transaction() as staged:
             state.require_epoch(staged.authority, epoch)
             meta, sid = staged.authority["meta"], str(rows._bound_id(session_id))
-            if turn is None:
-                meta[rows.QUEUE_RUN_PREFIX + sid] = time.time()
-            elif turn not in (meta.get(rows.HOLD_RELEASE_PREFIX + sid), meta.get(rows.HOLD_EARNED_PREFIX + sid)):
+            if turn is not None and turn not in (meta.get(rows.HOLD_RELEASE_PREFIX + sid), meta.get(rows.HOLD_EARNED_PREFIX + sid)):
                 return False
+            if asked:
+                meta[rows.QUEUE_RUN_PREFIX + sid] = time.time()
             return rows.release_hold(staged.authority, session_id)
 
     def earn_queue_release(self, *, epoch: int, session_id: str, turn: str) -> bool:
