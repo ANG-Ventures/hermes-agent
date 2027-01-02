@@ -127,6 +127,13 @@ inbound `MessageEvent` is exactly one platform message. A connector that joined 
 (a split text, an album) under one `message_id` leaves it out. Without it the gateway does
 not know, so a memory captured from that turn names no source message.
 
+**Who sent it.** `inbound_record` (object, optional, additive) is the platform adapter's own
+account of the message, built from the platform's update and never from the text: `platform`,
+`from_id`, `chat_id`, `message_id`, `date`, `kind`, `text`, `forwarded`, `edited`, `quoted`
+(`gateway/inbound_record.py`). The connector sends it as the adapter made it; the gateway stores
+it on the user row and never shows it to the model. Without it, or when it is not an object, the
+row has no record. No other `MessageEvent.metadata` key crosses the wire.
+
 `PassthroughForward` is the wire form of a forwarded passthrough-plane request
 (Class-2/3 webhooks — Discord interactions, Twilio): `{platform, botId, method, path, headers: [[k,v],…], bodyB64, profile?}`. `profile` is optional — the
 connector stamps it when NAS resolves the target agent for a Team-Gateway

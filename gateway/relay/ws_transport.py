@@ -24,6 +24,7 @@ from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from agent.proxy_bypass import is_loopback_host
+from gateway import inbound_record
 from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.session import SessionSource
@@ -294,6 +295,7 @@ def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
 
     reply_to = raw.get("reply_to") or {}
     prompt_response = raw.get("prompt_response")
+    record = raw.get(inbound_record.KEY)
     return MessageEvent(
         text=text,
         message_type=msg_type,
@@ -316,6 +318,9 @@ def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
         prompt_response=dict(prompt_response) if isinstance(prompt_response, dict) else None,
         # A connector joins split texts and albums under one message id; only its word says that this is one message.
         _one_message=raw.get("one_message") is True,
+        # The adapter's account of the sender, as it made it. No other metadata is read off the wire: the gateway
+        # acts on some of its keys.
+        metadata={inbound_record.KEY: record} if isinstance(record, dict) else {},
     )
 
 

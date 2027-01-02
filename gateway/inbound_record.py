@@ -21,6 +21,7 @@ record that held a card number is masked, ``redacted`` and ``edited`` (``_stored
 A Discord message that opens a turn carries one too (``event_record``, t_dd6ceb09); its ``text`` is without the bot's
 mention, and its ``transcript`` is of every clip of his own, never of one on the message he replied to. One steered into a
 running turn does not (``steer_record``).
+A message that comes through a connector carries the record its adapter made there (``fabric.connector.core.contract``).
 """
 
 from __future__ import annotations
@@ -59,6 +60,8 @@ _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
 
 KEY = "inbound_record"
+#: Between a message id and the mark a connector puts behind it to tell two events with that id apart (an edit, a batch).
+ID_MARK = "~"
 # result key: the ``steer_display_metadata`` of the turn's leftover steer (t_b8fbfc54).
 LEFTOVER_STEER_META = "_pending_steer_display_metadata"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
@@ -1195,6 +1198,7 @@ def _record_metadata(event: Any, runner: Any, turn: Any) -> dict:
     rec = _stored(rec, text, runner, getattr(event, "source", None), around,
                   masked_before=holds_masked_card(said_words(*around, text)))
     event_id = getattr(event, "message_id", None)
-    if rec.get("message_id") is not None and event_id is not None and str(event_id) != rec["message_id"]:
+    if rec.get("message_id") is not None and event_id is not None and rec["message_id"] not in (
+            str(event_id), str(event_id).partition(ID_MARK)[0]):   # an edit behind a connector is still one message
         rec["merged"] = True
     return {KEY: rec}
