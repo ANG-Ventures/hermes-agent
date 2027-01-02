@@ -107,10 +107,17 @@ class GatewayGoalsMixin:
         except Exception:
             return default
 
-    def _goal_probe(self, session_id: str) -> Any:
-        """``goals.pre_turn_probe`` for this session, read from the config at each use; None when it is off."""
+    def _goal_probe(self, session_id: str, source: Any) -> Any:
+        """``goals.pre_turn_probe`` for this session, read from the config at each use; None when it is off, or when
+        nothing would start the turn a probe's park promises (a Desktop or TUI chat)."""
         from hermes_cli.goals.pre_turn_probe import PreTurnProbe
-        return PreTurnProbe.from_config(self._goals_config().get("pre_turn_probe"), session_id)
+        probe = PreTurnProbe.from_config(self._goals_config().get("pre_turn_probe"), session_id)
+        return probe if probe is not None and self._goal_wake_adapter(source) is not None else None
+
+    def _goal_wake_adapter(self, source: Any) -> Any:
+        """The adapter the idle scan starts this chat's goal turns through; None when it can start none there."""
+        adapter = self._delivery_adapter_for(source)  # ty: ignore[unresolved-attribute]  # GatewayRunner mixin
+        return adapter if getattr(adapter, "_message_handler", None) else None
 
     # Probes running at once: a boot finds every waiting goal due for one.
     _GOAL_PROBE_CONCURRENCY = 3
@@ -597,7 +604,7 @@ class GatewayGoalsMixin:
         _rearm = _real_event or bool(getattr(event, "_goal_chain_real_event", False)
                                      or getattr(event, "_absorbed_person_input", False))
 
-        _probe = self._goal_probe(mgr.session_id)
+        _probe = self._goal_probe(mgr.session_id, source)
 
         def judge():  # a goal replaced while the judge ran keeps its row: no stale save or continuation
             with mgr.unless_replaced():
@@ -1426,8 +1433,8 @@ class GatewayGoalsMixin:
         source = self._restored_source(entry)
         if source is None:
             return
-        adapter = self._delivery_adapter_for(source)
-        if adapter is None or not getattr(adapter, "_message_handler", None):
+        adapter = self._goal_wake_adapter(source)
+        if adapter is None:
             return
         if getattr(self, "_draining", False):
             return  # no turn starts here any more, and a spooled wake leaves the chat idle: the next boot's tick sends it
@@ -1440,7 +1447,7 @@ class GatewayGoalsMixin:
         if getattr(entry, "user_stopped_at", None) is not None or self._stop_latched(quick_key):
             return  # /stop latched: only a human turn resumes automatic work
         max_turns = self._goal_max_turns_from_config()
-        probe = self._goal_probe(session_id)
+        probe = self._goal_probe(session_id, source)
 
         def _wake():
             from hermes_cli.goals import GoalManager

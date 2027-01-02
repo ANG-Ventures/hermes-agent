@@ -20,6 +20,7 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
+from gateway.session_local import LocalSessionAdapter
 from hermes_cli.goals import manager as goals
 
 SID = "probe-sess"
@@ -355,7 +356,7 @@ async def test_the_probe_acts_for_the_session_s_profile(rig, tmp_path):
     other = tmp_path / ".hermes" / "profiles" / "other"
     other.mkdir(parents=True)
     rig.runs("import os\nprint(json.dumps({'verdict': 'work', 'items': [os.environ['HERMES_HOME']]}))")
-    probe = rig.runner._goal_probe(SID)
+    probe = rig.runner._goal_probe(SID, rig.source)
     token = set_hermes_home_override(other)
     try:
         answer = await asyncio.to_thread(probe.ask, SID, "1")
@@ -513,6 +514,45 @@ async def test_the_same_items_in_another_order_are_not_news(rig):
         assert await rig.scan() == []
 
 
+def _aged(hours):
+    """What the fleet's own probe script prints for a card nobody takes and for a dead worker: only the ages move."""
+    return [f"t_aaaa0001: todo for {hours:.1f} h, assigned to human:ace, not a worker, nobody on it",
+            f"t_aaaa0002: reads running, no heartbeat for {hours * 60:.0f} min and no live worker"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("new", [
+    "t_aaaa0003: todo for 2.0 h, assigned to human:ace, not a worker, nobody on it",
+    "build-5min: job ended 14:03 rc=0, no turn since names it",
+])
+async def test_an_item_whose_age_alone_grows_wakes_a_waiting_goal_once(rig, new):
+    goals.GoalManager(SID).wait_on_events(["card:t_9"], 8 * 3600)
+    extra, woken = ["build-4min: job ended 14:03 rc=0, no turn since names it"], []
+    for step in range(1, 13):
+        rig.says("work", _aged(2 + step / 6) + extra)
+        rig.pass_time(11)
+        for event in await rig.scan():
+            woken.append(step)
+            await rig.turn_ends("", event=event, effect="none")
+    assert woken == [1]
+    rig.says("work", _aged(4.2) + [new])  # as many items as before, one of them new
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    assert new in event.text and "todo for 4.2 h" in event.text
+
+
+@pytest.mark.asyncio
+async def test_an_item_whose_age_alone_grows_spends_the_check_ins(rig):
+    turns = 0
+    for step in range(1, 49):  # 8 h
+        rig.says("work", _aged(2 + step / 6))
+        rig.pass_time(10)
+        for event in await rig.scan():
+            turns += 1
+            await rig.turn_ends("", event=event, effect="none")
+    assert turns == 4 and rig.goal.idle_wakes == 3  # the one for news, then the check-in cap
+
+
 @pytest.mark.asyncio
 async def test_a_silent_recheck_turn_leaves_the_deadline_where_it_was(rig):
     goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 1800)
@@ -607,6 +647,26 @@ async def test_only_the_listed_sessions(rig):
     assert len(await rig.turn_ends()) == 1 and rig.asked == []
     rig.configure(sessions=[SID])
     assert await rig.turn_ends() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+async def test_a_local_session_which_no_scan_wakes_continues_as_without_a_probe(rig, mode):
+    """A Desktop or TUI chat's adapter has no message handler, so the idle scan could not start the promised turn."""
+    rig.source = rig.entry.origin = SessionSource(platform=Platform.LOCAL, chat_id="c1", user_id="1", chat_type="dm")
+    rig.key = rig.entry.session_key = build_session_key(rig.source)
+    rig.adapter = LocalSessionAdapter(SimpleNamespace(runner=rig.runner, sessions={}))
+    rig.runner.adapters = {Platform.LOCAL: rig.adapter}
+    queued = []
+
+    async def _queue(source, prompt, state, stop_epoch):
+        queued.append(prompt)
+
+    rig.runner._queue_goal_continuation = _queue
+    rig.configure(mode=mode)
+    await rig.turn_ends()
+    assert len(queued) == 1 and rig.asked == []
+    assert rig.wait_left() == 0 and not any("parked" in notice for notice in rig.notices)
 
 
 @pytest.mark.asyncio

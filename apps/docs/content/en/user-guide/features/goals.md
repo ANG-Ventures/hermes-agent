@@ -199,7 +199,7 @@ A goal can carry its own interval (`GoalManager.set_checkin_minutes(n)`; `0` = o
 
 ### Look before a turn: the pre-turn probe (gateway)
 
-A goal that only waits (workers running, a build in progress) still gets turns: a continuation after an event, the continuation of an expired park, a check-in. Each reads the whole conversation again to find nothing. `goals.pre_turn_probe` lets the gateway run a script of yours first and start the turn only when there is something to do. It is off by default (`goals.pre_turn_probe.mode: off`).
+A goal that only waits (workers running, a build in progress) still gets turns: a continuation after an event, the continuation of an expired park, a check-in. Each reads the whole conversation again to find nothing. `goals.pre_turn_probe` lets the gateway run a script of yours first and start the turn only when there is something to do. It is off by default (`goals.pre_turn_probe.mode: off`), and never asked for a Desktop or TUI chat, where the gateway's idle scan starts no goal turns.
 
 The gateway runs `goals.pre_turn_probe.command` with the session id as its last argument, under the session's profile. The script prints one JSON line (the last line of its output counts) and exits 0:
 
@@ -217,7 +217,7 @@ It is asked in three places: before a continuation is queued after a turn (after
 
 **The quiet schedule.** While the answer is `nothing`, the goal's next turn is the next entry of `goals.pre_turn_probe.quiet_schedule_minutes`: 30, 30, 58 and 58 minutes. After those it gets one turn every `goals.pre_turn_probe.max_wait_minutes` (120), which also caps each entry. These turns start whatever the probe says (it is still asked, so `work` items are in the prompt), and a silent one counts against `max_turns`, also when it parked the goal again. An empty list leaves only the maximum wait. A park you or the agent set that runs out with nothing to do waits for the same next turn; one that names its events (`wait_on_events`) ends at its own maximum wait, which always starts the turn. Real work starts the schedule over: an event whose turn replied, a `work` answer with new items, or a turn that changed something and replied, also when it parked the goal again. The entries are 58 and not 60 because providers keep a prompt cache for one hour.
 
-**Waking up.** A message, a worker result or a finished job ends the probe's park: its own turn runs, and the goal is judged again. A waiting goal is also probed every `goals.pre_turn_probe.recheck_minutes` (10), and new `work` starts a turn. Items the agent already had a turn for don't wake it again until the next scheduled turn, in whatever order the probe lists them. If that turn says nothing, a park you or the agent set goes on to its old deadline.
+**Waking up.** A message, a worker result or a finished job ends the probe's park: its own turn runs, and the goal is judged again. A waiting goal is also probed every `goals.pre_turn_probe.recheck_minutes` (10), and new `work` starts a turn. Items the agent already had a turn for don't wake it again until the next scheduled turn, in whatever order the probe lists them and whatever age they show (`2.0 h`, `80 min`). If that turn says nothing, a park you or the agent set goes on to its old deadline.
 
 **Trying it out.** `mode: shadow` runs the probe in the three places and only logs the answer; nothing else changes. Each answer is one line in `gateway.log`, where `place` is 1 (after a turn), 2 (expired park), 3 (check-in) or `recheck`:
 
