@@ -120,7 +120,7 @@ def _refusal(config: Any) -> str:
 #:
 #: The rule for a line whose message was sent (``sent``): it leaves the file only when the database of the profile
 #: whose file it is has the row it waits for (by the row's mark), whatever else becomes of its turn or its
-#: conversation. Every writer of that row goes through one place, which looks for the mark (``write_row`` in
+#: conversation. Every writer of that row goes through one place, which looks for the mark (``write_transcript_row`` in
 #: ``session_transcript``); where that look fails the row waits in the store's retry queue, in its place before the
 #: reply. A line whose message was refused waits until that row is taken back instead (``take_back``). Only a line
 #: whose session was deleted goes without a row, as none can be written (``_write_ended``). Nothing takes its
@@ -855,6 +855,19 @@ def take_back(store: Any, session_id: str, owners: list[str]) -> None:
             release(home, session_id, {entry["owner"] for entry in refused if _mark(entry) in owners})
     except Exception:   # health: allow BLE001 -- the turn is answered all the same
         logger.exception("fabric session %s: a refused message may still be in the gateway's record", session_id)
+
+
+def wait_for(store: Any, session_id: str, row: dict) -> None:
+    """*row* stands in the record for a message that was too long: a copy on disk waits for it, in the place of the one
+    that waits under its mark, which has the full text. The next turn lets it go. Blocking."""
+    mark = row["display_metadata"]["gateway_input_owner"]
+    try:
+        home = host_pin.home_of(store._persistence_for_session_id(session_id))
+        with _waiting_lock:
+            _rewrite(home, session_id, [*(entry for entry in waiting(home, session_id) if _mark(entry) != mark),
+                                        {"owner": mark, "message": "", "row": row, "sent": True, "session": session_id, "open": ""}])
+    except (OSError, TypeError, ValueError):
+        logger.exception("fabric session %s: the row of a message that was too long has no copy on disk", session_id)
 
 
 def _ran_now(store: Any, session_id: str, held: list, wrote: list, left_out: Any) -> list[str]:

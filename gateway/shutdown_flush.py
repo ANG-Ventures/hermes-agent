@@ -938,7 +938,7 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
     # Cap-dropped transcript payloads carry the full message dict keyed by session_id: replay it
     # directly (#78182). This handles spool files that were never drained before a restart.
     if payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
-        from gateway.session_transcript import transcript_append_kwargs, write_row
+        from gateway.session_transcript import transcript_append_kwargs, write_transcript_row
         data = payload.get("data", {}) or {}
         spooled_sid, message = data.get("session_id", ""), data.get("message")
         if not spooled_sid or not isinstance(message, dict):
@@ -954,8 +954,8 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
         try:
             fields = transcript_append_kwargs(spooled_sid, message, fallback_ts=payload.get("ts"))
             del fields["session_id"]
-            write_row(persistence, spooled_sid, message,
-                      lambda session_id, _message: persistence.messages.append(session_id, NewMessage(**fields)))
+            write_transcript_row(persistence, spooled_sid, message,
+                                 lambda session_id, _message: persistence.messages.append(session_id, NewMessage(**fields)))
         except Exception as exc:
             if is_row_rejection(exc):  # no retry can write it, so it must not hold the session back
                 _quarantine_spool_file(path, spooled_sid, exc)

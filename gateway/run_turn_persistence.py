@@ -761,12 +761,16 @@ class GatewayTurnPersistenceMixin:
             # as model-view content in the gateway's fallback transcript write.
             _user_row.setdefault("display_metadata", {})[WITHHELD_PROMPT] = _user_row["content"]
             _user_row["content"] = OVERSIZED_USER_PROMPT  # sidecar-exempt: a user row, written here for the first time
-            if agent_result.get("input_owners"):
+            _placed = bool(agent_result.get("input_owners"))
+            if _placed:
                 # A turn on a pool computer wrote the full text when it was sent: the row above takes its place,
                 # here, as the look for the message's id below would find the row that was taken back. It is a row of
                 # its own: under the mark of the text it would count as written with that.
                 await asyncio.to_thread(fabric_turn.take_back, self.session_store, _placed_sid, _refused)
                 _user_row["display_metadata"]["gateway_input_owner"] = f"{_refused[-1]}-withheld"
+            if _refused:
+                await asyncio.to_thread(fabric_turn.wait_for, self.session_store, _placed_sid, _user_row)
+            if _placed:
                 await store.append_to_transcript(_placed_sid, _user_row)
                 appended_user_rows.append(_user_row)
                 _row_written = True
