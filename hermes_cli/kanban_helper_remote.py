@@ -9,6 +9,8 @@ It ends itself at its time limit too: a home side that died cannot end it.
 """
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import sys
 import threading
@@ -20,36 +22,66 @@ TOOLSETS = "terminal,file,web,skills,kanban"
 
 
 class Clock:
-    """Seconds of each model call and each tool call of this process, and the routes the model calls went to."""
+    """Seconds of each model call and each tool call of this process, the routes the model calls went to, and what it
+    waits on now. Each change is a line of the run's ``did`` (``kanban_loop_attach.did``), for a run that is ended."""
 
     def __init__(self) -> None:
         self.model: list[float] = []
         self.tool: list[float] = []
         self.routes: list[str] = []
+        self.waits: dict[object, tuple[str, int]] = {}      # model call or tool call -> its name, and since when
+        self.last = ""
+        self._link: Any = None
 
-    def install(self) -> None:
+    def _begins(self, key: object, what: str) -> None:
+        from hermes_cli.kanban_loop_attach import clock_ns
+        self.waits[key] = what, clock_ns()
+        self._tell()
+
+    def _ends(self, key: object) -> None:
+        self.last = self.waits.pop(key, (self.last, 0))[0]
+        self._tell()
+
+    def _tell(self) -> None:
+        """Nothing once the link is closed: from then on calls end because the run does."""
+        from hermes_cli.kanban_loop_attach import FENCE_ENV
+        if FENCE_ENV not in os.environ or self._link.closed:
+            return
+        said = json.dumps({**self.read(), "waits": list(self.waits.values()), "last": self.last})
+        with contextlib.suppress(OSError), open(Path(os.environ[FENCE_ENV]) / "did", "a", encoding="utf-8") as did:
+            did.write(said + "\n")
+
+    def install(self, link: Any) -> None:
+        self._link = link
         from agent import tool_executor
         from hermes_cli import lifecycle
         has, fire = lifecycle.has_hook, lifecycle.invoke_hook
         run = tool_executor._run_agent_tool_execution_middleware
 
         def invoke(name: str, *args: Any, **kw: Any) -> Any:
+            route = f"{kw.get('provider') or '?'}/{kw.get('model') or '?'}"
+            if name == "pre_api_request":       # a call that failed is followed by the next one, in its place
+                self._begins("model", f"model {route}")
             if name == "post_api_request":
                 self.model.append(float(kw.get("api_duration") or 0.0))
-                route = f"{kw.get('provider') or '?'}/{kw.get('model') or '?'}"
                 if self.routes[-1:] != [route]:
                     self.routes.append(route)
+                self._ends("model")
             return fire(name, *args, **kw)
 
         def timed(*args: Any, **kw: Any) -> Any:
-            began = time.monotonic()
+            began, key = time.monotonic(), object()
+            self._begins(key, f"tool {kw.get('function_name') or '?'}")
             try:
                 return run(*args, **kw)
             finally:
                 self.tool.append(time.monotonic() - began)
+                self._ends(key)
 
-        vars(lifecycle).update(has_hook=lambda name: name == "post_api_request" or has(name), invoke_hook=invoke)
+        vars(lifecycle).update(has_hook=lambda name: name in ("pre_api_request", "post_api_request") or has(name),
+                               invoke_hook=invoke)
         vars(tool_executor).update(_run_agent_tool_execution_middleware=timed)
+        self._begins("model", "the start of its turn")
 
     def read(self) -> dict:
         return {"model_calls": len(self.model), "model_s": round(sum(self.model), 1),
@@ -146,7 +178,7 @@ def run(link: Any, start: dict, home: Path) -> None:
         os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
         forward_reads(link)
         limit_agents()
-        clock.install()
+        clock.install(link)
         vars(cli).update(_chat_runs_at_gateway=lambda args: False)  # so this process loads the hooks: the tool gate is one
         cli.main()
     except SystemExit as exc:

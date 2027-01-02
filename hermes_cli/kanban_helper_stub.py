@@ -12,8 +12,9 @@ older numbered run of the same board and card on its host, and that would be the
 
 Right after a deploy the pool hosts are on two commits, the new one and the one before it, and a helper may use either
 (:func:`builds`). Both ends of a run are one commit, so when the allocator picks a host on the other one this process
-starts itself again at that commit (:class:`_OtherCommit`): same pid, same lock, and the same lease, which the allocator
-hands back to the job that holds it.
+starts itself again at that commit (:class:`_OtherCommit`), once: same pid, same lock, and the same lease, which the
+allocator hands back to the job that holds it. Its id is in ``<id>.at`` meanwhile: whoever finds it there and no run
+gives it back.
 
 The request file's directory holds, per helper: ``<id>.json`` (the request, mode 600: it holds the verdict nonce),
 ``<id>.lock`` (held by this process for as long as it lives, so "is it still there" needs no pid), ``<id>.at`` (host,
@@ -63,7 +64,7 @@ class _Over(Exception):
 
 
 class _OtherCommit(Exception):
-    """The host this helper got runs ``commit``, not this process's: start again there. The lease is held."""
+    """The host this helper got runs ``commit``, not this process's: start again there. The lease is held, and on disk."""
 
     def __init__(self, commit: str):
         super().__init__(commit)
@@ -84,11 +85,25 @@ def end_line(home: Path, req: dict, record: dict) -> None:
     def each(seconds: str, calls: str) -> str:
         n = record.get(calls) or 0
         return f"{(record.get(seconds) or 0) / n:.1f}" if n else "-"
+    unsaid = "?" if record.get("started_at") else 0         # it ran, and nobody knows what it did
+    waited = {"waited_on": json.dumps(record["waited_on"])} if record.get("waited_on") else {}
     line(home, "end", event=req["event_id"], card=req["task_id"], delegation=req["delegation_id"],
-         host=record.get("host") or "-", model_calls=record.get("model_calls", 0),
-         s_per_model_call=each("model_s", "model_calls"), tool_calls=record.get("tool_calls", 0),
-         s_per_tool_call=each("tool_s", "tool_calls"), ran_s=record.get("ran_s", "-"),
+         host=record.get("host") or "-", model_calls=record.get("model_calls", unsaid),
+         s_per_model_call=each("model_s", "model_calls"), tool_calls=record.get("tool_calls", unsaid),
+         s_per_tool_call=each("tool_s", "tool_calls"), ran_s=record.get("ran_s", "-"), **waited,
          reason=json.dumps("answered" if record.get("ok") else record.get("why") or "?"))
+
+
+def _done(did: Any) -> dict:
+    """What a run that gave no answer had done, for its record, from its host's word (``kanban_loop_attach.did``). The
+    helper's shell can write in that file, so: numbers, and short texts of one line."""
+    if not isinstance(did, dict):
+        return {}
+    done: dict[str, Any] = {k: did[k] for k in ("model_calls", "model_s", "tool_calls", "tool_s")
+                            if type(did.get(k)) in (int, float) and 0 <= did[k] < 1e9}
+    if isinstance(did.get("routes"), list):
+        done["routes"] = [str(route)[:200] for route in did["routes"][:20]]
+    return done | {"waited_on": " ".join(str(did.get("waited_on") or "?").split())[:200]}
 
 
 class HelperStub(loop.Stub):
@@ -196,9 +211,9 @@ def _rebuilt(req: dict, logins: dict[int, loop.Login]) -> dict[int, loop.Login]:
     return logins
 
 
-def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
-    """The routes of the request a pool host can log in to, and the active hosts of :func:`builds` that serve the
-    first of them. Both from what the worker loops' own placement reads."""
+def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any], dict[str, str]]:
+    """The routes of the request a pool host can log in to, the active hosts of :func:`builds` that serve the first of
+    them, and the commit each host was chosen with. All from what the worker loops' own placement reads."""
     from hermes_cli import kanban_db as kb, kanban_loop_host as klh
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
     from hermes_cli.kanban_worker_pool import load_pool
@@ -226,7 +241,7 @@ def lanes(req: dict, commit: str) -> tuple[list[dict], list[Any]]:
             routes.append({**route, "hosts": here})
     if not routes:
         raise NoHelper("no pool host can log in to any of the helper's model lanes")
-    return routes, [h for h in hosts if h.name in routes[0]["hosts"]]
+    return routes, [h for h in hosts if h.name in routes[0]["hosts"]], green
 
 
 def lease(req: dict, hosts: list[Any], asked: str) -> tuple[Any, str]:
@@ -309,15 +324,15 @@ def connection(commit: str, task_id: str, reservation: str) -> subprocess.Popen:
 
 
 def _run(req: dict, commit: str, at: Path) -> dict:
-    """The helper from the allocator to its answer. Every way out gives the lease back, but for :class:`_OtherCommit`."""
+    """The helper from the allocator to its answer. Every way out gives the lease back, but for :class:`_OtherCommit`,
+    which leaves it in ``at`` for the process that takes this one's place, and a way out before the allocator answered:
+    :func:`main` then gives back what is there."""
     from hermes_cli.kanban_worker_hosts import apply_placement
     home = Path(os.environ["HERMES_HOME"])
-    routes, hosts = lanes(req, commit)
-    on = builds(commit)
-    host, rid = lease(req, hosts, _counts(on.get(h.name, commit) for h in hosts))
-    if on.get(host.name, commit) != commit:
-        raise _OtherCommit(on[host.name])
-    began, timer = time.monotonic(), None
+    again = at.exists()         # this process was started again already
+    routes, hosts, on = lanes(req, commit)
+    host, rid = lease(req, hosts, _counts(on[h.name] for h in hosts))
+    began, timer, held = time.monotonic(), None, False
 
     def ended(**more: Any) -> dict:
         return {"host": host.name, "ran_s": round(time.monotonic() - began, 1), "started_at": stub.hello_at, **more}
@@ -327,7 +342,12 @@ def _run(req: dict, commit: str, at: Path) -> dict:
         atomic_json_write(at, left)
     left = {"host": host.name, "commit": commit, "rid": rid}
     try:
+        if on[host.name] != commit and again:
+            raise NoHelper(f"{host.name} changed its build while the helper was started there")
         side()
+        if on[host.name] != commit:
+            held = True
+            raise _OtherCommit(on[host.name])
         apply_placement(os.environ, host, str(home))       # type: ignore[arg-type]
         stub = HelperStub(commit, req)
         stub.side = side
@@ -343,7 +363,7 @@ def _run(req: dict, commit: str, at: Path) -> dict:
             loop.serve(lambda: connection(commit, req["task_id"], rid), _start(req, stub, routes, home), stub)
         except (_Over, NoHelper) as exc:
             if stub.said is None:       # an answer that arrived stands, whatever ended the run after it
-                return ended(ok=False, why=str(exc))
+                return ended(ok=False, why=str(exc), **_done(stub.did))
         said, card = stub.said or {}, stub.card or {}
         times = {k: said.get(k) for k in ("model_calls", "model_s", "tool_calls", "tool_s", "routes")}
         final = str(said.get("final") or "")
@@ -353,8 +373,9 @@ def _run(req: dict, commit: str, at: Path) -> dict:
     finally:
         if timer is not None:
             timer.cancel()
-        _release(rid)
-        at.unlink(missing_ok=True)
+        if not held:
+            _release(rid)
+            at.unlink(missing_ok=True)
 
 
 def record(req: dict, result: dict) -> bool:
@@ -397,6 +418,7 @@ def main() -> int:
     """``argv``: the checkout, the commit every import comes from, and the request file. This process holds
     ``<id>.lock`` for as long as it lives: it inherited the descriptor."""
     commit, path = sys.argv[2], Path(sys.argv[3])
+    at = path.with_suffix(".at")
     req = json.loads(path.read_text(encoding="utf-8-sig"))
     started_with = dict(os.environ)     # before the profile's secrets are loaded into it
     signal.signal(signal.SIGTERM, _signalled)
@@ -406,16 +428,20 @@ def main() -> int:
     load_hermes_dotenv(hermes_home=Path(os.environ["HERMES_HOME"]))
     apply_process_env_files(load_config_readonly())
     try:
-        result = _run(req, commit, path.with_suffix(".at"))
-    except _OtherCommit as other:
-        loop._log(f"its host runs {other.commit[:12]}, not {commit[:12]}: started again there")
-        os.execve(sys.orig_argv[0], [*sys.orig_argv[:-2], other.commit, str(path)], started_with)
+        try:
+            result = _run(req, commit, at)
+        except _OtherCommit as other:
+            loop._log(f"its host runs {other.commit[:12]}, not {commit[:12]}: started again there")
+            os.execve(sys.orig_argv[0], [*sys.orig_argv[:-2], other.commit, str(path)], started_with)
     except (_Over, NoHelper) as exc:
         result = {"ok": False, "why": str(exc)}
     except Exception as exc:  # health: allow BLE001 -- any fault here is one event with no helper, said to the chat
         logger.exception("helper failed")
         result = {"ok": False, "why": f"{type(exc).__name__}: {str(exc)[:200]}"}
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)       # what is left is the record
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)       # what is left is the lease and the record
+    if at.exists():             # held for a start at the other build that never got as far as a run
+        _release(json.loads(at.read_text(encoding="utf-8-sig"))["rid"])
+        at.unlink()
     record(req, result)
     end_line(Path(req["home"]), req, result)
     return 0

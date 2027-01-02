@@ -13,6 +13,8 @@ directory per run. The fence is ``<board>-<card>-<run id>`` (:data:`FENCE`): not
 - ``live``: removed by the loop when its link closes. From then on it waits for no answer, and no request of the run
   is handed to the stub: one the loop was told was not answered is never applied later (:func:`_pieces`);
 - ``why``: the loop's own word on why it ended itself;
+- ``did``: a card-event helper's loop adds a line whenever a model call or a tool call begins or ends; the last one is
+  what the stub is told of a run that is ended (:func:`did`). A worker's stays empty: its card has its transcript;
 - ``sound``: removed by whichever writer could not write (removing needs no space); the run then ends, and the stub
   is told why;
 - ``cgroup``: the cgroup of the connection that started the run, where the login shell gave it one (:func:`own_scope`);
@@ -603,7 +605,7 @@ def start(root: Path, at: Path, head: dict) -> Optional[subprocess.Popen]:
     lock = os.open(new / "lock", os.O_CREAT | os.O_RDWR, 0o600)
     import fcntl                            # here, not at the top: see ``running``
     fcntl.flock(lock, fcntl.LOCK_EX)        # taken before the directory has its name: it is never seen without a lock
-    for name in ("req", "ans", "sound", "heard", "live"):
+    for name in ("req", "ans", "sound", "heard", "live", "did"):
         os.close(os.open(new / name, os.O_CREAT | os.O_WRONLY, 0o600))
     for name in ("asked", "answered"):
         os.mkfifo(new / name, 0o600)
@@ -657,8 +659,24 @@ def _credit(at: Path, stamp: Any) -> None:
         os.utime(heard, ns=(stamp, stamp))
 
 
+def did(at: Path) -> dict[str, Any]:
+    """``{"did": ...}``, what the run's helper had done by now: its counts, and what it waits on (``kanban_helper_remote.
+    Clock``). Empty for a worker's run, and when the file cannot be read: that must not keep a run from its end."""
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        with open(at / "did", "rb") as file:
+            file.seek(max(os.fstat(file.fileno()).st_size - CHUNK, 0))
+            done = json.loads(file.read().rpartition(b"\n")[0].rpartition(b"\n")[2])      # the last whole line
+        waits = [f"{what} for {(clock_ns() - since) / 1e9:.1f} s" for what, since in done.pop("waits")]
+        return {"did": {**done, "waited_on": ", ".join(waits) or f"nothing, after {done['last']}"}}
+    return {}
+
+
 def _prove(root: Path, fence: str, out, grace: float = 0) -> Optional[str]:
-    """:func:`end_run`, and its result to the stub in one line: ``dead`` with the proof, or not dead."""
+    """:func:`end_run`, and its result to the stub in one line: ``dead`` with the proof, or not dead. What the run had
+    done goes first: its end changes that, and can take longer than the stub waits."""
+    if done := did(root / fence):
+        out.write(json.dumps(done).encode() + b"\n")
+        out.flush()
     proof = end_run(root, fence, grace)
     word: dict[str, Any] = {"dead": proof is not None, "proof": proof}
     with contextlib.suppress(OSError):
@@ -679,7 +697,7 @@ def _finish(root: Path, fence: str, stub: Reader, out) -> bool:
     all, end what is left of the run, prove it dead and remove its files. False when the stub did not answer or
     something of the run lives on: the files are kept for the next connection, which asks again."""
     at = root / fence
-    word = {"gone": True, "why": _read_why(at)}
+    word = {"gone": True, "why": _read_why(at), **did(at)}
     if not (at / "sound").exists():
         word["fault"] = f"a write to {at} on {os.uname().nodename} failed: its disk is full or over a limit"
     out.write(json.dumps(word).encode() + b"\n")

@@ -280,13 +280,14 @@ def _lost(entry: dict) -> NoAnswer:
                        _files(entry).with_suffix(".log").read_text(encoding="utf-8-sig", errors="replace")[-1500:])
     except OSError:
         pass
-    home_side.end_line(kb.kanban_home(), entry, {"ok": False, "why": why, "host": left.get("host")})
+    home_side.end_line(kb.kanban_home(), entry, {"ok": False, "why": why, "host": left.get("host"),
+                                                   "started_at": left.get("started_at")})
     return NoAnswer(why, left)
 
 
 def _ran(record: dict) -> dict:
     """What the wake ledger's row says of the helper that ran; empty when none did."""
-    if not record.get("started_at") or record.get("model_calls") == 0:
+    if not record.get("started_at") or record.get("model_calls") == 0 and not record.get("waited_on"):
         return {}
     routes = record.get("routes") or []
     return {"child_mode": "fresh", "child_started_at": record["started_at"], "child_route": routes[-1] if routes else None,
