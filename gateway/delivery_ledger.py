@@ -286,6 +286,19 @@ def record_crash_left_reply(*, obligation_id: str, session_key: str, platform: s
             routing_metadata=None if routing_metadata is None else json.dumps(_routing_snapshot(routing_metadata)))
 
 
+def record_boot_notice(*, obligation_id: str, session_key: str, platform: str, chat_id: str,
+                       thread_id: Optional[str], content: str, adapter_profile: Optional[str] = None,
+                       routing_metadata: Optional[dict] = None) -> None:
+    """Owe a chat a notice written before any adapter is up. 'pending' and owned by no process (pid 0), so this
+    boot's sweep sends it, or the next one's if this process dies first, without the recovered marker."""
+    with _DB_LOCK, _store() as store:
+        store.coordination.record_delivery_obligation(
+            obligation_id=obligation_id, session_key=session_key, platform=platform, chat_id=chat_id,
+            thread_id=thread_id, content=content, adapter_profile=adapter_profile,
+            owner=OwnerStamp(pid=0, started_at=None),
+            routing_metadata=json.dumps(_routing_snapshot(routing_metadata)))
+
+
 def mark_attempting(obligation_id: str) -> None:
     with _DB_LOCK, _store() as store:
         store.coordination.mark_obligation_attempting(obligation_id=obligation_id)

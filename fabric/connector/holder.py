@@ -103,6 +103,10 @@ class Taken:
     def knows_platform_message_id_answerable(self, message_id: str, _adapter: object) -> tuple[bool, bool]:
         return self.has_platform_message_id_answerable("", message_id)
 
+    def owes_unanswered_notice(self, _message_id: str) -> bool:
+        """What the gateway took is the gateway's to answer or to tell."""
+        return False
+
 
 class KeptShelf(MediaShelf):
     """The server's shelf on the buffer's file: an id is good as long as an event that names it waits, however long

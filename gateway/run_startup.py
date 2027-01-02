@@ -1555,6 +1555,9 @@ class GatewayStartupMixin:
             stuck = await asyncio.to_thread(self._suspend_stuck_loop_sessions)
             if stuck:
                 logger.warning("Auto-suspended %d stuck-loop session(s)", stuck)
+        with _log_suppressed(logging.WARNING, "Unanswered-message notices failed: %s"):
+            from gateway.stuck_loop_counts import tell_unanswered
+            await tell_unanswered(self)
         # Reap F2 restart-initiator breadcrumbs from a prior boot or past the TTL: a crumb whose boot_id
         # != current is from a restart that already happened, and a turn whose gate never ran would
         # otherwise leave its crumb on disk.
