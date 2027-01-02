@@ -422,7 +422,11 @@ gateway:
   Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
   the API server cancels nothing, unless it answers the question itself.
 - A question that the agent stopped waiting for (`agent.clarify_timeout`) still gets its text and call. Both then say that
-  the buttons have expired and to type the answer in the chat. An answer, or the agent withdrawing the question, ends both.
+  the buttons have expired. An answer, or the agent withdrawing the question, ends both.
+- The text carries a code (`Q12`). He can answer in the chat, or with a text that starts (or ends) with that code. The host's
+  reader of his texts (`scripts/approvals`) stores it and hands it to the gateway: while the agent still waits, his words end the
+  wait as they stand; after that they arrive as a wake in the chat that asked. The code works until the question is answered
+  or withdrawn, also after a restart. Without that reader a text only cancels the timers.
 - A text or call that an agent sends him by hand through `get-ace-attention` cancels only the question it names: by the
   ask id (`A47`), the same link or the same words. One that names no question, or another one, cancels nothing.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
