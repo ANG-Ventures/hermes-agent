@@ -2880,14 +2880,15 @@ class GoalManager:
         minutes = s.checkin_minutes if s.checkin_minutes >= 0 else checkin_minutes
         orphan = _orphaned_retry_claim(s.idle_wake_attempt)
         owner = s.waiting_on_owner is not None  # its dated step is news: a silent turn does not put that wait back
-        if ((checkin_minutes <= 0 or minutes <= 0) and not s.incomplete_retry_wait and not orphan and not s.probe.parked
+        checkins = checkin_minutes > 0 and minutes > 0
+        if (not checkins and not s.incomplete_retry_wait and not orphan and not pre_turn_probe.ends_wait(s, probe)
                 and not (owner and s.waiting_until)):
             return None
         wait = None if (retry_wake := s.incomplete_retry_wait or orphan) or owner else wait_of(s)
         if not _within_idle_horizon(now, max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.waiting_until, s.created_at)):
             return None  # stale/abandoned goal: never wake it out of the blue (a timed park counts from its deadline)
         interval = minutes * 60 * min(2 ** s.idle_wakes, _CHECKIN_BACKOFF_CAP)
-        capped = s.idle_wakes >= max(0, int(max_checkins))
+        capped = not checkins or s.idle_wakes >= max(0, int(max_checkins))
         if wait and (prompt := self._probe_recheck(now, probe, answer)):
             s.clear_wait()
             wait["early"], counted = True, False
@@ -2969,9 +2970,8 @@ class GoalManager:
 
     def set_pre_turn_probe(self, **settings: Any) -> GoalState:
         """This goal's own ``pre_turn_probe.GOAL_SETTINGS`` over the config's; none = the config's."""
-        state = self._require_active()
-        state.probe = replace(state.probe, settings=pre_turn_probe.checked_settings(settings))
-        return self._save()
+        state, own = self._require_active(), pre_turn_probe.checked_settings(settings)
+        return self._mutate(state, lambda goal: setattr(goal, "probe", replace(goal.probe, settings=own)))
 
     def set_quiet_schedule(self, minutes: list[int], *, repeats: bool = False) -> GoalState:
         """This goal's own timed checks while nothing is found (empty = the config's)."""

@@ -712,3 +712,111 @@ async def test_the_probe_runs_off_the_event_loop_and_a_goal_command_does_not_wai
     (rig.home / "go").touch()
     await rig.settle()
     assert rig.goal.status == "paused" and rig.received == []
+
+
+# ── Findings left open when the probe landed (t_28e72aa9) ─────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+async def test_a_local_goal_continues_because_no_scan_could_wake_it(rig, monkeypatch, mode):
+    """A Desktop/TUI session's adapter has no message handler, so the idle scan never starts a turn there."""
+    from gateway import session_automation
+    from gateway.session_local import LocalSessionAdapter
+    admitted = []
+
+    async def admit(runner, adapter, source, text, *a, **k):
+        admitted.append(text)
+        return True
+
+    monkeypatch.setattr(session_automation, "admit_route_wake", admit)
+    rig.configure(mode=mode)
+    rig.adapter = LocalSessionAdapter(SimpleNamespace(runner=rig.runner, sessions={}))
+    rig.source = rig.entry.origin = SessionSource(platform=Platform.LOCAL, chat_id=SID, user_id="1", chat_type="dm")
+    await rig.turn_ends()
+    assert len(admitted) == 1 and rig.wait_left() == 0
+    assert rig.asked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("park", ["probe", "events"])
+async def test_work_that_left_and_came_back_after_a_deadline_is_news(rig, park):
+    if park == "probe":
+        assert await rig.turn_ends() == []
+    else:
+        goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 1800)
+    rig.says("work", ["card A"])
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    await rig.turn_ends("", event=event, effect="none")
+    rig.says("nothing")
+    (event,) = await _next_scheduled(rig)  # the deadline turn: card A is gone
+    await rig.turn_ends("", event=event, effect="none")
+    rig.says("work", ["card A"])
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    assert "card A" in event.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("off_for", ["everyone", "this goal"])
+async def test_a_wait_is_rechecked_and_ends_with_the_check_ins_off(rig, off_for):
+    def checkins_off(**probe):
+        rig.configure({"checkin_minutes": 0} if off_for == "everyone" else None, **probe)
+
+    checkins_off()
+    if off_for == "this goal":
+        goals.GoalManager(SID).set_checkin_minutes(0)
+    goals.GoalManager(SID).wait_on_events(["card:t_1234abcd"], 1800)
+    rig.says("work", ITEMS)
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    assert ITEMS[0] in event.text
+    await rig.turn_ends("", event=event, effect="none")
+    rig.says("nothing")
+    (event,) = await _next_scheduled(rig)  # the maximum wait
+    await rig.turn_ends("", event=event, effect="none")
+    checkins_off(mode="off")
+    assert await _next_scheduled(rig) == []  # without the probe the check-in switch decides, as before
+
+
+@pytest.mark.asyncio
+async def test_with_the_check_ins_off_only_the_probe_wakes_a_process_wait(rig, monkeypatch):
+    monkeypatch.setattr(goals, "_pid_alive", lambda pid: True)
+    rig.configure({"checkin_minutes": 0})
+    goals.GoalManager(SID).wait_on(4242, reason="the build")
+    rig.pass_time(200)
+    assert await rig.scan() == [] and len(rig.asked) == 1  # no check-in on the process
+    rig.says("work", ITEMS)
+    rig.pass_time(11)
+    assert len(await rig.scan()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newer", ["replaced", "paused"])
+async def test_probe_settings_from_a_stale_manager_do_not_undo_a_newer_goal(rig, newer):
+    stale, other = goals.GoalManager(SID), goals.GoalManager(SID)
+    if newer == "replaced":
+        other.set("another goal")
+    else:
+        other.pause()
+    with pytest.raises(RuntimeError, match="Goal changed"):
+        stale.set_pre_turn_probe(mode="off")
+    assert (rig.goal.goal, rig.goal.status) == (
+        ("another goal", "active") if newer == "replaced" else ("ship the feature", "paused"))
+    assert rig.goal.probe.settings == {}
+
+
+@pytest.mark.asyncio
+async def test_a_silent_recheck_turn_leaves_the_quiet_schedule_where_it_was(rig):
+    assert await rig.turn_ends() == []
+    assert rig.wait_left() == 30
+    rig.says("work", ["t_3 merged"])
+    rig.pass_time(11)
+    (event,) = await rig.scan()
+    await rig.turn_ends("", event=event, effect="none")
+    assert rig.wait_left() == 19 and rig.goal.probe.parked
+    rig.says("nothing")
+    (event,) = await _next_scheduled(rig)  # still a turn of the schedule: silent, it goes on to the next entry
+    await rig.turn_ends("", event=event, effect="none")
+    assert rig.wait_left() == 30 and rig.goal.probe.step == 1
