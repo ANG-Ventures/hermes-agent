@@ -655,7 +655,7 @@ def _profile_rows(sql="SELECT s.id, s.parent_session_id, s.profile_name, s.sourc
 def _packed(data):
     import base64
     import gzip
-    return {"op": "transcript", "store": base64.b64encode(gzip.compress(data)).decode()}
+    return {"op": "transcript", "store": base64.b64encode(gzip.compress(data)).decode(), "turns": None}
 
 
 def test_the_transcript_is_imported_once_over_the_one_connection(card, tmp_path, capsys):
