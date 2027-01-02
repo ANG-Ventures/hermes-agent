@@ -121,7 +121,7 @@ else
   archive="$tmp/${url##*/}"
   fetch_pinned() {
     if curl -fsSL -o "$2" "$1"; then return 0; else _curl_status=$?; fi
-    case "$_curl_status" in 5|6|7|18|22|28|52|55|56) ;; *) return "$_curl_status" ;; esac
+    case "$_curl_status" in 5|6|7|18|22|28|35|52|55|56) ;; *) return "$_curl_status" ;; esac
     local mirror; mirror="$(mirror_url_for "$sha")" || return 1
     curl -fsSL -o "$2" "$mirror" || return 1
   }

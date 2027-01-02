@@ -109,11 +109,13 @@ def uv_archive():
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("mode", ["primary", "missing", "corrupt", "both-missing"])
+@pytest.mark.parametrize("mode", ["primary", "missing", "corrupt", "both-missing", "handshake"])
 def test_posix_download_keeps_the_pinned_hash(tmp_path, server, mode):
     primary, mirror, digest = fixture_bytes(server, mode, uv_archive())
     if mode == "both-missing":
         server[0].files.clear()
+    if mode == "handshake":   # curl 35: the connection ends before TLS is up
+        primary = primary.replace("http://", "https://")
     script = f"""
 source '{ROOT / 'scripts/install.sh'}'
 command() {{ if [ "$*" = '-v uv' ]; then return 1; fi; builtin command "$@"; }}
@@ -122,12 +124,13 @@ ensure_uv
 """
     env = {**os.environ, "HERMES_HOME": str(tmp_path / "home"), "HOME": str(tmp_path / "home"), "HERMES_RUNTIME_DIR": str(tmp_path / "tools")}
     result = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False)
-    assert (result.returncode == 0) == (mode in ("primary", "missing")), result.stdout + result.stderr
+    assert (result.returncode == 0) == (mode in ("primary", "missing", "handshake")), result.stdout + result.stderr
     if mode == "corrupt":
         assert "digest mismatch" in result.stderr
     if mode == "both-missing":
         assert primary in result.stderr and mirror in result.stderr
-    assert server[0].requests == (["/primary", "/mirror"] if mode in ("missing", "both-missing") else ["/primary"])
+    assert server[0].requests == {"missing": ["/primary", "/mirror"], "both-missing": ["/primary", "/mirror"],
+                                  "handshake": ["/mirror"]}.get(mode, ["/primary"])
 
 
 @pytest.mark.platforms("windows")
@@ -151,7 +154,8 @@ def test_generated_windows_pins_match_the_shared_authority(tmp_path):
 
 
 @pytest.mark.platforms("posix")
-def test_dev_setup_reaches_the_same_mirror_without_python(tmp_path, server):
+@pytest.mark.parametrize("scheme, asked", [("http", ["/missing.tar.gz"]), ("https", [])], ids=["missing", "handshake"])
+def test_dev_setup_reaches_the_same_mirror_without_python(tmp_path, server, scheme, asked):
     from pm.store import current_target
     body = uv_archive()
     digest = hashlib.sha256(body).hexdigest()
@@ -162,10 +166,10 @@ def test_dev_setup_reaches_the_same_mirror_without_python(tmp_path, server):
     shutil.copyfile(ROOT / "setup-hermes.sh", repo / "setup-hermes.sh")
     (repo / "pm/artifact-mirror.json").write_text(json.dumps({"origin": base, "prefix": "archive/"}, indent=2), encoding="utf-8")
     (repo / "pm/lock.json").write_text(json.dumps({"packages": {
-        "uv": {"version": "fixture", "artifacts": {current_target(): {"url": base + "/missing.tar.gz", "sha256": digest}}},
+        "uv": {"version": "fixture", "artifacts": {current_target(): {"url": base.replace("http", scheme, 1) + "/missing.tar.gz", "sha256": digest}}},
         "python": {"version": "3.14.7"},
     }}, indent=2, sort_keys=True), encoding="utf-8")
     env = {**os.environ, "HERMES_HOME": str(tmp_path / "home"), "HOME": str(tmp_path / "home"), "HERMES_RUNTIME_DIR": str(tmp_path / "tools")}
     result = subprocess.run(["bash", str(repo / "setup-hermes.sh")], cwd=repo, env=env, text=True, capture_output=True, timeout=60, check=False)
     assert result.returncode == 73, result.stdout + result.stderr  # stop at the bootstrap interpreter boundary
-    assert http.requests == ["/missing.tar.gz", "/archive/" + digest]
+    assert http.requests == [*asked, "/archive/" + digest]
