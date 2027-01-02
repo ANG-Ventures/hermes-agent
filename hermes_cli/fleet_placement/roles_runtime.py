@@ -315,6 +315,9 @@ def read_pool_state(pool_path) -> dict | None:
         raise ValueError(f"{p}: {exc}") from None
     if not isinstance(doc, dict) or doc.get("schema") != 1 or not all(_pool_shape(doc.get(k)) for k in ("base", "now")):
         raise ValueError(f"{p}: not a kanban-pool state document")
+    bad = [h for h, r in doc["now"]["hosts"].items() if not isinstance(r.get("enabled", False), bool)]
+    if bad:                                     # "false" is true to a reader that only tests the value
+        raise ValueError(f"{p}: enabled is not true or false for {', '.join(bad)}")
     return doc
 
 
@@ -366,7 +369,10 @@ def _join_pool(tracked: dict, state: dict | None) -> dict:
 
 def overlay_pool(pool_path, tracked: dict) -> dict:
     """load_pool() for a tracked document the caller already holds."""
-    return _join_pool(tracked, read_pool_state(pool_path))
+    state = read_pool_state(pool_path)
+    if state is None and Path(pool_path).exists():      # `pool-mirror on` between the two reads: its pool is in there now
+        tracked = json.loads(Path(pool_path).read_text(encoding="utf-8-sig"))
+    return _join_pool(tracked, state)
 
 
 def load_pool(pool_path) -> dict:
@@ -413,9 +419,10 @@ def set_pool_mirror(pool_path, on: bool, committed: str | None = None) -> None:
         state_path(pool_path, POOL_STATE_NAME).unlink(missing_ok=True)
         return
     text, base = pool_path.read_text(encoding="utf-8"), json.loads(committed)
-    if read_pool_state(pool_path) is None:
+    state = read_pool_state(pool_path)
+    if state is None:
         _write_pool_state(pool_path, base, json.loads(text))
-    elif overlay_pool(pool_path, base) != load_pool(pool_path):
+    elif json.loads(text) not in (base, state["now"]):  # `now`: an earlier run was killed before it restored the file
         raise ValueError(f"{pool_path} has changes that are neither committed nor in the state file; nothing written. "
                          "Run pool-mirror on first, or restore it from git")
     if text != committed:
