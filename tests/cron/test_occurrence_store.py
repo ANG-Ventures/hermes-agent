@@ -231,6 +231,7 @@ def test_an_older_database_gains_the_table_and_keeps_its_rows(home):
 def test_store_pair_captures_and_restores_occurrences(home, tmp_path):
     job = cj.create_job(prompt="p", schedule="every 5m", name="n")["id"]
     with cj._runtime_txn() as c:
+        before = store.open_for(c, job)  # its own slot
         captured = store.plan(c, job, _slot(28), "schedule", schedule_key="every 5m")
     assert store_pair.capture(home, tmp_path / "snap") == ["jobs.json", "runtime_state.db"]
     with cj._runtime_txn() as c:
@@ -238,4 +239,4 @@ def test_store_pair_captures_and_restores_occurrences(home, tmp_path):
         store.plan(c, job, _slot(29), "schedule", schedule_key="every 5m")
     store_pair.restore(tmp_path / "snap", home)
     with cj._runtime_txn() as c:
-        assert store.open_for(c, job) == [captured]
+        assert store.open_for(c, job) == sorted([captured, *before], key=lambda row: row.due_at)

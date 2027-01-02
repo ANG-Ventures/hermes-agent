@@ -1876,23 +1876,6 @@ def overlay_row(job: Dict[str, Any], row: Dict[str, Any]) -> Dict[str, Any]:
     return merged
 
 
-OPEN_OCCURRENCES_HINT = ("open occurrences under row authority: set records.cron_occurrences to 'off', "
-                         "scan once on each owning host, then export")
-
-
-def has_authoritative_open_occurrences(conn: sqlite3.Connection, home: Path) -> bool:
-    from hermes_cli.record_switch import profile_mode
-
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='occurrences'").fetchone():
-        return False  # pre-occurrence profile archive
-    # After switching off, each owner must project its rows before the mirror can be discarded.
-    if profile_mode("cron_occurrences", home) != "on" and not conn.execute(
-            "SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone():
-        return False
-    return conn.execute("SELECT 1 FROM occurrences WHERE state IN "
-                        "('due','claimed','running','held','interrupted') LIMIT 1").fetchone() is not None
-
-
 def fold_staged_copy(cron_dir: Path) -> bool:
     """For a STAGED copy of a cron dir (profile export): rewrite its jobs.json as the merged view
     and delete the database + sidecars, so the archive carries runtime text only inside jobs.json,

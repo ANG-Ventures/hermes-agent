@@ -9,15 +9,14 @@ import pytest
 from cron import executions, extra_fire, jobs
 from cron.scheduler_provider import _settle_script_outcomes
 from tests.cron.test_marker_fields_gone import pages  # noqa: F401
-from tests.cron.test_occurrence_shadow import _dispatch, _job, _switch, clock, home  # noqa: F401
+from tests.cron.test_occurrence_shadow import _dispatch, _job, clock, home  # noqa: F401
 from tests.cron.test_oneshot_run_now_replays import (  # noqa: F401
-    ASKED, LANES, MODES, _finish, _orphan_script, _reboot, _refused, _start, at)
+    ASKED, LANES, _finish, _orphan_script, _reboot, _refused, _start, at)
 
 ENDED = pytest.mark.parametrize("ended", [False, True], ids=["script killed", "script ended"])
 
 
-def _recurring(home, mode, lane):  # health: allow F811 -- pytest fixtures
-    _switch(home, mode)
+def _recurring(home, lane):  # health: allow F811 -- pytest fixtures
     fields = {}
     if lane == "script":
         (home / "scripts").mkdir()
@@ -39,12 +38,11 @@ def _fires(clock, jid, minutes):  # health: allow F811 -- pytest fixtures
     return fires
 
 
-@MODES
 @LANES
 @pytest.mark.parametrize("scheduled", [False, True], ids=["run-now lost", "slot's run lost"])
-def test_a_queued_run_now_outlives_the_lost_run(home, clock, at, monkeypatch, mode, lane, scheduled):  # health: allow F811 -- pytest fixtures
+def test_a_queued_run_now_outlives_the_lost_run(home, clock, at, monkeypatch, lane, scheduled):  # health: allow F811 -- pytest fixtures
     at("08:44:00" if scheduled else "08:45:10")
-    jid = _recurring(home, mode, lane)
+    jid = _recurring(home, lane)
     if scheduled:
         at("08:45:00")
         assert _dispatch() == [jid]
@@ -59,11 +57,10 @@ def test_a_queued_run_now_outlives_the_lost_run(home, clock, at, monkeypatch, mo
     assert _fires(clock, jid, 15) == [("08:47", ASKED), ("09:00", None)]
 
 
-@MODES
 @ENDED
-def test_a_slot_that_came_due_during_a_lost_script_run_still_runs(home, clock, at, monkeypatch, mode, ended):  # health: allow F811 -- pytest fixtures
+def test_a_slot_that_came_due_during_a_lost_script_run_still_runs(home, clock, at, monkeypatch, ended):  # health: allow F811 -- pytest fixtures
     at("08:50:00")
-    jid = _recurring(home, mode, "script")
+    jid = _recurring(home, "script")
     at("08:53:00")
     run = _start(jid, manual=True)
     end_script = _orphan_script(jid, run["execution_id"])
@@ -80,11 +77,10 @@ def test_a_slot_that_came_due_during_a_lost_script_run_still_runs(home, clock, a
     assert _fires(clock, jid, 14) == [("09:02", None), ("09:15", None)]
 
 
-@MODES
 @LANES
-def test_with_nothing_owed_the_lost_run_is_still_recorded(home, clock, at, monkeypatch, mode, lane):  # health: allow F811 -- pytest fixtures
+def test_with_nothing_owed_the_lost_run_is_still_recorded(home, clock, at, monkeypatch, lane):  # health: allow F811 -- pytest fixtures
     at("08:50:00")
-    jid = _recurring(home, mode, lane)
+    jid = _recurring(home, lane)
     at("08:51:00")
     _start(jid, manual=True)
     at("08:52:00")
@@ -95,10 +91,9 @@ def test_with_nothing_owed_the_lost_run_is_still_recorded(home, clock, at, monke
     assert _fires(clock, jid, 10) == [("09:00", None)]
 
 
-@MODES
-def test_a_counted_script_gets_its_real_outcome_also_when_the_next_slot_is_due(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+def test_a_counted_script_gets_its_real_outcome_also_when_the_next_slot_is_due(home, clock, at, monkeypatch):  # health: allow F811 -- pytest fixtures
     at("08:50:00")
-    jid = _recurring(home, mode, "script")
+    jid = _recurring(home, "script")
     at("08:51:00")
     run = _start(jid, manual=True)
     end_script = _orphan_script(jid, run["execution_id"])
@@ -117,10 +112,9 @@ def test_a_counted_script_gets_its_real_outcome_also_when_the_next_slot_is_due(h
     assert _fires(clock, jid, 10) == [("09:00", None)]
 
 
-@MODES
-def test_a_script_that_ends_after_the_owed_fire_started_keeps_its_output(home, clock, at, monkeypatch, mode):  # health: allow F811 -- pytest fixtures
+def test_a_script_that_ends_after_the_owed_fire_started_keeps_its_output(home, clock, at, monkeypatch):  # health: allow F811 -- pytest fixtures
     at("08:50:00")
-    jid = _recurring(home, mode, "script")
+    jid = _recurring(home, "script")
     at("08:53:00")
     lost = _start(jid, manual=True)["execution_id"]
     end_script = _orphan_script(jid, lost)

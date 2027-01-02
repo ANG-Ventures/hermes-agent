@@ -257,7 +257,7 @@ def _unstarted_slot(job, owner):
     Called only after both owner checks, before boot settles abandoned executions."""
     from cron import jobs, executions
 
-    if jobs._occurrence_mode() != 'on' or (job.get('schedule') or {}).get('kind') not in ('cron', 'interval'):
+    if (job.get('schedule') or {}).get('kind') not in ('cron', 'interval'):
         return None
     if job.get('manual_run_at') or job.get('restart_requeue'):
         return None
@@ -412,10 +412,8 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             marker = job.get(REPLAY_PENDING_KEY)
             if not marker:
                 continue
-            # Boot precedes the first due scan. Repair a crash between the marker
-            # commit and its mirror before consuming the evidence of interruption.
             if job.get("id"):
-                J._write_occurrences({str(job["id"]): job})
+                J._before_job_edit(job)  # a job its rows do not decide for yet: they take the cut run from the marker
             changed = True
             job.pop(REPLAY_PENDING_KEY, None)
             job_id = str(job.get("id") or "")

@@ -17,7 +17,6 @@ def store(tmp_path, monkeypatch):
     for name in ("HERMES_CRON_RUNTIME_STATE", "HERMES_CRON_MIRROR_INTERVAL_S"):
         monkeypatch.delenv(name, raising=False)
     (tmp_path / "cron").mkdir()
-    (tmp_path / "config.yaml").write_text("records:\n  cron_occurrences: shadow\n", encoding="utf-8")
     return tmp_path
 
 

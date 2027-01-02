@@ -49,8 +49,7 @@ NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   
 PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "executions",         # D3, agent/delegation_context.py
                  "message_origin",     # A1, session readers
-                 "turn_facts",         # G1, gateway/session_results.py
-                 "cron_occurrences")   # A1, cron/jobs.py: the profile that owns the cron store
+                 "turn_facts")         # G1, gateway/session_results.py
 
 _BOARD_NAMES = frozenset(NAMES)
 MANDATORY = frozenset({"prs", "reviews", "decisions"})   # their writers have no switch of their own

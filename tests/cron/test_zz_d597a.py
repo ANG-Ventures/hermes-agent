@@ -5,7 +5,7 @@ from datetime import timedelta, timezone
 import pytest
 
 from cron import executions, jobs, scheduler_provider, shutdown_replay
-from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql, _switch
+from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql
 from tests.cron.test_occurrence_shadow import clock, home  # noqa: F401
 
 
@@ -21,8 +21,7 @@ def _provider():
     raise AssertionError("no provider class")
 
 
-def _kill_between_claim_and_run(home, clock, monkeypatch, started, offset, mode="on"):
-    _switch(home, mode)
+def _kill_between_claim_and_run(home, clock, monkeypatch, started, offset):
     clock["now"] = clock["now"].replace(tzinfo=timezone(timedelta(hours=offset)))
     jid = _job()
     clock["now"] += timedelta(hours=1)
@@ -79,16 +78,6 @@ def test_full_boot_started_run_is_not_replayed(home, clock, monkeypatch):
     job = jobs.get_job(jid)
     print("STARTED", executions.get_execution(attempt["id"])["status"], job["next_run_at"], job.get("last_status"))
     assert _dispatch() == []
-
-
-@pytest.mark.parametrize("mode", ["shadow", "off"])
-def test_full_boot_other_modes(home, clock, monkeypatch, mode):
-    jid, attempt, slot = _kill_between_claim_and_run(home, clock, monkeypatch, False, 0, mode)
-    clock["now"] += timedelta(seconds=10)
-    _provider()().recover_interrupted()
-    job = jobs.get_job(jid)
-    d = _dispatch()
-    print("MODE", mode, executions.get_execution(attempt["id"])["status"], job["next_run_at"], job.get("last_status"), "due", d)
 
 
 def test_pages_on_the_lost_slot(home, clock, monkeypatch):

@@ -40,13 +40,22 @@ def _set_expr(job_id: str, expr: str) -> None:
     save_jobs(jobs)
 
 
+def _stamp(job_id: str) -> str:
+    """The expr the job's slot was computed from: its occurrence row says it, not a field."""
+    from cron import jobs, occurrence_store, runtime_state
+
+    with runtime_state.connect(jobs._current_cron_store().cron_dir) as conn:
+        row, = occurrence_store.open_for(conn, job_id)
+    return row.schedule_key
+
+
 def _job_on_three_day_expr() -> str:
     from cron.jobs import create_job, get_due_jobs, get_job
 
     job = create_job(prompt="x", schedule="10 7 */3 * *", name="keepalive")
     assert get_due_jobs() == []  # first scan stamps the expr the slot was computed for
     stored = get_job(job["id"])
-    assert stored["next_run_expr"] == "10 7 */3 * *"
+    assert _stamp(stored["id"]) == "10 7 */3 * *"
     assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 4, 7, 10, tzinfo=LA)
     return job["id"]
 
@@ -62,7 +71,7 @@ def test_three_day_to_two_hour_reanchors_at_reload_without_firing(home):
     assert due == []  # nothing fires at reload
     stored = get_job(jid)
     assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 3, 20, 40, tzinfo=LA)
-    assert stored["next_run_expr"] == "40 */2 * * *"
+    assert _stamp(stored["id"]) == "40 */2 * * *"
 
 
 def test_new_slot_fires_after_reanchor(home, monkeypatch):
@@ -116,7 +125,7 @@ def test_unstamped_record_with_old_lattice_slot_reanchors(home):
     assert get_due_jobs() == []
     stored = get_job(job["id"])
     assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 3, 20, 40, tzinfo=LA)
-    assert stored["next_run_expr"] == "40 */2 * * *"
+    assert _stamp(stored["id"]) == "40 */2 * * *"
 
 
 def test_unstamped_record_on_lattice_adopts_stamp(home):
@@ -127,7 +136,7 @@ def test_unstamped_record_on_lattice_adopts_stamp(home):
     assert get_due_jobs() == []
     stored = get_job(job["id"])
     assert stored["next_run_at"] == before
-    assert stored["next_run_expr"] == "40 */2 * * *"
+    assert _stamp(stored["id"]) == "40 */2 * * *"
 
 
 def test_update_job_schedule_edit_keeps_its_first_new_slot(home, monkeypatch):
@@ -142,7 +151,7 @@ def test_update_job_schedule_edit_keeps_its_first_new_slot(home, monkeypatch):
     update_job(jid, {"schedule": "40 */2 * * *"})
     stored = get_job(jid)
     assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 3, 20, 40, tzinfo=LA)
-    assert stored["next_run_expr"] == "40 */2 * * *"
+    assert _stamp(stored["id"]) == "40 */2 * * *"
     monkeypatch.setattr(
         "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 20, 40, 5, tzinfo=LA))
 
@@ -159,7 +168,7 @@ def test_resume_after_paused_expr_change_stamps_the_recomputed_slot(home):
 
     stored = get_job(jid)
     assert datetime.fromisoformat(stored["next_run_at"]) == datetime(2026, 12, 3, 20, 40, tzinfo=LA)
-    assert stored["next_run_expr"] == "40 */2 * * *"
+    assert _stamp(stored["id"]) == "40 */2 * * *"
 
 
 def test_resume_stamps_even_when_new_expr_gives_the_same_slot(home, monkeypatch):
@@ -179,7 +188,7 @@ def test_resume_stamps_even_when_new_expr_gives_the_same_slot(home, monkeypatch)
     monkeypatch.setattr(
         "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 8, 59, 50, tzinfo=LA))
     resume_job(job["id"])
-    assert get_job(job["id"])["next_run_expr"] == "0 9 * * 1-5"
+    assert _stamp(job["id"]) == "0 9 * * 1-5"
     monkeypatch.setattr(
         "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 9, 0, 5, tzinfo=LA))
 
@@ -197,7 +206,7 @@ def test_resume_kept_elapsed_slot_keeps_old_stamp(home, monkeypatch):
     monkeypatch.setattr(
         "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 7, 15, tzinfo=LA))
     resume_job(jid)
-    assert get_job(jid)["next_run_expr"] == "10 7 */3 * *"
+    assert _stamp(jid) == "10 7 */3 * *"
 
     assert get_due_jobs() == []
     assert datetime.fromisoformat(get_job(jid)["next_run_at"]) == datetime(
@@ -228,7 +237,7 @@ def test_parked_instant_under_current_expr_is_not_reanchored(home, parked):
     assert get_due_jobs() == []
     stored = get_job(jid)
     assert stored["next_run_at"] == parked_at
-    assert stored["next_run_expr"] == "40 */2 * * *"
+    assert _stamp(stored["id"]) == "40 */2 * * *"
 
 
 def test_quota_hold_planned_after_unscanned_edit_is_kept(home, monkeypatch):
@@ -241,7 +250,7 @@ def test_quota_hold_planned_after_unscanned_edit_is_kept(home, monkeypatch):
         "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 6, 0, tzinfo=LA))
     job = create_job(prompt="x", schedule="0 7 * * *", name="daily")
     assert get_due_jobs() == []
-    assert get_job(job["id"])["next_run_expr"] == "0 7 * * *"
+    assert _stamp(job["id"]) == "0 7 * * *"
     _set_expr(job["id"], "0 9 * * *")
     at_0855 = lambda: datetime(2026, 12, 3, 8, 55, tzinfo=LA)  # noqa: E731
     monkeypatch.setattr("cron.jobs._hermes_now", at_0855)
@@ -253,7 +262,7 @@ def test_quota_hold_planned_after_unscanned_edit_is_kept(home, monkeypatch):
     assert get_due_jobs() == []
     stored = get_job(job["id"])
     assert stored["next_run_at"] == held
-    assert stored["next_run_expr"] == "0 9 * * *"
+    assert _stamp(stored["id"]) == "0 9 * * *"
 
 
 def test_resume_late_kept_elapsed_slot_on_new_lattice_fires(home, monkeypatch):
@@ -271,10 +280,10 @@ def test_resume_late_kept_elapsed_slot_on_new_lattice_fires(home, monkeypatch):
     late = lambda: datetime(2026, 12, 4, 9, 0, 30, tzinfo=LA)  # noqa: E731
     monkeypatch.setattr("cron.jobs._hermes_now", late)
     resume_job(job["id"])
-    assert get_job(job["id"])["next_run_expr"] == "0 9 * * 5"
+    assert _stamp(job["id"]) == "0 9 * * 5"
 
     assert [j["id"] for j in get_due_jobs()] == [job["id"]]
-    assert get_job(job["id"])["next_run_expr"] == "0 9 * * 1-5"
+    assert _stamp(job["id"]) == "0 9 * * 1-5"
 
 
 def test_expr_change_across_restart_fires_owed_slot_once(home, monkeypatch):
@@ -286,13 +295,13 @@ def test_expr_change_across_restart_fires_owed_slot_once(home, monkeypatch):
         "cron.jobs._hermes_now", lambda: datetime(2026, 12, 3, 12, 0, tzinfo=LA))
     job = create_job(prompt="x", schedule="0 9 * * 1-5", name="weekday")
     assert get_due_jobs() == []
-    assert get_job(job["id"])["next_run_expr"] == "0 9 * * 1-5"
+    assert _stamp(job["id"]) == "0 9 * * 1-5"
     _set_expr(job["id"], "0 9,13 * * 1-5")
     monkeypatch.setattr(
         "cron.jobs._hermes_now", lambda: datetime(2026, 12, 4, 9, 5, tzinfo=LA))
 
     assert [j["id"] for j in get_due_jobs()] == [job["id"]]
-    assert get_job(job["id"])["next_run_expr"] == "0 9,13 * * 1-5"
+    assert _stamp(job["id"]) == "0 9,13 * * 1-5"
 
 
 def test_due_old_slot_off_new_lattice_still_reanchors_without_firing(home, monkeypatch):
