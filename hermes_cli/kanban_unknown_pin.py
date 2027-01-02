@@ -2,7 +2,7 @@
 
 A ``host:<word>`` line that resolves to no host (a typo, a name the registry
 does not carry) used to be dropped silently and the card went portable:
-2026-10-11 t_cccdee67 (``host:mac-studio-m3u``) spilled to ace-ai and 403'd.
+2026-10-11 t_cccdee67 (``host:`` and the Studio's hostname) spilled to a pool host and 403'd.
 t_cb2b888d held such a card local-only with one comment; it then still RAN
 locally, a silent fall-through for a card whose author meant another host.
 A pin is a HARD constraint (t_229d6bca): the dispatcher now parks the card

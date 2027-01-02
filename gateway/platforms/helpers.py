@@ -362,6 +362,14 @@ def note_inbound_settled(adapter: Any, event: Any) -> None:
         note(event)
 
 
+def note_inbound_stored(adapter: Any, event: Any) -> None:
+    """``event`` is on disk for the next process, which runs it from there. For an adapter whose sender keeps a copy
+    until it is told (a Discord holder); one that reads its chats again knows the stored messages by their files."""
+    note = getattr(adapter, "note_inbound_stored", None)
+    if callable(note):
+        note(event)
+
+
 async def note_command_starts(adapter: Any, event: Any) -> bool:
     """A typed command is about to act; while it was parked or queued it had not. An adapter that reads its chats
     again after a restart has that on disk when this returns, so a command runs at most once. False: the caller must
@@ -378,6 +386,14 @@ async def note_joined(adapter: Any, event: Any) -> None:
     note = getattr(adapter, "note_joined", None)
     if inspect.iscoroutinefunction(note):
         await note(event)
+
+
+def in_durable_queue(adapter: Any, message_id: Any) -> bool:
+    """A turn saved under this message's id waits in the durable queue, or runs from it, and no transcript row says so
+    yet (``gateway.chat_queue_in_process: false``)."""
+    from gateway.session_authorities import all_authorities
+    return any(row.status in ("queued", "started") for authority in all_authorities(adapter.gateway_runner)
+               for row in authority.persistence.admissions.match(request_id=str(message_id)))
 
 
 def typing_pause_key(chat_id: Any, metadata: Optional[dict]) -> tuple:

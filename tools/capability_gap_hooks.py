@@ -28,7 +28,7 @@ _ADVISORY, _ACTUAL = 1, 2
 _refused_logged: set = set()   # (gap_class, tool) whose ValueError was logged once
 
 # BROWSER_PUBLIC_ABSENT (t_f935cb6f split, rail_preflight layer 1b) is the same browser_* tool; the line's
-# cap=browser-public keys the fleet-host-gap cell (t_4369d901: unmapped, 16 ci-box refusals left no gap row).
+# cap=browser-public keys the fleet-host-gap cell (t_4369d901: unmapped, 16 refusals on a CI host left no gap row).
 _RAIL_TOOL = {"BROWSER_RAIL_ABSENT": "browser_*", "BROWSER_PUBLIC_ABSENT": "browser_*",
               "SCREEN_RAIL_ABSENT": "computer_use"}
 

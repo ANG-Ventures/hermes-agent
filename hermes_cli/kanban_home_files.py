@@ -61,6 +61,7 @@ STAGED = "home-files.json"          # in a move's staging directory: what the fi
 PROFILES_EVERY_S = 600.0            # a profile is read again this often; the files are read every tick
 MARK = ".carried-from"              # in a profile directory this module wrote: the computer it came from
 SENT_FILES = ".carried-files"       # there too: ``{file: sha256}`` of what the last send wrote
+RETIRED = ".carried-retired"        # there too: the first home no longer sends this profile, so no card goes to it here
 _PROFILE = "profile:"
 _PROFILE_TEXT = ("config.yaml", ".env")
 
@@ -243,6 +244,7 @@ def _take_profile(root: Path, name: str, sent: dict, sender: str, *, dry: bool =
         for n, (data, mode) in files.items():
             _write(home / n, data, mode)
         _write(home / SENT_FILES, json.dumps({**_left(home, gone), **new}).encode())
+        (home / RETIRED).unlink(missing_ok=True)
     except (OSError, tarfile.TarError) as exc:
         return f"{home}: {type(exc).__name__}: {exc}"
     return ""
@@ -272,12 +274,23 @@ def _take_back(home: Path, names: dict) -> None:
 
 def _retire_profile(root: Path, name: str) -> None:
     """The first home no longer sends this profile: take back what it sent, so this home's pool does not offer it
-    (a pool profile is a directory with a ``config.yaml``). What this computer put there itself stays, and so does
-    the mark: the directory is still one this module wrote, and the profile is taken again when it is sent again."""
+    (a pool profile is a directory with a ``config.yaml``). What this computer put there itself stays, a changed
+    ``config.yaml`` too, so the directory is marked :data:`RETIRED` for the pool. The mark stays: the directory is still one this module wrote, and the profile is taken again when it is sent again."""
     home = root / "profiles" / _profile_dir(name).name
     if (home / MARK).is_file() and not home.is_symlink():
         _take_back(home, _carried(home))
+        _write(home / RETIRED, b"")         # whatever is left here: a changed `.env` alone makes a profile too
         _write(home / SENT_FILES, json.dumps(_left(home, _carried(home))).encode())
+
+
+def retired(home: Path) -> bool:
+    """Whether the profile directory ``home`` is one the first home sent once and no longer sends."""
+    return (home / RETIRED).is_file() and (home / MARK).is_file()
+
+
+def retired_names(profiles_dir: Path) -> set[str]:
+    """The profiles below ``profiles_dir`` that are :func:`retired`, in lower case as the pool's deny-list is."""
+    return {mark.parent.name.lower() for mark in Path(profiles_dir).glob(f"*/{RETIRED}") if retired(mark.parent)}
 
 
 def give_back(root: Path) -> list[str]:
@@ -347,9 +360,11 @@ def _drops_a_drain(root: Path, sent: dict) -> str:
 
 def check(root: Path, sent: dict) -> dict:
     """What :func:`take` would not write of ``sent`` on this home, with why; nothing is written."""
-    whys = {unit: _take_profile(root, unit[len(_PROFILE):], content, "", dry=True)
-            for unit, content in sent["content"].items() if unit.startswith(_PROFILE)}
-    return {unit: why for unit, why in {**whys, ROLES_STATE: _drops_a_drain(root, sent)}.items() if why}
+    files = {unit: f"{root / unit} is a directory where the first home has a file" for unit in sent["digests"]
+             if unit in FILES and (root / unit).is_dir()}
+    profiles = {unit: _take_profile(root, unit[len(_PROFILE):], content, "", dry=True)
+                for unit, content in sent["content"].items() if unit.startswith(_PROFILE)}
+    return {unit: why for unit, why in {ROLES_STATE: _drops_a_drain(root, sent), **profiles, **files}.items() if why}
 
 
 def staged_path(root: Path, token: str) -> Path:

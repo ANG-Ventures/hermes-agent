@@ -5937,7 +5937,7 @@ class GatewayRunner(
         """The ``spool_followup`` arguments for one follow-up; None when it cannot be stored.
         ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply."""
         from gateway import inbound_record
-        from gateway.drain_notice import spool_time, update_ids
+        from gateway.drain_notice import EDITED, spool_time, update_ids
         from gateway.fork_ext.restart_followups import admission_fields, event_fields
         from gateway.session_identity import transport_profile_of
 
@@ -5954,17 +5954,16 @@ class GatewayRunner(
                 )
                 return None
             text = str(getattr(pending_event, "text", "") or "")
-            # The post-turn drain may already have transcribed the voice
-            # follow-up (``pending`` = transcript). Keep that text, and drop
-            # the transcribed audio from the carried media so the replay does
-            # not transcribe it a second time. A media placeholder is NOT an
-            # override: the carried media rebuilds it on replay.
+            # The post-turn drain may already have transcribed the voice follow-up (``pending`` = transcript). Keep
+            # that text, and drop the transcribed audio from the carried media so the replay does not transcribe it a
+            # second time. A media placeholder is NOT an override: the carried media rebuilds it on replay.
             if (
                 isinstance(pending, str)
                 and pending.strip()
                 and pending != text
                 and pending != _build_media_placeholder(pending_event)
             ):
+                fields["_made_of"] = inbound_record.sent(pending_event)   # named by what came, not by what was heard
                 urls = list(fields.get("media_urls") or [])
                 types = list(fields.get("media_types") or [])
                 keep = [
@@ -5994,7 +5993,7 @@ class GatewayRunner(
             "session_key": session_key or "",
             "text": text,
             "source": src_dict,
-            "reason": reason or self._status_action_label(),
+            "reason": reason or (EDITED if getattr(pending_event, "_queue_saved", None) else self._status_action_label()),
             # Masked by the call that writes it: a cancel between the two would lose the follow-up.
             "event": lambda text: inbound_record.spooled(self, fields, src, text),
             # Adapter-granted admission (is_bot / role_authorized /
@@ -6016,6 +6015,9 @@ class GatewayRunner(
         if path is not None:
             from gateway.drain_notice import stored_again
             stored_again(self, pending_event, path)
+            if (origin := getattr(pending_event, "source", None)) is not None:
+                from gateway.platforms.helpers import note_inbound_stored
+                note_inbound_stored(self._delivery_adapter_for(origin), pending_event)
             logger.warning(
                 "PHASE=restart_followup_spooled session=%s action=%s chars=%d: "
                 "pending follow-up preserved; it replays on the next boot",
@@ -7553,7 +7555,7 @@ class GatewayRunner(
                 restored_admission,
                 restored_transport_profile,
             )
-            from gateway.drain_notice import load_kept, mark_loaded
+            from gateway.drain_notice import load_kept, mark_loaded, note_has, restore_held
             from gateway.session_identity import restore_identity
 
             records, stale = await load_kept(self, called_off=called_off)
@@ -7583,26 +7585,16 @@ class GatewayRunner(
                 from gateway.fork_ext.restart_followups import restore_carried_flags
                 restore_carried_flags(event, carried)
                 mark_loaded(event, record)
-                # In-process only: lets an intake refusal release the hold noted below.
-                source._restart_followup_message_id = getattr(event, "message_id", None)
                 # The replayed follow-up is HELD by the gateway, not yet in the transcript: tell the
                 # platform adapter (once it exists) so its reconnect backfill does not read the same
                 # message as "absent" and re-inject it (one /queue became two, 2026-10-20 23:57).
                 # Noted only once the gateway really holds it (held store / startup queue): a record
                 # that fails to load stays recoverable by backfill in this process.
-                if record.get("reason") == "queue_held":
-                    # A /queue item held by /stop before the restart: back into the held store,
-                    # never replayed as a turn (spec 2026-10-12 D22/I13).
-                    from gateway.fork_ext.restart_followups import acknowledge_followup
-                    self._session_state(record["session_key"]).conversation.held_queue.append(event)
-                    from gateway import queue_mgmt
-                    queue_mgmt.log_items(self, "restart_restore", record["session_key"], [event], with_preview=False)
-                    self._note_held_platform_message(source, source._restart_followup_message_id)
-                    await asyncio.to_thread(acknowledge_followup, record["_spool_path"])
+                if await restore_held(self, record, event):
                     held_restored += 1
                     continue
                 self._queue_startup_restore_event(event)
-                self._note_held_platform_message(source, source._restart_followup_message_id)
+                note_has(self, event)
                 queued += 1
             except Exception:
                 logger.warning(
@@ -8944,7 +8936,8 @@ class GatewayRunner(
         from gateway.fork_ext.restart_followups import report_refused_followup
         report_refused_followup(source, reason)
         # Dropped, not held: release the hold so a later reconnect backfill (live auth) can recover it.
-        self._release_held_platform_message(source, getattr(source, "_restart_followup_message_id", None))
+        for mid in getattr(source, "_restart_followup_message_ids", ()):
+            self._release_held_platform_message(source, mid)
 
     def _save_restart_failure_counts(self, counts: dict[str, dict]) -> None:
         path = self._restart_failure_counts_path()

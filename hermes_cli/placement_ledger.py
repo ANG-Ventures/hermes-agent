@@ -4,7 +4,7 @@ One file per consumer, ``<root>/var/placement/host-reservations.<consumer>.json`
 on the Studio::
 
     {"consumer": "kanban", "at": 1791200000, "ttl_s": 180,
-     "hosts": {"ace-ai": {"busy_units": 2, "cpu_est": 2.0, "ramp_s": 600,
+     "hosts": {"host-a": {"busy_units": 2, "cpu_est": 2.0, "ramp_s": 600,
                           "placed_at": [1791199950.0, 1791199990.0]}}}
 
 * The filename is the writer's identity (I-7 (b)); the reader clamps

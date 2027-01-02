@@ -1,7 +1,7 @@
 """The voice warm client (pipecat-house-voice ``tier3_warm_client.py``) on the gateway's own dispatcher.
 
 Its label is no surface, it names every pooled session alike, and it sends neither a submission id nor an
-execution generation. The 2026-12-22 parity merge refused each of those, so ACE-AI could not move (t_435f47e2).
+execution generation. The 2026-12-22 parity merge refused each of those, so a pool host could not move (t_435f47e2).
 """
 from dataclasses import asdict
 import json

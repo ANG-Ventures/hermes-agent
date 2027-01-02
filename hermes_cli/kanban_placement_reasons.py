@@ -246,7 +246,7 @@ def split_reason(reason) -> "tuple[str, str | None]":
     """``(code, detail)`` of a wait reason string (spec §4.2, I-S6).
 
     The volatile part of a reason lives in ONE trailing parenthesised group
-    (``pool_unavailable (ci-box: stale 12s)``, ``pin_host_unknown (...)``,
+    (``pool_unavailable (host-a: stale 12s)``, ``pin_host_unknown (...)``,
     ``not_portable:linked(blocks->t_x)``, ``per_profile_cap (alpha 4/4)``);
     the code is everything before it. Dedup compares the code only."""
     text = str(reason or "").strip()

@@ -10,9 +10,12 @@ import pytest
 from agent.prompt_builder import steer_user_row
 from agent.session_persistence import record_origin_parts
 from gateway import written
-from gateway.inbound_record import steer_display_metadata, telegram_record
-from gateway.session import _hash_id, _hash_sender_id
+from gateway.config import Platform
+from gateway.inbound_record import display_metadata, steer_display_metadata, telegram_record
+from gateway.platforms.event import MessageEvent
+from gateway.session import SessionSource, _hash_id, _hash_sender_id
 from persistence_assembly import open_persistence, profile_scope
+from plugins.platforms.discord.adapter_authorization import sent_as
 from plugins.platforms.telegram.telegram_entities import typed_text
 from session_rules.fork_markers import STEER_ORIGIN_HEADER, steer_origins
 from session_rules.origin import fit_parts
@@ -354,6 +357,37 @@ def test_it_writes_nothing_and_says_what_is_missing_on_stderr(home, seed, find, 
         monkeypatch.setenv("HERMES_SESSION_ID", session)
         status, out, err = find("here")
         assert (status, out) == (1, "") and err
+
+
+def test_a_discord_message_that_opened_a_turn_is_found_by_its_recorded_sender(seed, find):
+    """The record is the one the Discord adapter makes of the message; someone else there has the owner's name."""
+    def row(text, message_id, user_id, **fields):
+        message = SimpleNamespace(author=SimpleNamespace(id=int(user_id)), channel=SimpleNamespace(id=9), attachments=[], **fields)
+        event = MessageEvent(text=text, message_id=message_id, source=SessionSource(platform=Platform.DISCORD, chat_id="9"))
+        event.record_sender(**sent_as(message, text, None))
+        return _said(f"[Ace] {text}", message_id, sender=None, display_metadata=display_metadata(event))
+
+    forward = row("the purple launch plan", "5002", OWNER, message_snapshots=[SimpleNamespace(content="the purple launch plan")])
+    seed(row("land the router fix", "5001", OWNER), row("drop the router", "6001", BOB), forward)
+    assert find("purple launch plan")[:2] == (1, ""), "he forwarded someone else's words (Prism 21fc1c0e9573)"
+    assert find("land the router") == (0, "5001\n", "")
+    status, out, err = find("drop the router")
+    assert (status, out) == (1, "") and "someone else" in err
+
+
+def test_a_voice_note_a_discord_message_replied_to_is_not_its_senders_words(seed, find):
+    """t_ae5e5e2d: the row has the transcript of the other person's clip, and only the record says whose it is."""
+    def row(content, message_id, **record):
+        return _said(content, message_id, record={"platform": "discord", "forwarded": False, **record})
+
+    bobs = '"purple launch plan"\n[User sent audio: /b.ogg]'
+    seed(row(f"{bobs}\n\n[Ace] say that again", "5001", kind="text", text="say that again"),
+         row(f'"ship it"\n[User sent audio: /a.ogg]\n\n{bobs}\n\n[Ace] today', "5002", kind="voice", text="today", transcript="ship it"),
+         row("[Ace] > drop the table\nno", "5003", kind="text", text="/queue > drop the table\nno", quoted=True))
+    for words in ("purple launch", "plan say", "drop the table"):
+        assert find(words)[:2] == (1, "") and "No message" in find(words)[2]
+    for words, message_id in (("say that again", "5001"), ("ship it", "5002"), ("today", "5002"), ("no", "5003")):
+        assert find(words) == (0, f"{message_id}\n", "")
 
 
 def test_json_adds_the_time_and_the_words(seed, find):

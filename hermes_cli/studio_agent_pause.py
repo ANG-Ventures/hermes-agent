@@ -4,7 +4,7 @@ The switch is ONE file, ``<fleet root>/state/studio-agent-pause.json``::
 
     {"reason": str, "by": str, "at": epoch, "until": epoch | ISO-8601 | null, "mode": "manual" | "auto"}
 
-hermes-home ``fleet-pause kind pause|resume mac-studio --work agents`` and its load watchdog write it; this module only
+hermes-home ``fleet-pause kind pause|resume <the Studio> --work agents`` and its load watchdog write it; this module only
 reads it. The file exists on the host it pauses and nowhere else, so no reader compares host names.
 
 Fail OPEN, unlike the kanban holds: a missing file is no pause, and a file that cannot be read or parsed is no pause

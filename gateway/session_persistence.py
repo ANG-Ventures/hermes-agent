@@ -1065,7 +1065,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         retired_ids = state.retired_during_load
         current = self._routing_data_locked()
         held = state.unparsed_routes
-        parsed = state.follow_moves_locked(parsed, current, self._routing_entry_from_json)
+        parsed = state.follow_moves_locked(parsed, current, self._routing_entry_from_json, finished_file=finished_file)
         for key, durable_entry, entry_json in parsed:
             if key in held and (changes := self._held_changes(held[key], baseline.get(key))):
                 row = json.loads(entry_json)
@@ -1337,7 +1337,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         a state.db that is unread, new, or without the route cannot tell (so too later: ``_note_file_only_routes``)."""
         from gateway.session import SessionEntry
         sessions_file = self.sessions_dir / "sessions.json"
-        retired, in_db = 0, {*entries, *held}
+        retired, imported, in_db = 0, 0, {*entries, *held}
         self._note_file_only_routes((), in_db, db_read=db_loaded)  # an earlier load's, also without a file now
         if not sessions_file.exists():
             return retired
@@ -1349,10 +1349,10 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._note_file_only_routes(data, in_db, db_read=db_loaded)
             if db_loaded and self._loaded_a_finished_file():
                 return retired
-            imported = 0
+            self._state.file_offs_over_loaded(entries, held)  # state.db's rows, none if it was not read
+            self._undo_file_claims(data, entries)
             for key, entry_data in data.items():
-                # "_"-prefixed keys are sentinels (e.g. "_README"), not entries.
-                # A held unparsed DB row is the newer copy too (state.db first).
+                # "_"-prefixed keys are sentinels (e.g. "_README"). A held unparsed DB row is the newer copy too.
                 if key.startswith("_") or key in entries or key in held:
                     continue
                 if not isinstance(entry_data, dict):  # corrupt file must not abort the whole load
@@ -1791,7 +1791,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 path = self.sessions_dir / "sessions.json"
                 existing = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
                 assert_unique_routing_entries(data, existing, retired_keys=owed)
-                version = write_routing_file(path, {"_README": _SESSIONS_JSON_README, **data})
+                version = write_routing_file(path, {"_README": _SESSIONS_JSON_README, **self._state.outage_note(), **data})
                 owed.clear()
                 return version
             finally:

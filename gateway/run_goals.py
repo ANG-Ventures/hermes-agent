@@ -1389,6 +1389,8 @@ class GatewayGoalsMixin:
         adapter = self._delivery_adapter_for(source)
         if adapter is None or not getattr(adapter, "_message_handler", None):
             return
+        if getattr(self, "_draining", False):
+            return  # no turn starts here any more, and a spooled wake leaves the chat idle: the next boot's tick sends it
         if (
             quick_key in getattr(self, "_running_agents", {})
             or quick_key in adapter._active_sessions
@@ -1415,9 +1417,10 @@ class GatewayGoalsMixin:
 
         def _ineligible(key: str) -> bool:
             # A real message, a /goal command (it claims the active-session guard before waiting on the
-            # goal lock) or /stop owns the next step.
+            # goal lock) or /stop owns the next step; a drain that began meanwhile leaves it to the next boot.
             return (
-                key in getattr(self, "_running_agents", {})
+                getattr(self, "_draining", False)
+                or key in getattr(self, "_running_agents", {})
                 or key in adapter._active_sessions
                 or self._queue_depth(key, adapter=adapter) > 0
                 or getattr(entry, "user_stopped_at", None) is not None

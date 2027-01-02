@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import os
@@ -851,15 +852,63 @@ class WakeState:
         # Where a scan on the board's home ran out of time: board -> the owed row it read last, "|card" -> the held
         # card it read last. The next scan starts after it, so no owed row or held card waits behind the same one.
         self.resume: dict[str, Any] = {}
+        self.checkpoint_profile = None
+        self.checkpoint_unread = False   # the board's copy could not be read: no scan and no write until it is
+        self._file_sha: Optional[str] = None  # of the file as this process last read or wrote it
         self._persisted: Optional[str] = None
         self._load()
 
     def _load(self) -> None:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            blob = self.path.read_bytes()
+            raw = json.loads(blob.decode("utf-8-sig"))
         except (OSError, ValueError):
             return
+        self._file_sha = hashlib.sha256(blob).hexdigest()
+        self._restore(raw)
+
+    def checkpoint(self, snapshot=None) -> str:
+        """The board's copy. It names the file it is newer than: when the write of the file then fails, the next
+        process finds that same file and does not take it for the work of a gateway with the switch off."""
+        return json.dumps({**json.loads(snapshot or self._serialize()), "supersedes": self._file_sha}, sort_keys=True)
+
+    def prepare_checkpoint(self, profile):
+        """Import the owner's held scan before the first pass, off the event loop. A copy that cannot be read holds the
+        owner's wakes (``checkpoint_unread``): a file written from a scan without it would replace it."""
+        from hermes_cli import kanban_wakes
+
+        self.checkpoint_unread = False
+        if self.checkpoint_profile == profile:
+            return
+        self.checkpoint_profile = None
+        try:
+            self._prepare_local_checkpoint(kanban_wakes, profile)
+        except (ValueError, TypeError, AttributeError):   # read, but no checkpoint: waiting does not mend it
+            logger.warning("owner checkpoint unusable; keeping file state", exc_info=True)
+        except Exception:
+            self.checkpoint_unread = True
+            logger.warning("owner checkpoint unavailable; owner wakes wait for the next tick", exc_info=True)
+
+    def _prepare_local_checkpoint(self, kanban_wakes, profile):
+        snapshot = self.checkpoint()
+        local, previous = kanban_wakes.local_owner_checkpoint(profile, snapshot, seed=True)
+        if not local:
+            return
+        if previous is None:
+            logger.info("owner checkpoint import: pending=%d cursors=%d", len(self.pending), len(self.cursors))
+        elif (self._persisted is None or getattr(self, "_row_mirror", False)
+              or json.loads(previous).get("supersedes") == self._file_sha):
+            self._restore(json.loads(previous))
+        elif previous != snapshot:
+            # An intervening off/shadow writer owns the new scan position.
+            local, _ = kanban_wakes.local_owner_checkpoint(profile, snapshot)
+            if not local:
+                return
+        self.checkpoint_profile = profile
+
+    def _restore(self, raw):
         if isinstance(raw, dict):
+            self._row_mirror = raw.get("rows") is True
             self.cursors = {str(k): int(v) for k, v in (raw.get("cursors") or {}).items()}
             self.pending = dict(raw.get("pending") or {})
             self.last_wake = {str(k): float(v) for k, v in (raw.get("last_wake") or {}).items()}
@@ -893,6 +942,8 @@ class WakeState:
 
     def write_owner_wake_state(self, now: float) -> None:
         """Checkpoint changed state. Blocking: call via ``asyncio.to_thread``."""
+        if self.checkpoint_unread:
+            return
         self.last_wake = {k: v for k, v in self.last_wake.items() if now - v < COALESCE_SECONDS * 6}
         _ns.note_red_seen(self.red_seen, (), now)
         self.comment_wake = {k: v for k, v in self.comment_wake.items() if now - v < COMMENT_DEBOUNCE_SECONDS * 6}
@@ -900,6 +951,15 @@ class WakeState:
         snapshot = self._serialize()
         if snapshot == self._persisted:
             return
+        if self.checkpoint_profile:
+            from hermes_cli import kanban_wakes
+            try:
+                local, _ = kanban_wakes.local_owner_checkpoint(self.checkpoint_profile, self.checkpoint(snapshot))
+            except Exception:
+                logger.warning("owner checkpoint unavailable; writing file only", exc_info=True)
+                local = False
+            if not local:
+                self.checkpoint_profile = None
         # A failed write (including a directory fsync after rename) cannot seed a cache hit.
         self._persisted = None
         tmp = None
@@ -907,7 +967,9 @@ class WakeState:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(prefix=".owner-wake-", dir=str(self.path.parent))
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(snapshot)
+                text = (json.dumps({**json.loads(snapshot), "rows": True}, sort_keys=True)
+                        if self.checkpoint_profile else snapshot)
+                fh.write(text)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, self.path)
@@ -926,6 +988,8 @@ class WakeState:
                     os.unlink(tmp)
             return
         self._persisted = snapshot
+        self._file_sha = hashlib.sha256(text.encode()).hexdigest()
+        self._row_mirror = bool(self.checkpoint_profile)
 
 
 def state_path() -> Path:
@@ -1444,7 +1508,7 @@ class UnlistedOwner(RuntimeError):
     """No conversation for a legacy owner session key."""
 
 
-def take_owner(runner, entry, board, task_id, events, **news):
+def take_owner(runner, entry, board, task_id, events, checkpoint=None, **news):
     """Use the actual destination, including deadman reroutes and #alerts redirects. ``news``: of
     ``kanban_notify_suppress.news_after_notifier``."""
     from gateway.kanban_watchers_notifier import claimant_id
@@ -1453,8 +1517,9 @@ def take_owner(runner, entry, board, task_id, events, **news):
     cid = conversations.of_key(entry.session_key, profile=owner_profile_of(runner, entry))
     if not cid:
         raise UnlistedOwner("owner conversation not listed")
+    options = {"checkpoint": checkpoint} if checkpoint else {}
     return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
-                                   events=events, boot_id=claimant_id(), **news)
+                                   events=events, boot_id=claimant_id(), **news, **options)
 
 
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
@@ -1782,8 +1847,18 @@ def _scan_inputs(state, now, pr_health, default_health, runner):
     """``(board, mode)``: ``records.owed_wakes`` where the board is, which its home says with the scan. No board while
     that is not known: a turn the other mode does not know of is sent twice."""
     from gateway import kanban_wake_defer
+    # A local checkpoint supplies the cursors consumed by the very first scan.
+    mode, known = wake_mode(runner)
+    if known and mode == "on":
+        state.prepare_checkpoint(_active_profile(runner))
+        if state.checkpoint_unread:
+            return None, mode
+    else:
+        state.checkpoint_profile, state.checkpoint_unread = None, False
     board = _scan_boards(state, now, pr_health, default_health, runner)
     mode, known = wake_mode(runner)
+    if not known or mode != "on":
+        state.checkpoint_profile = None
     if board is not None and mode == "on":    # a deferred wake is owned before this tick can claim its event
         kanban_wake_defer.prepare(runner)
     return (board if known else None), mode
@@ -1827,8 +1902,10 @@ async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_o
     refs = []
     if mode != "off":
         try:
+            checkpoint = (state.checkpoint_profile, state.checkpoint()) if state.checkpoint_profile else None
             held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
                                            [(i["event_id"], i["kind"]) for i in items],
+                                           checkpoint=checkpoint,
                                            **_ns.news_after_notifier(items, state.red_seen))
         except Exception as exc:
             if mode == "on" and held_unread(runner, exc):

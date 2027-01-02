@@ -468,7 +468,7 @@ def test_idle_poll_keeps_the_shared_stores_wal_files(store):
 def test_idle_poll_does_not_recreate_the_wal_files(db: Path, store):
     """t_dd40e9f2: each idle poll opened and closed its own connection, and the last
     close of a WAL store unlinks -wal/-shm, so every 5 s tick created and deleted both
-    (~2.1k create+unlink per 30 min on ACE-AI's OS drive). With the worker's anchor
+    (~2.1k create+unlink per 30 min on a pool host's OS drive). With the worker's anchor
     open, an unchanged tick leaves the same -wal inode in place."""
     wal = Path(f"{db}-wal")
     seen: list[int | None] = []

@@ -742,7 +742,7 @@ class HostedRoomRuntime:
         """One idle connection held for the worker's life (t_dd40e9f2). Every driver call
         opens and closes its own connection, and the last close of a WAL database
         checkpoints and unlinks ``-wal``/``-shm``, so each 5 s idle poll re-created and
-        deleted both files (~2.1k create+unlink per 30 min on ACE-AI's OS drive). While
+        deleted both files (~2.1k create+unlink per 30 min on a pool host's OS drive). While
         this reader is open no call is the last one. It never holds a transaction, so it
         blocks no writer or checkpoint. Best-effort: no store yet, no anchor."""
         from gateway.hosted_rooms import default_db_path
