@@ -1136,6 +1136,7 @@ def test_undo_takes_back_a_parked_review_and_its_stamp(board, tmp_path, assigned
     if assigned:
         boards.switch(tmp_path / '.hermes', reviews='on')
         assert kb.assign_task(c, tid, 'reviewer-b')
+        boards.switch(tmp_path / '.hermes', reviews='off')   # --undo is refused while it is on
     assert rebuild('--undo', '--apply') == 0
     left = [c.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in ('review_cycles', 'review_assignments')]
     assert left == ([1, 1] if assigned else [0, 0])   # live work has used it
@@ -1171,6 +1172,7 @@ def test_undo_leaves_a_reviewer_named_since(board, tmp_path):
     assert rebuild('--open-cards', '--apply') == 0
     boards.switch(tmp_path / '.hermes', reviews='on')
     assert kb.assign_task(c, tid, 'reviewer-c')
+    boards.switch(tmp_path / '.hermes', reviews='off')
     assert rebuild('--undo', '--apply') == 0
     assert [r[0] for r in c.execute('SELECT reviewer FROM review_cycles')] == ['reviewer-c']
 
@@ -1229,7 +1231,9 @@ def test_undo_leaves_a_review_that_live_work_resumed(board, tmp_path):
     assert rebuild('--open-cards', '--apply') == 0
     boards.switch(tmp_path / '.hermes', reviews='on')
     assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
+    boards.switch(tmp_path / '.hermes', reviews='off')
     assert rebuild('--undo', '--apply') == 0
+    boards.switch(tmp_path / '.hermes', reviews='on')
     assert c.execute('SELECT 1 FROM review_assignments WHERE task_id=?', (tid,)).fetchone()
     assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
     assert kb.get_task(c, tid).assignee == 'worker'

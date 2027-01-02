@@ -13,7 +13,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from hermes_cli import kanban_actors, kanban_db_waits, kanban_records as rec, kanban_superseded_open
+from hermes_cli import kanban_actors, kanban_db_waits, kanban_records as rec, kanban_superseded_open, record_switch
 from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_cli import kanban_records_close as close, kanban_records_decisions as decisions
 from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as prs
@@ -73,7 +73,8 @@ def setup_parser(sub):
                         help='PR lookups per minute, retries included (default: %(default)g)')
     parser.add_argument('--apply', action='store_true', help='Commit the records (default: preview only)')
     parser.add_argument('--undo', action='store_true',
-                        help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay')
+                        help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay. '
+                             'Refused while records.reviews is on')
     parser.add_argument('--check', action='store_true',
                         help='Only count what a rebuild would still write, without asking GitHub. Exit 1 while a row of '
                              f"{', '.join(_MANDATORY_TABLES)} is missing, or a card's review, ruling or PR would be lost: until it "
@@ -1217,6 +1218,11 @@ def _command(args):
         else:
             board = kanban_board_select.resolve(args)
             path = kb.kanban_db_path(board=board).resolve(strict=True)
+            if args.undo:
+                rec._switch_boards(args, 'reviews')   # refuses a pinned board of another home: its switch is not read here
+                if record_switch.mode('reviews', fresh=True) == 'on':
+                    raise ValueError("records.reviews is on and reads the steps and cycles that --undo deletes: "
+                                     "set it to 'off' first; nothing written")
         default = None if copy or board == kb.DEFAULT_BOARD else kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD)
         if default:
             try:

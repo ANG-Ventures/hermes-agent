@@ -49,7 +49,7 @@ REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "blocke
 # phase; Prism 2a08733c4d2a); ``reopened`` with ``to_status: review`` (``reopen_task(to_status="review")``, no new
 # ``review_requested``; Prism 3ad3e981f866).
 REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
-_STEP_KINDS = ", ".join(f"'{k}'" for k in dict.fromkeys(("review_requested", "assigned", *REVIEW_EXIT_KINDS, *REVIEW_RESUME_KINDS)))
+STEP_KINDS = ", ".join(f"'{k}'" for k in dict.fromkeys(("review_requested", "assigned", *REVIEW_EXIT_KINDS, *REVIEW_RESUME_KINDS)))
 
 
 def _step_sql(e: str, resumed: str, source: str) -> str:
@@ -73,13 +73,13 @@ _WOKE = "kind IN ('unblocked', 'promoted', 'reopened')"
 # ``source``: an undo of the rebuild must not take a step that a live event has changed.
 # The second: ``_append_event`` turns the hand-off that a raw move made up into the verb's own.
 STEP_TRIGGERS = (f"""
-CREATE TRIGGER IF NOT EXISTS trg_events_review_step AFTER INSERT ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
+CREATE TRIGGER IF NOT EXISTS trg_events_review_step AFTER INSERT ON task_events WHEN NEW.kind IN ({STEP_KINDS})
 BEGIN
     INSERT OR IGNORE INTO review_steps {_step_sql("NEW", "0", "event")};
     UPDATE review_steps SET resumed = 1, source = 'event' WHERE NEW.{_WOKE} AND kind = 'review_requested' AND event_id = (
         SELECT max(id) FROM task_events WHERE task_id = NEW.task_id AND id < NEW.id AND kind <> 'commented');
 END;""", f"""
-CREATE TRIGGER IF NOT EXISTS trg_events_review_step_edit AFTER UPDATE OF payload ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
+CREATE TRIGGER IF NOT EXISTS trg_events_review_step_edit AFTER UPDATE OF payload ON task_events WHEN NEW.kind IN ({STEP_KINDS})
 BEGIN
     INSERT OR REPLACE INTO review_steps {_step_sql("NEW", "COALESCE((SELECT resumed FROM review_steps WHERE event_id = NEW.id), 0)", "event")};
 END;""")
@@ -602,7 +602,7 @@ def fill_review_steps(conn: sqlite3.Connection, task_id: str) -> None:
     resumed = ("e.kind = 'review_requested' AND COALESCE((SELECT n." + _WOKE + " FROM task_events n WHERE n.task_id = e.task_id "
                "AND n.id > e.id AND n.kind <> 'commented' ORDER BY n.id LIMIT 1), 0)")
     conn.execute(f"INSERT OR IGNORE INTO review_steps {_step_sql('e', resumed, 'rebuilt')} FROM task_events e "
-                 f"WHERE e.task_id = ? AND +e.kind IN ({_STEP_KINDS})", (task_id,))
+                 f"WHERE e.task_id = ? AND +e.kind IN ({STEP_KINDS})", (task_id,))
 
 
 def step_now(conn: sqlite3.Connection, event_id: int) -> None:
@@ -681,6 +681,9 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
                  "lifted_head = NULL, lift_reason = NULL, operator_heads = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
     conn.execute("UPDATE pr_authors SET source = 'imported'")
+    # The copy ran with the triggers off, and an archive from before the steps, or of a board never rebuilt, ships none.
+    for (task_id,) in conn.execute("SELECT DISTINCT task_id FROM task_events").fetchall():
+        fill_review_steps(conn, task_id)
     conn.execute("UPDATE review_steps SET source = 'imported'")
     # A step outlives its event, and a new event under its id would get no step of its own. AUTOINCREMENT gives no id
     # again that a row once had, so one row with the last step's id keeps them all.

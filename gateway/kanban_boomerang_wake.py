@@ -2177,10 +2177,13 @@ def _review_entry_id(kb: Any, conn: Any, task_id: str, trigger: int) -> Optional
     resume into review with no new one (kanban_db._REVIEW_RESUME_KINDS: ``unblocked``/``promoted`` with ``status:
     review``, ``reopened`` with ``to_status: review``). None when there is none."""
     from hermes_cli import record_switch
-    from hermes_cli.kanban_records_reviews import entered_review
+    from hermes_cli.kanban_records_reviews import entered_review, steps_missing
 
-    if record_switch.mode("reviews") == "on":
-        return entered_review(conn, task_id, trigger)
+    recorded = record_switch.mode("reviews") == "on"
+    if recorded:
+        entered = entered_review(conn, task_id, trigger)
+        if entered is not None or not steps_missing(conn, task_id, 0, trigger, "entered"):
+            return entered
     resume = kb._REVIEW_RESUME_KINDS  # noqa: SLF001
     marks = ",".join("?" for _ in resume)
     rows = conn.execute(
@@ -2188,6 +2191,8 @@ def _review_entry_id(kb: Any, conn: Any, task_id: str, trigger: int) -> Optional
         f"AND kind IN ('review_requested', {marks}) ORDER BY id DESC", (task_id, trigger, *resume))
     found = next((int(r["id"]) for r in rows if r["kind"] == "review_requested"
                   or kb._json_dict(r["payload"]).get(resume[r["kind"]]) == "review"), None)  # noqa: SLF001
+    if recorded:
+        return found
     return kb._review_answer(task_id, "entered", lambda: found, lambda: entered_review(conn, task_id, trigger))  # noqa: SLF001
 
 
