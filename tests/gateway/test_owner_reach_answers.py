@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from approval import clarify_gateway
-from gateway import owner_reach, owner_reach_answers
+from gateway import ask_store, ask_taps, owner_reach, owner_reach_answers
 from gateway.config import Platform
 from gateway.owner_reach import TEXT_AFTER_S
 from gateway.platforms.base import SendResult
@@ -113,6 +113,43 @@ async def test_a_question_withdrawn_after_a_restart_closes_its_code(fleet, monke
         owner_reach.close("s1", ["r2"])
     assert (await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text(ref="gvoice:m2")]}))["closed"] is True
     assert len(runner.woken) == 1 and [r["event"] for r in fleet.ledger()].count("code_closed") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["tap", "reply"])
+async def test_an_answer_on_the_card_closes_the_code(fleet, monkeypatch, tmp_path, how):
+    monkeypatch.setattr(owner_reach, "_closed", set())
+    monkeypatch.setattr(owner_reach, "_active", fleet.start())
+    await fleet.run(60)
+    question = {"question": "Ship it?", "blocking": True, "ref": "r1", "choices": ["Yes", "No"], "irreversible": False}
+    asked = owner_reach.Asked([question], "s1")
+    asked.since = fleet.clock()
+    await asked.posted(SOURCE, SendResult(success=True, message_id="55"))
+    await fleet.run(TEXT_AFTER_S + 60)
+    record = {**ask_store.new_record([question], user_id="42", session_key="s1"), "channel_id": "7", "message_id": "55"}
+    path = tmp_path / "asks" / f"{record['id']}.json"
+    ask_store.write(path, record)
+    if how == "tap":
+        ask_taps.answer(path, 0, 0)
+    else:
+        assert ask_taps._close_replied(SimpleNamespace(_asks_dir=path.parent), "55", "42", "7")
+    runner = Runner()
+    assert (await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [text()]}))["closed"] is True
+    assert runner.woken == []
+
+
+@pytest.mark.asyncio
+async def test_a_proven_text_ends_the_wait_with_an_unproven_one_beside_it(fleet, monkeypatch):
+    _, _, waiter = await _asked(fleet, monkeypatch)
+    runner = Runner()
+    sms = text("Q11 no", ref="gvoice:m0", live=False, note="a carrier SMS")
+    try:
+        await owner_reach_answers.accept(runner, {"code": "Q11", "texts": [sms, text()]})
+        assert runner.woken == []
+    finally:
+        clarify_gateway.resolve_gateway_clarify("c1", "nothing ended it")
+    answer = await waiter
+    assert WORDS + "\n[the owner's text" in answer and "[a text message, word for word; ref gvoice:m0; a carrier SMS]" in answer
 
 
 def test_the_wake_goes_through_the_bot_that_got_the_question(tmp_path):

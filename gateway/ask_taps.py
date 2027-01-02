@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from agent.i18n import t
-from gateway import ask_store
+from gateway import ask_store, owner_reach
 from gateway.session_identity import replace_source
 from hermes_cli.conversations import ConversationStoreUnavailable
 
@@ -85,7 +85,8 @@ def answer(path: Path, q: int, c: int) -> Optional[dict]:
         question["answer"] = question["choices"][c]
         ask_store.write_or_drop(path, record)
         IN_FLIGHT.discard((record["id"], q))
-        return record
+    owner_reach.close(record["session_key"], [ask_store.question_ref(record, q)])
+    return record
 
 
 def _close_replied(adapter, message_id: str, user_id: str, chat_id: Optional[str]) -> Optional[dict]:
@@ -97,8 +98,11 @@ def _close_replied(adapter, message_id: str, user_id: str, chat_id: Optional[str
                 for question in record["questions"]:
                     question["closed_at"] = time.time()
                 ask_store.write_or_drop(path, record)
-                return record
-    return None
+                break
+        else:
+            return None
+    owner_reach.close(record["session_key"], [ask_store.question_ref(record, q) for q in range(len(record["questions"]))])
+    return record
 
 
 def save_message(path: Path, channel_id: str, message_id: str) -> None:

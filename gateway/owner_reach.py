@@ -919,7 +919,7 @@ _closed: set[tuple[str, str]] = set()
 
 @_hook
 def close(session_key: str, refs: list[str]) -> None:
-    """``clarify(close=[...])``: he is no longer reached about these questions of this chat."""
+    """``clarify(close=[...])``, a tap or a reply settled these questions of this chat: he is no longer reached about them."""
     if _active is not None:
         _closed.update((session_key, ref) for ref in refs)
         _active.close(session_key)
