@@ -94,7 +94,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `hindsight_api_key` | | sent as a bearer token; without it, the secret `MEM0_HINDSIGHT_API_KEY` is used (how a kanban loop on a pool host gets it) |
 | `hindsight_key_refresh` | off | on a 401 the client reads `hindsight_api_key` from this file again and, if it differs, retries the call once: a rotated (or rolled back) key reaches a running gateway without a restart. Not when the file now names another host or bank |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
-| `supersedes_retires` | `false` | a correction forgets the one fact it names, never a whole statement of several ("Corrections" below); ignored on `backend: mem0` |
+| `supersedes_retires` | `false` | a correction forgets the one fact it names, never a whole statement of several, and a memory that is one fact only when it is named whole ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_direct_delete_cap` | off | With keyed tools, direct deletes cannot use `force` to exceed `max_bulk` (default 25). Confirmed linked and filter deletes retain their review override. |
 | `hindsight_update` | off | with `hindsight_atomic_delete` and `destructive_tools_enabled`: `memory_update`, one memory's text edited in place ("Edit" below) |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
@@ -128,15 +128,20 @@ fact has one. Ranking does not change.
 
 ### Which message a fact came from
 
-With `capture_provenance`, a fact captured from a turn that one Discord, Telegram or Matrix message opened keeps that message in
-its metadata: `source_platform`, `source_chat_id`, `source_message_id`. The store writes several facts from one turn and does not
-say which message each is from, so a turn that holds more than one names none: an album, a burst of photos, messages sent close
-together, a correction or a steer while it ran. Nor does an automatic notice, a cron job, an API request or a text typed in a
-Desktop client.
+With `capture_provenance`, a fact captured from a turn that a Discord, Telegram or Matrix message opened keeps that message in
+its metadata: `source_platform`, `source_chat_id`, `source_message_id`. A turn can hold several messages: an album, a burst of
+photos, messages sent close together, a correction or a steer the model read while it ran. Then `source_message_id` is the one
+that opened the turn, and `source_message_ids` lists them all with a space between, the opener first. The store writes several
+facts from one turn and does not say which message each is from.
+
+A turn names none when one of its messages stands in another chat (also the channel message a Discord thread was opened for, once
+a message from the thread joins it), when a text typed in a Desktop client or sent by an API joins it, when `/queue edit` replaced
+its text, or when a connector joined the messages without saying which. An automatic notice, a cron job, an API request and a text
+typed in a Desktop client have none to name; a notice that arrives in the turn of a message leaves that turn's as they are.
 
 | key | default | |
 |---|---|---|
-| `show_source_message` | `false` | `true`: `memory_search` adds `"captured_from": {"platform": "discord", "chat_id": "<id>", "message_id": "<id>"}` to a result that has it. It is where the fact was heard, not proof that the owner ruled it: an uncited owner rule keeps its label. The automatic recall does not show it |
+| `show_source_message` | `false` | `true`: `memory_search` adds `"captured_from": {"platform": "discord", "chat_id": "<id>", "message_id": "<id>"}` to a result that has it; of a turn with several messages that is the opener, and `"more_messages": 2, "more_message_ids": ["<id>", "<id>"]` names the others. It is where the fact was heard, not proof that the owner ruled it: an uncited owner rule keeps its label. The automatic recall does not show it |
 
 ### Whose words a captured turn holds
 
@@ -413,13 +418,18 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
 - **Corrections** (`memory_remember` with `supersedes`, the background reviewer's tool). By default the new fact is stored
   with the old text quoted in it and the old one stays live. With `supersedes_retires: true` the old one is forgotten,
-  after the new one can be found, when `supersedes` names exactly one fact of the same bank and agent: its `fact:` ID, its
-  text (with or without the ` | When: ...` details), or a saved statement that it is the only fact of. **A statement or
+  after the new one can be found, when `supersedes` names exactly one fact of the same bank and agent, out of a memory of
+  several: by its `fact:` ID or its text (with or without the ` | When: ...` details). **A memory that is one fact stays**
+  when it is named so: a save that the store keeps word for word (`VERBATIM_KINDS`) is one fact, whatever it says, and its text
+  or ID only points at it. The new fact is stored as `<fact> (Corrects: "<old text>")`, both are live, a search that
+  finds both shows the new one first, and the reply has `not_retired` and `old_save` (`id`, `whole:<document id>`, and
+  `memory`). The same call with that id as `supersedes` says that nothing else in the old text is still true: it hides the
+  old one and stores nothing twice. **A statement or
   captured turn of several facts is never hidden whole**, named by what was saved or by its facts joined as a search returns
   them: the correction may be about one of them only. That holds too when one fact is live and its others were hidden before.
   The new fact is stored without the quote, the old ones stay live, and the reply has `not_retired` (why) and `live_facts`
   (`id` and `memory` of each). The same call with the ID of the wrong one as `supersedes` hides that one and stores nothing
-  twice; for a second wrong one, call once more. Several matches or none change nothing either (`not_retired`). One fact
+  twice; for a second wrong one, call once more. Several matches or none change nothing either (`not_retired`). One of several facts
   that holds two claims still goes whole. The hidden fact's reason is `[FORGOTTEN] superseded_by:<id of
   the new document>` (through the store's retire route also ` retired_by:<agent>`); `memory_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
   against `max_forget_per_hour`. When a hide fails or gets no answer, every fact that it may have hidden is set back; if that
@@ -684,7 +694,7 @@ is dropped. `prefetch_grace_ms` (default 0 = off, at most 1000) lets such a turn
 stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1 ...`. The store is still told
 `prefetch_wait_s`. `prefetch_late_join` (default false) looks for the full answer beside a turn that went on without it, after a
 timeout, an error, an answer from keywords (`late=keywords`) or a search that was never sent (`busy`, `breaker_open`): the turn's next tool result carries it, without the memories the turn
-already has; an answer from keywords is handed over too, and the search goes on; when the turn ends, the search for it stops. It costs no wait and at most four more searches per such turn, and writes
+already has; an answer from keywords is handed over too, and the search goes on; when the turn ends, the search for it stops, also one the store has not answered (within about 1 s). It costs no wait and at most four more searches per such turn, and writes
 one `mem0.prefetch_late outcome=handed_over|none|busy` line (handed over = given to the turn, not read by the model; busy = four
 others were already looking). `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
 the provider keeps no table of searches, so no other turn, session or caller can reach one, and a
@@ -821,7 +831,7 @@ cannot be read goes to `hindsight-window-rejected.jsonl`, exit 1. A save keeps t
 `memory_remember` is skipped at the replay only when the same text is already stored; the near-duplicate skip is off,
 because no reviewer is there to answer it. With `supersedes_retires`, a held correction hides the old fact at the
 replay whatever the hourly cap says by then; if hiding fails the row stays held, and the next `close` only hides, without
-storing the correction again. When the old fact cannot be named (none, several, a statement of several facts, too common), the correction is stored and
+storing the correction again. When the old fact cannot be named (none, several, a statement of several facts, a memory of one fact that is not named whole, too common), the correction is stored and
 `close` prints how many, by reason.
 
 A window that runs out holds nothing more, and its rows wait for `close`; `status --check` (exit 2) and an ERROR at every

@@ -323,6 +323,7 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
     ``_missed``; so does one of a profile whose own setting is not loaded yet (``drop_unwanted_notices``).
     ``called_off``: no new process, so where notices are on a file waits for the next boot, untouched."""
     from gateway.fork_ext.restart_followups import acknowledge_followup, restored_admission, take_followups
+    from gateway.goal_wake_replay import one_checkin_per_chat
     from gateway.session import SessionSource
 
     def missed(record: dict) -> bool:
@@ -345,15 +346,17 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
         records = [r for r in records if not any(r is d for d in done)]
         for record in done:
             acknowledge_followup(record["_spool_path"])
-        again = [r for r in records if r.get("_offered")]
+        # One of /queue can have been answered before it was marked as in work: its turn began while it was written.
+        again = [r for r in records if r.get("_offered") or r.get("reason") in (HELD, EDITED)]
         done = [r for r in again if _taken_up(runner, r["session_key"], followup_id(r["_spool_path"]),
-                                               _own_message_id(r.get("event")))]
+                                               _own_message_id(r.get("event")) if r.get("_offered") else None)]
+        again = [r for r in again if r.get("_offered") or any(r is d for d in done)]
         for record in done:
             acknowledge_followup(record["_spool_path"])
         if again:
             logger.warning("PHASE=restart_followups_offered_again count=%d already_answered=%d: a process that died "
                            "had them in work", len(again) - len(done), len(done))
-        return [r for r in records if not any(r is d for d in done)], stale
+        return one_checkin_per_chat(runner, [r for r in records if not any(r is d for d in done)]), stale
 
     state = kept(runner)
     async with state.lock:
@@ -423,6 +426,10 @@ async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
         await asyncio.wait({storing})  # its file must be known, or it would be left behind and answered again
     if not stays_until_answered(runner, event):
         event._followup_files = ()  # the caller deletes the file once the adapter has the message
+        if event.get_command() and (path := getattr(event, "_hermes_restart_followup_path", None)):
+            from gateway.fork_ext.restart_followups import acknowledge_followup
+            event._hermes_restart_followup_path = None
+            await asyncio.to_thread(acknowledge_followup, path)
         return await adapter.handle_message(event)
     if getattr(event, "_hermes_missed", False):
         return await tell_missed(runner, adapter, event)
@@ -615,18 +622,23 @@ def _cut_before_an_answer(runner: Any, path: str, work: _InWork) -> bool:
     return marked and not _model_got(runner, path, work)
 
 
-def stored_again(runner: Any, event: Any, path: Any) -> None:
-    """*event* is on disk as *path* now: the files it came from are done."""
+def stored_again(runner: Any, event: Any, path: Any, call: Optional[dict[str, Any]] = None) -> None:
+    """*event* is on disk as *path* now: the files it came from are done. With *call*, what was written: only those it
+    holds. One of a message that joined *event* during the write (a photo) stays, nothing else has that message."""
     from gateway.fork_ext.restart_followups import acknowledge_followup
     if event is None:
         return
+    files, updates = getattr(event, "_followup_files", ()), getattr(event, "_update_files", ())
+    written = {*map(followup_id, call["replaces"]), *call["updates"]} if call else {*map(followup_id, (*files, *updates))}
+    joined, joined_updates = (tuple(p for p in those if followup_id(p) not in written) for those in (files, updates))
+    event._update_files = tuple(p for p in updates if p not in joined_updates)
     state, event._spooled_updates = kept(runner), update_ids(event)
-    for old in getattr(event, "_followup_files", ()):
+    for old in (p for p in files if p not in joined):
         state.in_work.pop(old, None)
         state.queued.discard(old)
         acknowledge_followup(old)
     _drop_update_files(runner, event)
-    event._followup_files, event._update_files = (str(path),), ()
+    event._followup_files, event._update_files = (str(path), *joined), joined_updates
 
 
 async def tell_missed(runner: Any, adapter: Any, event: Any) -> None:

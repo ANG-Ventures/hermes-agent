@@ -1033,6 +1033,7 @@ class SessionAuthority:
         counts = Counter(sid for sid, _, _ in bindings)
         results = {}
         for sid, available_source, adapter in bindings:
+            rows = []
             try:
                 if counts[sid] != 1:
                     raise AuthorityRefusal('admission_conflict')
@@ -1069,6 +1070,8 @@ class SessionAuthority:
                 results[sid] = 'ready'
             except AuthorityRefusal as exc:
                 results[sid] = exc.reason
+                from gateway.session_native_recovery_routes import close_holder_messages
+                close_holder_messages(self, SessionRef(self.profile_id, sid), rows, adapter)
         return results
 
     async def submit(self, actor: SessionActor, request: Submission, *, queue_while_restarting=False,

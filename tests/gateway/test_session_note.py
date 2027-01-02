@@ -10,6 +10,7 @@ import contextlib
 import json
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -195,6 +196,44 @@ def test_a_chat_pinned_after_the_line_was_accepted_keeps_it_waiting(env):
     assert _write_owed(env) is True and len(_rows(env)) == 2
     host_pin.clear(env.store, env.chat.session_key)
     assert _write_owed(env) is False and _rows(env)[-1] == ("user", LINE)
+
+
+def _resume_in_another_chat(env, monkeypatch):
+    """An admin's ``/resume --all`` of the chat's session in chat 200; returns that chat's entry."""
+    there = replace(env.source, chat_id="200")
+    env.store.get_or_create_session(there)
+    monkeypatch.setattr(env.runner, "_resume_caller_is_admin", lambda _source: True)
+    text = f"/resume --all {env.chat.session_id}"
+    asyncio.run(env.runner._handle_resume_command(MessageEvent(text=text, source=there)))
+    other = env.store.get_or_create_session(there)
+    assert other.session_id == env.chat.session_id
+    return other
+
+
+def test_a_line_saved_before_its_session_was_resumed_in_another_chat_is_not_written_there(env, monkeypatch):
+    _save(env)
+    other = _resume_in_another_chat(env, monkeypatch)
+    assert _write_owed(env) is True and len(_rows(env)) == 2
+    env.store.reset_session(other.session_key)      # /new there: the session is the first chat's alone again
+    assert _write_owed(env) is False and _rows(env)[-1] == ("user", LINE)
+
+
+def test_a_line_follows_its_own_chat_out_of_a_shared_session(env, monkeypatch):
+    _save(env)
+    _resume_in_another_chat(env, monkeypatch)
+    fresh = env.store.reset_session(env.chat.session_key)
+    assert _write_owed(env) is False and len(_rows(env)) == 2
+    assert [r.content for r in env.store.persistence.messages.read_transcript(fresh.session_id)] == [LINE]
+
+
+def test_a_chat_whose_session_another_chat_runs_too_is_refused(env, monkeypatch):
+    _resume_in_another_chat(env, monkeypatch)
+
+    async def body(send):
+        return await send()
+    answer = _with_verb(env, body)
+    assert answer == {"written": False, "error": "another chat runs that chat's session too"}
+    assert env.state.handbacks() == {} and len(_rows(env)) == 2
 
 
 def _message(env, text):

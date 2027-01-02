@@ -218,6 +218,7 @@ _EXCLUDED_ROOT_PATH_GLOBS = (
     ("var", "graphify"),                    # code-graph builds (rebuilt from the repos)
     ("mirrors",),                           # bare git mirrors of GitHub repos (`kanban clone` objects)
     ("runtime", "hermes-agent"),           # deploy checkout of the fork, advanced by fleet/deploy.sh
+    ("runtime", "hermes-agent-commits"),   # one checkout per deployed commit, built again from git (commit_folders)
     ("kanban", "workspaces-aside"),         # parked kanban scratch workspaces (same class as workspaces/)
     ("state", "test-gate", "cache"),        # test-gate PASS cache, keyed by tree hash
     # 2026-10-18 (Apollo ruling, t_5bea54fb): 420.6 GiB of sub-VPS failure evidence, 59 % of the post-fix full. Its

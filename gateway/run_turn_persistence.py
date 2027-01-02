@@ -378,7 +378,7 @@ class GatewayTurnPersistenceMixin:
             return _bfl(
                 user_config=_footer_cfg,
                 platform_key=_platform_config_key(source.platform), model=agent_result.get("model"),
-                provider=agent_result.get("provider"),
+                provider=agent_result.get("provider_label") or agent_result.get("provider"),
                 context_tokens=_footer_context_tokens(agent_result),
                 context_estimated=bool(agent_result.get("context_tokens_estimated")),
                 context_length=agent_result.get("context_length") or None,

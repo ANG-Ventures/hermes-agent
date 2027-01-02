@@ -9472,8 +9472,9 @@ def _validate_comment_args(
 
 
 def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool = False) -> None:
-    """Refuse a ``deadman: hold`` line the deadman would not honour, and an operator's ``merge-hold: release`` line with
-    more text on it (:func:`kanban_records_pr_state.check_release`), judged on the author as
+    """Refuse a ``deadman: hold`` line the deadman would not honour, an operator's ``merge-hold: release`` line with
+    more text on it and a ``merge-hold:`` line that names no checkable end
+    (:func:`kanban_records_pr_state.check_release`, ``check_merge_hold``), judged on the author as
     :func:`add_comment` STORES it (subagent marker included). A caller that writes its comment after
     a lifecycle transition calls this first, so a refusal never strands the transition (Prism e233b2a07b96)."""
     from hermes_cli.kanban_close_on_guard import check_hold_author
@@ -9482,6 +9483,7 @@ def check_comment_hold(task_id: str, author: str, body: str, *, unproven: bool =
         author = author.strip() + SUBAGENT_AUTHOR_MARKER
     check_hold_author(task_id, author, body)
     _krstate.check_release(author, body, unproven=unproven)
+    _krstate.check_merge_hold(task_id, author, body)
 
 
 # Bound on an unhonoured ``--author`` label kept for forensics (see add_comment).
@@ -10271,6 +10273,7 @@ def _end_run(
         # whoever booked it: a pinned run is booked in-process, not by alloc_client (t_b160accf)
         _fp = _kh.run_footprint_target(conn, task_id, run_id)
         on_commit(conn, lambda: _kh.release_run_reservation(conn, task_id, run_id, _rid, _via, _fp))
+    _krp.record_authors(conn, run_id)
     return run_id
 
 
@@ -10417,6 +10420,7 @@ def _synthesize_ended_run(
     )
     run_id = int(cur.lastrowid or 0)
     _stamp_no_worker_class(conn, run_id, synthetic=True)
+    _krp.record_authors(conn, run_id)
     return run_id
 
 
@@ -12092,7 +12096,7 @@ def reclaim_task(
     death cannot be proven.
     """
     row = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id "
+        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id, card_kind "
         "FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
@@ -12155,6 +12159,7 @@ def reclaim_task(
     # ``unblock_task`` / ``promote_task`` remain the only ways out of blocked.
     held_status = row["status"]
     preserve_status = held_status in ("blocked", "triage", "scheduled")
+    policy = _kdb.work_policy(row)
     with write_txn(conn):
         if _dead_claim_release_voided(conn, task_id, termination):
             # The override (and every dead-claimer release at the bound,
@@ -12177,26 +12182,23 @@ def reclaim_task(
             # verdict is a live worker the verdict never saw (FleetReview
             # 8a8140b0725a on #1404).
             "AND worker_pid IS ?",
-            (held_status if preserve_status else retry_status, task_id, prev_lock,
+            (held_status if preserve_status else policy.requeue_status(retry_status), task_id, prev_lock,
              row["current_run_id"], row["worker_pid"]),
         )
         if cur.rowcount != 1:
             return False
-        payload = {
-            "manual": True,
-            "reason": reason,
-            "prev_lock": prev_lock,
-            "retry_status": retry_status,
-        }
+        payload = {"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status}
         if preserve_status:
             # Make the non-promotion explicit in board history so an operator
             # who reclaims a blocked card can see why it did NOT go ready.
             payload["status_preserved"] = held_status
-        _record_reclaim(
+        run_id = _record_reclaim(
             conn, task_id, termination,
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
             payload=payload,
         )
+        if not preserve_status and not policy.retry:
+            _kdb.park_event(conn, task_id, outcome="reclaimed", retry_status=retry_status, run_id=run_id)
     # Operator intervention — they've looked at the task, so the
     # consecutive-failures counter is now stale. Give the next retry
     # a fresh budget. (_clear_failure_counter opens its own write_txn,
@@ -13616,9 +13618,7 @@ def complete_task(
             other = get_task(conn, sup_card)
             return _open_pr.card_supersession(
                 uncovered, card=sup_card, card_status=other.status if other else None,
-                card_prs=[pr for run in list_runs(conn, sup_card)
-                          for pr in _open_pr.authored_pr_refs(run.metadata)],
-                query_fn=_closed_query)
+                card_prs=_open_pr.own_work(conn, sup_card), query_fn=_closed_query)
     try:
         _open_pr.enforce_not_closed_unmerged(
             task_id, result, summary, metadata=metadata,

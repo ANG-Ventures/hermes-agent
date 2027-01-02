@@ -1559,7 +1559,9 @@ gateway:
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Scripts send it with the
 internal verb `note` of the [local control socket](../developer-guide/gateway-internals.md#local-control-socket-public-client-contract),
 which takes the same address as `wake`. The reply is `{"written": true}`, or `{"written": false, "error": "<reason>"}`
-when nothing was kept: the switch is off, the gateway has no session for the chat, or the chat runs on another computer.
+when nothing was kept: the switch is off, the gateway has no session for the chat, another chat runs the same session
+after a `/resume`, or the chat runs on another computer. A line already kept when such a `/resume` happens waits until
+only one of the two chats is on that session.
 
 ## Gateway Restart Drain
 
@@ -3467,6 +3469,7 @@ Usage: type `/status`, `/disk`, `/update`, `/gpu`, or `/restart` in the CLI or a
 
 - **30-second timeout** — long-running commands are killed with an error message
 - **Priority** — quick commands are checked before skill commands, so you can override skill names
+- **While a turn runs** (messaging) — a quick command waits for the chat to be idle, behind the messages already queued, and is kept over a gateway restart. An alias of a command that works mid-turn, such as `/stop` or `/status`, acts at once
 - **Autocomplete** — quick commands are resolved at dispatch time and are not shown in the built-in slash-command autocomplete tables
 - **Type** — supported types are `exec` and `alias`; other types show an error
 - **Works everywhere** — CLI, Telegram, Discord, Slack, WhatsApp, Signal, Email, Home Assistant
@@ -3807,7 +3810,7 @@ delegation:
   max_concurrent_children: 10               # Parallel children per batch and concurrent background units (floor 1, no ceiling).
   prefix_stagger_seconds: 0                 # Prompt-cache warm-up for batches: siblings start when the first child's response starts streaming; N (max 60) only caps that wait, it is not a fixed stagger. 0 = off.
   worktree_isolation: false                 # Give each child its own git worktree branched from HEAD (local backend + git repos only; inspired by Muse Code). See Subagent Delegation → Worktree Isolation.
-  pool_wait_seconds: 600                    # With pool_placement "default": how long a child waits for a pool host before it fails. It never runs on this host instead.
+  pool_wait_seconds: 600                    # With pool_placement "default": how long a child waits for a pool host before it fails. It never runs on this host instead. A brief with a `requires: <capability>` line, or that names a path the fleet's capability map knows, waits only for hosts that have it.
   workspace_retention_days: 3               # Days a finished pool child's workspace is kept on its host (at least 1). The result names the host, path, size and delete date. The pool host's own sweep does the deleting.
   max_spawn_depth: 1                        # Delegation tree depth cap (floor 1, no ceiling). 1 = flat (default): parent spawns leaves that cannot delegate. 2 = orchestrator children can spawn leaf grandchildren. 3 = three levels.
   orchestrator_enabled: true                # Global kill switch. When false, role="orchestrator" is ignored and every child is forced to leaf regardless of max_spawn_depth.

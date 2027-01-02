@@ -387,6 +387,13 @@ Counts consecutive restarts via a JSON file (`{HERMES_HOME}/restart_counts.json`
 session has been active across 3+ consecutive restarts, it's auto-suspended so the user
 gets a clean slate.
 
+The suspended turn is not resumed, so `tell_unanswered()` runs next, on every start. A chat
+suspended by this counter or by the replay breaker whose last message has no answer is owed a
+notice through the delivery ledger: the message was not answered, please send it again. The
+`resume_pending` mark is cleared once the notice is stored. Until then the Discord restart sweep
+does not count the message as finished. With `gateway.delivery_ledger: false` no notice is sent;
+a warning is logged instead.
+
 ### Drain-Timeout Marking
 
 On graceful shutdown/restart, the drain system calls `mark_resume_pending()` for any

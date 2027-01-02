@@ -276,7 +276,8 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             json.dumps(value)
         except (TypeError, ValueError):
             return None, f.name
-        out[f.name] = value
+        # A copy: it is written later, and a photo that joins the event meanwhile has a file of its own.
+        out[f.name] = list(value) if isinstance(value, list) else value
     if joined := getattr(event, JOINED_IDS, ()):  # not a dataclass field
         out[JOINED_IDS] = list(joined)
     return out, None
@@ -324,6 +325,8 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
         elif name == "media_urls" and isinstance(value, list):
             value = [spooled_file(path) for path in value]
         kwargs[name] = value
+    if fields and "_contributions" not in fields:   # an earlier build's: it does not say whether a steer became it
+        kwargs["_one_message"] = False
     return kwargs
 
 
@@ -353,6 +356,16 @@ class _Spool:
         return [p.name for p in self.directory.glob("*.kept-*.json")]
 
 
+def _followup_name(ts: float, chat: str = "") -> str:
+    """Time-ordered, so that a boot replays in arrival order (FIFO per chat)."""
+    return f"{int(ts * 1e6):020d}-{uuid.uuid4().hex[:8]}{chat}.json"
+
+
+def followup_path(ts: float) -> Path:
+    """Where a follow-up of that time will be, for a caller that must name the file before it is written."""
+    return spool_dir() / _followup_name(ts)
+
+
 def _prepare(
     spool: _Spool,
     session_key: str,
@@ -367,12 +380,14 @@ def _prepare(
     kept: bool = False,
     replaces: Collection[str] = (),
     updates: Collection[str] = (),
+    path: Optional[Path] = None,
 ) -> Optional[Tuple[Path, Dict[str, Any]]]:
     """``(file path, record)`` for one follow-up, not written yet; None when it must not be stored.
 
     ``kept`` marks a message its sender is told nothing about: refused (None) over
     ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from,
     ``updates`` the ids of the update files (``gateway.update_files``) whose messages it holds.
+    ``path``: the file's, when the caller named it ahead (``followup_path``).
 
     ``event`` is the ``event_fields`` dict of the parked MessageEvent, or a call that makes ``(text, event)``
     of ``text`` as they may be stored (on the writing thread); without it the record replays as a plain user
@@ -425,8 +440,7 @@ def _prepare(
             if len(others) >= MAX_KEPT or sum(f"{chat}." in n for n in others) >= MAX_KEPT_PER_CHAT:
                 logger.warning("PHASE=restart_followup_limit session=%s kept=%d", session_key, len(others))
                 return None
-        # Time-ordered name so boot replays in arrival order (FIFO per chat).
-        name = f"{int(ts * 1e6):020d}-{uuid.uuid4().hex[:8]}{chat}.json"
+        name = path.name if path is not None else _followup_name(ts, chat)
         if kept:
             spool.names.append(name)
         return spool.directory / name, record

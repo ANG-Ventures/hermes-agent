@@ -178,7 +178,7 @@ def test_a_correction_may_copy_the_labelled_line(stores, make, label, learned):
     backends._save(hs, "old", "Ace ruled to use port 80.")
     out = make("hindsight", supersedes_retires=True).remember(
         f"Ace ruled to use port 443 (Discord {MSG}).", supersedes=f"{learned}Ace ruled to use port 80. [{label}]")
-    assert out["retired"] == {"id": "old", "facts": 1}
+    assert out["old_save"]["id"] == "whole:old"
 
 
 # hermes-home's self-test cases at b985c05e5547, less the mem0 id one: a card and a memory judge a sentence alike.

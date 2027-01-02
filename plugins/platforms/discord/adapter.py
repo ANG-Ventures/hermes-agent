@@ -3604,8 +3604,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         thread_name = _derive_forum_thread_name(content)
         starter_content = chunks[0] if chunks else thread_name
         opened, send_key = self.__dict__.setdefault("_forum_posts", {}), (metadata or {}).get("send_key")
+        post_key = (str(forum_channel.id), send_key)  # one key may name replies to two forums
         try:
-            thread = opened.get(send_key) or await forum_channel.create_thread(name=thread_name, content=starter_content)
+            thread = opened.get(post_key) or await forum_channel.create_thread(name=thread_name, content=starter_content)
         except Exception as e:
             logger.error("[%s] Failed to create forum thread in %s: %s", self.name, forum_channel.id, e)
             if isinstance(e, TimeoutError) and not request_never_left(e):
@@ -3615,7 +3616,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                                   raw_response={"partial_overflow": True, "post_unconfirmed": True})
             return SendResult(success=False, error=f"Forum thread creation failed: {e}")
         if send_key:
-            opened[send_key] = thread
+            opened[post_key] = thread
             while len(opened) > _FORUM_POSTS_KEPT:
                 del opened[next(iter(opened))]
         thread_channel, thread_id, _starter_msg, message_id = self._forum_thread_parts(thread)
@@ -5448,7 +5449,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         others again (6 of 170 in a kill run)."""
         try:
             ids = [*(getattr(event, "_constituent_message_ids", None) or ()), *getattr(event, "merged_message_ids", ())]
-            if len(ids) > 1 and self._restart_recovery.joined(getattr(event, "message_id", None), ids):
+            if len(ids) > 1 and self._restart_recovery.joined(restart_backfill_sweep.turn_row_id(event), ids):
                 await asyncio.to_thread(self._restart_recovery.flush)
         except Exception:
             logger.debug("[%s] could not record a joined turn's messages", self.name, exc_info=True)

@@ -19,7 +19,8 @@ after a crash cannot know whether the work survived, so it never replays.
    process on this host is gone, and which has no marker, is released and paged once. It is
    never replayed (``release_orphaned_claims``, before execution recovery). A one-shot is retired
    in the same save: the page asks for its re-run by hand, so no later scan may run it too. One
-   whose pending slot is not the one that run was for (``extra_fire.slot_unused``) stays due there.
+   whose pending slot is not the one that run was for (``extra_fire.left_slot``) stays due there,
+   and a run-now queued since still runs (``extra_fire.request_waits``).
 """
 
 from __future__ import annotations
@@ -90,7 +91,7 @@ def mark_replay_pending(
     (it already recorded its outcome, or another owner took it), a job whose one replay is
     already spent, or a fence that could not be taken within ``lock_timeout``.
     """
-    from cron import jobs as J
+    from cron import extra_fire, jobs as J
 
     if not fire_owner:
         return False
@@ -113,6 +114,8 @@ def mark_replay_pending(
             "boot_id": _boot_id(),
             "marked_at": J._hermes_now().isoformat(),
         }
+        if extra_fire.is_extra(job):  # the claim is the only proof that this run left the slot
+            extra_fire.settle(job, J._hermes_now().isoformat())
         job["fire_claim"] = None
         if job.get("run_claim") is not None:
             job["run_claim"] = None
@@ -211,13 +214,13 @@ def _all_claims_dead(job: Dict[str, Any]) -> bool:
 
 
 def _execution_live(job_id: str) -> bool:
-    """True when the job's newest attempt is still claimed/running under a live owner (a
+    """True when the job's newest run is still claimed/running under a live owner (a
     restart-safe worker can outlive the gateway whose pid is on the claim). An unreadable
     ledger counts as live: inability to prove death must not release anything."""
-    from cron.executions import _owner_is_live, latest_execution
+    from cron.executions import _owner_is_live, latest_attempt
 
     try:
-        row = latest_execution(job_id)
+        row = latest_attempt(job_id)
     except Exception:
         return True
     if not row or row.get("status") not in ("claimed", "running"):
@@ -229,11 +232,11 @@ def _execution_live(job_id: str) -> bool:
 
 
 def _claimed_attempt(job_id: str, claim: Dict[str, Any], run_id: Optional[str] = None) -> Dict[str, Any]:
-    """The attempt a dead claim stands for: *run_id*, or the newest ledger row, else what the claim itself says."""
-    from cron.executions import get_execution, latest_execution
+    """The attempt a dead claim stands for: *run_id*, or the job's newest run, else what the claim itself says."""
+    from cron.executions import get_execution, latest_attempt
 
     try:
-        row = get_execution(run_id) if run_id else latest_execution(job_id)
+        row = get_execution(run_id) if run_id else latest_attempt(job_id)
     except Exception:
         logger.warning("cron.shutdown_replay: attempts of %s unreadable", job_id, exc_info=True)
         row = None
@@ -299,9 +302,9 @@ def release_orphaned_claims() -> List[str]:
             owner = claim.get("by")
             unstarted = _unstarted_slot(job, owner)
             # A run-now ahead of the slot, or a one-shot moved since its run: the slot is still to come.
-            extra = extra_fire.is_extra(job)
             attempt = _claimed_attempt(job_id, claim) if _is_once(job) else {}
-            kept = _is_once(job) and (extra or extra_fire.slot_unused(job, attempt))
+            kept = _is_once(job) and extra_fire.left_slot(job, attempt)
+            asked = not kept and extra_fire.request_waits(job, attempt)
             job["fire_claim"] = None
             if job.get("run_claim") is not None:
                 job["run_claim"] = None
@@ -326,11 +329,12 @@ def release_orphaned_claims() -> List[str]:
             if kept:
                 extra_fire.keep_slot(job, attempt)
             elif _is_once(job):
-                _retire_unreplayed(
-                    J, job, J._hermes_now().isoformat(),
-                    f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown.",
-                    status="unknown")
-            rerun = _rerun_command(job, keep_slot=kept)
+                lost = f"Interrupted: {owner} died without a shutdown drain; not replayed, its outcome is unknown."
+                if asked:
+                    extra_fire.keep_request(job, False, lost, "unknown")
+                else:
+                    _retire_unreplayed(J, job, J._hermes_now().isoformat(), lost, status="unknown")
+            rerun = _rerun_command(job, keep_slot=kept or asked)
             pages.append((key, (
                 f"cron job '{name}' ({job_id}) was claimed by {owner}, which died without a "
                 f"shutdown drain (hard kill). Its claim was released; the run was NOT replayed "
@@ -377,16 +381,19 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             marked_at = _parse(marker.get("marked_at")) if isinstance(marker, dict) else None
             attempt = _claimed_attempt(job_id, {}, str(run_id)) if run_id else {}
             slot = job.get("next_run_at") if extra_fire.slot_unused(job, attempt) else None
+            if slot and extra_fire.queued(job) and (ahead := _parse(job[extra_fire.RESTORE_KEY])) and ahead > now:
+                extra_fire.reschedule(job, now.isoformat())  # the stop, not its asker, made this run-now late
             if slot and attempt.get("scheduled_instant"):
                 extra_fire.keep_slot(job, attempt)
                 continue  # moved since the stop: it runs at its new time instead
+            asked = not slot and extra_fire.request_waits(job, attempt)
             age = (now - marked_at).total_seconds() if marked_at else None
             verdict, detail = (
                 _classify_run(run_id, marked_at) if marked_at is not None
                 else ("uncertain", "the marker carries no marked_at"))
             stamp = now.isoformat()
-            if verdict == "terminal" and slot:
-                extra_fire.keep_slot(job, attempt)
+            if verdict == "terminal" and (slot or asked):
+                extra_fire.keep_slot(job, attempt) if slot else extra_fire.keep_request(job, *detail)
                 out["terminal"].append(job_id)
                 continue
             if verdict == "terminal":
@@ -406,10 +413,13 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 kind = "uncertain" if verdict == "uncertain" else "stale"
                 why = detail if kind == "uncertain" else (
                     f"the next boot came after its replay window ({int(_max_age_s() // 60)} min)")
+                lost = f"Interrupted by gateway shutdown; not replayed: {why}."
                 if slot:
                     extra_fire.keep_slot(job, attempt)
+                elif asked:
+                    extra_fire.keep_request(job, False, lost)
                 else:
-                    _retire_unreplayed(J, job, stamp, f"Interrupted by gateway shutdown; not replayed: {why}.")
+                    _retire_unreplayed(J, job, stamp, lost)
                 out[kind].append(job_id)
                 logger.warning(
                     "cron.shutdown_replay.%s job='%s' id=%s run_id=%s age=%s: %s; "
@@ -418,15 +428,19 @@ def consume_replay_markers() -> Dict[str, List[str]]:
                 key = _cutoff_key(f"{kind}-{job_id}", marked_at or now)
                 pages.append((key, (
                     f"cron one-shot '{name}' ({job_id}) was interrupted by a gateway shutdown, "
-                    f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job, keep_slot=bool(slot))}")))
+                    f"but it was not re-run: {why}. Re-run it by hand: {_rerun_command(job, keep_slot=bool(slot or asked))}")))
                 continue
             if slot:
                 if (due := _parse(slot)) is None or due <= now:
                     extra_fire.keep_slot(job, attempt)
                     continue  # the slot came during the stop, or a newer run-now waits: that runs, not a replay over it
                 job[extra_fire.RESTORE_KEY] = slot
-            job["next_run_at"] = stamp
-            job["manual_run_at"] = stamp
+            if asked:
+                job[extra_fire.RESTORE_KEY] = stamp  # one run for both (``pending_slot``); unstarted, the cut slot stays due
+            else:
+                if extra_fire.asked_since(job, attempt):  # past its grace; its prompt is not the cut run's
+                    extra_fire.drop_markers(job)
+                job["next_run_at"] = job["manual_run_at"] = stamp
             job[J.RESTART_REQUEUE_COUNT_KEY] = int(job.get(J.RESTART_REQUEUE_COUNT_KEY) or 0) + 1
             out["replayed"].append(job_id)
             logger.warning(

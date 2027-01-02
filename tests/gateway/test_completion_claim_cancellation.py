@@ -16,6 +16,7 @@ from tests.gateway.test_completion_delivery import (
     _seed_json_outbox,
     isolated_registry,  # noqa: F401
 )
+from tests.waiting import async_wait_until
 from agent.subagents import background as ad
 
 
@@ -138,6 +139,9 @@ def test_cancel_claim_preserves_other_owner_and_cancellation(
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
+            if outcome == "raises":  # the loop logs it once the worker has failed: never, if the loop ends first
+                await async_wait_until(
+                    lambda: "cancelled worker storage failure" in caplog.text, what="the worker's failure in the log")
         finally:
             release.set()
             await asyncio.gather(task, return_exceptions=True)
@@ -148,8 +152,6 @@ def test_cancel_claim_preserves_other_owner_and_cancellation(
     assert ad.release_completion_delivery(event["delegation_id"], owner)
     monkeypatch.setattr(ad, "claim_event_delivery", original)
     _assert_reclaimable(events, tmp_path)
-    if outcome == "raises":
-        assert "cancelled worker storage failure" in caplog.text
 
 
 @pytest.mark.parametrize("count", [1, 3])
