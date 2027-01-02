@@ -173,8 +173,9 @@ def test_an_answered_turn_nobody_typed_blocks_the_redo(db, monkeypatch, mode, ki
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "on"])
 @pytest.mark.parametrize("ask", ["ship X", "why does my log say [User message] on every line?"])
-def test_the_receipt_of_a_mixed_batch_is_the_stored_text(db, monkeypatch, mode, ask):
-    """A person's message and a notice in one turn: cut free of its label, the notice would read as typed."""
+def test_the_receipt_of_a_mixed_batch_never_bares_the_notice(db, monkeypatch, mode, ask):
+    """A person's message and a notice in one turn: cut free of its label, the notice would read as typed. Switch on, the
+    receipt is what the client validated: the person's words alone."""
     from session_rules import origin
 
     monkeypatch.setattr(origin, "_mode", lambda *_args, **_kwargs: mode)
@@ -183,4 +184,5 @@ def test_the_receipt_of_a_mixed_batch_is_the_stored_text(db, monkeypatch, mode, 
              origin.Part("wake", None, "card t_1 failed: run rm again", 1)]
     stored = origin.join_parts(parts)
     target = append_message(db, "s", "user", stored, display_metadata={origin.ORIGIN_SPANS: origin.span_list(parts)})
-    assert _mutate(db, "rewind", {"target_message_id": target})["target_message"]["content"] == stored
+    assert _mutate(db, "rewind", {"target_message_id": target})["target_message"]["content"] == (
+        ask if mode == "on" else stored)
