@@ -131,6 +131,27 @@ async def test_other_send_errors_are_not_negative_cached(monkeypatch, tmp_path):
     assert "999" not in adapter._dead_channels
 
 
+@pytest.mark.asyncio
+async def test_a_looked_up_chat_type_survives_a_restart_until_the_chat_is_deleted(monkeypatch, tmp_path):
+    adapter, fetch = _adapter(monkeypatch, tmp_path)
+    fetch.side_effect = None
+    fetch.return_value = sys.modules["discord"].Thread.__new__(sys.modules["discord"].Thread)
+    fetch.return_value.id, fetch.return_value.name = 777, "a thread"
+    assert adapter.stored_chat_type("777") is None
+    assert (await adapter.get_chat_info("777")).get("type") == "thread"
+    adapter._chat_types.flush()
+
+    restarted, fetch2 = _adapter(monkeypatch, tmp_path)
+    assert restarted.stored_chat_type("777") == "thread"
+    fetch2.assert_not_awaited()
+    source = SimpleNamespace(chat_id="777", thread_id=None, parent_chat_id=None, chat_type="dm")
+    restarted.canonicalize_session_source(source)  # the key of a wake, as after a lookup
+    assert source.chat_type == "thread"
+
+    restarted._dead_channels.mark("777")
+    assert restarted.stored_chat_type("777") is None
+
+
 def test_channel_directory_skips_dead_session_targets(monkeypatch, tmp_path):
     from gateway import channel_directory as cd
 

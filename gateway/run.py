@@ -1973,6 +1973,7 @@ from gateway.session import (
 # DeliveryRouter's private-chat reply-anchor requirement. Compute the routed metadata ONCE so both the text
 # send (via DeliveryRouter) and the media send agree.
 from gateway.delivery import DeliveryRouter
+from gateway.discord_session_migration import migrate_discord_session_keys
 from gateway.turn_lease import SessionTurnLeaseRegistry
 from gateway.session_state import SessionState, legacy_dict_property
 from gateway.authz_mixin import GatewayAuthorizationMixin
@@ -2200,7 +2201,6 @@ _ANY_RESUME_MARK = object()
 
 _DISCORD_RECONNECT_BACKOFF_CAP = 120
 
-_DISCORD_MIGRATION_LOOKUP_CONCURRENCY = 8
 from gateway.run_turn_runner import TurnRunner
 
 
@@ -7706,46 +7706,8 @@ class GatewayRunner(
     async def _migrate_discord_session_keys(self) -> None:
         """Resolve legacy routes before restart/delegation wakes can use them."""
         adapter = self.adapters.get(Platform.DISCORD)
-        if adapter is None:
-            return
-        entries = await asyncio.to_thread(self.session_store.snapshot_entries)
-        # Dedupe BEFORE issuing lookups, then resolve concurrently under a
-        # bounded semaphore. This runs before
-        # _restore_resume_pending_sessions_at_startup, so serial lookups
-        # directly delay boot resume: measured across 7 boots with 311 distinct
-        # Discord chat_ids (35 of them 404 'Unknown Channel' every boot), the
-        # first boot-resume decision landed 68-75s after "Starting Hermes
-        # Gateway" and the startup-restore 30s watchdog fired every time.
-        chat_ids = []
-        seen = set()
-        for entry in entries:
-            source = entry.origin
-            parts = entry.session_key.split(":")
-            if len(parts) < 5 or parts[2] != "discord":
-                continue
-            chat_id = source.chat_id if source is not None else parts[4]
-            if chat_id in seen:
-                continue
-            seen.add(chat_id)
-            chat_ids.append(chat_id)
-
-        chat_types = {}
-        semaphore = asyncio.Semaphore(_DISCORD_MIGRATION_LOOKUP_CONCURRENCY)
-
-        async def _resolve(chat_id: str) -> None:
-            async with semaphore:
-                try:
-                    info = await asyncio.wait_for(adapter.get_chat_info(chat_id), 10)
-                    if not info.get("error"):
-                        chat_types[chat_id] = info.get("type")
-                except Exception:
-                    logger.warning(
-                        "Discord session migration lookup failed", exc_info=True
-                    )
-
-        if chat_ids:
-            await asyncio.gather(*(_resolve(chat_id) for chat_id in chat_ids))
-        await asyncio.to_thread(self.session_store.migrate_discord_session_keys, chat_types)
+        if adapter is not None:
+            await migrate_discord_session_keys(self.session_store, adapter)
 
     def _prior_life_verdict(self):
         """Classify how the PREVIOUS gateway life ended. Cached per boot.

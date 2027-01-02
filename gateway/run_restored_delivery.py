@@ -97,7 +97,9 @@ def resumable(runner: Any, entry: Any, window: float, *, recheck: bool = False) 
     # of a DST change; wall-clock subtraction is off by the shift.
     if not _is_fresh_gateway_interruption(entry.last_resume_marked_at or entry.updated_at, window_secs=window):
         return None
-    if runner._is_session_running(entry.session_key):  # already being resumed: no second turn
+    if runner._is_session_running(entry.session_key):  # no second turn
+        logger.info("Auto-resume not scheduled for %s: a turn is already running, started by a replayed or new "
+                    "message", entry.session_key)
         return None
     source = runner._restored_source(entry)
     adapter = runner._delivery_adapter_for(source)

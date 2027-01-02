@@ -249,6 +249,7 @@ from plugins.platforms.telegram.telegram_update_files import TelegramUpdateFiles
 from plugins.platforms.telegram.telegram_ingress import TelegramContactMixin, venue_lines
 from plugins.platforms.telegram.telegram_replacement import TelegramReplacementMixin
 from plugins.platforms.telegram.telegram_polling_probe import TelegramPendingProbeMixin
+from plugins.platforms.telegram.telegram_polling_request import instrument_polling_request
 from plugins.platforms.telegram.telegram_intake import TelegramIntakeHealthMixin, effective_update_message
 from plugins.platforms.telegram.telegram_live_gates import authorization_ready, env_allowlist_decision, refresh_telegram_gates
 from plugins.platforms.telegram.telegram_media_group import (
@@ -466,6 +467,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
 
     # Bound for the per-(chat_id, status_key) status-message cache; FIFO half-trim on overflow.
     _STATUS_MESSAGE_IDS_MAX = 2000
+    _first_poll_returns_at_once = False  # set for a cold start, taken by its first getUpdates
     _ptb_proxy_url: str | None = None  # set by _build_ptb_requests; error text then shows no detail
 
     MAX_MESSAGE_LENGTH = 4096
@@ -1870,29 +1872,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
         return None
 
     def _instrument_polling_request(self, request):
-        """Instrument one dedicated PTB getUpdates request with progress tracking.
-
-        PTB request classes use ``__slots__`` (no ``__dict__`` on 3.13), so re-tag the instance to a thin ``__slots__ = ()``
-        subclass overriding ``do_request`` — identical layout makes the ``__class__`` swap legal; works for test doubles too.
-
-        On Python 3.13 their instances no longer carry a ``__dict__`` (the ``AbstractAsyncContextManager``
-        MRO stopped yielding one), so ``request.do_request = wrapper`` raises ``AttributeError:
-        'HTTPXRequest' object attribute 'do_request' is read-only`` and the whole Telegram connect fails
-        (#64482). It only appeared to work on Python 3.12, where those instances still had a ``__dict__``.
-        """
-        adapter = self
-
-        class _InstrumentedPollingRequest(type(request)):
-            __slots__ = ()
-
-            async def do_request(self, *args, **kwargs):
-                generation, asked = _POLLING_GENERATION_CONTEXT.get(), time.monotonic()
-                result = await super().do_request(*args, **kwargs)
-                await adapter._keep_fetched(adapter._observe_polling_request_result(self, generation, result, asked))
-                return result
-
-        request.__class__ = _InstrumentedPollingRequest
-        return request
+        """Instrument one dedicated PTB getUpdates request with progress tracking."""
+        return instrument_polling_request(self, request, _POLLING_GENERATION_CONTEXT)
 
     async def _start_polling_once(
         self, app, *, drop_pending_updates: bool, error_callback, abandon_app_on_timeout: bool = False,
@@ -2096,6 +2077,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramUp
             # the except below classifies it as a network error → background recovery.
             # Same watchdog bound as the reconnect ladders: a wedged httpx connection pool can hang
             # start_polling() forever at bootstrap too (#59614).
+            self._first_poll_returns_at_once = require_progress  # readiness must not sit out an idle bot's long poll
             _generation, progress = await self._start_polling_once(
                 self._app, drop_pending_updates=drop_pending_updates, error_callback=effective_callback,
                 abandon_app_on_timeout=require_progress,
