@@ -114,6 +114,31 @@ async def test_an_unknown_code_and_a_question_answered_in_the_chat_are_closed(fl
     assert runner.woken == []
 
 
+@pytest.mark.asyncio
+async def test_his_text_is_the_result_of_the_agents_question(fleet, monkeypatch):  # noqa: F811
+    """Through the real turn runner: it says which wait an answer ends."""
+    from tests.gateway.test_owner_reach_faults import _CardAdapter, async_wait_until, clarify_runner
+    reach = fleet.start()
+    monkeypatch.setattr(owner_reach, "_active", reach)
+    monkeypatch.setattr(owner_reach.time, "time", fleet.clock)
+    await fleet.run(60)
+
+    async def card():
+        return SendResult(success=True, message_id="55")
+    runner = clarify_runner(_CardAdapter(card), asyncio.get_running_loop(), monkeypatch, timeout=3600)
+    runner._ctx.source, runner._approval_owner = SOURCE, None
+    turn = asyncio.create_task(asyncio.to_thread(runner._clarify_callback_sync, [
+        {"qid": "q0", "question": "Ship?", "choices": ["yes", "no"], "multi_select": False, "blocking": True}]))
+    await async_wait_until(lambda: reach.questions, timeout=30)
+    await fleet.run(TEXT_AFTER_S + 60)
+    try:
+        await owner_reach_answers.accept(Runner(), {"code": "Q11", "texts": [text()]})
+        reply = await asyncio.wait_for(asyncio.shield(turn), 10)
+    finally:
+        clarify_gateway.clear_session("sk-fallback")  # else a failure here waits out the hour
+    assert reply["answers"]["q0"].startswith(WORDS) and not reach.questions and not reach.coded
+
+
 @pytest.mark.parametrize("source, kind, thread", [
     (SessionSource(Platform.DISCORD, "7", chat_type="channel", prospective_thread_id="8"), "thread", "8"),
     (SessionSource(Platform.DISCORD, "8", chat_type="thread", thread_id="8"), "thread", "8"),

@@ -942,7 +942,7 @@ async def test_the_link_is_the_chat_when_the_message_may_not_hold_the_question(f
 async def test_a_telegram_or_matrix_message_is_linked_where_the_platform_has_a_web_link(fleet, platform, chat, message, link):
     reach = fleet.start()
     reach.owner_ids = {platform.value: frozenset({"1"})}
-    source = SimpleNamespace(platform=platform, user_id="1", chat_name="Ops", chat_id=chat)
+    source = SessionSource(platform=platform, user_id="1", chat_name="Ops", chat_id=chat)
     await reach.arm("k", "Ship?", source, since=fleet.clock(), message_id=message, asks=[], session_key="s")
     assert (reach.questions["k"].link, reach.questions["k"].where) == (link, f"Chat Ops on {platform.value.title()}")
 
