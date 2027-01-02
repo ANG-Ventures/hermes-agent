@@ -363,7 +363,7 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
     nothing (Prism e9387d975af3), and an attempt that finishes meanwhile cannot be overwritten.
     """
     from cron.executions import get_execution, is_hand_run, latest_attempt
-    from cron.extra_fire import request_waits, slot_unused, slot_used_or_release
+    from cron.extra_fire import held, request_waits, slot_unused, slot_used_or_release
     from cron.jobs import _fire_job_lock, correct_counted_run_outcome, get_job, mark_job_run
 
     job_id = str(meta["job_id"])
@@ -398,6 +398,8 @@ def _record_outcome(meta: Dict[str, Any], base: Path, rc: int) -> str:
         newer = _newer_attempt(latest, execution_id, meta)
         once = bool(job) and (job.get("schedule") or {}).get("kind") == "once"
         by_hand = bool(meta.get("hand_run")) or is_hand_run(attempt)  # no claim or slot of the job is its own
+        if once and attempt and not by_hand and not newer and job.get("fire_claim"):
+            attempt = held(job, attempt)  # settled before the boot released its claim
         unused = once and not by_hand and bool(attempt) and (slot_unused(job, attempt) or request_waits(job, attempt))
         hand = by_hand or unused or (once and newer)
         if not hand and newer:

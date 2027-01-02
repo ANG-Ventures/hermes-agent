@@ -7965,17 +7965,26 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     return True
 
 
-def _drop_expired_run_now(job: dict[str, Any], scan: _DueScan) -> None:
-    """``extra_fire.drop_expired`` on the stored record and on *job*, so this scan goes on with the slot under it."""
+def _drop_expired_run_now(job: dict[str, Any], scan: _DueScan) -> bool:
+    """``extra_fire.drop_expired`` on the stored record and on *job*, so this scan goes on with the slot under it. True:
+    there is none, as the job's own run is over. The record ends here, for it is not a reminder that never ran."""
     asked, raw = job.get("next_run_at"), scan.find(job["id"]) if extra_fire.queued(job) else None
     if raw is None or not extra_fire.drop_expired(raw, scan.now):
-        return
+        return False
     job["next_run_at"] = raw["next_run_at"]
     extra_fire.drop_markers(job)
-    logger.warning("Job '%s': the run-now asked for at %s was not started within its grace; dropped. The job is "
-                   "still due at %s", job.get("name", job["id"]), asked, raw["next_run_at"])
+    logger.warning("Job '%s': the run-now asked for at %s was not started within its grace; dropped. %s",
+                   job.get("name", job["id"]), asked,
+                   f"The job is still due at {raw['next_run_at']}" if raw["next_run_at"] else "Its own run is over")
     _note_occurrence(job["id"], ended="missed")
     scan.needs_save = True
+    if raw["next_run_at"]:
+        return False
+    from cron.shutdown_replay import _claimed_attempt
+
+    run = _claimed_attempt(str(job["id"]), {"at": asked})
+    _settle_completed_oneshot(job, scan, run.get("finished_at") or run["claimed_at"])
+    return True
 
 
 def _oneshot_dispatch_limit_reached(job: dict[str, Any], scan: _DueScan) -> bool:
@@ -8099,7 +8108,8 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float,
     ):
         return False
 
-    _drop_expired_run_now(job, scan)
+    if _drop_expired_run_now(job, scan):
+        return False
     rows = _jobs_lock_state.occ_rows.get(str(job["id"]))
     if rows is None:
         restored = _restore_unclaimed_slot(job, scan)

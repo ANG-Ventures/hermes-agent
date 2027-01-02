@@ -284,16 +284,16 @@ class CronScheduler(ABC):
         job that already recorded its own outcome (the normal path) is never
         clobbered, and neither is a job that has since run again.
         """
-        from cron.executions import is_hand_run, is_refused, list_executions
+        from cron.executions import list_executions
         from cron.extra_fire import slot_used_or_release
         from cron.jobs import deciding_rows, load_jobs, mark_job_run
 
         seen: set = set()
         reconciled = 0
-        for row in list_executions(limit=200):
+        # Without hand runs and refused fires: neither may hide a run lost before it, however many there are.
+        for row in list_executions(limit=200, attempts_only=True):
             job_id = row.get("job_id")
-            # Skipped before ``seen``: a hand run or a refused fire must not hide a run lost before it either.
-            if not job_id or job_id in seen or is_hand_run(row) or is_refused(row):
+            if not job_id or job_id in seen:
                 continue
             seen.add(job_id)  # newest-first, so the first row IS the newest attempt
             if row.get("status") != "unknown":
