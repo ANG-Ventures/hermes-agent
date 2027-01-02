@@ -1052,13 +1052,15 @@ class SessionHosts:
 
     # ---- a turn ----------------------------------------------------------------------------------------------------
 
-    async def _here(self, session_key: str, session_id: str, home: Path) -> None:
+    async def _here(self, session_key: str, session_id: str, home: Path, runs: bool = True) -> None:
         """The pin was cleared or the switch is off: the turn runs here, so the computer the session ran on stops
         it first, and the messages from now on are in no copy. One conversation never runs on two computers:
         until that computer says it left, the turn is refused and where it ran is kept, so the next message
         asks again. Forced (`/host clear --force`), it runs here once this holder has not heard that computer
         for the session for ``STOP_AFTER_S``: a session process stops itself 30 s after its holder's last
-        answer (``HOLDER_LOST_S``)."""
+        answer (``HOLDER_LOST_S``). Not *runs*: the same checks for a turn that will not run, as its message was sent
+        to a pool computer before. The chat is then on no computer if its own confirmed that it left, and else where
+        it was, with its force."""
         place = await asyncio.to_thread(self._place, home, session_id)
         if place is not None:
             # Before the computer is asked to leave: an owed-lines file that cannot be opened holds the chat
@@ -1091,6 +1093,8 @@ class SessionHosts:
                     f"computers. Nothing ran. The next message asks {far} again. An operator can force it with "
                     f"`/host clear --force`: the chat then runs here once {far} has been quiet for "
                     f"{STOP_AFTER_S:.0f} s, without the last messages it wrote there.{wait}")
+            if left != "left" and not runs:
+                return
             self._forced.pop(session_key, None)
             self._where.pop(session_id, None)
             self._ran.pop(session_id, None)
@@ -1119,7 +1123,10 @@ class SessionHosts:
                 # ``line-used-up-undelivered``).
                 if noted not in (None, FRESH):
                     left_silent(home, session_id)
-                note_placed(home, session_id, RAN_HERE)
+                if runs:
+                    note_placed(home, session_id, RAN_HERE)
+                elif place is not None:
+                    note_placed(home, session_id, LEFT)
 
     async def _leaves_for(self, home: Path, session_id: str, pin: str) -> Optional[tuple[str, str]]:
         """The move of a turn pinned to *pin*: the computer the session is on, when it is another one, is told that
@@ -1288,7 +1295,7 @@ class SessionHosts:
                   pin: Optional[str] = None, grew: Callable[[], bool] = lambda: False,
                   show: Optional[Callable[[str], Awaitable[Any]]] = None,
                   on_sent: Callable[[], Any] = lambda: None, on_began: Callable[[], Any] = lambda: None,
-                  deliveries: Collection[Mapping[str, Any]] = ()) -> Optional[dict[str, Any]]:
+                  deliveries: Collection[Mapping[str, Any]] = (), runs_here: bool = True) -> Optional[dict[str, Any]]:
         """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
         pin is in force): the caller runs it here, as today. Raises ``host_pin.PinnedHostUnavailable`` or
         ``HostUnavailable`` when the pinned computer cannot take it, and ``NotesUnreadable`` when the hand-over's
@@ -1303,7 +1310,8 @@ class SessionHosts:
         *on_sent* has returned. A turn that ends without it began nothing new.
         *deliveries*: the messages *message* is made of (``fabric.session.deliveries``), with ids the caller gives
         again after a restart. The computer runs an id once: a message it began before is left out of the turn, and a
-        turn of nothing else answers ``already_ran`` (``fabric.session.host``)."""
+        turn of nothing else answers ``already_ran`` (``fabric.session.host``). *runs_here*: whether the caller runs
+        a turn that is not placed; one it will not run leaves the chat as one that can be placed again."""
         on = host_pin.sessions_mode(config) == host_pin.FABRIC
         if pin is None:
             pin = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host) if on else ""
@@ -1311,7 +1319,7 @@ class SessionHosts:
         if not pin:
             waits = asyncio.ensure_future(self._waits_for(home, session_id, "", show))
             try:
-                await self._here(session_key, session_id, home)
+                await self._here(session_key, session_id, home, runs_here)
             finally:
                 waits.cancel()
             await _late(config, home, session_id, "")
