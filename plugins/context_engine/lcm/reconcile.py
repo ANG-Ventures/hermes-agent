@@ -1247,9 +1247,9 @@ class ReconcileMixin(host_uid.HostUidMixin):
                 self._host_uid_seen = None
             with self._comparison_guard("comparison"):
                 self._log_id_differences(messages, replay_messages, start, ignored)
-        if known is None:
-            return self._rows_without_a_copy(messages, replay_messages, todays)
-        with_id = self._rows_missed_by_text(messages, range(start), known)
+        if known is None and self.stores_rows_without_id:
+            return todays
+        known, with_id = self._missed_rows(messages, replay_messages, start, known, ignored)
         with_id += [idx for idx in todays if host_uid.uids_of(messages[idx]) and not self._is_ignored_row(messages[idx])]
         # An ignored row is never stored, so its id must not make a later row with that id a repeat.
         with_id = [idx for idx in with_id if not ignored[idx]]

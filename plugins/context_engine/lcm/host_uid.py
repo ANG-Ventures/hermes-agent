@@ -501,24 +501,45 @@ class HostUidMixin:
     """The part of ``ReconcileMixin`` that goes by id alone: whether the ids decide a call, the binding, the row map."""
 
     # False on the engine of one call for a session without an engine (``_store_without_engine``). Messages without an id
-    # are still compared there: they say which stored rows are old, and which call a result is of (t_0346ac7c).
+    # are still compared there: they say which stored rows are old, and which call a result is of (t_0346ac7c). The
+    # store lacks them, so text can find no start and take all of the history for new every turn: the ids have the last word.
     stores_rows_without_id = True
 
     def _may_be_stored(self: LCMEngine, msg: Dict[str, Any]) -> bool:
         return not is_projected_orphan(msg) and (self.stores_rows_without_id or bool(uids_of(msg)))
 
-    def _rows_without_a_copy(
-        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], todays: List[int]
-    ) -> List[int]:
-        """``todays``, the rows to store when text decides. Where rows without an id are not stored, the history has rows
-        the store lacks, so the text finds no start and ``todays`` can be all of it again every turn: a row whose id is
-        stored is then left out."""
-        if self.stores_rows_without_id:
-            return todays
-        found = known(self._store, self._session_id, [uid for idx in todays for uid in uids_of(messages[idx])])
-        new = [todays[at] for at in new_rows([messages[idx] for idx in todays], found)]
-        self._count_changed_texts(messages, replay_messages, [idx for idx in todays if idx not in new], found)
-        return new
+    def _missed_rows(
+        self: LCMEngine, messages: List[Dict[str, Any]], replay_messages: List[Dict[str, Any]], start: int,
+        found: Optional[dict[str, Known]], ignored: List[bool],
+    ) -> tuple[dict[str, Known], List[int]]:
+        """The stored ids, and the rows before ``start`` that are not stored although text counts them as such. Without
+        ``found`` old rows without an id are stored, and an unknown id may be one of theirs: then a row is missed when
+        no such row with its text is left for it. A stored row with another id is another message. Live rows without an
+        id take theirs first. A row too many is stored a second time, never lost."""
+        if found is not None:
+            return found, self._rows_missed_by_text(messages, range(start), found)
+        found = known(self._store, self._session_id, [uid for msg in messages for uid in uids_of(msg)])
+        missed = self._rows_missed_by_text(messages, range(start), found)
+        if not missed:
+            return found, []
+        compared = self._rows_the_text_matcher_reads(messages, replay_messages, ignored)
+
+        def key(row: Dict[str, Any], stored_row: bool = False) -> tuple[Any, ...]:
+            text = self._strip_inline_persisted_output_metadata(self._message_replay_identity(row, stored_row=stored_row))
+            return ("user", self._user_row_lookup_key(text[1])) if text[0] == "user" else text
+
+        stored = max(self._store.get_session_tail(self._session_id, limit=max(len(messages) * 4, 64)),
+                     self._stored_rows_after_frontier(), key=len)
+        owner = stored_ids(self._store, self._session_id, stored[0]["store_id"] - 1 if stored else 0)
+        with self._replay_identity_memo_scope():
+            left = Counter(key(row, True) for row in stored if row["store_id"] not in owner)
+            left.subtract(key(compared[idx]) for idx in range(start) if not uids_of(messages[idx]))
+            without = []
+            for idx in missed:
+                left[text := key(compared[idx])] -= 1
+                if left[text] < 0:
+                    without.append(idx)
+        return found, without
 
     def _is_deleted_chat(self: LCMEngine, session_id: str, messages: List[Dict[str, Any]]) -> bool:
         """Whether the host saved this chat once and has no row for it now. Only the host's mark on a saved message

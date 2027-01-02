@@ -13,6 +13,7 @@ import logging
 import os
 import sqlite3
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -237,6 +238,36 @@ def test_a_message_with_an_id_is_stored_once_beside_old_rows_and_messages_withou
     for n in (2, 4, 6, 8):
         fire_turn_end(A, [*old, *(m if m["role"] == "assistant" else without_ids([m])[0] for m in turns[:n])])
     assert stored() == {A: [*texts(old), *texts(turns[1::2])]}
+
+
+def test_a_reply_with_another_id_than_the_stored_one_of_its_text_is_stored(build):
+    """t_0346ac7c: the whole history matched the stored rows by text, and the reply passed for the older one."""
+    build(B)
+    ping, pong = {"role": "user", "content": "ping"}, {"role": "assistant", "content": "pong"}
+    seed([ping, {**pong, MESSAGE_UID: "o" * 32}])
+    for _ in range(2):
+        fire_turn_end(A, [ping, {**pong, MESSAGE_UID: "n" * 32}])
+        assert stored() == {A: ["ping", "pong", "pong"]}
+
+
+def test_an_ignored_message_does_not_take_the_id_of_one_to_store(build, monkeypatch):
+    # As the optional ``regex`` package compiles an ``ignore_message_patterns`` entry; it is not installed for tests.
+    pattern = SimpleNamespace(pattern="^heartbeat$", search=lambda text, timeout=None: text == "heartbeat")
+    monkeypatch.setattr("plugins.context_engine.lcm.engine.compile_message_patterns", lambda patterns: [pattern])
+    build(B)
+    seed(without_ids(chat("o", 1)))
+    fire_turn_end(A, [*chat("a", 2), *({"role": "user", "content": text, MESSAGE_UID: "x" * 32}
+                                       for text in ("heartbeat", "keep this"))])
+    assert stored() == {A: [*texts(chat("o", 1)), *texts(chat("a", 2)), "keep this"]}
+
+
+def test_a_message_that_is_only_compared_leaves_no_payload_file(build):
+    build(B)
+    before = {path for path in get_hermes_home().rglob("*") if path.is_file()}
+    fire_turn_end(A, [*chat("a", 1), {"role": "assistant", "content": "word " * 20_000}])
+    assert stored() == {A: texts(chat("a", 1))}
+    new = {path for path in get_hermes_home().rglob("*") if path.is_file()} - before
+    assert not [path for path in new if "word word" in path.read_text(encoding="utf-8", errors="ignore")]
 
 
 def test_what_has_no_engine_on_purpose_is_not_stored(build):
