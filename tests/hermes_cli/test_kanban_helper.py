@@ -87,7 +87,7 @@ def test_it_reads_no_file_of_another_card(req):
     assert f"for {req['task_id']} only" in read(theirs, task_id=other)
 
 
-def test_a_grant_opens_four_commands_on_its_own_card_and_one_answer(req):
+def test_a_grant_opens_five_commands_on_its_own_card_and_one_answer(req):
     """Asked of the board's home itself, whatever stands before it."""
     with kb.connect_closing() as conn:
         other = kb.create_task(conn, title="o", assignee="alpha", body="not yours")
@@ -96,7 +96,7 @@ def test_a_grant_opens_four_commands_on_its_own_card_and_one_answer(req):
 
     def check(command="kanban_show", card=req["task_id"], **at):
         return ask("check", None, **{**mine, **at}, command=command, card=card)
-    assert COMMANDS == {"kanban_show", "kanban_attachments", "kanban_attachment_read", "answer"}
+    assert COMMANDS == {"kanban_show", "kanban_attachments", "kanban_attachment_read", "kanban_pull_request", "answer"}
     assert {check(c) for c in COMMANDS} == {None}
     for command in ("kanban_list", "kanban_comment", "kanban_complete", "terminal", "sh -c id", "mint", "write", ""):
         assert "has no" in check(command)

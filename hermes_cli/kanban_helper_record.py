@@ -25,6 +25,7 @@ import json
 import secrets
 from typing import Any, Iterable, Optional
 
+from hermes_cli import kanban_helper_github
 from hermes_cli.kanban_coordinator import READ_TOOLS
 from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
 
@@ -32,7 +33,7 @@ KIND = "boomerang_helper_answer"
 GRANT = "boomerang_helper_grant"
 #: The board tools a helper has. Not ``kanban_list``: it promotes cards whose parents are done before it lists.
 TOOLS = READ_TOOLS - {"kanban_list"}
-COMMANDS = TOOLS | {"answer"}
+COMMANDS = TOOLS | {kanban_helper_github.TOOL, "answer"}
 FINAL_MAX = 60_000          # characters of a final message kept, from its end: the verdict block is last
 REASON_MAX = 1_000          # and of the reason there is none
 #: Status-event kinds that say where or when a card runs, not what it is: the card stays in the status it had.
@@ -92,9 +93,11 @@ def _digest(grant: Any) -> str:
 
 
 def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int = 0, record: Optional[dict] = None,
-            grant: str = "", seconds: float = 0, command: str = "", card: str = "") -> Any:
+            grant: str = "", seconds: float = 0, command: str = "", card: str = "",
+            args: Optional[dict] = None) -> Any:
     """``kanban_coordinator.READERS["helper"]``: one of the calls, on the computer that holds the board. ``task_id`` and
-    ``event_id`` are the wake event's; ``card`` is the card a helper asks about. ``check`` answers why not, or None."""
+    ``event_id`` are the wake event's; ``card`` is the card a helper asks about. ``check`` answers why not, or None.
+    ``github`` makes its own ``check``: ``[text, why not]``, one of them empty."""
     if op == "mint":
         from hermes_cli.kanban_wakes import mint_helper_grant
         token = secrets.token_urlsafe(32)
@@ -109,6 +112,14 @@ def home_op(op: str, board: Optional[str] = None, *, task_id: str, event_id: int
         return helper_grant_refusal(task_id, int(event_id), GRANT, KIND, _digest(grant), board=board)
     if op == "show":
         return _view(board, task_id)
+    if op == "github":
+        try:
+            if why := home_op("check", board, task_id=task_id, event_id=event_id, grant=grant,
+                              command=kanban_helper_github.TOOL, card=task_id):
+                return ["", why]
+            return [kanban_helper_github.answer(board, task_id, args or {}), ""]
+        except kanban_helper_github.NoRead as exc:
+            return ["", str(exc)]
     if op == "state":
         return _state(board, task_id)
     if op == "write":

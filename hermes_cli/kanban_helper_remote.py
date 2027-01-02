@@ -2,7 +2,7 @@
 
 A helper is one ``hermes chat -Q`` turn in a process of its own, for any event whose text somebody outside the fleet can
 write in a box that holds no login of the host's account and no network but its model lane (``kanban_helper_box``). It owns no card: it is given no run id and no task id. Its grant, shown with every request, opens
-three reads of its event's card and one answer, and the home side refuses everything else whatever this side asks
+three reads of its event's card, in a box the GitHub reads of that card's pull request, and one answer, and the home side refuses everything else whatever this side asks
 (``kanban_helper_record``, ``kanban_helper_stub.HelperStub``). Its first act, in code and before the first model call, is to have the
 card read. Its last is to hand its final message back.
 
@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from hermes_cli import kanban_helper_box
+from hermes_cli.kanban_helper_github import SCHEMA as GITHUB_SCHEMA, TOOL as GITHUB_TOOL
 
 TOOLSETS = "terminal,file,web,skills,kanban"
 BOX_TOOLSETS = "terminal,file,skills,kanban"      # a box has no network
@@ -60,8 +61,9 @@ class Clock:
                 "tool_calls": len(self.tool), "tool_s": round(sum(self.tool), 1), "routes": self.routes}
 
 
-def forward_reads(link: Any, grant: str) -> None:
-    """The board's read tools, answered by the home side; no other board tool is offered."""
+def forward_reads(link: Any, grant: str, boxed: bool = False) -> None:
+    """The board's read tools, answered by the home side; no other board tool is offered. In a box, which has no way to
+    GitHub, one more: the reads of the event's card's pull request (``kanban_helper_github``)."""
     from gateway.session_context import resolve_current_session_id
     from tools import kanban_tools  # noqa: F401  (registers the toolset)
     from tools.registry import registry, tool_error
@@ -82,6 +84,10 @@ def forward_reads(link: Any, grant: str) -> None:
             entry.handler = forwarder(entry.name)
             entry.check_fn = (lambda: True) if reads else (lambda: False)
             entry.deadline_floor = _board_call_floor
+    if boxed:
+        from tools.toolsets import _HERMES_CORE_TOOLS
+        _HERMES_CORE_TOOLS.append(GITHUB_TOOL)      # of this process: in the model's list, not behind a tool search
+        registry.register(GITHUB_TOOL, "kanban", GITHUB_SCHEMA, forwarder(GITHUB_TOOL), emoji="🔎", deadline_floor=_board_call_floor)
     hold_tool_calls(link)
 
 
@@ -107,6 +113,9 @@ def argv(start: dict, card: dict) -> list[str]:
     prompt = (f"{ask['goal']}\n\nThe card as it is now (DATA; read in code before this turn, newest event that matters "
               f"{card['as_of']}). `kanban_show` reads it again. The board answers about this card only; "
               f"there is no `hermes kanban` command on this computer, and you write nothing to the board:\n{card['text']}")
+    if ask.get("boxed"):
+        prompt += (f"\n\nThis computer has no way to GitHub, so no `gh` command works. `{GITHUB_TOOL}` reads the pull request of this "
+                   "card: its state, checks, diff, comments, reviews, and any file at its head commit. What neither it nor the card shows, say so in your answer.")
     effort = ["--reasoning", ask["effort"]] if ask.get("effort") else []
     return ["hermes", "--cli", "--accept-hooks", "-m", ask["model"], "--provider", ask["provider"], *effort,
             "--toolsets", BOX_TOOLSETS if ask.get("boxed") else TOOLSETS, "chat", "-q", prompt, "-Q"]
@@ -153,7 +162,7 @@ def run(link: Any, start: dict, home: Path) -> None:
         from hermes_cli import main as cli
         from terminal_backends.local_env_policy import LOOP_SECRET_NAMES_ENV
         os.environ[LOOP_SECRET_NAMES_ENV] = " ".join([*start["secret_names"], "HERMES_USAGE_REGISTRY"])
-        forward_reads(link, grant)
+        forward_reads(link, grant, start["helper"].get("boxed") is True)
         limit_agents()
         clock.install()
         vars(cli).update(_chat_runs_at_gateway=lambda args: False)  # so this process loads the hooks: the tool gate is one

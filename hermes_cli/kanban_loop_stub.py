@@ -731,10 +731,10 @@ class Stub:
     def on_tool(self, msg: dict) -> str:
         """The registry's own handler, behind the Studio's gate. Only the kanban toolset: the loop must not reach any
         other tool on this host."""
-        from tools.registry import registry, tool_error
+        from tools.registry import tool_error
         name, args = str(msg["name"]), dict(msg["args"])
-        entry = registry.get_entry(name)
-        if entry is None or entry.toolset != "kanban":
+        entry = self.board_tool(name)
+        if entry is None:
             return tool_error(f"{name} is not a board tool")
         os.environ["HERMES_SESSION_ID"] = str(msg.get("session") or "")     # provenance on comments and handbacks
         for gate in self.gates:
@@ -748,6 +748,11 @@ class Stub:
             return self.call(entry, args, msg)
         except Exception as exc:
             return tool_error(f"{name}: {type(exc).__name__}: {exc}")
+
+    def board_tool(self, name: str) -> Any:
+        from tools.registry import registry
+        entry = registry.get_entry(name)
+        return entry if entry is not None and entry.toolset == "kanban" else None
 
     def call(self, entry: Any, args: dict, msg: dict) -> str:
         return entry.handler(args, **({"task_id": msg["task_id"]} if msg.get("task_id") else {}))
