@@ -145,14 +145,13 @@ def test_the_steps_run_on_a_python_without_packages(rehearse, tmp_path, monkeypa
 
 
 def test_a_bare_number_gate_is_resolved_from_the_file(board, rehearse, tmp_path, monkeypatch):
-    """Its repo is one the file has a PR of; GitHub is not asked."""
+    """GitHub is not asked."""
     asked = tmp_path / "gh-asked"
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin" / "gh").write_text(f"#!/bin/sh\necho \"$@\" >> '{asked}'\nexit 1\n")
     (tmp_path / "bin" / "gh").chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    card = kb.create_task(board, title="waits", body="Work in ANG-Ventures/hermes-agent", assignee="daedalus")
-    assert kb.block_task(board, card, reason="Wait for #12 to merge", kind="needs_input")
+    card = bare_gate(board)
     rc, said = rehearse({f"{REPO}12": "MERGED"})
     assert rc == 0, said
     assert said.count(f"cards the PR gate acted on: {card} unblocked") == 2
@@ -164,6 +163,52 @@ def test_a_pr_state_it_does_not_have_is_not_an_ok(board, rehearse):
     rc, said = rehearse({})
     assert rc == 2 and f"NOT READ, so neither mode could act on them: {REPO.lower()}5" in said
     assert "INCOMPLETE: differences=0 named=0 not_undone=0 unread=1" in said
+
+
+def bare_gate(conn, body="Work in ANG-Ventures/hermes-agent", reason="Wait for #12 to merge"):
+    card = kb.create_task(conn, title="waits", body=body, assignee="daedalus")
+    assert kb.block_task(conn, card, reason=reason, kind="needs_input")
+    return card
+
+
+@pytest.mark.parametrize("repo", ["ANG-Ventures/hermes-agent", "before/after"])
+def test_a_bare_number_the_file_does_not_have_is_not_an_ok(board, rehearse, repo):
+    bare_gate(board, body=f"Work in {repo}")
+    rc, said = rehearse({})
+    assert rc == 2 and f"NOT READ, so neither mode could act on them: {repo.lower()}#12\n" in said
+
+
+def test_prose_with_a_slash_can_be_said_to_be_no_repository(board, rehearse):
+    bare_gate(board, body="Compare before/after.")
+    rc, said = rehearse({"before/after": False})
+    assert rc == 0, said
+
+
+def test_a_repository_is_only_missed_where_a_bare_number_needs_it(board, rehearse):
+    bare_gate(board, body="Compare before/after.", reason=f"Wait for {REPO}12 to merge")
+    rc, said = rehearse({f"{REPO}12": "OPEN"})
+    assert rc == 0, said
+
+
+def test_the_comments_of_a_closed_pr_that_cannot_be_read_are_not_an_ok(board, rehearse):
+    """They may name the PR that replaced it, so both modes leave the edge as it is."""
+    child_of(board, _parent_with_pr(board, f"{URL}5"))
+    rc, said = rehearse({f"{REPO}5": {"state": "CLOSED", "thread": None}})
+    assert rc == 2 and f"{REPO.lower()}5 (its comments)" in said
+    assert "INCOMPLETE: differences=0 named=0 not_undone=0 unread=1" in said
+
+
+def test_a_card_both_modes_unblock_may_still_wait_for_the_extra_pr(board, rehearse):
+    parent = done(board)
+    child = bare_gate(board, reason=f"Wait for {REPO}12 to merge")
+    kb.link_tasks(board, parent, child, kind="after-merge")
+    board.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) "
+                  "VALUES (?,'ang-ventures/hermes-agent',4,'implements','verb',1)", (parent,))
+    rc, said = rehearse({f"{REPO}12": "MERGED", f"{REPO}4": "OPEN"})
+    assert rc == 0, said
+    assert told(said, parent, child)[1:] == ("rewritten to derived-from, child blocked -> ready (promoted)",
+                                             "kept as after-merge, child blocked -> todo")
+    assert f"difference the design names: {child}: {rehearsal.MORE_PRS}" in said
 
 
 def board_of(edges, status, releases=(), released_before=(), closed=()):
@@ -179,6 +224,9 @@ def test_only_a_longer_wait_is_named():
     assert set(late.named) == {"c"} and not late.unnamed
     early = rehearsal.compare(before, before, board_of({edge: "after-merge"}, freed, [edge]), fewer, more)
     assert set(early.unnamed) == {"c"} and not early.named
+    blocked = board_of({edge: "after-merge"}, {"c": "blocked"})
+    only_on = rehearsal.compare(blocked, board_of({edge: "derived-from"}, {"c": "blocked"}), before, fewer, more)
+    assert only_on.unnamed and not only_on.named   # ``on`` lifted a block that ``off`` kept
     status_only = rehearsal.compare(before, before, board_of({edge: "after-merge"}, freed), fewer, fewer)
     assert status_only.unnamed == {"c": "off: todo, on: ready"}
 
@@ -246,7 +294,8 @@ def test_refuses_a_board_from_after_the_switch(board, rehearse):
     assert rc == 2 and "already has 1 released edges" in said
 
 
-@pytest.mark.parametrize("states", [["MERGED"], {f"{REPO}1": "merged"}, {f"{REPO}1": {"state": None}}])
+@pytest.mark.parametrize("states", [["MERGED"], {f"{REPO}1": "merged"}, {f"{REPO}1": {"state": None}},
+                                    {"o/r": "MERGED"}, {f"{REPO}1": True}])
 def test_refuses_states_it_cannot_read(rehearse, states):
     rc, said = rehearse(states)
     assert rc == 2 and "PR state" in said

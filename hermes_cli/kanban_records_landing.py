@@ -28,6 +28,7 @@ from typing import Any, Iterator, Optional
 from hermes_cli import kanban_after_merge as am, kanban_db as kb, kanban_pr_gate as gate, kanban_records as rec
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_db_board_registry import board_db_layout, raw_db_pin
+from hermes_cli.kanban_pr_gate import repo_exists as ask_repo_exists
 from hermes_cli.kanban_release_readers import release_tick, releases_unreadable
 from hermes_cli.sqlite_safe_read import connect_tracked
 
@@ -47,7 +48,8 @@ LOST_EDGE = "creation hold: with 'on' only a released edge that still exists lif
 
 class PrStates:
     """One answer per PR for both modes: from ``path`` (the ``--pr-states`` form), else from GitHub, and then kept there.
-    ``offline``: a PR the file does not have is unreadable, and a closed one without ``thread`` names no successor."""
+    ``offline``: a PR the file does not have is unreadable, and a closed one without ``thread`` names no successor.
+    ``known`` also has, under ``owner/repo``, whether that is a repository: prose such as ``before/after`` is not."""
 
     def __init__(self, path: Path, *, offline: bool):
         self.path, self.offline = path, offline
@@ -61,8 +63,15 @@ class PrStates:
         return self.known[key]
 
     def repo_exists(self, slug: str) -> bool:
-        """``offline``: what a bare ``#N`` may mean. GitHub is not asked, so a repo is one the file has a PR of."""
-        return slug.lower() in {key.rpartition("#")[0] for key in self.known}
+        """What a bare ``#N`` may mean. ``offline``: a repo unless the file says ``false``. A PR of it that the file does
+        not have is then told as not read; the gate would drop a number without a repo, and nobody would hear of it."""
+        key = slug.lower()
+        if key not in self.known:
+            if self.offline:
+                return True
+            self.known[key] = ask_repo_exists(slug)
+            self._keep()
+        return self.known[key]
 
     def _keep(self) -> None:
         self.path.write_text(json.dumps(self.known, indent=1, sort_keys=True), encoding="utf-8")
@@ -79,18 +88,30 @@ class PrStates:
         return entry["thread"]
 
 
-def parse_states(text: str) -> dict[str, Optional[dict]]:
-    """``{"owner/repo#N": "MERGED" | {"state": ...} | null}``; null is a PR that could not be read."""
+def parse_states(text: str) -> dict[str, Any]:
+    """``{"owner/repo#N": "MERGED" | {"state": ...} | null, "owner/repo": true | false}``; null is a PR that could not
+    be read."""
     data = json.loads(text)
     if not isinstance(data, dict):
         raise ValueError("the PR states are not a JSON object of \"owner/repo#N\": state")
-    out: dict[str, Optional[dict]] = {}
+    out: dict[str, Any] = {}
     for key, value in data.items():
+        if "#" not in key:
+            if not isinstance(value, bool):
+                raise ValueError(f"PR state of {key}: that names no PR; for a repository say true or false, not {value!r}")
+            out[key.lower()] = value
+            continue
         entry = {"state": value} if isinstance(value, str) else value
         if entry is not None and (not isinstance(entry, dict) or entry.get("state") not in _STATES):
             raise ValueError(f"PR state of {key}: {value!r} is none of {', '.join(_STATES)} or null")
         out[key.lower()] = entry
     return out
+
+
+def not_read(states: dict[str, Any]) -> list[str]:
+    """What the sweeps asked for and did not get: a PR, or the comments of a closed one, which may name its successor."""
+    return [key if entry is None else f"{key} (its comments)" for key, entry in states.items()
+            if entry is None or (isinstance(entry, dict) and entry["state"] == "CLOSED" and entry.get("thread", "") is None)]
 
 
 # --- one step, in the child process ----------------------------------------------------------------
@@ -116,8 +137,7 @@ def _step(spec: dict) -> dict[str, Any]:
         if spec["step"] == "open":
             return {}
         states = PrStates(Path(spec["states"]), offline=spec["offline"])
-        if states.offline:
-            gate.repo_exists = states.repo_exists   # ty: ignore[invalid-assignment]  -- this process is the one sweep, nothing else
+        gate.repo_exists = states.repo_exists   # ty: ignore[invalid-assignment]  -- this process is the one sweep, nothing else
         return _sweep(conn, states, spec["now"], spec["failure_limit"])
 
 
@@ -180,7 +200,9 @@ def compare(before: Board, off: Board, on: Board, refs_off: dict, refs_on: dict)
         if now == "triage" and now != off.status.get(card):
             explained = card in triaged
         else:
-            explained = bool(differ) and now in (was, off.status.get(card))
+            # Both modes may lift the card's own block; the edge then keeps it in ``todo`` with ``on`` alone.
+            unblocked = was == "blocked" and now == "todo" and off.status.get(card) in ("ready", "review")
+            explained = bool(differ) and (unblocked or now in (was, off.status.get(card)))
         # ``on`` may only hold what ``off`` lets go.
         if explained and all(on.gates(e) and more_prs(e[0]) for e in differ):
             named = MORE_PRS
@@ -346,7 +368,7 @@ def _rehearse(source: Path, run: _Rehearsal) -> int:
     for what in left:
         print(f"NOT UNDONE: {what}")
     bad = bool(diff.unnamed or left or answers["on"]["unreadable"])
-    unread = [pr for pr, state in states.items() if state is None]
+    unread = not_read(states)
     if unread:
         print(f"NOT READ, so neither mode could act on them: {', '.join(unread)}")
     print(f"{'REFUSED' if bad else 'INCOMPLETE' if unread else 'ok'}: differences={len(diff.unnamed)} "
@@ -387,7 +409,8 @@ def setup_parser(sub: Any) -> None:
     p.add_argument("--db", type=Path, required=True, metavar="COPY", help="A copy of a board file; it is only read. The working copies go beside it, "
                                                                         "five times its size. A live board is refused")
     p.add_argument("--pr-states", type=Path, metavar="FILE",
-                   help='Read no GitHub: JSON {"owner/repo#N": "OPEN"|"CLOSED"|"MERGED"|null}, or a pr-states.json that --keep left')
+                   help='Read no GitHub: JSON {"owner/repo#N": "OPEN"|"CLOSED"|"MERGED"|null}, or a pr-states.json that --keep left. '
+                        '"owner/repo": false says that this is no repository')
     p.add_argument("--keep", action="store_true", help="Keep the working copies and the PR states that were read")
     p.set_defaults(records_run=cmd)
 
