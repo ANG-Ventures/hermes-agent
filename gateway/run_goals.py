@@ -112,6 +112,11 @@ class GatewayGoalsMixin:
         from hermes_cli.goals.pre_turn_probe import PreTurnProbe
         return PreTurnProbe.from_config(self._goals_config().get("pre_turn_probe"), session_id)
 
+    def _goal_wake_adapter(self, source: Any) -> Any:
+        """The adapter the idle scan starts this chat's goal turns through; None when it can start none there."""
+        adapter = self._delivery_adapter_for(source)
+        return adapter if getattr(adapter, "_message_handler", None) else None
+
     # Probes running at once: a boot finds every waiting goal due for one.
     _GOAL_PROBE_CONCURRENCY = 3
 
@@ -598,6 +603,8 @@ class GatewayGoalsMixin:
                                      or getattr(event, "_absorbed_person_input", False))
 
         _probe = self._goal_probe(mgr.session_id)
+        if _probe is not None and self._goal_wake_adapter(source) is None:
+            _probe = None  # nothing would start the turn a probe's park promises (a Desktop or TUI chat)
 
         def judge():  # a goal replaced while the judge ran keeps its row: no stale save or continuation
             with mgr.unless_replaced():
@@ -1426,8 +1433,8 @@ class GatewayGoalsMixin:
         source = self._restored_source(entry)
         if source is None:
             return
-        adapter = self._delivery_adapter_for(source)
-        if adapter is None or not getattr(adapter, "_message_handler", None):
+        adapter = self._goal_wake_adapter(source)
+        if adapter is None:
             return
         if getattr(self, "_draining", False):
             return  # no turn starts here any more, and a spooled wake leaves the chat idle: the next boot's tick sends it

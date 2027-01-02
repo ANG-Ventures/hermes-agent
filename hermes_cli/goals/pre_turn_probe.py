@@ -30,6 +30,8 @@ _MAX_ITEMS = 20
 _MAX_ITEM_CHARS = 200
 _FOUND = "\n\nA check just found this to do:\n"
 _FOUND_LINES = re.compile(re.escape(_FOUND) + r"- .*(?:\n- .*)*")
+# An age in an item ("todo for 2.0 h", "no heartbeat for 80 min"), as a word of its own: never a part of a name.
+_AGE = re.compile(r"(?<![^\s(])\d+(?:\.\d+)?\s?(?:s|sec|seconds?|m|min|minutes?|h|hours?|d|days?)(?![\w-])")
 # What one goal may set for itself beside its schedule (``GoalState.quiet_schedule_minutes``); the command, its time
 # limit and the session list stay with the config.
 GOAL_SETTINGS = ("mode", "max_wait_minutes", "recheck_minutes")
@@ -195,8 +197,9 @@ def checked_settings(settings: dict[str, Any]) -> dict[str, Any]:
 def found_work(state: Any, answer: ProbeAnswer) -> bool:
     """Note a ``work`` answer on the goal. True when it is news: these items did not already get a turn. Only news
     goes back to the start of the schedule or wakes a parked goal, so an item the agent leaves alone cannot start
-    a turn at every recheck."""
-    digest = hashlib.sha256(json.dumps(sorted(set(answer.items))).encode()).hexdigest()[:16]
+    a turn at every recheck. An age that grew is not news."""
+    items = {_AGE.sub("<age>", item) for item in answer.items}
+    digest = hashlib.sha256(json.dumps(sorted(items)).encode()).hexdigest()[:16]
     if digest == state.probe.seen:
         return False
     state.probe = replace(state.probe, step=0, seen=digest)
