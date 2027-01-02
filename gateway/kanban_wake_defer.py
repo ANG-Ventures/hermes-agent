@@ -235,6 +235,8 @@ class PendingWakes:
             kinds: Iterable[str], text: str, reason: str, owner: str, home_sid: Optional[str],
             session_key: str, event_ts: Any, now: Optional[float] = None, wake_refs=None, events: Iterable = (),
             owner_may_claim: bool = False, red_keys: Iterable[str] = ()) -> dict:
+        from hermes_cli.kanban_coordinator import away
+
         now = time.time() if now is None else now
         key = row_key(board, sub)
         existing = self.rows.get(key)
@@ -267,7 +269,8 @@ class PendingWakes:
             ("events", [list(e) for e in events]),      # [id, kind]: a release row each
             ("owner_may_claim", owner_may_claim),       # kanban_wakes._save_pending
             ("red_keys", list(red_keys))) if v})
-        if pin := claim_pin():
+        # A board on another computer: this one's path means nothing to the home that reads the row.
+        if (pin := claim_pin()) and away() is None:
             row["db_pin"] = pin
         if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
             # A mixed batch owes a turn independently of the recorded generations.
@@ -479,7 +482,7 @@ def _read_drop_reason(kb: Any, row: dict) -> Optional[str]:
     from hermes_cli.kanban_coordinator import away
     if away() is not None:      # the copy here is old and lacks cards made since: the gate or the ceiling ends the wait
         return None
-    conn = kb.connect_readonly(board=row.get("board") or None)
+    conn = _fresh.on_board(row, kb.connect_readonly, board=row.get("board") or None)
     try:
         conn.row_factory = sqlite3.Row
         return evaluate(conn, row)
@@ -500,7 +503,8 @@ def _recorded_drop_reason(row: dict) -> Optional[str]:
 
     pointer = kanban_coordinator.away()
     if pointer is not None:
-        return kanban_coordinator.at_home("notify-wake-drop-reason", pointer, board=row["board"], row=row)
+        sent = {k: v for k, v in row.items() if k != "db_pin"}     # deferred before the board moved: see ``add``
+        return kanban_coordinator.at_home("notify-wake-drop-reason", pointer, board=row["board"], row=sent)
     return home_drop_reason(row["board"], row)
 
 
@@ -521,7 +525,8 @@ def read_verified_home_sid(kb: Any, board: Optional[str], owner: str,
     if not home_sid:
         return None
     try:
-        conn = kb.connect_readonly(board=board or None)
+        with kb.pin_first_board_resolution():
+            conn = kb.connect_readonly(board=board or None)
     except Exception:
         return None
     try:
@@ -826,7 +831,7 @@ async def _send_wake(runner, adapter, plat, row, sub, profile, text, on):
         return
     sub, key, source = await _wake_route(runner, plat, adapter, row, sub, profile, on)
     card = _fresh.card_entry(row.get("board") or None, row["task_id"], row.get("kinds") or (), row.get("event_ts"), text,
-                             events=[i for i, _ in row.get("events") or ()])
+                             events=[i for i, _ in row.get("events") or ()], db_pin=row.get("db_pin"))
     await deliver_wake(
         adapter, text=text, session_id=key, source=source, wake_kind=KANBAN,
         metadata={**wake_meta(sub=kanban_wake_sub(row.get("kinds") or ()), card_id=row["task_id"]),
