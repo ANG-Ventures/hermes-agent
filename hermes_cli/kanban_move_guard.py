@@ -18,11 +18,12 @@ the pointer file, so the giver a step names is not proved here. Where that matte
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterator, Sequence
 
 from hermes_cli import kanban_move_steps as steps
 from hermes_cli.kanban_move_steps import OPERATOR_TOKEN, MoveRefused
@@ -100,6 +101,93 @@ def still_closed(root: Path, token: str) -> None:
     from hermes_cli import kanban_coordinator as kco
     if kco._record(root).get("token") != token or kco._pointer_file(root).state != kco.MOVING:
         raise MoveRefused(f"this home opened again during the final pack of move {token}; that move is over")
+
+
+def closed(db_path: Path) -> bool:
+    """Whether the board of ``db_path`` is not this computer's to write; a pointer that cannot be read counts as that."""
+    from hermes_cli.kanban_coordinator import KanbanBoardAway, refuse_if_away
+    try:
+        refuse_if_away(db_path)
+    except (KanbanBoardAway, OSError, ValueError):
+        return True
+    return False
+
+
+@contextlib.contextmanager
+def no_dispatch(dbs: Sequence[Path]) -> Iterator[None]:
+    """Hold the dispatch lock of every board in ``dbs``, for a last pack. A tick (or an admit, or a unit started at once)
+    that was under way opened its board before this home closed, and a card it claimed after the copy would start here
+    and again on the new home. It claims under this lock only, and when it takes the lock again after the pack it finds
+    the board closed and ends (``TickLockWindow.hold``). Waited for before the home closes: a tick that does not end
+    costs the move, not the board."""
+    from hermes_cli import kanban_coordinator as kco
+    from hermes_cli.kanban_dispatch_turn import tick_lock
+    until = time.monotonic() + steps.left(steps.TICK_S)
+    with contextlib.ExitStack() as held:
+        own = kco._own_move.set(True)       # this move's own second try, on a home it closed already
+        try:
+            for db in dbs:
+                lock = held.enter_context(tick_lock(db, max(0.0, until - time.monotonic())))
+                if not lock.held:
+                    raise MoveRefused(f"a dispatcher tick or a start still holds {db} after {lock.waited_s:.0f} s (pid "
+                                      f"{lock.holder.get('pid') or 'unknown'}); the board stays open here. Run `hermes kanban "
+                                      "dispatch-pause`, wait for the tick to end, and move again")
+        finally:
+            kco._own_move.reset(own)
+        yield
+
+
+# -- the new home starts no card until somebody looked -------------------------------------------------------------
+
+def _arrival(token: str) -> str:
+    return f"board move {token}"
+
+
+def arrive_paused(root: Path, token: str, giver: str) -> None:
+    """Pause this home's dispatcher before it has the board. A pause that is set already stays as it is."""
+    from hermes_cli import kanban_dispatch_pause as pause
+    if not pause.is_paused():
+        path = pause.engage(f"the board arrived from {giver}; look at it, then resume", by=_arrival(token))
+        steps._to_disk(path)
+        steps._to_disk(path.parent)
+
+
+def not_arrived(token: str) -> None:
+    """Lift the pause of a move that did not bring the board after all."""
+    from hermes_cli import kanban_dispatch_pause as pause
+    if (pause.get_state() or {}).get("by") == _arrival(token):
+        pause.disengage()
+
+
+# -- an old home that waits for an answer nobody brings ------------------------------------------------------------
+
+def _paged(root: Path) -> Path:
+    from hermes_cli.kanban_coordinator import STAGING
+    return root / "kanban" / STAGING / "stuck-paged"
+
+
+def stuck(root: Path, pointer: Pointer) -> str:
+    """What to page when this home closed for a move, was told that the new home is about to be asked, and heard nothing
+    for :data:`kanban_move_steps.STUCK_S`; "" when that is not so or was paged (:func:`said_stuck`). Such a home
+    never opens by itself: the new one may have the board."""
+    from hermes_cli import kanban_coordinator as kco
+    record = kco._record(root) if pointer.state == kco.MOVING else {}
+    if not record.get("asked") or record.get("taken") or time.time() < float(record.get("asked_at") or 0) + steps.STUCK_S:
+        return ""
+    with contextlib.suppress(FileNotFoundError):
+        if _paged(root).read_text(encoding="utf-8-sig").strip() == record["token"]:
+            return ""
+    at = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(record.get("asked_at") or 0)))
+    typed = (record.get("mover") or {}).get("host") or "another computer"
+    return (f"The board is closed on {socket.gethostname()} since the move {record['token']} to {record.get('to') or 'another computer'}: "
+            f"at {at} that computer was about to be asked to take it, and no answer came back. No card starts and nothing is "
+            f"written here until the move is ended. Run `{kco.RECOVER}` on {socket.gethostname()}, or on {typed}, where the move "
+            "was typed: it asks the new home and opens the board where it is.")
+
+
+def said_stuck(root: Path) -> None:
+    from hermes_cli.kanban_coordinator import _record
+    steps.write_on_disk(_paged(root), str(_record(root).get("token") or "") + "\n")
 
 
 def take_token_from(sent: dict) -> None:

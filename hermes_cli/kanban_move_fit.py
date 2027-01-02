@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import os
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -16,11 +17,45 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterator
 
-from hermes_cli.kanban_move_steps import MoveRefused
+from hermes_cli.kanban_move_steps import MoveRefused, not_carried
 
 # Of the active pool hosts must answer the new home: a laptop that is away stops no move, a home that reaches half does.
 POOL_SHARE = 0.75
 POOL_ASK_S = 60         # one of them; they are asked at the same time
+BACKUP_CHECK = "home_backup_check"      # under `kanban:` in the home's config.yaml
+BACKUP_ASK_S = 120
+COPIERS = ("litestream", "sqlite3_rsync")       # programs that copy a database page by page while it is in use
+
+
+def _backup_fault(root: Path, kanban_cfg: dict) -> str:
+    """Why this home's backup of its board databases does not count as working, or "". The proof is the command the
+    operator named for it, run now: what a working backup is differs by tool, so nothing here guesses."""
+    from hermes_cli import kanban_coordinator as kco
+    check = kanban_cfg.get(BACKUP_CHECK)
+    if not isinstance(check, str) or not check.strip():
+        return (f"nothing proves that its board databases are backed up: kanban.{BACKUP_CHECK} is not set in {root / 'config.yaml'}. "
+                "Name a shell command there that exits 0 only when that home's newest backup is fresh and a restore of it opens")
+    try:
+        done = kco._run(["/bin/sh", "-c", f"cd {shlex.quote(str(root))} && {check}"], timeout=BACKUP_ASK_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"its backup check `{check}` gave no answer ({type(exc).__name__})"
+    said = (done.stderr.strip() or done.stdout.strip())[-300:]
+    return f"its backup check `{check}` says no (rc {done.returncode}{': ' + said if said else ''})" if done.returncode else ""
+
+
+def page_copies(root: Path) -> list[str]:
+    """The processes of :data:`COPIERS` that hold a board database of this home open. They hold the file, not its name:
+    when the board leaves, or a move puts a new file in its place, they go on copying the old one and look healthy.
+    A process this user may not look into is not seen."""
+    import psutil
+    from hermes_cli.kanban_coordinator import board_dbs
+    boards, found = {str(db.resolve()): db for db in board_dbs(root)}, []
+    for proc in psutil.process_iter(["name"]) if boards else ():
+        if str(proc.info["name"]).lower() in COPIERS:
+            with contextlib.suppress(psutil.Error):
+                found += [f"{proc.info['name']} (pid {proc.pid}): {boards[path]}"
+                          for path in sorted({f.path for f in proc.open_files()} & set(boards))]
+    return found
 
 
 @contextlib.contextmanager
@@ -71,7 +106,9 @@ def fit(root: Path, token: str = "") -> dict:
     the runtime commit, for a home with pool hosts other than itself each one's worker key and how many of the active
     ones answer it (``pool_short``: under :data:`POOL_SHARE` of them do), and why its dispatcher would place nothing
     on the pool (``pool_off``: the operator's switch, or a refused pool; ``guest_off``: what stops it only on a home the
-    board moved to, which this computer is not yet when it is asked)."""
+    board moved to, which this computer is not yet when it is asked), why its backup does not count
+    (``backup_fault``), what copies its database files page by page (``page_copies``), and the attachment rows a move from
+    here would leave without their file (``not_carried``)."""
     from hermes_cli import kanban_coordinator as kco
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_home_files
@@ -122,7 +159,9 @@ def fit(root: Path, token: str = "") -> dict:
     elif len(answered) < POOL_SHARE * len(active):
         short = (f"{len(answered)} of {len(active)} active pool hosts answer the worker key from there, fewer than "
                  f"{POOL_SHARE:.0%} (no answer: {', '.join(silent)})")
-    return {"host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
+    return {"backup_fault": _backup_fault(root, kanban_cfg), "page_copies": page_copies(root),
+            "not_carried": not_carried(root, kco.board_dbs(root)),
+            "host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
             "commit": runtime_commit(), "pool_hosts": len(others), "pool_hosts_active": len(active),
             "pool_hosts_answered": len(answered), "pool_hosts_silent": silent, "pool_short": short,
             "pool_off": pool_off, "problems": problems, "unified": unified_admit() and admission_mode() == "utilization",
@@ -158,5 +197,15 @@ def refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
     elif not same_host(new["host"], origin or old["host"]) and places_none:
         problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
                         f"places none on a pool host ({places_none})")
+    if new.get("backup_fault"):
+        problems.append(new["backup_fault"])
+    if new.get("page_copies"):
+        problems.append("the move puts new database files there, and what copies the present ones would go on copying those "
+                        f"({'; '.join(new['page_copies'])}): stop it, and start it again with a fresh copy after the move")
+    left = old.get("not_carried") or {}
+    if left.get("rows"):
+        raise MoveRefused(f"{left['rows']} attachment row(s) on {old['host']} name a file that is not among the boards' own "
+                          f"files, so the move would not bring it; nothing was changed. Such as {'; '.join(left['such_as'])}. "
+                          "Attach the file again or remove the row (`hermes kanban attach-rm`)")
     if problems:
         raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))

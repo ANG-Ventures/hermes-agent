@@ -396,11 +396,11 @@ class TickLockWindow:
 
     def hold(self) -> bool:
         """Take the lock back, waiting as long as it takes: every holder now keeps it only for decisions.
-        True when it was handed back, i.e. the board may have moved since this tick last read it."""
+        True when it was handed back: the board may have changed since. Raises when it left this computer meanwhile."""
         if self._state is None or not self.released:
             return False
-        start = self._clock()
-        warn_at = start + self.WARN_EVERY_S
+        from hermes_cli.kanban_coordinator import refuse_if_away
+        warn_at = (start := self._clock()) + self.WARN_EVERY_S
         while True:
             try:
                 if _try_lock_nb(self._state.handle):
@@ -415,9 +415,9 @@ class TickLockWindow:
             time.sleep(self.POLL_S)
         self._state.held = True
         _stamp_tick_lock(self._state.handle, self._state.who)
-        now = self._clock()
-        self._unlocked_s += now - self._released_since
-        self._held_since, self._released_since = now, None
+        self._held_since = now = self._clock()
+        self._unlocked_s, self._released_since = self._unlocked_s + now - self._released_since, None
+        refuse_if_away(self._db_path)
         return True
 
     def held_s(self) -> float:

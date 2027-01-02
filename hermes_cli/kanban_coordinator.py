@@ -68,7 +68,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from functools import partial, wraps
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Optional, Sequence
 
 from agent import execution
 from hermes_cli import kanban_identity
@@ -498,7 +498,8 @@ def _release_running(db: Path, release: bool) -> list[str]:
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     with kbc.connect_closing(db) as conn:
-        running = [r[0] for r in conn.execute("SELECT id FROM tasks WHERE status = 'running'")]
+        with kbc.write_txn(conn):       # waits for a claim that began before this home closed; a later one is refused
+            running = [r[0] for r in conn.execute("SELECT id FROM tasks WHERE status = 'running'")]
         if running and not release:
             raise MoveRefused(f"{len(running)} card(s) are running on {db} ({', '.join(running[:5])}); wait for them, "
                               "or pass --release-running to end their runs and put the cards back in their queue")
@@ -533,8 +534,10 @@ def _stamp(db: Path) -> list:
 
 def pack(root: Path, *, final: bool, release_running: bool = False, to_home: str = "", token: str = "",
          route: Optional[dict] = None) -> dict:
-    """:func:`_pack`, one at a time: a pack whose move gave up may still run here."""
-    with _taking(root, "pack.lock"):
+    """:func:`_pack`, one at a time: a pack whose move gave up may still run here. The last one with every board's
+    dispatch lock held (:func:`kanban_move_guard.no_dispatch`)."""
+    dbs = [db for db in board_dbs(root) if final and db.parent.parent.name != "_archived"]      # no tick reads those
+    with _taking(root, "pack.lock"), guard.no_dispatch(dbs):
         return _pack(root, final=final, release_running=release_running, to_home=to_home, token=token, route=route)
 
 
@@ -568,7 +571,8 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
             for db in board_dbs(root):
                 guard.still_closed(root, token)
                 released += _release_running(db, release_running)
-        dbs, beside, samples, witnessed, archives, kept = {}, [], {}, {}, {}, []
+        dbs, beside, samples, witnessed, archives, kept, prints = {}, [], {}, {}, {}, [], {}
+        known = steps.spellings(root)
         for db in board_dbs(root):
             rel = _below(db, root)
             (out / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -588,7 +592,9 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
                 beside.append(str(_below(side, root)))
             beside += [str(_below(s, root)) for s in siblings]
             dbs[str(rel)] = _counts(out / rel)
-            samples[str(rel)] = _sample(out / rel, root, rel)
+            samples[str(rel)] = _sample(out / rel, root, rel, known)
+            if final:
+                prints[str(rel)] = steps.prints(out / rel)
             witnessed[str(rel)] = db.resolve().stat().st_ino
     except BaseException:
         if final and _record(root).get("token") == token:       # else this home opened again and may be in another move
@@ -604,23 +610,28 @@ def _pack(root: Path, *, final: bool, release_running: bool, to_home: str, token
     manifest = {"root": str(root), "host": socket.gethostname(), "epoch": pointer.epoch + 1, "final": final, "dbs": dbs,
                 "token": token, "archives": archives, "kept": kept,
                 "origin": pointer.origin or socket.gethostname(),
-                "beside": beside, "released": released, "samples": samples, "witnessed": witnessed}
+                "beside": beside, "released": released, "samples": samples, "witnessed": witnessed,
+                "known": known, "prints": prints}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
-def _reanchor(conn: sqlite3.Connection, old_root: str, new_root: str) -> tuple[int, int]:
+def _reanchor(conn: sqlite3.Connection, old_root: str, new_root: str, known: Sequence = ()) -> tuple[int, int]:
     """Attachment rows and scratch workspaces under the old home's root now name the same path under this one:
     (attachment rows moved, left alone). A scratch directory is made again on the next start; its files stay on the
     old home, and its path is that home's again after a move back. A ``dir`` or ``worktree`` path names a directory
-    that exists only there, so it is left as it is; the operator moves it or parks the card."""
-    prefix, new = old_root.rstrip("/") + "/", new_root.rstrip("/") + "/"
-    cut = (new, len(prefix) + 1, len(prefix), prefix)
-    moved = conn.execute(
-        "UPDATE task_attachments SET stored_path = ? || substr(stored_path, ?) WHERE substr(stored_path, 1, ?) = ?",
-        cut).rowcount
-    conn.execute("UPDATE tasks SET workspace_path = ? || substr(workspace_path, ?) WHERE substr(workspace_path, 1, ?) = ? "
-                 "AND COALESCE(workspace_kind, 'scratch') = 'scratch'", cut)
+    that exists only there, so it is left as it is; the operator moves it or parks the card. ``known``: the old
+    home's own :func:`kanban_move_steps.spellings`; without them only paths as ``old_root`` is written are its."""
+    new, known = new_root.rstrip("/"), known or [[old_root, ""]]
+
+    def here(path: Optional[str]) -> Optional[str]:
+        rel = steps.below(path or "", known)
+        return None if rel is None else f"{new}/{rel}"
+    conn.create_function("kanban_here", 1, here, deterministic=True)
+    moved = conn.execute("UPDATE task_attachments SET stored_path = kanban_here(stored_path) "
+                         "WHERE kanban_here(stored_path) IS NOT NULL").rowcount
+    conn.execute("UPDATE tasks SET workspace_path = kanban_here(workspace_path) WHERE kanban_here(workspace_path) IS NOT NULL "
+                 "AND COALESCE(workspace_kind, 'scratch') = 'scratch'")
     total = conn.execute("SELECT COUNT(*) FROM task_attachments").fetchone()[0]
     return moved, total - moved
 
@@ -648,11 +659,12 @@ def _opens(stored: str, size: int) -> str:
         return str(exc.strerror)
 
 
-def _sample(staged: Path, root: Path, rel: Path) -> list[int]:
+def _sample(staged: Path, root: Path, rel: Path, known: Sequence = ()) -> list[int]:
     """The newest and a random ``SAMPLE`` of the attachments that open on the old home. A live board has rows whose file
     is long gone; those say nothing about the copy."""
     from hermes_cli.sqlite_safe_read import connect_tracked
     with contextlib.closing(connect_tracked(staged)) as conn:
+        _reanchor(conn, str(root), str(root), known)        # as the home is named; the copy is not changed
         if _archived_files(rel):
             _find_archived_files(conn, str(root), _archived_files(rel))
         rows = conn.execute("SELECT id, stored_path, size FROM task_attachments ORDER BY id DESC").fetchall()
@@ -710,6 +722,8 @@ def _unpack(root: Path, token: str) -> dict:
     _refuse_pin(root)
     here = Pointer(HERE, socket.gethostname(), "", "", manifest["epoch"], int(time.time()), token,
                    manifest.get("origin", ""))
+    # A pass that died here may have moved the only copy of such writes already: then nothing is deleted either
+    late = pointer.state == MOVING or bool(pointer.state == AWAY and late_writes(root))
     known = pointer_path(root).is_file()
     if pointer.state != MOVING:         # a second try after a crash keeps what the first one found; settle's no reads it
         (_inbox(root, token) / BEFORE).write_text(json.dumps(asdict(pointer)) + "\n", encoding="utf-8")
@@ -725,10 +739,11 @@ def _unpack(root: Path, token: str) -> dict:
     except BaseException:
         write_pointer(root, pointer) if known else pointer_path(root).unlink()
         raise
-    _publish(root, inbox, (*manifest["dbs"], *manifest.get("beside", ())))
+    replaced = _publish(root, inbox, (*manifest["dbs"], *manifest.get("beside", ())), f"kept-{token}" if late else "")
     from hermes_cli.kanban_linear_checkpoint import rebind_moved
     for rel, inode in manifest["witnessed"].items():
         rebind_moved(root / rel, inode)
+    guard.arrive_paused(root, token, manifest["host"])
     steps.add_on_disk(_accepted(root), f"{token} {here.epoch}")     # before this home may write: the answer to settle is on disk first
     _release(root, _record(root).get("token", ""))         # the board is back: what this home once gave is over
     steps.drop_on_disk(root / "kanban" / STAGING / RECORD)
@@ -743,7 +758,7 @@ def _unpack(root: Path, token: str) -> dict:
             print(f"kanban coordinator unpack: the files the dispatcher reads were not written ({exc}); "
                   f"{manifest.get('origin')} sends them again", file=sys.stderr)
     _discard(root, _inbox(root, token).name)
-    return {"epoch": manifest["epoch"], "from": manifest["host"], "dbs": report}
+    return {"epoch": manifest["epoch"], "from": manifest["host"], "dbs": report, **({"late_writes_kept_in": str(replaced)} if late else {})}
 
 
 def _accepted(root: Path) -> Path:
@@ -765,7 +780,7 @@ def _check_copies(root: Path, inbox: Path, manifest: dict) -> dict:
     for rel, counts in manifest["dbs"].items():
         staged = inbox / rel
         with contextlib.closing(connect_tracked(staged)) as conn:
-            moved, outside = _reanchor(conn, manifest["root"], str(root))
+            moved, outside = _reanchor(conn, manifest["root"], str(root), manifest.get("known", ()))
             if _archived_files(Path(rel)):
                 _find_archived_files(conn, str(root), _archived_files(Path(rel)))
             conn.commit()
@@ -801,11 +816,13 @@ def _brought(src: Path, dst: Path, name: str) -> Iterator[tuple]:
         yield item, target
 
 
-def _publish(root: Path, inbox: Path, databases: tuple) -> None:
+def _publish(root: Path, inbox: Path, databases: tuple, keep: str = "") -> Path:
     """The checked copies into place. What this home held of the board before goes to ``coordinator-move/replaced``,
-    so a board deleted since is not found here again."""
-    replaced = root / "kanban" / STAGING / "replaced"
-    _discard(root, replaced.name)
+    so a board deleted since is not found here again. ``keep``: to that directory beside it instead, which no move
+    deletes, and what is in ``replaced`` stays: this home was written after its last copy (:func:`late_writes`)."""
+    replaced = root / "kanban" / STAGING / (keep or "replaced")
+    if not keep:
+        _discard(root, replaced.name)
     boards = root / "kanban" / "boards"
     old = [db.with_name(n + side) for db in board_dbs(root) for n in ("kanban.db", *SIBLING_DBS) for side in ("", "-wal", "-shm")]
     old += [db.with_name(n) for db in board_dbs(root) for n in SIDECARS]
@@ -817,6 +834,7 @@ def _publish(root: Path, inbox: Path, databases: tuple) -> None:
     for source, target in [(f, replaced / _below(f, root)) for f in old if f.is_file()] + new:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(source, target)
+    return replaced
 
 
 def settle(root: Path, token: str) -> dict:
@@ -836,7 +854,8 @@ def settle(root: Path, token: str) -> dict:
             # A home taken by the earlier unpack, which wrote this pointer first and kept no receipt: it is
             # writable, so a no here would let the old home write again too.
             return {"taken": True, "epoch": pointer.epoch, "dbs": {}}
-        steps.add_on_disk(_refused(root), token)        # first: a copy that arrives after this answer is not taken either
+        guard.not_arrived(token)
+        steps.add_on_disk(_refused(root), token)        # before the rest: a copy that arrives after this answer is not taken either
         before = _read_json(_inbox(root, token) / BEFORE)
         if pointer.state == MOVING and pointer.move == token and before.get("state") == AWAY:
             # It died while taking the board: it follows the old home again, and the first home sends to it again.
@@ -858,7 +877,7 @@ def asking(root: Path, token: str) -> dict:
         if record.get("token") != token or not record.get("final") or _pointer_file(root).state != MOVING:
             raise MoveRefused(f"this home is not closed for move {token} (it opens again after {steps.CLOSED_S} s); "
                               "nothing was changed")
-        _write_record(root, {**record, "asked": True})
+        _write_record(root, {**record, "asked": True, "asked_at": record.get("asked_at") or time.time()})
         return {"asked": True}
 
 
@@ -869,8 +888,15 @@ def late_writes(root: Path) -> list[str]:
         manifest = json.loads((root / "kanban" / STAGING / "out" / "manifest.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return []
-    return [f"{rel}: has {_counts(root / rel)}, the copy took {counts}"
-            for rel, counts in manifest["dbs"].items() if (root / rel).is_file() and _counts(root / rel) != counts]
+    late = []
+    for rel, counts in manifest["dbs"].items():
+        if (root / rel).is_file():
+            was = manifest.get("prints", {}).get(rel)
+            now = {} if was is None else steps.prints(root / rel)        # an edit in place changes no count
+            changed = sorted(t for t in now.keys() | (was or {}).keys() if now.get(t) != (was or {}).get(t))
+            if changed or _counts(root / rel) != counts:
+                late.append(f"{rel}: has {_counts(root / rel)}, the copy took {counts}; changed since: {', '.join(changed) or 'not known'}")
+    return late
 
 
 def point(root: Path, *, state: str, home: str = "", ssh: str = "", remote_cmd: str = "", epoch: int = 0,
@@ -908,6 +934,7 @@ def point(root: Path, *, state: str, home: str = "", ssh: str = "", remote_cmd: 
         if why:
             raise MoveRefused(why)
     left: list = []
+    late = bool(state == AWAY and ours and late_writes(root))
     with _taking(root, "closed.lock"):
         _check_reserved(root, token)
         if (_pointer_file(root), _record(root)) != (pointer, record):       # the question above can take minutes
@@ -918,12 +945,14 @@ def point(root: Path, *, state: str, home: str = "", ssh: str = "", remote_cmd: 
                                     origin=origin if state == AWAY else "" if not_moved else pointer.origin))
         if state == AWAY and ours:
             from hermes_cli import kanban_home_files
-            left = kanban_home_files.give_back(root)       # before the record: a kill here, and `recover` points again
+            left = kanban_home_files.give_back(root, keep=late)       # before the record: a kill here, and `recover` points again
             _write_record(root, {**record, "final": True, "taken": True})
         elif state == HERE:
             steps.drop_on_disk(root / "kanban" / STAGING / RECORD)
         _reservation(root).unlink(missing_ok=True)
-    return {**status(root), **({"left": left} if left else {})}
+    copied = fitness.page_copies(root) if state == AWAY and ours else []
+    return {**status(root), **({"left": left} if left else {}), **({"nothing_deleted": "late_writes names what was written here after "
+            "the last copy, so this home keeps everything it holds"} if late else {}), **({"still_copied": copied} if copied else {})}
 
 
 # -- the move ---------------------------------------------------------------------------------------------------
@@ -1040,7 +1069,7 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
             t0 = clock()
             src.call("pack", "--token", token, *route)
             packs = True            # the old home is reserved for this move, and no other
-            _copy(src, dst, old["root"], new["root"], token)
+            _copy(src, dst, old["root"], new["root"], token, first=True)
             t1 = clock()
             if plan.stop_cmd:
                 src.shell(plan.stop_cmd)
@@ -1085,7 +1114,13 @@ def _carry(plan: MovePlan, src: End, dst: End, ends: tuple, token: str, reach: s
             **fed_by,
             "board_away_s": round(t2 - t1, 2), "runs_released": packed["released"], "dbs": taken["dbs"],
             "repointed": list(plan.also), "written_on_the_old_home_after_the_copy_so_far": pointed["late_writes"],
-            **({"profile_env_left_on_the_old_home": pointed["left"]} if pointed.get("left") else {})}
+            "arrives_paused": f"{new['host']} starts no card until `hermes kanban dispatch-resume`",
+            **({"profile_env_left_on_the_old_home": pointed["left"]} if pointed.get("left") else {}),
+            **({"nothing_deleted_on_the_old_home": pointed["nothing_deleted"]} if pointed.get("nothing_deleted") else {}),
+            **({"late_writes_kept_in": taken["late_writes_kept_in"]} if taken.get("late_writes_kept_in") else {}),
+            **({"copies_of_the_old_file_still_running": [f"{one} on {old['host']} is the file the board left; what it copies is not the "
+                "board any more, however healthy it looks. Stop it" for one in pointed["still_copied"]]}
+               if pointed.get("still_copied") else {})}
 
 
 def _undo(src: End, dst: End, new: dict, token: str, back: tuple, pointed: str, asked: bool, why: BaseException) -> None:
@@ -1262,9 +1297,10 @@ def recover(root: Path, *, ssh: str = "", remote_cmd: str = "") -> dict:
                      "--origin", record.get("origin", ""), "--giver", there["host"],
                      *(("--ssh", record["ssh"], "--remote-cmd", record.get("remote_cmd") or "hermes")
                        if record.get("ssh") else ()))
-        kept = []
+        kept, told = [], {}
         if taken:       # also an old home that died after its pointer: its record, its reservation, the profiles
-            kept = src.call("point", *away_args, "--token", token).get("left") or []
+            told = src.call("point", *away_args, "--token", token)
+            kept = told.get("left") or []
         elif record and not taken:
             src.call("point", "--state", HERE, "--epoch", str(record.get("back", 0)), "--home", there["host"],
                      "--token", token)
@@ -1279,6 +1315,7 @@ def recover(root: Path, *, ssh: str = "", remote_cmd: str = "") -> dict:
         mover_path.unlink(missing_ok=True)
         home = record["to"] if taken else there["host"] if record or there["pointer"]["state"] == HERE else there["pointer"]["home"]
         return {"move": token, "taken": taken, "home": home, "repointed": repointed,
+                **{k: told[k] for k in ("late_writes", "nothing_deleted", "still_copied") if told.get(k)},
                 **({"left": [*kept, *filter(None, [answer.get("left")])]} if kept or answer.get("left") else {}),
                 **({"not_repointed": typed["also"], "then": f"run `{RECOVER}` on {typed.get('host')} too: until then these "
                     f"computers follow the old home, and {record['to']} places no card when its first home is one of them"}

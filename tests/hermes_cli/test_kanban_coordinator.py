@@ -36,6 +36,7 @@ pytestmark = pytest.mark.platforms("posix")      # ssh, rsync and a /bin/sh stan
 
 REPO = Path(__file__).resolve().parents[2]
 REMOTE_CMD = f"{sys.executable} -m hermes_cli.main"
+BACKED_UP = "kanban:\n  home_backup_check: 'true'\n"        # a home that proves no backup is refused (kanban_move_fit)
 FAKE_SSH = """#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; -*) shift;; *) break;; esac; done
 home=$(cat "$FAKE_SSH_HOSTS/$1"); shift
@@ -66,6 +67,7 @@ def hosts(tmp_path, monkeypatch):
         if not root.exists():
             (root / "kanban").mkdir(parents=True)
             (root / "kanban" / "operator-token").write_text("synthetic-token")
+            (root / "config.yaml").write_text(BACKED_UP)
         (names / name).write_text(str(root))
         monkeypatch.setenv("HERMES_HOME", str(root))
         monkeypatch.setenv("HERMES_KANBAN_HOME", str(root))
@@ -1862,7 +1864,7 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
         (a / "config.yaml").write_text(f"kanban:\n  {setting}\n")
         with pytest.raises(kco.MoveRefused, match=f"nothing was changed.*{said}"):
             fitness.refuse_unfit(old, fitness.fit(a))
-    (a / "config.yaml").unlink()
+    (a / "config.yaml").write_text(BACKED_UP)
     fitness.refuse_unfit(old, {**fitness.fit(a), "guest_off": ""})     # where its placements are booked: test_kanban_home_files
     # the move asks both ends: b has no pool file, so the cards a places on h1 would wait there for ever
     with pytest.raises(kco.MoveRefused, match="not fit to be the board's home; nothing was changed.*name none there"):

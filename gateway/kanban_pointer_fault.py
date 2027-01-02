@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger("gateway.run")
 
@@ -26,6 +26,7 @@ _logged: Optional[str] = None
 _retry_at = float("inf")                # monotonic time of the next try of an undelivered page
 _said_waiting = float("-inf")           # monotonic time of the last touch of kanban_coordinator.WAITS
 _here: Optional[bool] = None            # what the last tick read: the board is here
+_stuck_at = float("-inf")               # monotonic time of the last page tried for a move nobody ended
 _unfed = ""                             # why this home places nothing, as last logged (kanban_home_files.fault)
 
 
@@ -46,6 +47,7 @@ def board_is_here() -> bool:
     _here = pointer is None
     if pointer is not None:
         kanban_home_files.feed_soon(pointer, _home())   # the board's first home keeps sending what its dispatcher reads
+        _note_stuck(pointer)
         return False
     why = kanban_home_files.fault(_home())  # the tick still runs (reclaims, renewals); the pool reads as refused
     if why != _unfed:
@@ -90,37 +92,63 @@ def _note(fault: str) -> None:
         spawn_context_thread(_page, args=(fault,), name="kanban-pointer-fault-page").start()
 
 
+def _note_stuck(pointer: Any) -> None:
+    """One page, latched on disk, when this home waits for the end of a move that nobody ends
+    (``kanban_move_guard.stuck``). An undelivered one is tried again after :data:`RETRY_S`."""
+    global _stuck_at
+    from hermes_cli import kanban_move_guard
+    from hermes_cli.kanban_coordinator import _home
+    root = _home()
+    why = kanban_move_guard.stuck(root, pointer)
+    with _lock:
+        if not why or time.monotonic() - _stuck_at < RETRY_S:
+            return
+        _stuck_at = time.monotonic()
+    logger.error("kanban dispatcher: %s", why)
+
+    def page() -> None:
+        if _send("🛑 **Kanban board** · a move stopped half way\n" + why, "the stopped board move"):
+            kanban_move_guard.said_stuck(root)
+    from agent.memory_provider import spawn_context_thread
+    spawn_context_thread(page, name="kanban-stuck-move-page").start()
+
+
 def _page(fault: str) -> None:
     """One page through the fleet notify boundary. Without notify.py there is no boundary to try again."""
     global _retry_at
-    from hermes_cli.kanban import _notify_script_path
     from hermes_cli.kanban_coordinator import _home, pointer_path
-    script = _notify_script_path()
-    if script is None:
-        logger.error("kanban dispatcher: notify.py unavailable; the board pointer fault was not paged")
-        return
-    delivered = False
+    delivered: Optional[bool] = False
     try:
-        message = (
+        delivered = _send(
             "🛑 **Kanban dispatcher** · the board pointer cannot be read\n"
             f"`{pointer_path(_home())}`\n{fault}\n"
             "This computer cannot tell whether the board is here, so its dispatcher starts no card until the file "
             "reads as a pointer again (state: here, moving or away). `hermes kanban coordinator status` on the other "
             "computer says where the board is. Do not delete the file unless the board is on this computer: an "
-            "absent file means `here`."
-        )
+            "absent file means `here`.", "the board pointer fault")
+    finally:
+        if delivered is False:
+            with _lock:
+                if _paged == fault:
+                    _retry_at = time.monotonic() + RETRY_S
+
+
+def _send(message: str, what: str) -> Optional[bool]:
+    """Whether the page was delivered; None without notify.py."""
+    from hermes_cli.kanban import _notify_script_path
+    script = _notify_script_path()
+    if script is None:
+        logger.error("kanban dispatcher: notify.py unavailable; %s was not paged", what)
+        return None
+    try:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord", "--profile", "default",
              "--sev", "error"],
             check=False, env=dict(os.environ, NOTIFY_PRODUCER=_PRODUCER), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        delivered = proc.returncode == 0
-        if not delivered:
-            logger.error("kanban dispatcher: the board pointer fault page was not delivered (rc=%d)", proc.returncode)
     except (OSError, subprocess.SubprocessError):
-        logger.exception("kanban dispatcher: the board pointer fault page failed")
-    finally:
-        if not delivered:
-            with _lock:
-                if _paged == fault:
-                    _retry_at = time.monotonic() + RETRY_S
+        logger.exception("kanban dispatcher: the page for %s failed", what)
+        return False
+    if proc.returncode:
+        logger.error("kanban dispatcher: the page for %s was not delivered (rc=%d)", what, proc.returncode)
+    return not proc.returncode
