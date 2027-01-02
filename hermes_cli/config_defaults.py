@@ -2274,6 +2274,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # <kanban.workspaces_root>/.templates; refresh keeps a template in every root.
         "templates_roots": [],
     },
+    # Background sub-agent units and worker stubs start from a folder that holds one commit, not from the checkout a
+    # deploy rewrites (hermes_cli/commit_folders.py). Read from the host's root config at every start: no restart needed.
+    "commit_folders": {"enabled": False},
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here). In the board owner's (root) config.yaml: off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does. prs, reviews, decisions: always written, the switch is for the readers.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
     # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write

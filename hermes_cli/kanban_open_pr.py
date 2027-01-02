@@ -80,6 +80,15 @@ def read_prs(key, field, legacy, rows, *, home=None):
     return compare_prs(key, field, old, answer)
 
 
+def own_work(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """The PRs the card's runs named as their own work."""
+    from hermes_cli.kanban_db import list_runs
+
+    return read_prs(task_id, "own_work",
+                    lambda: [pr for run in list_runs(conn, task_id) for pr in authored_pr_refs(run.metadata)],
+                    lambda: _prs.own_work(conn, task_id))
+
+
 _UNREAD: set = set()
 
 

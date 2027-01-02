@@ -6,6 +6,8 @@ the fake one runs the product's remote command on this machine, and the import i
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 import shlex
 import signal
 import sqlite3
@@ -20,12 +22,15 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_loop_host
 from hermes_cli import kanban_loop_stub as stub_mod
 from hermes_cli import kanban_loop_transcript as transcript
+from hermes_cli import kanban_worker_pool as kwp
 
 from tests.hermes_cli.test_kanban_loop_host import COMMIT, REPO, _events, _run_store, _serve
-from tests.hermes_cli.test_kanban_loop_reattach import _answered, _answering, _ended_run, _fake_ssh
+from tests.hermes_cli.test_kanban_loop_reattach import _answered, _answering, _ended_run
 from tests.waiting import wait_until
 
 pytestmark = [pytest.mark.platforms("linux", "macos"), pytest.mark.usefixtures("execution_from_env")]
+
+TREE = stub_mod.runtime_commit()        # what the fetch, a process of its own, has its host run; ``card`` fakes it here only
 
 
 @pytest.fixture(autouse=True)
@@ -36,19 +41,29 @@ def fetching(monkeypatch):
     return transcript._running
 
 
-def _pool_host(tmp_path, monkeypatch):
-    """``pool-1`` is this machine: its ``ssh`` runs the command it is given, in a home that has the commit's generation."""
-    _fake_ssh(tmp_path, monkeypatch, "")
-    gen = tmp_path / "there" / ".hermes-worker" / "hermes-cli" / f"gen-{COMMIT[:12]}"
+def _pool_host(tmp_path, monkeypatch, before=""):
+    """``pool-1`` is this machine, in the pool's own files, for a fetch is a process of its own. Its ``ssh`` runs the shell
+    line ``before``, then the command it is given, in a home that has the tree's generation."""
+    fleet = kb.kanban_home() / "fleet"
+    fleet.mkdir()
+    (fleet / kwp.ROLES_FILE).write_text(json.dumps(
+        {"schema": 1, "hosts": {"pool-1": {"roles": {"kanban-worker": {"slots": 1}}, "state": "active"}}}), encoding="utf-8")
+    (fleet / kwp.SIDECAR_FILE).write_text(json.dumps(
+        {"schema": 1, "ssh_user": "nobody", "ssh_identity": "/k/worker", "capacity_pct": 0.8, "priority": ["pool-1"], "profiles": ["alpha"],
+         "hosts": {"pool-1": {"enabled": True, "absence": "optional"}}}), encoding="utf-8")
+    gen = tmp_path / "there" / ".hermes-worker" / "hermes-cli" / f"gen-{TREE[:12]}"
     python = gen / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n', encoding="utf-8")
     python.chmod(0o755)
     (gen / "checkout").symlink_to(REPO)
-    monkeypatch.setattr(stub_mod, "HOST_GATE", str(python))
-    (tmp_path / "bin" / "ssh").write_text(
-        f'#!/bin/sh\nfor last; do :; done\necho a login banner\nHOME={shlex.quote(str(tmp_path / "there"))} exec sh -c "$last"\n',
-        encoding="utf-8")
+    fake = tmp_path / "bin" / "ssh"
+    fake.parent.mkdir()
+    gated = f"$(printf %s \"$last\" | sed 's#{stub_mod.HOST_GATE}#{python}#')"       # a test host has no gate installed
+    run = f'FLEET_WORKER_SESSION=1 HOME={shlex.quote(str(tmp_path / "there"))} exec sh -c "{gated}"'
+    fake.write_text(f"#!/bin/sh\nfor last; do :; done\necho a login banner\n{before}\n{run}\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
 
 
 def _beside(store):
@@ -135,14 +150,26 @@ def test_a_run_the_dispatcher_settles_owes_its_transcript_if_its_loop_began(card
     assert _events(card, transcript.OWED) == ([said] if started else [])
 
 
-def test_a_failed_fetch_says_why_and_a_host_without_the_store_ends_it(card):
-    run_id = _ended_run(card)
-    board = str(kb.kanban_db_path())
-    for code in (7, transcript.NO_STORE):
-        subprocess.run([sys.executable, "-m", transcript.__name__, board, card, str(run_id), "pool-1", "/h/state.db",
-                        "sh", "-c", f"echo no route >&2; exit {code}"], check=True, cwd=REPO)
+def _fetch(card, run_id, *older):
+    with kb.connect_closing() as conn:
+        _owe(conn, card, run_id)
+    subprocess.run([sys.executable, "-m", transcript.__name__, str(kb.kanban_db_path()), card, str(run_id), *older],
+                   check=True, cwd=REPO)
+
+
+def test_a_failed_fetch_says_why(card, tmp_path, monkeypatch):
+    _pool_host(tmp_path, monkeypatch, "echo no route >&2; exit 7")
+    _fetch(card, _ended_run(card))
     assert _events(card, transcript.TRIED) == [{"why": "OSError: the host ended with exit code 7: no route"}]
-    assert _events(card, transcript.CAME) == [{"how": "no store"}]
+
+
+@pytest.mark.parametrize("older", [[], ["/h/state.db", "ssh", "-T"], ["pool-1", "/h/state.db", "ssh", "-T"]])
+def test_a_dispatcher_from_before_a_deploy_starts_the_fetch_of_the_code_after_it(card, tmp_path, monkeypatch, older):
+    """Live on 2027-01-01 every fetch ended with "No such file or directory: '-T'": the gateway had run since before the
+    deploy that gave the fetch one more argument."""
+    _pool_host(tmp_path, monkeypatch, f"exit {transcript.NO_STORE}")
+    _fetch(card, _ended_run(card), *older)
+    assert _events(card, transcript.CAME) == [{"how": "no store"}]      # a host without the store ends it
 
 
 def test_dispatchers_of_one_tick_reach_every_owed_run_and_each_later_try_waits_longer(card, monkeypatch, fetching):
@@ -179,9 +206,10 @@ def test_no_more_fetches_than_the_cap_run_at_one_time(card, fetching):
     assert len(started) == transcript.FETCHES + 2
 
 
-def test_a_run_whose_host_left_the_pool_says_so(card):
+def test_a_run_whose_host_left_the_pool_says_so(card, fetching):
     run_id = _ended_run(card)
     with kb.connect_closing() as conn:
         _owe(conn, card, run_id, host="gone", commit=COMMIT)
         transcript.bring_home(conn)
+        fetching[0].wait()
     assert _events(card, transcript.TRIED)[-1] == {"why": "ValueError: gone is in no pool"}

@@ -245,12 +245,15 @@ class _Chain:
         self.p, self.client = provider, provider._get_client()
         self.label = "zq" + uuid.uuid4().hex[:10]
         about = f"Decision of today about the house project {self.label}: the"
-        self.texts = [f"{about} observatory shed {self.label} will be powered only by {w} energy." for w in (BEFORE, AFTER, "geothermal")]
+        self.said = [f"{about} observatory shed {self.label} will be powered only by {w} energy." for w in (BEFORE, AFTER, "geothermal")]
+        self.texts = self.said[:1]   # as they are stored: a correction quotes the text it corrects
+        for new in self.said[1:]:
+            self.texts.append(f'{new} (Corrects: "{self.texts[-1][:300]}")')
         self.beside = f"{about} ferry model {self.label} gets a blue hull."
         self.ids = [self._id(t) for t in self.texts]
         self.other = self._id(self.beside)
-        # What remember() saves, without waiting, when it does not find the text that wording 1 or 2 replaces.
-        self.unlinked = [self._id(f'{new} (Supersedes: "{old}")') for old, new in zip(self.texts, self.texts[1:])]
+        # What remember() saves, without waiting, when it does not find the memory that wording 1 or 2 replaces.
+        self.unlinked = [self._id(f'{new} (Supersedes: "whole:{old}")') for old, new in zip(self.ids, self.said[1:])]
         self.tried = []       # the ids this run may have written; no other id is ever erased
         self.sent = ()        # a save that was not seen to land has one of these ids
         self.taken = False    # the store, or the queue of a maintenance window, said it has that save
@@ -276,7 +279,7 @@ class _Chain:
         """Wording ``n`` replaces the one before it."""
         old, self.sent = self.ids[n - 1], (self.ids[n], self.unlinked[n - 1])
         self.tried += self.sent
-        said = self.p.remember(self.texts[n], supersedes=self.texts[n - 1])
+        said = self.p.remember(self.said[n], supersedes=f"whole:{old}")
         self.taken = "error" not in said
         _check((said.get("retired") or {}).get("id") == old, f"the correction did not replace the old text (verdict {said['verdict']})")
         self.sent = ()

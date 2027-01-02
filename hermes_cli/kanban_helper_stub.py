@@ -41,7 +41,7 @@ from types import SimpleNamespace
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
-from hermes_cli import kanban_helper_box, kanban_helper_sent, kanban_loop_stub as loop
+from hermes_cli import kanban_helper_box, kanban_helper_github, kanban_helper_sent, kanban_loop_stub as loop
 from hermes_cli.kanban_helper_record import TOOLS, ask
 from session_rules.session_ids import new_session_id
 from utils import atomic_json_write
@@ -52,6 +52,8 @@ HOST_SECONDS = 60           # for a host to be found
 LEASE_SPARE = 120           # the lease outlives the limit by this: the end itself, and a home side that was killed
 FOOTPRINT = {"ram_gb": 1.0, "threads": 1.0, "scratch_gb": 1.0, "gpu_mb": 0.0}
 JOB_CLASS = "kanban-helper"
+GITHUB_READS = 20           # of one run
+GITHUB_SECONDS = 60         # for one, when the board's home is another computer
 RECORD_TRIES = 8            # writes of the record, 2 to 16 s apart, while the board is busy or away
 LOG_NAME = "kanban-helpers.log"
 #: No helper runs at a commit without this file. It came with the grant, which both ends of a run have to know, and after
@@ -144,6 +146,7 @@ class HelperStub(loop.Stub):
         self.hello_at: Optional[float] = None
         self.side = lambda **_more: None        # keeps what a killed home side must leave behind
         self.limit = False
+        self.github_reads = 0
 
     def named(self) -> str:
         key = f"helper:{os.uname().nodename}:{self.req['board']}:{self.req['delegation_id']}"
@@ -198,20 +201,46 @@ class HelperStub(loop.Stub):
         return {**self.card, "text": text}
 
     def on_tool(self, msg: dict) -> str:
-        """:data:`TOOLS` on the event's card, behind its grant and the gate of this side. Everything else is refused HERE,
-        whatever the helper's own list says; the board argument is always the event's."""
+        """:data:`TOOLS` on the event's card, behind its grant and the gate of this side, and for a box the GitHub reads of
+        that card's pull request. Everything else is refused HERE, whatever the helper's own list says; the board argument
+        is always the event's."""
         from tools.registry import tool_error
-        if msg.get("name") not in TOOLS:
-            return tool_error(f"{msg.get('name')} refused: a card-event helper only reads the board")
-        given = dict(msg.get("args") or {})
-        if why := self.refusal(msg, msg["name"], str(given.get("task_id") or self.task)):
-            return tool_error(f"{msg['name']} refused: {why}")
+        name, given = msg.get("name"), dict(msg.get("args") or {})
+        if name == kanban_helper_github.TOOL and _boxed(self.req):
+            self.github_reads += 1
+            why = kanban_helper_github.refusal(given)
+            if self.github_reads > GITHUB_READS:
+                why = f"the {GITHUB_READS} GitHub reads of this run are used"
+        elif name not in TOOLS:
+            return tool_error(f"{name} refused: a card-event helper only reads the board")
+        else:
+            why = self.refusal(msg, name, str(given.get("task_id") or self.task))
+        if why:
+            return tool_error(f"{name} refused: {why}")
         args = {**given, "task_id": self.task, "board": self.req["board"] or "default"}
-        return super().on_tool({"name": msg["name"], "args": args, "session": self.session})
+        return super().on_tool({"name": name, "args": args, "session": self.session, "grant": msg.get("grant")})
+
+    def board_tool(self, name: str) -> Any:
+        """The GitHub read is no tool of this computer's registry: only a box's model is offered it."""
+        return SimpleNamespace(name=name) if name == kanban_helper_github.TOOL else super().board_tool(name)
 
     def call(self, entry: Any, args: dict, msg: dict) -> str:
         """``kanban_show`` is a view made for a helper: the ordinary one has runs and results of other cards."""
+        if entry.name == kanban_helper_github.TOOL:
+            return self._github({k: v for k, v in args.items() if k not in ("task_id", "board")}, str(msg.get("grant") or ""))
         return ask("show", self.req["board"], task_id=self.task) if entry.name == "kanban_show" else super().call(entry, args, msg)
+
+    def _github(self, args: dict, grant: str) -> str:
+        """One GitHub read of the event's card's pull request, made on the board's home, which checks the grant."""
+        from tools.registry import tool_error
+        from hermes_cli.kanban_coordinator import answer_by
+        try:
+            with answer_by(time.monotonic() + GITHUB_SECONDS):
+                text, why = ask("github", self.req["board"], task_id=self.task, event_id=self.req["event_id"], grant=grant, args=args)
+        except Exception as exc:  # health: allow BLE001 -- a refusal the helper can report, whatever broke here
+            loop._log(f"GitHub read not made: {type(exc).__name__}: {exc}")
+            text, why = "", f"the board's home could not make it ({type(exc).__name__})"
+        return tool_error(f"{kanban_helper_github.TOOL} refused: {why}") if why else text
 
     def strays(self, args: dict) -> Optional[str]:
         if (args.get("task_id"), args.get("board")) != (self.task, self.req["board"] or "default"):

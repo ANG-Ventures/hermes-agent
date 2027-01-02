@@ -53,6 +53,7 @@ from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
 from gateway.session_authorities import all_authorities
 from gateway.session_identity import counted_alone, refresh_shared, replace_source
+from session_rules.fork_markers import steer_origin_ids
 from hermes_cli.config_backend import ConfigBackendUnavailable
 
 _T = TypeVar("_T")
@@ -659,9 +660,11 @@ def mark_merged(target: Any, *others: Any) -> None:
     target._written = written.merged(target, others)
     if others:
         # The turn's row will carry one message id. An adapter that reads its chats again after a restart (Discord)
-        # asks here which other messages the turn stands for, or it finds them in no row and runs them again.
+        # asks here which other messages the turn stands for, or it finds them in no row and runs them again. An unread
+        # steer has no id of its own: its text names its messages.
         ids = [mid for e in (target, *others) for mid in (
-            getattr(e, "message_id", None), *(getattr(e, "_constituent_message_ids", None) or ()), *getattr(e, "merged_message_ids", ()))]
+            *(steer_origin_ids(getattr(e, "text", None)) if getattr(e, "message_id", None) is None else (e.message_id,)),
+            *(getattr(e, "_constituent_message_ids", None) or ()), *getattr(e, "merged_message_ids", ()))]
         target.merged_message_ids = tuple(dict.fromkeys(str(mid) for mid in ids if mid is not None))
     try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
         target._made_of = _sent_together(target, others)   # before ``_said`` is the batch's

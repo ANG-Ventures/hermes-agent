@@ -1571,8 +1571,16 @@ sent the numbers and switches of the config, the model route and the model provi
 those files holds a known credential of the profile, or when one of the profile's credential files cannot be read whole (a line of `.env` that gives no value counts). No such
 type can say `pool` yet.
 
+Such a child has one more tool, `kanban_pull_request`. The computer that holds the board then reads GitHub with its own login
+and sends back text only. The child names one of seven reads: `state`, `checks`, `diff`, `review_comments`, `issue_comments`,
+`reviews` (with the head's commit statuses) or `file` (one text file of up to 1 MB as it is at the head commit, by its path and from a line on). It
+cannot name a repository, a number, a commit or a card: the pull requests are the ones the event's card records as its own (its runs'
+`pr_url` and `own_prs`, or the one its completion contract names), the newest four of them, in the fleet's repositories. There
+is no write. An answer holds at most about 48,000 characters and says what was cut, one run has 20 reads, and a read that
+takes too long is a refusal the child can report. What GitHub says reaches the model marked as untrusted data.
+
 A pool child reads the card first, in code. Its only board tools are `kanban_show`,
-`kanban_attachments` and `kanban_attachment_read`, each for the event's own card only and without its parents' results or its assignee's other work, and its answer
+`kanban_attachments` and `kanban_attachment_read` (and `kanban_pull_request` in a box), each for the event's own card only and without its parents' results or its assignee's other work, and its answer
 is one record on the card (`boomerang_helper_answer`) that names the newest card event it saw.
 A gateway that still runs code from before the grant gets no answer, and the reason says to restart it.
 The gateway has a one-use grant minted for each event (`boomerang_helper_grant` on the card: a digest, the event and an

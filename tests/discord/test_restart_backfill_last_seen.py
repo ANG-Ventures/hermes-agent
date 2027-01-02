@@ -1110,6 +1110,136 @@ async def test_a_message_joined_into_a_steer_is_not_run_again_when_the_steers_ro
     assert _texts(adapter)[2:] == []
 
 
+def _joined_behind_a_steer(adapter, chat):
+    """Two steers no turn read, and a prompt queued behind them, as the one turn ``queue_release_mode: merged`` makes
+    of them: it has no message id, its text names the steers and nothing but the event names the prompt."""
+    from gateway import queue_mgmt
+    from gateway.config import GatewayConfig, Platform
+    from gateway.session import SessionSource
+
+    source = SessionSource(platform=Platform.DISCORD, chat_id=str(chat.id), chat_type="group", user_id=str(PERSON.id))
+    messages = [chat.say(_id(60 - n), text) for n, text in enumerate(("steer one", "steer two", "queued behind them"))]
+    *steers, later = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m, source=source) for m in messages)
+    runner = GatewayRunner(config=GatewayConfig())
+    unread = runner._leftover_steer_event(
+        "\n\n".join(runner._steer_text_with_origin(e.text, e) for e in steers), {}, source, None)
+    return messages, queue_mgmt.merge_user_events([unread, later])
+
+
+@pytest.mark.parametrize("killed", ["after the turn", "during the turn", "before its row"])
+@pytest.mark.asyncio
+async def test_a_prompt_joined_behind_an_unread_steer_runs_again_only_when_the_turn_left_no_row(home, killed):
+    """The turn has no message id, so nothing said that it held the prompt: a start within 15 minutes ran it again."""
+    from gateway.platforms.event import ProcessingOutcome
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987179)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    messages, turn = _joined_behind_a_steer(adapter, chat)
+    for message in messages:
+        await adapter._heard_message(message)
+    await adapter.on_processing_start(turn)
+    if killed != "before its row":
+        append_row(db, session_id, role="user", content=turn.text)
+    if killed == "after the turn":
+        await adapter.on_processing_complete(turn, ProcessingOutcome.SUCCESS)
+        assert adapter._restart_recovery.unfinished_of([m.id for m in messages]) == []
+    _restarted(adapter)
+    _client(adapter, [chat])
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter)[3:] == ([m.content for m in messages] if killed == "before its row" else [])
+
+
+@pytest.mark.parametrize("change", ["edited", "dropped"])
+@pytest.mark.asyncio
+async def test_a_prompt_joined_behind_an_unread_steer_stays_with_it_when_the_queue_changes_it(home, change):
+    """/queue edit and /queue rm took the steers' ids from the text and forgot the prompt's."""
+    from gateway import queue_mgmt
+
+    adapter, _store, _db = _build_adapter_with_store(home)
+    chat = _Chat(987180)
+    _admits(adapter)
+    messages, turn = _joined_behind_a_steer(adapter, chat)
+    for message in messages:
+        await adapter._heard_message(message)
+    if change == "edited":
+        queue_mgmt._retype(turn, "say this instead", None)
+    else:
+        runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter, _is_goal_continuation_event=lambda e: False)
+        queue_mgmt.drop_items(runner, "rm", "key", [turn])
+    adapter.note_inbound_settled(turn)
+    assert adapter._restart_recovery.unfinished_of([m.id for m in messages]) == []
+
+
+@pytest.mark.asyncio
+async def test_a_joined_message_is_run_again_when_the_first_one_ran_without_it(home):
+    """Killed before the joined turn's row. The start runs the first message again, alone: once that had its row, the
+    second counted as part of it and was lost."""
+    from gateway import inbound_record
+
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987181)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    first, second = chat.say(_id(60), "one line"), chat.say(_id(59), "and the next")
+    turn, joined = (MessageEvent(text=m.content, message_id=str(m.id), raw_message=m) for m in (first, second))
+    for message in (first, second):
+        await adapter._heard_message(message)
+    inbound_record.mark_merged(turn, joined)
+    await adapter.on_processing_start(turn)
+    _restarted(adapter)
+    _client(adapter, [chat])
+    admits = adapter._dispatch_incoming_message
+
+    async def answers(msg):
+        append_row(db, session_id, role="user", content=msg.content, platform_message_id=str(msg.id))
+        return await admits(msg)
+    adapter._dispatch_incoming_message = answers
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter)[2:] == ["one line", "and the next"]
+
+
+@pytest.mark.asyncio
+async def test_a_second_kill_does_not_bring_back_what_the_first_message_was_joined_to(home):
+    """Two unread steers and a prompt joined as one turn, killed before its row. The start ran the first steer alone and
+    was killed right after its row, before the state was written: the next one still had the others in that turn."""
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987182)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    messages, turn = _joined_behind_a_steer(adapter, chat)
+    for message in messages:
+        await adapter._heard_message(message)
+    await adapter.on_processing_start(turn)
+    _restarted(adapter)
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    adapter._restart_recovery.flush()  # the next write by itself is an hour away
+    _client(adapter, [chat])
+    admits = adapter._dispatch_incoming_message
+
+    async def killed_after_the_row(msg):
+        append_row(db, session_id, role="user", content=msg.content, platform_message_id=str(msg.id))
+        raise asyncio.CancelledError
+    adapter._dispatch_incoming_message = killed_after_the_row
+    with pytest.raises(asyncio.CancelledError):
+        await adapter._backfill_missed_messages()
+    adapter._dispatch_incoming_message = admits
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=0.0)  # as the disk has it
+    adapter._dispatched.clear()
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["steer two", "queued behind them"]
+
+
 @pytest.mark.asyncio
 async def test_running_an_older_waiting_command_again_leaves_no_hole_over_a_finished_one(home):
     """Recorded as read by itself, the older command left what lies between it and the newest message unread, and

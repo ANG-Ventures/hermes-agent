@@ -69,6 +69,7 @@ __all__ = [
     "RecordedOwner",
     "RetryCandidate",
     "RetryDue",
+    "SessionObligation",
     "acquire_turn_lease_waiting",
     "cancelled_delegation_payload",
     "flood_not_before",
@@ -488,6 +489,22 @@ class FailedObligationRow:
 
 
 @dataclass(frozen=True, slots=True)
+class SessionObligation:
+    """One obligation of a conversation, in any state, without its content."""
+
+    obligation_id: str
+    platform: str
+    state: str
+    owner: RecordedOwner
+    attempts: int
+    created_at: float
+    updated_at: float
+    last_error: Optional[str] = None
+    error_kind: Optional[str] = None
+    retry_after: Optional[float] = None
+
+
+@dataclass(frozen=True, slots=True)
 class RetryCandidate:
     """A ``failed`` row of this owner, platform and profile as the runtime sweep reads it."""
 
@@ -764,6 +781,10 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
 
     def list_runtime_retry_candidates(self, platform: str, *, profile: Optional[str] = None, owner: OwnerStamp) -> tuple[RetryCandidate, ...]:
         """One read: the ``failed`` rows on ``platform`` stamped exactly to ``owner`` with the expected profile (``'default'`` for None); ``owner.started_at`` None returns () without a read."""
+        ...
+
+    def list_session_obligations(self, *, session_key: str) -> tuple[SessionObligation, ...]:
+        """One read: every obligation of ``session_key`` in any state, oldest ``created_at`` first."""
         ...
 
     def list_pending_obligation_sessions(self) -> dict[str, float]:
