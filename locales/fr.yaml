@@ -798,6 +798,9 @@ gateway:
   yolo:
     disabled: "⚠️ Mode YOLO **DÉSACTIVÉ** pour cette session — les commandes dangereuses nécessiteront une approbation."
     enabled: "⚡ Mode YOLO **ACTIVÉ** pour cette session — toutes les commandes sont auto-approuvées. À utiliser avec prudence."
+    disabled_unsaved: "⚠️ Mode YOLO **DÉSACTIVÉ** pour cette session, mais cela n'a pas pu être enregistré : il n'est désactivé que jusqu'au prochain redémarrage du gateway et peut être de nouveau ACTIVÉ ensuite."
+    enabled_unsaved: "⚡ Mode YOLO **ACTIVÉ** pour cette session, mais cela n'a pas pu être enregistré : il ne dure que jusqu'au prochain redémarrage du gateway. D'ici là, toutes les commandes sont auto-approuvées. À utiliser avec prudence."
+    enable_refused: "⚠️ Le mode YOLO est toujours **DÉSACTIVÉ** : son activation n'a pas pu être enregistrée. Les commandes dangereuses nécessiteront une approbation."
     admin_only: "Seuls les administrateurs du gateway peuvent activer le mode YOLO."
     shared_refused: "Le mode YOLO ne peut pas être activé dans une discussion ou un fil partagé — les autres membres en hériteraient. Utilisez un message privé."
   shared:

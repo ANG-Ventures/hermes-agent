@@ -712,6 +712,9 @@ gateway:
   yolo:
     disabled: "⚠️ YOLO mód **KI** ebben a munkamenetben — a veszélyes parancsok jóváhagyást igényelnek."
     enabled: "⚡ YOLO mód **BE** ebben a munkamenetben — minden parancs automatikusan jóváhagyva. Óvatosan használd."
+    disabled_unsaved: "⚠️ YOLO mód **KI** ebben a munkamenetben, de ezt nem sikerült menteni: csak a gateway következő újraindításáig van kikapcsolva, utána újra BE lehet."
+    enabled_unsaved: "⚡ YOLO mód **BE** ebben a munkamenetben, de ezt nem sikerült menteni: csak a gateway következő újraindításáig tart. Addig minden parancs automatikusan jóváhagyva. Óvatosan használd."
+    enable_refused: "⚠️ A YOLO mód továbbra is **KI** van kapcsolva: a bekapcsolást nem sikerült menteni. A veszélyes parancsok jóváhagyást igényelnek."
     admin_only: "A YOLO módot csak a gateway adminisztrátorai kapcsolhatják be."
     shared_refused: "A YOLO mód nem kapcsolható be megosztott csevegésben vagy szálban — a többi tag is örökölné. Használj közvetlen üzenetet."
   shared:

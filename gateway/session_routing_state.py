@@ -13,6 +13,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, Protocol, TypeVar, overload
 
+from gateway.yolo_grants import YoloGrants
 from persistence.core.io_guard import MemoryLock
 from utils import atomic_write_bytes
 
@@ -42,6 +43,18 @@ RESUME_RESET: dict[str, Any] = dict(
 def file_version(raw: bytes) -> str:
     """The version of a sessions.json with the bytes *raw*."""
     return hashlib.sha256(raw).hexdigest()
+
+
+def read_routing_file(path: Path) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+    """The version of the sessions.json *path* and its content, None for what could not be read."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None, None
+    try:
+        return file_version(raw), _json_object(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, RecursionError):
+        return file_version(raw), None
 
 
 def write_routing_file(path: Path, data: dict[str, Any]) -> str:
@@ -110,6 +123,20 @@ def _updated_at(row: dict[str, Any]) -> float:
         return float("-inf")
 
 
+def _yolo_choice(row: dict[str, Any]) -> Optional[bool]:
+    """The /yolo choice in routing *row*, as ``SessionEntry.from_dict`` reads it."""
+    return row["yolo_toggle"] if "yolo_toggle" in row else (row.get("yolo") or None)
+
+
+def _switched_off(row: dict[str, Any]) -> dict[str, Any]:
+    return {name: value for name, value in row.items() if name != "yolo_grant"} | {"yolo": False, "yolo_toggle": False}
+
+
+def _agreed(found: dict[str, dict[str, Any]], newest: str) -> dict[str, Any]:
+    """The *newest* of one chat's rows (*found*), without a /yolo ON that another of them does not have."""
+    return _switched_off(found[newest]) if {True} < {_yolo_choice(row) for row in found.values()} else found[newest]
+
+
 def _scope(row: dict[str, Any]) -> Optional[str]:
     """The workspace that routing *row*'s origin names, if any."""
     origin = row.get("origin")
@@ -157,6 +184,9 @@ class RoutingIndexState:
     file_moves: dict[str, str] = field(default_factory=dict)  # those of the loaded sessions.json, by its ``readme``
     disputed_file_routes: dict[str, SessionEntry] = field(default_factory=dict)  # the session's row names another workspace
     file_yolo_offs: dict[str, dict[str, Any]] = field(default_factory=dict)  # the loaded sessions.json's rows with a /yolo off
+    # Of those, the rows without a word on /yolo in a file without a note, and when each was updated: a clear if newer
+    file_yolo_unsaid: dict[str, str] = field(default_factory=dict)
+    file_unread: bool = False  # sessions.json could not be read: an off may be lost with it, until a save replaces both
     # The routed Slack sessions' latest compression continuations, as of the last read of state.db's routes.
     slack_tips: dict[str, str] = field(default_factory=dict)
     # Sessions given back whose rows still name the claimer, each with its owner's route once that is known.
@@ -256,10 +286,15 @@ class RoutingIndexState:
                 self.outage_moved_keys.update(keys)
 
     def _off_in_file(self, key: str, row: dict[str, Any]) -> bool:
-        """Whether sessions.json has a /yolo off for the route of state.db's *row*, which lacks it. An old release's
+        """Whether sessions.json has a /yolo off for the route of state.db's *row*, which lacks it, or may have had one:
+        it could not be read. An old release's
         ``yolo: false`` also meant no choice, so it is an off against an on only. One old Slack key may be another
         workspace's in the file; a key that names one of the two is that workspace's in both."""
+        if self.file_unread and row.get("yolo") is True:
+            return True
         if (off := self.file_yolo_offs.get(key)) is None or row.get("yolo_toggle") is False:
+            return False
+        if key in self.file_yolo_unsaid and _updated_at({"updated_at": self.file_yolo_unsaid[key]}) <= _updated_at(row):
             return False
         scopes, parts = {_scope(off), _scope(row)} - {None}, key.split(":")
         if parts[2:3] == ["slack"] and len(scopes) == 2 and scopes.isdisjoint(parts):
@@ -272,7 +307,7 @@ class RoutingIndexState:
         result = []
         for key, entry, raw in parsed:
             if (row := _json_object(raw)) is not None and self._off_in_file(key, row):
-                raw = json.dumps({**row, "yolo": False, "yolo_toggle": False})
+                raw = json.dumps(_switched_off(row))
                 if entry is not None:
                     entry.yolo = False
             result.append((key, entry, raw))
@@ -281,32 +316,46 @@ class RoutingIndexState:
     def file_offs_over_loaded(self, entries: dict[str, SessionEntry], held: dict[str, dict[str, Any]]) -> None:
         """``file_offs_over_rows`` for a start that could read state.db: its rows as loaded. A full save is owed then,
         which also finishes the file, so that a later /yolo on is not taken back by the next start."""
-        for key in self.file_yolo_offs:
+        for key in [*entries, *held]:
             if (entry := entries.get(key)) is not None and self._off_in_file(key, entry.to_dict()):
                 entry.yolo = False
             elif key in held and self._off_in_file(key, held[key]):
-                held[key] = {**held[key], "yolo": False, "yolo_toggle": False}
+                held[key] = _switched_off(held[key])
             else:
                 continue
             self.mark_db_sync(failed=True)
+        if self.file_unread:
+            self.routing_db_sync_pending, self.routing_db_retry_at = True, 0.0  # due at once: that save replaces the file
+
+    def doubt_loaded(self, entries: dict[str, SessionEntry], held: dict[str, dict[str, Any]]) -> int:
+        """sessions.json could not be read at the load of *entries* and *held* (state.db's rows, none if unread).
+        Returns how many of its routes were retired: none."""
+        logger.warning("gateway.session: sessions.json cannot be read: every stored /yolo reads as off")
+        self.file_unread = True
+        self.file_offs_over_loaded(entries, held)
+        return 0
 
     def readme(self, text: str) -> dict[str, Any]:
         """The ``README`` of a sessions.json that state.db did not take: *text*, and behind it what the file says of
         itself (``_file_note`` reads it): whose /yolo nobody chose since the start, which is no choice after a restart
         either (a route without one that is not named here was cleared, by a /new), whose is an old release's
-        ``yolo: false`` (``_off_in_file``), and when, so that it is no version state.db ever finished, also where its
+        ``yolo: false`` or says nothing of it (``_off_in_file``), and when, so that it is no version state.db ever finished, also where its
         routes are the same. A route that moved has its off under its old key. Last, which key state.db's row of a moved
         route is still under."""
-        assumed, legacy = [], []
+        assumed, legacy, unsaid = [], [], {}
         for key, entry in list(self.entries.items()):
             if not entry.yolo and entry.yolo_unconfirmed:
-                off = self.file_yolo_offs.get(self.outage_moves.get(key, [key])[0])
+                in_file = self.outage_moves.get(key, [key])[0]
+                off = self.file_yolo_offs.get(in_file)
                 if off is None:
                     assumed.append(key)
+                elif in_file in self.file_yolo_unsaid:
+                    unsaid[key] = self.file_yolo_unsaid[in_file]
                 elif "yolo_toggle" not in off:
                     legacy.append(key)
         moved = {old: key for old, (key, _) in list(self.unsaved_moves.items())}
-        note = {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy, "moved": moved}
+        note = {"saved_at": datetime.now().isoformat(), "yolo_assumed": assumed, "yolo_legacy": legacy,
+                "yolo_unsaid": unsaid, "unread": self.file_unread, "moved": moved}
         return {README: [text, note]}
 
     @staticmethod
@@ -318,15 +367,24 @@ class RoutingIndexState:
 
     def note_file_offs(self, in_file: dict[str, Any]) -> None:
         """Keep the rows of sessions.json that have a /yolo off, by what its ``readme`` says of them. In a file with that
-        note a route with no choice is a clear state.db did not take: like an old release's, an off against an on only."""
+        note a route with no choice is a clear state.db did not take: like an old release's, an off against an on only. In
+        one without it (an older release's) it is that only if the route is newer there than in state.db: the file is
+        not written with every row. A row that is no object may have had an off."""
         note = self._file_note(in_file)
+        self.file_unread = bool((note or {}).get("unread"))
+        unsaid = (note or {}).get("yolo_unsaid") or {}
         assumed, legacy = ((note or {}).get(name) or () for name in ("yolo_assumed", "yolo_legacy"))
-        self.file_yolo_offs = {}
+        self.file_yolo_offs, self.file_yolo_unsaid = {}, {}
         for key, row in in_file.items():
-            if key in assumed or not isinstance(row, dict):
+            if key in assumed or key.startswith("_"):
+                continue
+            if not isinstance(row, dict):
+                self.file_yolo_offs[key] = {}
                 continue
             choice = row.get("yolo_toggle", row.get("yolo"))
-            if key in legacy or (choice is None and note is not None):
+            if key in legacy or choice is None:
+                if key in unsaid or note is None:
+                    self.file_yolo_unsaid[key] = str(unsaid.get(key) or row.get("updated_at"))
                 self.file_yolo_offs[key] = {name: value for name, value in row.items() if name != "yolo_toggle"}
             elif choice is False:
                 self.file_yolo_offs[key] = row
@@ -365,8 +423,8 @@ class RoutingIndexState:
             if found:
                 newest = max(found, key=lambda old: (_updated_at(found[old]), old == key))
                 # The file's route against itself: what the row lacks is only the address of the new key.
-                followed[key] = rows[key] if newest == key else self._row_under_new_key(
-                    key, found[newest], in_file[key], in_file[key], parse)
+                followed[key] = self._agreed_row(key, found, rows, parse) if newest == key else self._row_under_new_key(
+                    key, _agreed(found, newest), in_file[key], in_file[key], parse)
         self.db_retirements |= gone - followed.keys() - in_file.keys()
         return list({**{key: row for key, row in rows.items() if key not in gone}, **followed}.values())
 
@@ -409,12 +467,12 @@ class RoutingIndexState:
                     self.drop_routes_locked([key])
                     continue
             newest = max(found, key=lambda old: (_updated_at(found[old]), old == key), default=None)
-            row = found[newest] if newest is not None else live
+            row = _agreed(found, newest) if newest is not None else live
             was = loaded.get(keys[0], {})
             if newest is not None and newest != key:
                 followed[key] = self._row_under_new_key(key, row, live, was, parse)
             elif newest is not None:
-                followed[key] = rows[key]
+                followed[key] = self._agreed_row(key, found, rows, parse)
             if key in self.unparsed_routes:  # a held row is compared whole, and its new key is no change
                 was = {**was, "session_key": key, "origin": live["origin"]}
             elif newest is None and (touched := self.entries[key].touched) is not None and not touched:
@@ -501,6 +559,23 @@ class RoutingIndexState:
         return left
 
     @staticmethod
+    def _agreed_row(
+        key: str, found: dict[str, dict[str, Any]], rows: dict[str, tuple[str, Any, str]], parse: Callable[[str, str], Any],
+    ) -> tuple[str, Any, str]:
+        if (row := _agreed(found, key)) is found[key]:
+            return rows[key]
+        raw = json.dumps(row)
+        return key, parse(key, raw), raw
+
+    @staticmethod
+    def owners_row(raw: str, grants: YoloGrants) -> str:
+        """state.db's row *raw* as read: its /yolo ON is off if the owner took it back since (``yolo_grants``)."""
+        row = _json_object(raw)
+        if row is None or not _yolo_choice(row) or "yolo_grant" not in row or grants.holds(row["yolo_grant"]):
+            return raw
+        return json.dumps(_switched_off(row))
+
+    @staticmethod
     def _row_under_new_key(
         key: str, row: dict[str, Any], live: dict[str, Any], was: dict[str, Any], parse: Callable[[str, str], Any],
     ) -> tuple[str, Any, str]:
@@ -546,6 +621,8 @@ class RoutingIndexState:
         self.routing_db_sync_pending = failed
         if failed:
             self.routing_db_retry_at = time.monotonic() + ROUTING_DB_RETRY_INTERVAL_S
+        else:
+            self.file_unread = False  # the save that state.db took has replaced the file too
 
     def say_unread(self, exc: Exception) -> None:
         """The index could not be read again. Every look-up tries, so this is said once, then every 5 minutes. The
@@ -645,6 +722,10 @@ class SessionStoreHost:
             except Exception as exc:
                 logger.warning("gateway.session: could not record the routes only sessions.json has: %s", exc, exc_info=True)
         self._routing_file.only_here |= found.difference(in_db)
+
+    @property
+    def _yolo_grants(self) -> YoloGrants:
+        return self._lazy("_yolo_grants_kept", lambda: YoloGrants(self.sessions_dir))
 
     def _lazy(self, name: str, factory: Callable[[], _T]) -> _T:
         """``self.<name>``, created via *factory* when missing or None (bare ``object.__new__`` stores)."""

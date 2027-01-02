@@ -709,6 +709,9 @@ gateway:
   yolo:
     disabled: "⚠️ Modalità YOLO **OFF** per questa sessione — i comandi pericolosi richiederanno approvazione."
     enabled: "⚡ Modalità YOLO **ON** per questa sessione — tutti i comandi auto-approvati. Usa con cautela."
+    disabled_unsaved: "⚠️ Modalità YOLO **OFF** per questa sessione, ma non è stato possibile salvarlo: è disattivata solo fino al prossimo riavvio del gateway e dopo potrebbe essere di nuovo ON."
+    enabled_unsaved: "⚡ Modalità YOLO **ON** per questa sessione, ma non è stato possibile salvarlo: dura solo fino al prossimo riavvio del gateway. Fino ad allora tutti i comandi sono auto-approvati. Usa con cautela."
+    enable_refused: "⚠️ La modalità YOLO è ancora **OFF**: non è stato possibile salvarne l'attivazione. I comandi pericolosi richiederanno approvazione."
     admin_only: "Solo gli amministratori del gateway possono attivare la modalità YOLO."
     shared_refused: "La modalità YOLO non può essere attivata in una chat o in un thread condiviso: gli altri membri la erediterebbero. Usa un messaggio diretto."
   shared:

@@ -709,6 +709,9 @@ gateway:
   yolo:
     disabled: "⚠️ Bu oturumda YOLO modu **KAPALI** — tehlikeli komutlar onay gerektirecek."
     enabled: "⚡ Bu oturumda YOLO modu **AÇIK** — tüm komutlar otomatik onaylanır. Dikkatli kullanın."
+    disabled_unsaved: "⚠️ Bu oturumda YOLO modu **KAPALI**, ancak bu kaydedilemedi: yalnızca gateway yeniden başlayana kadar kapalı, sonrasında yeniden AÇIK olabilir."
+    enabled_unsaved: "⚡ Bu oturumda YOLO modu **AÇIK**, ancak bu kaydedilemedi: yalnızca gateway yeniden başlayana kadar sürer. O zamana kadar tüm komutlar otomatik onaylanır. Dikkatli kullanın."
+    enable_refused: "⚠️ YOLO modu hâlâ **KAPALI**: açılması kaydedilemedi. Tehlikeli komutlar onay gerektirecek."
     admin_only: "YOLO modunu yalnızca gateway yöneticileri açabilir."
     shared_refused: "YOLO modu paylaşılan bir sohbette veya ileti dizisinde açılamaz — diğer üyeler de devralır. Doğrudan mesaj kullanın."
   shared:

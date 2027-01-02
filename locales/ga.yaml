@@ -709,6 +709,9 @@ gateway:
   yolo:
     disabled: "⚠️ Mód YOLO **AS** don seisiún seo — beidh cead de dhíth d'orduithe contúirteacha."
     enabled: "⚡ Mód YOLO **AR** don seisiún seo — gach ordú ceadaithe go huathoibríoch. Úsáid go cúramach."
+    disabled_unsaved: "⚠️ Mód YOLO **AS** don seisiún seo, ach níorbh fhéidir é sin a shábháil: níl sé as ach go dtí an chéad atosú eile ar an ngeata agus d'fhéadfadh sé a bheith AR arís ina dhiaidh."
+    enabled_unsaved: "⚡ Mód YOLO **AR** don seisiún seo, ach níorbh fhéidir é sin a shábháil: ní mhairfidh sé ach go dtí an chéad atosú eile ar an ngeata. Gach ordú ceadaithe go huathoibríoch go dtí sin. Úsáid go cúramach."
+    enable_refused: "⚠️ Tá mód YOLO fós **AS**: níorbh fhéidir é a chasadh air a shábháil. Beidh cead de dhíth d'orduithe contúirteacha."
     admin_only: "Ní féidir ach le riarthóirí an gheata mód YOLO a chasadh air."
     shared_refused: "Ní féidir mód YOLO a chasadh air i gcomhrá nó i snáithe roinnte — gheobhadh baill eile é freisin. Úsáid teachtaireacht dhíreach."
   shared:

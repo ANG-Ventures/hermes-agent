@@ -275,6 +275,45 @@ class SessionLifecycleMixin(SessionStoreHost):
         self._persist_routing_data(*save)
         return True
 
+    def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
+        """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
+        entry yet or an OFF is unchanged. Raises when nothing durable took it. A failed ON is OFF then; an OFF is
+        stored as soon as the ON's record is gone (``yolo_grants``), whichever save fails."""
+        self._ensure_loaded()
+        grants = self._yolo_grants
+        with self._lock:
+            held = entry.yolo_grant if (entry := self._entries.get(session_key)) is not None else None
+        given = grants.give(session_key) if enabled and entry is not None else None
+        revoked = not enabled and grants.revoke(session_key, held)
+
+        def _apply(entry: SessionEntry):
+            changed = enabled or entry.yolo is not enabled or self._state.awaits_db_reconcile  # a restart needs it in the file
+            entry.yolo = enabled  # set even when equal: after an outage start this is the user's word, not the file's
+            entry.yolo_grant = given
+            return bool(changed)
+        try:
+            saved = self._update_entry(session_key, _apply)
+        except Exception as exc:
+            if revoked:
+                logger.warning("gateway.session: /yolo is off for %s, but its route was not saved: %s",
+                               session_key, exc, exc_info=True)
+                return True
+            if enabled:
+                grants.revoke(session_key, held, given)
+                with self._lock:
+                    if (entry := self._entries.get(session_key)) is not None and entry.yolo_grant == given:
+                        entry.yolo = False
+            raise
+        if enabled:
+            grants.revoke(session_key, held, keep=given)
+        return saved
+
+    def yolo_on_is_stored(self) -> bool:
+        """Whether an ON just set outlives a restart: one that only sessions.json has reads as OFF there."""
+        state = self._state
+        return (self._routing_persistence is not None
+                and not state.awaits_db_reconcile and not state.routing_db_sync_pending)
+
     def _update_entry_metadata(self, session_key: str, mutate) -> bool:
         """``_update_entry`` that saves only the key's current row after releasing ``_lock``, as
         ``update_session`` does; that row save leaves the sessions.json mirror as it was, while its

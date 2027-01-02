@@ -167,16 +167,17 @@ async def yolo_config(connection, ref, params, write):
     """Session-scoped /yolo (TUI slash + Shift+Tab, Desktop toggle): this session's approval bypass,
     never HERMES_YOLO_MODE or approvals.mode. A ``--yolo`` launch is seeded first, so revoking it
     here is not re-enabled by the next turn's launch seeding. The write goes through the shared
-    ``approval.yolo.toggle_session_yolo`` contract on the route's persisted copy
+    ``approval.yolo.switch_gateway_yolo`` contract on the route's persisted copy
     (``SessionEntry.yolo``, restored by ``restore_gateway_yolo``), like the messaging
-    ``/yolo``: persisted before the live flip, so an OFF here is not revived by the next turn."""
+    ``/yolo``: persisted before the live flip, so an OFF here is not revived by the next turn. One that
+    could not be stored is refused, so that the client never shows it as done; the session is off then."""
     value = params.get('value')
     if write and value is not None and str(value).strip().lower() not in _YOLO_WORDS:
         raise AuthorityRefusal('invalid_params')
     authorize(connection, ref, params, 'session:control' if write else 'session:read')
     from gateway.session_policy import policy_for_source
     from approval.gate import is_session_yolo_enabled
-    from approval.yolo import restore_gateway_yolo, toggle_session_yolo
+    from approval.yolo import restore_gateway_yolo, switch_gateway_yolo
     live = connection.authority.sessions[ref.session_id]
     runner = connection.authority.runner
     policy = policy_for_source(runner, live.source)
@@ -187,11 +188,15 @@ async def yolo_config(connection, ref, params, write):
     persisted = getattr(entry, 'yolo', False) is True
     enabled = is_session_yolo_enabled(live.route) or persisted
     if write:
-        persist = (lambda on: store.set_session_yolo(live.route, on)) if store is not None else None
+        enabled = not enabled if value is None else _YOLO_WORDS[str(value).strip().lower()]
         # Off the loop: the persist is a routing-store write (thread-safe), as in the messaging /yolo.
-        enabled = await asyncio.to_thread(
-            toggle_session_yolo, live.route, None if value is None else _YOLO_WORDS[str(value).strip().lower()],
-            persisted=persisted, persist=persist)
+        outcome = await asyncio.to_thread(switch_gateway_yolo, live.route, enabled, store)
+        if enabled and outcome != 'saved':
+            await asyncio.to_thread(switch_gateway_yolo, live.route, False, store)
+            raise AuthorityRefusal('storage_unavailable', field='yolo', detail='/yolo is still off: an ON could not be stored')
+        if outcome != 'saved':
+            raise AuthorityRefusal('storage_unavailable', field='yolo',
+                                   detail='/yolo is off, but only until the next gateway restart: this could not be stored')
     return {'key': 'yolo', 'value': '1' if enabled else '0', 'scope': 'session'}
 
 

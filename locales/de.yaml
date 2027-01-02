@@ -709,6 +709,9 @@ gateway:
   yolo:
     disabled: "⚠️ YOLO-Modus für diese Sitzung **AUS** — gefährliche Befehle benötigen eine Genehmigung."
     enabled: "⚡ YOLO-Modus für diese Sitzung **AN** — alle Befehle werden automatisch genehmigt. Mit Vorsicht verwenden."
+    disabled_unsaved: "⚠️ YOLO-Modus für diese Sitzung **AUS**, aber das konnte nicht gespeichert werden: Er ist nur bis zum nächsten Gateway-Neustart aus und kann danach wieder AN sein."
+    enabled_unsaved: "⚡ YOLO-Modus für diese Sitzung **AN**, aber das konnte nicht gespeichert werden: Es gilt nur bis zum nächsten Gateway-Neustart. Bis dahin werden alle Befehle automatisch genehmigt. Mit Vorsicht verwenden."
+    enable_refused: "⚠️ Der YOLO-Modus ist weiterhin **AUS**: Das Einschalten konnte nicht gespeichert werden. Gefährliche Befehle benötigen eine Genehmigung."
     admin_only: "Nur Gateway-Admins können den YOLO-Modus einschalten."
     shared_refused: "Der YOLO-Modus kann in einem geteilten Chat oder Thread nicht eingeschaltet werden — andere Mitglieder würden ihn erben. Nutze eine Direktnachricht."
   shared:

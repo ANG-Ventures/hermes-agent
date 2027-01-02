@@ -639,6 +639,7 @@ class SessionEntry:
     # None means nobody toggled it (new, branched, reset, migrated, cron entries, and every conversation
     # boundary, ``_clear_session_boundary_security_state``), so the session's launch policy applies.
     yolo: Optional[bool] = None
+    yolo_grant: Optional[str] = None  # the record that an ON needs (``yolo_grants``); setting ``yolo`` clears it
 
     # True once the session has completed at least one real model turn.
     # Set on the first update_session(...) call and NEVER reset by
@@ -733,6 +734,7 @@ class SessionEntry:
         object.__setattr__(self, name, value)
         if name == "yolo":
             self.yolo_unconfirmed = False
+            self.yolo_grant = None
         if self.touched is not None:
             self.touched.add(name)
 
@@ -759,6 +761,8 @@ class SessionEntry:
         result.update((name, getattr(self, name)) for name in self._PLAIN_FIELDS)
         # ``yolo`` keeps the pre-tri-state meaning (ON only) for older readers; ``yolo_toggle`` is authoritative.
         result["yolo"], result["yolo_toggle"] = self.yolo is True, self.yolo
+        if self.yolo and self.yolo_grant:
+            result["yolo_grant"] = self.yolo_grant
         result["last_resume_marked_at"] = _iso(self.last_resume_marked_at)
         result["resume_turn_started_at"] = _iso(self.resume_turn_started_at)
         result["active_turn_token"] = self.active_turn_token
@@ -832,6 +836,7 @@ class SessionEntry:
         # Rows written before the tri-state stored a bare ``yolo`` bool where False also meant "never
         # toggled": only their ON is a real toggle; False follows the launch policy, as it did then.
         plain["yolo"] = data["yolo_toggle"] if "yolo_toggle" in data else (True if data.get("yolo") is True else None)
+        plain["yolo_grant"] = data.get("yolo_grant") if plain["yolo"] else None
         transport_profile = data.get("transport_profile")
         return cls(
             session_key=session_key, session_id=session_id,
@@ -1441,6 +1446,8 @@ class SessionStore(
             create_kwargs = self._route_create(
                 decision, session_key, source, now, force_new, observed
             )
+        if observed is not None and observed.yolo_grant and not decision.entry.yolo:
+            self._yolo_grants.revoke(session_key, observed.yolo_grant)  # a reset chat starts without it
         try:
             if decision.needs_save:
                 if decision.metadata_only_save:
@@ -1770,15 +1777,6 @@ class SessionStore(
         self._persist_entry_candidate(session_key, _prepare, _publish)
         return False
 
-    def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
-        """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
-        entry yet or it is unchanged."""
-        def _apply(entry: SessionEntry):
-            changed = entry.yolo is not enabled or self._state.awaits_db_reconcile  # a restart needs it in the file
-            entry.yolo = enabled  # set even when equal: after an outage start this is the user's word, not the file's
-            return changed
-        return self._update_entry(session_key, _apply)
-
     def get_model_override(self, session_key: str) -> Optional[dict[str, str]]:
         """The chat's pinned /model choice, if any."""
         self._ensure_loaded()
@@ -1832,6 +1830,7 @@ class SessionStore(
                     ),
                 )
         self._discard_turn_handoff(session_key)
+        self._yolo_grants.revoke(session_key, old_entry.yolo_grant)  # before the save, which can fail
         if local:
             from gateway.session_local_recovery import reset_local_session
             return reset_local_session(self, old_entry, session_id, now, display_name)
@@ -2052,7 +2051,7 @@ class SessionStore(
                 new_entry, save = self._replace_route_locked(
                     session_key, old_entry, target_session_id, _now(),
                     display_name=old_entry.display_name,
-                    yolo=old_entry.yolo, yolo_unconfirmed=old_entry.yolo_unconfirmed,
+                    yolo=old_entry.yolo, yolo_unconfirmed=old_entry.yolo_unconfirmed, yolo_grant=old_entry.yolo_grant,
                     prompt_pin=(
                         dict(old_entry.prompt_pin)
                         if preserve_prompt_pin and old_entry.prompt_pin is not None else None
@@ -2530,9 +2529,9 @@ class SessionStore(
     def _merge_alias_groups(groups: dict[str, list], entries: dict[str, "SessionEntry"]) -> tuple[int, set]:
         """Collapse ``{canonical: [(key, entry), ...]}`` onto the canonical key in ``entries``.
 
-        Newest routing entry stays primary; the most recently updated pinned
-        entry's model preference survives. The caller persists with the
-        returned ``retired_keys`` so the guard accepts the rewrite.
+        Newest routing entry stays primary; the most recently updated pinned entry's model preference survives.
+        A ``/yolo`` ON needs all of them to agree: nothing says which spelling had the owner's last word.
+        The caller persists with the returned ``retired_keys`` so the guard accepts the rewrite.
         """
         merged = 0
         retired_keys: set = set()
@@ -2547,8 +2546,9 @@ class SessionStore(
             elif origin and origin.chat_type == "dm":
                 origin.thread_id = origin.prospective_thread_id = None
             primary = moved_route(newest, canonical, origin)
-            # Preserve the most recently updated pinned entry when the
-            # newer, accidentally-created session has no preference.
+            if {True} < {entry.yolo for _, entry in aliases if not entry.yolo_unconfirmed}:
+                primary.yolo = False
+            # Preserve the most recently updated pinned entry when the newer, accidentally-created session has none.
             for _, entry in aliases:
                 if entry.model_override_identity or entry._model_override_identity_invalid:
                     if entry is not newest:

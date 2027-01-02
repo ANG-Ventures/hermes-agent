@@ -1495,14 +1495,13 @@ class GatewaySlashCommandsMixin(
         """Handle /yolo — toggle dangerous command approval bypass for this session only. The flag is
         persisted on the routing entry so it survives a gateway restart."""
         from approval.gate import is_session_yolo_enabled
-        from approval.yolo import toggle_session_yolo
+        from approval.yolo import switch_gateway_yolo
         from gateway.slash_access import policy_for_runner_source
         session_key = self._session_key_for_source(event.source)
-        persisted, persist = False, None
+        persisted = False
         if (store := self.session_store) is not None:
             # A first-message /yolo has no routing entry yet; materialize it so the flag has a home.
             persisted = (await self.async_session_store.get_or_create_session(event.source)).yolo is True
-            persist = lambda on: store.set_session_yolo(session_key, on)
         # The direction is decided once and handed to the toggle, so the checks always guard the
         # state actually written: a toggle re-reading the flag after a concurrent turn-off would turn
         # it on unchecked. Only switching ON is gated: OFF is the safe direction, and refusing it
@@ -1520,8 +1519,11 @@ class GatewaySlashCommandsMixin(
                     thread_sessions_per_user=getattr(self.config, "thread_sessions_per_user", False)):
                 return EphemeralReply(t("gateway.yolo.shared_refused"))
         # Off the loop: the persist is a routing-store write (thread-safe, like AsyncSessionStore's calls).
-        await asyncio.to_thread(toggle_session_yolo, session_key, enabled=enable, persist=persist)
-        return EphemeralReply(t("gateway.yolo.enabled" if enable else "gateway.yolo.disabled"))
+        outcome = await asyncio.to_thread(switch_gateway_yolo, session_key, enable, store)
+        if outcome == "refused":
+            return EphemeralReply(t("gateway.yolo.enable_refused"))
+        said = "gateway.yolo.enabled" if enable else "gateway.yolo.disabled"
+        return EphemeralReply(t(said if outcome == "saved" else f"{said}_unsaved"))
 
     async def _handle_verbose_command(self, event: MessageEvent) -> str:
         """Handle /verbose — cycle tool progress display mode (off → new → all → verbose → log) per

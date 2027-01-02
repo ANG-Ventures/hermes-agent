@@ -709,6 +709,9 @@ gateway:
   yolo:
     disabled: "⚠️ 本会话 YOLO 模式 **已关闭** — 危险命令将需要批准。"
     enabled: "⚡ 本会话 YOLO 模式 **已开启** — 所有命令自动批准。请谨慎使用。"
+    disabled_unsaved: "⚠️ 本会话 YOLO 模式 **已关闭**，但未能保存：仅在网关下次重启前保持关闭，重启后可能再次开启。"
+    enabled_unsaved: "⚡ 本会话 YOLO 模式 **已开启**，但未能保存：仅在网关下次重启前有效。在此之前所有命令自动批准。请谨慎使用。"
+    enable_refused: "⚠️ YOLO 模式仍为 **关闭**：开启操作未能保存。危险命令将需要批准。"
     admin_only: "只有网关管理员可以开启 YOLO 模式。"
     shared_refused: "不能在共享聊天或话题中开启 YOLO 模式——其他成员也会继承它。请使用私信。"
   shared:

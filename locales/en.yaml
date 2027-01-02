@@ -713,6 +713,9 @@ gateway:
   yolo:
     disabled: "⚠️ YOLO mode **OFF** for this session — dangerous commands will require approval."
     enabled: "⚡ YOLO mode **ON** for this session — all commands auto-approved. Use with caution."
+    disabled_unsaved: "⚠️ YOLO mode **OFF** for this session, but this could not be saved: it is off only until the next gateway restart and may be ON again after it."
+    enabled_unsaved: "⚡ YOLO mode **ON** for this session, but this could not be saved: it lasts only until the next gateway restart. All commands auto-approved until then. Use with caution."
+    enable_refused: "⚠️ YOLO mode is still **OFF**: turning it on could not be saved. Dangerous commands will require approval."
     admin_only: "Only gateway admins can turn on YOLO mode."
     shared_refused: "YOLO mode can't be turned on in a shared chat or thread — other members would inherit it. Use a DM."
   shared:

@@ -17,7 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
 from utils import file_signature
 
-from gateway.session_routing_state import README, RESUME_RESET, SessionStoreHost, file_version, reconciled_route, write_routing_file
+from gateway.session_routing_state import README, RESUME_RESET, SessionStoreHost, file_version, read_routing_file, reconciled_route, write_routing_file
 from hermes_cli import conversations, record_switch
 from hermes_cli.conversations import Installed, Moved, Renamed, Route, Transition
 from hermes_constants import profile_name_for_home
@@ -1159,6 +1159,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             return False
         try:
             for key, entry_json in store.routing.load_routing_entries(routing_scope=self._routing_scope()).items():
+                entry_json = self._state.owners_row(entry_json, self._yolo_grants)
                 entry = self._routing_entry_from_json(key, entry_json)
                 if entry is not None:
                     entries[key] = entry
@@ -1329,10 +1330,11 @@ class SessionPersistenceMixin(SessionStoreHost):
         if not sessions_file.exists():
             return retired
         try:
-            raw = sessions_file.read_bytes()
             file = self._routing_file
-            file.loaded = file.on_disk = file_version(raw)
-            data = json.loads(raw.decode("utf-8-sig"))
+            file.loaded, data = read_routing_file(sessions_file)
+            file.on_disk = file.loaded
+            if data is None:
+                return self._state.doubt_loaded(entries, held)
             self._note_file_only_routes(data, in_db, db_read=db_loaded)
             finished = self._loaded_a_finished_file()
             if db_loaded and finished:
@@ -1562,7 +1564,7 @@ class SessionPersistenceMixin(SessionStoreHost):
         """Whether a merge of *durable_rows* leaves state.db owing a full save: the index differs from them, or
         sessions.json was written since the load, and only a save records that version as finished. Lock held."""
         file = self._routing_file
-        return file.on_disk != file.loaded or self._routing_data_locked() != durable_rows
+        return self._state.file_unread or file.on_disk != file.loaded or self._routing_data_locked() != durable_rows
 
     def _snapshot_routing_locked(self) -> tuple[dict[str, Any], int]:
         """Capture immutable routing data and a monotonic generation."""
@@ -1649,7 +1651,7 @@ class SessionPersistenceMixin(SessionStoreHost):
             # the next start imports them again.
             retires_mirror = bool(retired_keys) and (self.sessions_dir / "sessions.json").exists()
             while True:
-                write_mirror = getattr(self, "_write_sessions_json", False) or not db_saved or retires_mirror
+                write_mirror = getattr(self, "_write_sessions_json", False) or not db_saved or retires_mirror or state.file_unread
                 # A route published while the replace or the mirror write ran is newer than both:
                 # write it back over them, as ``_save_entry`` does after its UPSERT.
                 late = {key: fence for key, fence in list(state.key_persistence_fences.items())
@@ -1787,7 +1789,7 @@ class SessionPersistenceMixin(SessionStoreHost):
                 raise OSError("Session routing file is locked by another writer")
             try:
                 path = self.sessions_dir / "sessions.json"
-                existing = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+                existing = read_routing_file(path)[1] or {}  # one that cannot be read is replaced
                 assert_unique_routing_entries(data, existing, retired_keys=owed)
                 version = write_routing_file(path, {README: _SESSIONS_JSON_README, **data})
                 owed.clear()

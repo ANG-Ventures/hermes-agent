@@ -532,6 +532,7 @@ class SessionRecoveryMixin(SessionStoreHost):
         tips = {sid: self._compression_tip_for_session_id(sid, session_key=key) or sid for sid, key in live.items()}
         self._state.slack_tips = tips
         for key, raw in durable.items():
+            raw = self._state.owners_row(raw, self._yolo_grants)
             if (data := _json_object(raw)) is not None and not isinstance(data.get("origin"), (dict, type(None))):
                 logger.warning("gateway.session: the origin of routing row %r is no object; the row is not moved by it", key)
                 raw = json.dumps({**data, "origin": None})
