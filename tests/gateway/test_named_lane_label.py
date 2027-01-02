@@ -43,9 +43,48 @@ async def test_a_gateway_turn_on_a_named_lane_shows_and_records_its_name(monkeyp
         entry = next(iter(boot.runner.session_store._entries.values()))
         row = session_row(store, entry.session_id)
         agent = boot.runner._cached_agent_for(entry.session_key)
-    assert boot.replies[-1].rpartition("\n\n")[2] == f"{LANE}/{MODEL}", boot.replies
+        answer = boot.replies[-1]
+        await boot.deliver("/status", message_id="2")
+    assert f"`{MODEL}` ({LANE})" in boot.replies[-1], boot.replies
+    assert answer.rpartition("\n\n")[2] == f"{LANE}/{MODEL}", boot.replies
     assert (row["billing_provider"], row["billing_base_url"]) == (LANE, agent.base_url)
     assert agent.provider == "custom"  # the dispatch is what it was: only the label and the record changed
+
+
+@pytest.mark.asyncio
+async def test_status_names_the_lane_from_the_profile_that_serves_the_chat(monkeypatch, tmp_path):
+    """The launch profile calls the same relay something else; the chat's own profile decides the name."""
+    from tests.gateway.test_status_command import _make_event
+    from tests.gateway.test_status_model_truth import _runner_with_old_usage
+
+    url = "http://127.0.0.1:18818"
+    home = tmp_path / ".hermes"
+    secondary = home / "profiles" / "secondary"
+    secondary.mkdir(parents=True)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(gateway_run, "_hermes_home", home)
+    _config(home, url, ("launch-lane",))
+    _config(secondary, url)
+    runner, db = _runner_with_old_usage(tmp_path)
+    runner.config.multiplex_profiles = True
+    agent = SimpleNamespace(model=MODEL, provider="custom", requested_provider=LANE, base_url=url, api_key="k",
+                            context_compressor=None)
+    monkeypatch.setattr(runner, "_cached_agent_for", lambda _key: agent)
+    routes = []
+
+    async def window(_source, _model, route=None):
+        routes.append(route)
+
+    monkeypatch.setattr(runner, "_resolve_route_context", window)
+    event = _make_event("/status")
+    event.source.profile = "secondary"
+    try:
+        out = await runner._handle_status_command(event)
+    finally:
+        db.close()
+    assert f"`{MODEL}` ({LANE})" in out, out
+    assert routes[0]["provider"] == "custom"  # the context-window lookup still gets the dispatch provider
 
 
 def test_the_desktop_footer_names_the_lane(monkeypatch, tmp_path):

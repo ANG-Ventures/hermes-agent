@@ -321,6 +321,33 @@ def test_a_renamed_board_keeps_its_spent_retries(request):
     assert set(fresh.claims()) == {first["key"], second["key"], here["key"], third["key"]}
 
 
+def test_a_resumed_old_import_keeps_a_named_boards_spent_retries(request):
+    """Older code marked a board after its claims alone. Interrupted before ``default``, it left a mark without budgets."""
+    import json
+    from gateway.kanban_watchers_notifier import claimant_id
+    from tests.hermes_cli.kanban_records_board import switch
+    from hermes_cli import kanban_wakes as wakes
+
+    board = request.getfixturevalue("rig")
+    tid = _named_board("ops")
+    switch(board.home, owed_wakes="off")
+    claim = _claim_on(board, "ops", tid)
+    assert bw.BoomerangWakeState().claim(claim["key"], claim)
+    assert bw.BoomerangWakeState().bump_retry(tid) == 1
+    old = dict(profile="default", boot=claimant_id(), importing=True)
+    wakes.gateway_op("boom_write", "ops", **old,
+                     changes=[[tid, 1, None, dict(claim=dict(claim), handbacks={}, dead_letters={}, attempts=1)]])
+    assert wakes.gateway_op("boom_read", "ops", profile="default")[2] is None
+    assert wakes.gateway_op("boom_read", "default", profile="default") is None
+    switch(board.home, owed_wakes="on")
+    for _ in range(2):   # the import, and a start after it
+        state = bw.BoomerangWakeState()
+        assert state.retries(tid) == 1 and set(state.claims()) == {claim["key"]}
+        assert json.loads(state.path.read_text())["retries"] == {tid: 1}
+    wakes.gateway_op("boom_write", "ops", **old, changes=[], budgets={})   # a resumed import only fills a gap
+    assert bw.BoomerangWakeState().retries(tid) == 1
+
+
 def _retire_report(board, slug, tid, did="kept"):
     """An undelivered report whose card is then deleted."""
     from hermes_cli import kanban_db as kb, kanban_db_connect as db

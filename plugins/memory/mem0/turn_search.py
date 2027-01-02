@@ -6,6 +6,7 @@ import contextvars
 import logging
 import math
 import os
+import socket
 import threading
 import time
 from typing import Any, Callable, Iterator, Optional
@@ -25,10 +26,18 @@ _LATE_JOIN_WAITS_S = (0.0, 5.0, 15.0, 30.0)
 _LATE_SEARCH_S = 30.0
 _LATE_POLL_S = 0.25   # how soon a join that waits for its own search sees that the turn has ended
 _LATE_JOINS = threading.BoundedSemaphore(4)   # at once in this process, so a hung store holds no more threads than that
+_LATE_CONNECT_S = 1.0   # no one can shut a socket that is still connecting (add() gets it after), so a late one is given no longer
 LATE_JOIN_LABEL = "(Recalled for the user's last message above; it arrived after that turn had begun.)"
 
 # The turn search whose worker thread this is, so the HTTP layer can stamp its exchange. Unset everywhere else.
 EXCHANGE: contextvars.ContextVar[Optional[_TurnSearch]] = contextvars.ContextVar("mem0_turn_exchange", default=None)
+
+# The end of the turn a late search runs for, in that search's own thread. Unset everywhere else.
+_TURN_ENDED: contextvars.ContextVar[Optional[threading.Event]] = contextvars.ContextVar("mem0_turn_ended", default=None)
+
+
+class TurnEnded(TimeoutError):
+    """A late search was stopped because its turn is over: no fault of the store."""
 
 
 class _TurnSearch:
@@ -142,6 +151,7 @@ class _TurnSearch:
 
     def _join_late(self, deliver: Callable[[str], bool], ended: threading.Event) -> None:
         handed = False
+        _TURN_ENDED.set(ended)   # this thread's own context: it ends with the thread
         try:
             # Whole entries, never lines: an entry's later lines say nothing without its first.
             had = set() if self.missed else set(self.rows)
@@ -183,6 +193,34 @@ class MarksSent:
 def mark_received() -> None:
     if (handle := EXCHANGE.get()) is not None:
         handle.received = time.monotonic()
+
+
+def connect(address: Any, timeout: float, *args: Any) -> socket.socket:
+    """socket.create_connection for a request with a deadline."""
+    if _TURN_ENDED.get() is None:
+        return socket.create_connection(address, timeout, *args)
+    sock = socket.create_connection(address, min(timeout, _LATE_CONNECT_S), *args)
+    sock.settimeout(timeout)
+    return sock
+
+
+def stop_with_turn(watch: Any) -> Any:
+    """``watch`` (a _RequestDeadline), which for a late search also fires when the turn ends."""
+    ended = _TURN_ENDED.get()
+    if ended is not None:
+        def follow() -> None:
+            while not watch._finished:
+                if ended.wait(_LATE_POLL_S):
+                    watch._fire()
+                    return
+        spawn_context_thread(follow, name="mem0-late-stop").start()
+    return watch
+
+
+def deadline_passed() -> TimeoutError:
+    """What a request whose sockets were shut raises."""
+    ended = _TURN_ENDED.get()
+    return TurnEnded("the turn has ended") if ended is not None and ended.is_set() else TimeoutError("request deadline passed")
 
 
 def host_load() -> str:
