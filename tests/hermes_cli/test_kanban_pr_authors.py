@@ -218,3 +218,135 @@ def test_undo_takes_only_the_rebuilt_authors_back(conn):
     assert krp.own_work(conn, old) == [PR]
     assert _cli("--board", "default", "records", "rebuild", "--undo", "--apply") == 0
     assert krp.own_work(conn, old) == [] and krp.own_work(conn, new) == [OTHER]
+
+
+# --- what has to hold before records.prs goes to "on" --------------------------------------------------------------------
+
+REBUILD = ("--board", "default", "records", "rebuild")
+MODES = pytest.mark.parametrize("mode", ["off", "on"])
+
+
+def _card(conn, metadata):
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    _run(conn, tid, "worker", metadata)
+    return tid
+
+
+def _stamp_only(conn, tid):
+    conn.execute("DELETE FROM card_prs")
+    krp._link(conn, tid, krp._one_ref(PR), role=krp.WORKS_ON, source="stamp")
+
+
+def _old_edit(conn, tid, metadata):
+    """An edit by a process from before the author rows."""
+    conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = ?", (metadata and json.dumps(metadata), tid))
+
+
+def _refused(conn, tid, *candidates):
+    return grants.authored_pr_keys(conn, ["worker"], task_id=tid, candidates=candidates)
+
+
+def _rows(conn, table="pr_authors"):
+    return [tuple(r) for r in conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2, 3")]
+
+
+@MODES
+@pytest.mark.parametrize("metadata", [{"pr_url": PR}, {"pr": PR}, {"auto_routed_open_prs": [PR]}])
+def test_a_board_not_rebuilt_yet_still_refuses_the_worker_s_own_pr(home, conn, metadata, mode):
+    tid = _card(conn, metadata)
+    _stamp_only(conn, tid)
+    conn.execute("DELETE FROM pr_authors")
+    _mode(home, mode)
+    assert _refused(conn, tid) == {PR} == _refused(conn, None, PR) and not _refused(conn, None, OTHER)
+    assert _cli(*REBUILD, "--apply") == 0
+    assert _refused(conn, tid) == {PR}
+
+
+@MODES
+def test_undo_is_refused_while_the_switch_is_on(home, conn, mode):
+    tid = _card(conn, {"pr_url": PR})
+    _stamp_only(conn, tid)
+    conn.execute("DELETE FROM pr_authors")
+    assert _cli(*REBUILD, "--apply") == 0
+    before = _rows(conn), _rows(conn, "card_prs")
+    _mode(home, mode)
+    assert _cli(*REBUILD, "--undo", "--apply") == (mode == "on")
+    assert ((_rows(conn), _rows(conn, "card_prs")) == before) is (mode == "on")
+    assert _refused(conn, tid) == {PR}
+
+
+@MODES
+@pytest.mark.parametrize("handed_back_again", [False, True])
+def test_a_mistake_hides_only_the_link_it_ended(home, conn, mode, handed_back_again):
+    tid = _card(conn, {"pr_url": PR})
+    conn.execute("UPDATE card_prs SET ended_at = 1, end_reason = 'mistake'")
+    krp._link(conn, tid, krp._one_ref(PR), role=krp.WORKS_ON, source="stamp")
+    if handed_back_again:
+        _run(conn, tid, "worker", {"pr_url": PR})
+        conn.execute("UPDATE card_prs SET role = 'works_on', source = 'rebuilt' WHERE ended_at IS NULL")
+    _mode(home, mode)
+    assert _refused(conn, tid, PR) == {PR}
+
+
+@MODES
+@pytest.mark.parametrize("first, then, own", [
+    ({"pr_url": PR}, {"note": "none"}, []), ({"own_prs": [PR, OTHER]}, {"own_prs": [OTHER]}, [OTHER]),
+    ({"pr": PR}, {"pr_url": PR}, [PR]), ({"pr_url": PR}, {"pr": PR}, []), ({"pr": PR}, {"pr": OTHER}, [])])
+def test_a_rebuild_follows_the_edit_of_an_older_process(home, conn, first, then, own, mode):
+    tid = _card(conn, first)
+    before = _rows(conn), _rows(conn, "card_prs")
+    _old_edit(conn, tid, then)
+    assert _cli(*REBUILD, "--check") == 1
+    for _ in range(2):   # the second changes nothing, also not what an undo goes back to
+        assert _cli(*REBUILD, "--apply") == 0 and _cli(*REBUILD, "--check") == 0
+    _mode(home, mode)
+    assert op.own_work(conn, tid) == own
+    assert _refused(conn, tid, PR, OTHER) == set(op.recorded_pr_refs(then))
+    _mode(home, "off")
+    assert _cli(*REBUILD, "--undo", "--apply") == 0
+    assert (_rows(conn), _rows(conn, "card_prs")) == before
+
+
+def test_undo_goes_back_to_before_every_rebuild_and_leaves_a_later_edit(conn):
+    tid = _card(conn, {"pr_url": PR})
+    before = _rows(conn)
+    for metadata in ({"pr_url": OTHER}, {"note": "none"}, {"own_prs": [PR, OTHER]}):
+        _old_edit(conn, tid, metadata)
+        assert _cli(*REBUILD, "--apply") == 0
+    assert _cli(*REBUILD, "--undo", "--apply") == 0 and _rows(conn) == before
+    _old_edit(conn, tid, {"pr_url": OTHER})
+    assert _cli(*REBUILD, "--apply") == 0
+    assert kb.edit_task(conn, tid, result="r", metadata={"pr_url": f"{REPO}#13"})
+    assert _cli(*REBUILD, "--undo", "--apply") == 0 and krp.own_work(conn, tid) == [f"{REPO}#13"]
+
+
+@pytest.mark.parametrize("metadata", [None, "{cut off", "[]"])
+def test_a_run_without_readable_metadata_keeps_its_rows(conn, metadata):
+    tid = _card(conn, {"pr_url": PR})
+    conn.execute("UPDATE task_runs SET metadata = ?", (metadata,))
+    before = _rows(conn)
+    assert _cli(*REBUILD, "--check") == 0 == _cli(*REBUILD, "--apply")
+    assert _rows(conn) == before and krp.own_work(conn, tid) == [PR]
+
+
+def test_the_pr_an_old_edit_gave_up_goes_to_the_card_that_had_claimed_it_too(conn, monkeypatch):
+    monkeypatch.setattr(op, "query_pr_state", lambda repo, number: {"state": "OPEN"})
+    first, second = _card(conn, {"pr_url": PR}), _card(conn, {"pr_url": PR})
+    before = _rows(conn, "card_prs")
+    _old_edit(conn, first, {"note": "none"})
+    assert _cli(*REBUILD, "--apply") == 0 == _cli(*REBUILD, "--check")
+    assert [(r.task_id, r.role) for r in krp.cards_for_pr(REPO, 11)] == [(second, krp.IMPLEMENTS)]
+    assert _cli(*REBUILD, "--undo", "--apply") == 0 and _rows(conn, "card_prs") == before
+
+
+def test_undo_takes_back_the_cycle_of_a_review_that_was_sent_back(conn):
+    """Prism 7c1ee8c42afb."""
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    with rec.older_writers():
+        assert kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="s", reviewer="human:one", force=True)
+        assert kb.request_changes(conn, tid, reason="fix", claimer="apollo", operator="Apollo: rework")[0]
+    conn.execute("DELETE FROM review_cycles")
+    assert _cli(*REBUILD, "--apply") == 0
+    assert [r[0] for r in conn.execute("SELECT outcome FROM review_cycles")] == ["changes_requested"]
+    assert _cli(*REBUILD, "--undo", "--apply") == 0 and not _rows(conn, "review_cycles")

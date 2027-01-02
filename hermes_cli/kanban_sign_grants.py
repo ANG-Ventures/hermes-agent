@@ -214,8 +214,10 @@ def _row_authored(conn, profiles, task_id, candidates):
     for key in asked:
         rows.extend(prs.cards_for_pr(*key, open_only=False, conn=conn))
     # A run that handed the PR back is its author, whatever the card's link to it says now. Only a correction that calls
-    # the link a mistake takes that away.
-    mistakes = {(row.task_id, row.repo, row.number) for row in rows if row.end_reason == "mistake"}
+    # the link a mistake takes that away, and only while the card has no other link to the PR.
+    links = {wrong: {(row.task_id, row.repo, row.number) for row in rows if (row.end_reason == "mistake") is wrong}
+             for wrong in (True, False)}
+    mistakes = links[True] - links[False]
     out = {f"{repo}#{number}" for card, repo, number in prs.authored(conn, profiles, task_id, asked)
            if (card, repo, number) not in mistakes}
     for row in rows:

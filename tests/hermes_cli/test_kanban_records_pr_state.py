@@ -1470,6 +1470,7 @@ def test_undo_leaves_a_stack_line_said_again_after_the_rebuild(home, monkeypatch
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
         boards.switch(home, links='on', prs='on')
         kb.add_comment(c, tid, 'builder', line, run_id=run)
+        boards.switch(home, links='on', prs='off')   # --undo is refused while prs is on
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
         rows = [tuple(r) for r in c.execute('SELECT proof, to_head, ended_at FROM pr_links')]
         assert rows == [('worker_run', None if explicit else SHA, None)]
@@ -1581,6 +1582,7 @@ def test_a_wait_ended_by_hand_stays_ended_until_it_is_said_again(home, monkeypat
         assert cli('link-end', PR, f'{REPO}#7') == 0
         assert not _live(c)
         if rebuilt:
+            boards.switch(home, links='on', prs='off')   # --undo is refused while prs is on
             assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
         assert prs._cli('--board', 'default', 'records', 'rebuild', '--apply') == 0
         _give(tid, 20)
@@ -1638,6 +1640,7 @@ def test_a_worker_does_not_end_a_wait_the_operator_declared_too(home, monkeypatc
         assert cli('link-end', PR, f'{REPO}#7') != 0
         assert _live(c) == [(11, 7)]
         if rebuilt:   # the worker's line is live work, so the undo leaves it
+            boards.switch(home, links='on', prs='off')   # --undo is refused while prs is on
             assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
             assert _live(c) == [(11, 7)]
 
@@ -1668,6 +1671,7 @@ def test_a_rebuilt_wait_stays_the_operators_when_the_registry_changes(home, monk
             registry.write_text('{')
         monkeypatch.setattr(kanban_actors, '_KEPT', {})
         if undo:
+            boards.switch(home, links='on', prs='off')   # --undo is refused while prs is on
             assert prs._cli('--board', 'default', 'records', 'rebuild', '--undo', '--apply') == 0
             assert not _links(c)
             return

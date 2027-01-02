@@ -74,10 +74,10 @@ def setup_parser(sub):
     parser.add_argument('--apply', action='store_true', help='Commit the records (default: preview only)')
     parser.add_argument('--undo', action='store_true',
                         help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay. '
-                             'Refused while records.reviews is on')
+                             'Refused while records.reviews or records.prs is on')
     parser.add_argument('--check', action='store_true',
                         help='Only count what a rebuild would still write, without asking GitHub. Exit 1 while a row of '
-                             f"{', '.join(_MANDATORY_TABLES)} is missing, or a card's review, ruling or PR would be lost: until it "
+                             f"{', '.join(_MANDATORY_TABLES)} is missing or a pr_authors row is out of date, or a card's review, ruling or PR would be lost: until it "
                              'is 0 on every board, records.prs, reviews and decisions may not go to on')
     parser.add_argument('--into', type=Path, help='Replay with original proof on an existing offline copy only')
     parser.set_defaults(records_run=_command)
@@ -161,6 +161,16 @@ def _delete(c, table, where):
         yield
 
 
+def _undo_authors(c):
+    """Steps. Before the rebuilt rows go: what an earlier rebuild had written can be among the old ones."""
+    for run, was, wrote in c.execute("SELECT row_id,was,wrote FROM records_rebuilt WHERE tab='pr_authors'").fetchall():
+        old = json.loads(was)   # else an edit has written the run's rows since, or the card is deleted
+        if old and _run_authors(c, run) == wrote and c.execute('SELECT 1 FROM tasks WHERE id=?', (old[0]['task_id'],)).fetchone():
+            c.execute('DELETE FROM pr_authors WHERE run_id=?', (run,))
+            c.executemany(f"INSERT INTO pr_authors({','.join(old[0])}) VALUES({','.join(f':{k}' for k in old[0])})", old)
+        yield
+
+
 def _undo(c, links):
     """Steps, for :func:`_batches`. ``links``: the schema whose ``pr_links`` the board writes to.
     The list of what to undo goes last, so an interrupted undo can run again."""
@@ -185,6 +195,7 @@ def _undo(c, links):
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
                   (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
+    yield from _undo_authors(c)
     for table in ('pr_authors', 'review_steps'):
         yield from _delete(c, table, "source='rebuilt'")
     yield from _delete(c, f'{links}.pr_links', f"proof IN {state.REBUILT} AND id {noted('pr_links')[:-1]} AND was IS NULL)")
@@ -1005,15 +1016,44 @@ def restored(c, cid, *, actor_proof=None, links=True, indent='', machine=False, 
              machine=machine, verdict_proof=verdict_proof)
 
 
-def _authors(c, scope):
-    """Steps. Every run says itself what it handed back, so GitHub is not asked."""
-    from hermes_cli import kanban_db as kb
+def _run_authors(c, run):
+    return json.dumps([dict(r) for r in c.execute('SELECT * FROM pr_authors WHERE run_id=? ORDER BY repo,number', (run,))])
 
-    for run, tid, profile, said, at in c.execute(
-            'SELECT r.id,r.task_id,r.profile,r.metadata,coalesce(r.ended_at,r.started_at,0) FROM task_runs r '
-            f"JOIN tasks t ON t.id=r.task_id WHERE {scope} AND r.metadata IS NOT NULL").fetchall():
-        prs.write_authors(c, run, tid, profile, kb._json_dict(said), source='rebuilt', at=at)   # adds what is missing
+
+def _authors(c, scope):
+    """Steps. Every run says itself what it handed back, so GitHub is not asked. An older process can edit a hand-back
+    that has its rows: the metadata counts. A run whose metadata is gone or unreadable keeps its rows."""
+    for (run,) in c.execute('SELECT r.id FROM task_runs r JOIN tasks t ON t.id=r.task_id '
+                            f'WHERE {scope} AND r.metadata IS NOT NULL').fetchall():
+        # Read again: the board goes on between two batches.
+        row = c.execute('SELECT task_id,profile,metadata,coalesce(ended_at,started_at,0) FROM task_runs WHERE id=?', (run,)).fetchone()
+        try:
+            said = json.loads(row[2])
+        except (TypeError, ValueError):   # the run is gone, or its metadata
+            continue
+        if isinstance(said, dict):
+            _run_says(c, run, *row, said)
         yield
+
+
+def _run_says(c, run, tid, profile, _, at, said):
+    was, says = _run_authors(c, run), prs.authors_of(said)
+    wrong = [(r['repo'], r['number']) for r in json.loads(was) if says.get((r['repo'], r['number'])) != bool(r['own'])]
+    c.executemany('DELETE FROM pr_authors WHERE run_id=? AND repo=? AND number=?', [(run, *key) for key in wrong])
+    prs.write_authors(c, run, tid, profile, said, source='rebuilt', at=at)
+    now = _run_authors(c, run)
+    if now == was:
+        return
+    noted = c.execute("SELECT was,wrote FROM records_rebuilt WHERE tab='pr_authors' AND row_id=?", (run,)).fetchone()
+    if noted or was != '[]':   # an undo needs no note to delete a rebuilt row
+        c.execute("INSERT OR REPLACE INTO records_rebuilt VALUES('pr_authors',?,?,?)",
+                  (run, noted[0] if noted and noted[1] == was else was, now))
+    gone = [key for key in wrong if key not in says]
+    for key in set(gone) - prs.named_by_card(c, tid) if gone else ():   # as the edit itself would have left the links
+        for link in prs.links_of_run(c, tid, key, run):
+            _change(c, link, ended_at=int(time.time()), end_reason='mistake')
+        if later := prs.heir(c, tid, key):
+            _change(c, later, role=prs.IMPLEMENTS, created_at=int(time.time()))
 
 
 def _fill(c, scope, states, copy, local, apply):
@@ -1178,6 +1218,8 @@ def _check(c, board, scope, copy):
     unknown = _to_ask(c, scope)
     owed = _fill(c, scope, dict.fromkeys(unknown, {'state': 'OPEN'}), copy, True, False)
     missing = {table: (rows(table) - before[table]).total() for table in _MANDATORY_TABLES}
+    authors = rows('pr_authors')   # a row that goes or changes counts too, once: (run, repo, number) is its key
+    missing['pr_authors'] = len({row[:3] for row in (authors - before['pr_authors']) + (before['pr_authors'] - authors)})
     print(f'{board}: ' + ', '.join(f'{table} {n}' for table, n in missing.items())
           + f"; pull requests to ask GitHub about {len(unknown)}; reviews to unblock first {len(owed['lost'])}")
     unusable, unsettled = _unusable(c), _unsettled(c, scope)
@@ -1224,9 +1266,10 @@ def _command(args):
             path = kb.kanban_db_path(board=board).resolve(strict=True)
             if args.undo:
                 rec._switch_boards(args, 'reviews')   # refuses a pinned board of another home: its switch is not read here
-                if record_switch.mode('reviews', fresh=True) == 'on':
-                    raise ValueError("records.reviews is on and reads the steps and cycles that --undo deletes: "
-                                     "set it to 'off' first; nothing written")
+                for name, reads in (('reviews', 'steps and cycles'), ('prs', 'authors and links')):
+                    if record_switch.mode(name, fresh=True) == 'on':
+                        raise ValueError(f"records.{name} is on and reads the {reads} that --undo deletes: "
+                                         "set it to 'off' first; nothing written")
         default = None if copy or board == kb.DEFAULT_BOARD else kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD)
         if default:
             try:

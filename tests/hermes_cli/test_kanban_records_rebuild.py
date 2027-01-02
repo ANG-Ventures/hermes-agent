@@ -961,7 +961,7 @@ def test_undo_keeps_what_live_work_did_to_a_row_it_changed(board, monkeypatch, l
     elif live == 'in place':
         c.execute("UPDATE card_prs SET role='works_on',source='verb',run_id=7")
     else:
-        boards.switch(kb.kanban_home(), prs='on')
+        boards.switch(kb.kanban_home(), prs='shadow')   # --undo is refused while it is on
         prs.record_handback(c, tid, {'own_prs': [OLD]}, run_id=None, superseded=[PR])
         c.execute('DELETE FROM card_prs WHERE number=12')
     assert rebuild('--undo', '--apply') == 0
@@ -1738,7 +1738,7 @@ def test_rebuild_keeps_an_explicit_line_after_it_ended_the_inferred_link(board):
 
 def test_undo_leaves_a_link_declared_after_the_rebuild(board, tmp_path):
     c, tid = board
-    boards.switch(tmp_path / '.hermes', links='on', prs='on')
+    boards.switch(tmp_path / '.hermes', links='on', prs='shadow')   # --undo is refused while prs is on
     _explicit(c, tid)
     before = [tuple(r) for r in c.execute('SELECT * FROM pr_links')]
     assert rebuild('--apply') == 0

@@ -1887,7 +1887,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 continue
             if unread:   # finish accounting for all killed workers before surfacing the failed read
                 read_error, error = unread, f"{error}; handback records unreadable: {unread}"
-        with _krec.one_card(conn, tid, "runtime limit") as step, _kb.write_txn(conn):
+        with _kb._krp.timeout_step(conn, tid, "runtime limit") as step, _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
             if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
@@ -2634,7 +2634,7 @@ def detect_crashed_workers(
             "SELECT id, card_kind, worker_pid, claim_lock, started_at, assignee, current_run_id, "
             "       last_heartbeat_at "
             "FROM tasks "
-            "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            f"WHERE status = 'running' AND worker_pid IS NOT NULL AND {_kb._krp.NO_TIMEOUT_PENDING}", (int(time.time()),)
         ).fetchall()
         host_prefix = f"{_kb._claimer_id().split(':', 1)[0]}:"
         # Evidence of an owner-run attempt (upstream ``kanban.run``). A worker this dispatcher

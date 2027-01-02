@@ -14,8 +14,9 @@ import argparse
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
 from hermes_cli import kanban_records as rec
 
@@ -191,6 +192,34 @@ def record_handback(conn: sqlite3.Connection, task_id: str, metadata: Optional[d
     _link_declared(conn, task_id)
 
 
+def _named(metadata: Optional[dict]) -> set:
+    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs
+
+    return {_key(ref.repo, ref.number) for ref in extract_pr_refs(*recorded_pr_refs(metadata))}
+
+
+def named_by_card(conn: sqlite3.Connection, task_id: str) -> set:
+    """Every PR that a run of the card still names."""
+    from hermes_cli import kanban_db as kb
+
+    return {key for run in kb.list_runs(conn, task_id) for key in _named(run.metadata)}
+
+
+def links_of_run(conn: sqlite3.Connection, task_id: str, key: tuple[str, int], run_id: int) -> list:
+    """The card's links to a PR that stand on the run's hand-back alone: when it does not name the PR, they are a mistake."""
+    return conn.execute("SELECT * FROM card_prs WHERE task_id = ? AND repo = ? AND number = ? "
+                        "AND source IN ('handback', 'rebuilt') AND (run_id IS NULL OR run_id = ?) "
+                        "AND (ended_at IS NULL OR end_reason = 'merged')", (task_id, *key, run_id)).fetchall()
+
+
+def heir(conn: sqlite3.Connection, task_id: str, key: tuple[str, int]) -> Optional[sqlite3.Row]:
+    """The link that implements a PR nobody implements now that ``task_id`` never had it. Only a claim that lost to
+    another card's is a hand-back or an opened PR with the role works_on."""
+    return None if _implementer(conn, *key) else conn.execute(
+        "SELECT * FROM card_prs WHERE repo = ? AND number = ? AND role = 'works_on' AND ended_at IS NULL "
+        "AND task_id != ? AND source IN ('handback', 'opened') ORDER BY id LIMIT 1", (*key, task_id)).fetchone()
+
+
 def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], metadata: Optional[dict], *,
                   run_id: int) -> None:
     """An operator replaced the metadata ``was`` of the finished run. A PR that only it named was never the card's: its
@@ -198,27 +227,15 @@ def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], m
     hand, the PR's own branch or another run stands behind stays."""
     if metadata is None:   # the author rows can know more than what is left of the metadata
         return
-    from hermes_cli import kanban_db as kb
-
     given: list[str] = []
 
     def rows() -> None:
-        from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs
-
-        def named(said) -> set:
-            return {_key(ref.repo, ref.number) for ref in extract_pr_refs(*recorded_pr_refs(said))}
-
-        for repo, number in named(was) - {key for run in kb.list_runs(conn, task_id) for key in named(run.metadata)}:
-            conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'mistake' WHERE task_id = ? AND repo = ? AND number = ? "
-                         "AND source IN ('handback', 'rebuilt') AND (run_id IS NULL OR run_id = ?) "
-                         "AND (ended_at IS NULL OR end_reason = 'merged')", (int(time.time()), task_id, repo, number, run_id))
-            # Only a claim that lost to another card's is a hand-back or an opened PR with the role works_on.
-            heir = _implementer(conn, repo, number) is None and conn.execute(
-                "SELECT id, task_id FROM card_prs WHERE repo = ? AND number = ? AND role = 'works_on' AND ended_at IS NULL "
-                "AND task_id != ? AND source IN ('handback', 'opened') ORDER BY id LIMIT 1", (repo, number, task_id)).fetchone()
-            if heir:
-                conn.execute("UPDATE card_prs SET role = 'implements', created_at = ? WHERE id = ?", (int(time.time()), heir[0]))
-                given.append(heir[1])
+        for key in _named(was) - named_by_card(conn, task_id):
+            for link in links_of_run(conn, task_id, key, run_id):
+                conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'mistake' WHERE id = ?", (int(time.time()), link["id"]))
+            if later := heir(conn, task_id, key):
+                conn.execute("UPDATE card_prs SET role = 'implements', created_at = ? WHERE id = ?", (int(time.time()), later["id"]))
+                given.append(later["task_id"])
 
     rec.write(conn, "prs", rows)
     for card in given:
@@ -229,7 +246,8 @@ def record_edited(conn: sqlite3.Connection, task_id: str, was: Optional[dict], m
 
 def head_found(conn: sqlite3.Connection, ref, head_ref: Optional[str], *, source: str, task_id: str):
     """Whose PR the branch that was just read says it is, recorded before any gate judges it. A branch nobody could read
-    leaves no row. The answer is that of this branch, never of an older row: a dry run or the break-glass leaves none."""
+    leaves no row. The answer is that of this branch, never of an older row: a dry run or the break-glass leaves none, and
+    a close whose row is refused goes on without it. Only a killed run waits for its row, and is tried again."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_open_pr import HeadOwner, head_owner
 
@@ -244,12 +262,38 @@ def head_found(conn: sqlite3.Connection, ref, head_ref: Optional[str], *, source
             conn.execute("INSERT OR REPLACE INTO pr_branches (repo, number, head_ref, cards, operator, source, found_for, "
                          "seen_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*key, *row, source, task_id, int(time.time())))
     # Not the card's own write: the check of its home session waits for that one, which can be many seconds away.
-    check = kb._PENDING_HOME_CHECK.set(None)
+    check, nested = kb._PENDING_HOME_CHECK.set(None), conn.in_transaction
     try:
         rec.write(conn, "prs", rows)
+    except sqlite3.Error as exc:
+        if source == "timeout" or nested and not conn.in_transaction:   # SQLite has dropped the caller's writes too
+            raise
+        rec.failed("prs", exc, f"the {source} of {task_id}")
     finally:
         kb._PENDING_HOME_CHECK.reset(check)
     return owner
+
+
+# Of the dispatcher's sweep for dead workers, which comes before the runtime pass in a tick: it leaves a run alone that
+# :func:`timeout_step` marked, until the run's claim expires.
+NO_TIMEOUT_PENDING = ("NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id = tasks.id AND e.run_id = tasks.current_run_id "
+                      "AND e.kind = 'timeout_pending' AND tasks.claim_expires > ?)")
+
+
+@contextmanager
+def timeout_step(conn: sqlite3.Connection, task_id: str, pass_name: str) -> Iterator[rec.Step]:
+    """:func:`kanban_records.one_card` for a run killed at its limit. When a row is refused, the next tick's runtime pass
+    tries again: the sweep for dead workers would close the run without the PR it had pushed."""
+    from hermes_cli import kanban_db as kb
+
+    with rec.one_card(conn, task_id, pass_name) as step:
+        yield step
+    if step.refused:
+        with kb.write_txn(conn):
+            run_id = kb._current_run_id(conn, task_id)
+            if not conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'timeout_pending'",
+                                (task_id, run_id)).fetchone():
+                kb._append_event(conn, task_id, "timeout_pending", run_id=run_id)
 
 
 def look_for_pushed(conn: sqlite3.Connection, task_id: str, lookup: Callable[..., Optional[dict]],
@@ -260,7 +304,7 @@ def look_for_pushed(conn: sqlite3.Connection, task_id: str, lookup: Callable[...
 
     found = None
     try:
-        with rec.one_card(conn, task_id, "pushed hand-back") as step:
+        with timeout_step(conn, task_id, "pushed hand-back") as step:
             found = lookup(conn, task_id, started_at)
         return found, None, step.refused
     except rec.RecordsUnreadable as exc:
@@ -327,13 +371,24 @@ def own_work(conn: sqlite3.Connection, task_id: str) -> list[str]:
 
 
 def authored(conn: sqlite3.Connection, profiles: list[str], task_id: Optional[str], prs: list[tuple[str, int]]) -> set:
-    """``(card, repo, number)`` of every PR that a run of one of ``profiles`` handed back, on the card or among ``prs``."""
+    """``(card, repo, number)`` of every PR that a run of one of ``profiles`` handed back, on the card or among ``prs``. A
+    run that has no row yet (the board is not rebuilt) is read from its metadata."""
+    from hermes_cli.kanban_db import _json_dict
+
     asked: list[tuple[str, tuple]] = [("task_id = ?", (task_id,))] if task_id else []
     asked += [("repo = ? AND number = ?", key) for key in prs]
+    no_row: list[tuple[str, tuple]] = [("task_id = ?", (task_id,))] if task_id else []
+    no_row += [("metadata LIKE ?", (f"%{number}%",)) for _, number in prs]
+    by = f"profile IN ({', '.join('?' * len(profiles))})"
     with rec._reading(task_id or str(prs)):
-        return {tuple(r) for which, params in asked for r in conn.execute(
-            f"SELECT task_id, repo, number FROM pr_authors WHERE {which} AND profile IN ({', '.join('?' * len(profiles))})",
-            (*params, *profiles))}
+        out = {tuple(r) for which, params in asked for r in conn.execute(
+            f"SELECT task_id, repo, number FROM pr_authors WHERE {which} AND {by}", (*params, *profiles))}
+        for which, params in no_row:
+            for card, said in conn.execute(
+                    f"SELECT task_id, metadata FROM task_runs r WHERE {which} AND {by} AND metadata IS NOT NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM pr_authors WHERE run_id = r.id)", (*params, *profiles)):
+                out |= {(card, *key) for key in authors_of(_json_dict(said)) if card == task_id or key in prs}
+        return out
 
 
 def record_comment(conn: sqlite3.Connection, task_id: str, body: str, *, run_id: Optional[int]) -> None:

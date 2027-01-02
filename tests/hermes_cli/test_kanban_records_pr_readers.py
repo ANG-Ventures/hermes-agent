@@ -45,8 +45,12 @@ def test_owner_and_helpers(board):
     assert not owner.pr_cards(c, (REPO, 11))
     assert owner.pr_cards(c, (REPO, 33)) == [(tid, "done", "worker")]
     assert grants.card_pr_keys(c, tid) == {str(OWN)}
+    c.execute("INSERT INTO pr_authors SELECT run_id, repo, number, task_id, 'worker', 1, 'handback', 1 FROM card_prs "
+              "WHERE number = 22")
     assert grants.authored_pr_keys(c, ["worker"], task_id=tid) == {str(OWN), f"{REPO}#33"}   # a helper pushes too
     assert grants.authored_pr_keys(c, ["worker"], candidates=[str(OTHER), str(OWN)]) == {str(OWN)}
+    c.execute("DELETE FROM pr_authors")   # a run without author rows, from before them: its metadata still counts
+    assert grants.authored_pr_keys(c, ["worker"], candidates=[str(OTHER), str(OWN)]) == {str(OWN), str(OTHER)}
     assert not grants.authored_pr_keys(c, ["someone"], task_id=tid)
 
 

@@ -170,3 +170,50 @@ def test_a_rebuild_believes_a_branch_find_of_a_killed_run_only(home, conn):
         conn.execute("INSERT INTO task_runs (task_id, profile, status, outcome, metadata, started_at, ended_at) "
                      "VALUES (?, 'worker', ?, ?, ?, 1, 1)", (tid, outcome, outcome, '{"handback_pr": "%s"}' % PR))
         assert [key for card, _, _, key in rebuild._own(conn, "1") if card == tid] == want
+
+
+REFUSALS = {"row refused": "CREATE TRIGGER no_row BEFORE INSERT ON pr_branches BEGIN SELECT RAISE(ABORT, 'boom'); END",
+            "transaction dropped": "CREATE TRIGGER no_row BEFORE INSERT ON pr_branches BEGIN SELECT RAISE(ROLLBACK, 'boom'); END",
+            "table gone": "DROP TABLE pr_branches"}
+
+
+@pytest.mark.parametrize("mode", ["off", "on"])
+@pytest.mark.parametrize("how", REFUSALS)
+def test_a_close_goes_on_without_the_branch_row(home, conn, monkeypatch, caplog, how, mode):
+    """Only a mention: the branch names another card. The gate judges the branch that was read, not the row."""
+    _mode(home, mode)
+    monkeypatch.setattr(op, "_default_query", lambda: lambda repo, n: {"state": "OPEN", "head_ref": HEADS["foreign"]})
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    assert kb.claim_task(conn, tid)
+    conn.execute(REFUSALS[how])
+    conn.commit()
+    assert kb.complete_task(conn, tid, summary=f"see {PR}", result="ok") and kb.get_task(conn, tid).status == "done"
+    assert f"prs failed in the completion of {tid}" in caplog.text
+
+
+@pytest.mark.parametrize("source", ["completion", "supersession"])
+def test_a_refusal_that_dropped_the_caller_s_writes_is_raised(home, conn, source):
+    conn.execute(REFUSALS["transaction dropped"])
+    conn.commit()
+    with pytest.raises(sqlite3.Error), kb.write_txn(conn):
+        krp.head_found(conn, REF, HEADS["owner"], source=source, task_id=CARD)
+
+
+@pytest.mark.parametrize("claim_left, ends", [(600, ("timed_out", [7])), (-1, ("crashed", []))])
+@pytest.mark.parametrize("table", ["card_prs", "pr_branches"])
+def test_the_crash_sweep_leaves_a_refused_timeout_to_the_runtime_pass(home, conn, monkeypatch, table, claim_left, ends):
+    """In a tick the crash sweep comes first. It takes the run only when the claim has expired."""
+    monkeypatch.setattr(kb, "_resolve_crash_grace_seconds", lambda *a, **k: 0)
+    conn.execute(f"CREATE TRIGGER no_row BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'boom'); END")
+    conn.commit()
+
+    def lookup(c, tid, _):
+        krp.head_found(c, REF, f"worker/{tid}-x", source="timeout", task_id=tid)
+        return {"pr": PR, "sha": "a" * 40, "url": None}
+    tid = _timed_out(conn, monkeypatch, None, lookup=lookup)
+    conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(time.time()) + claim_left, tid))
+    conn.execute("DROP TRIGGER no_row")
+    conn.commit()
+    kbd.detect_crashed_workers(conn)
+    kbd.enforce_max_runtime(conn, signal_fn=lambda *a: None, handback_fn=lookup)
+    assert (kb.list_runs(conn, tid)[0].outcome, [r.number for r in krp.prs_for_card(tid)]) == ends
