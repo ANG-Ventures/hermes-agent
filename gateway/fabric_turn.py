@@ -155,6 +155,8 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
         before = waiting(home, session_id)
         path = _waiting_file(home, session_id)
         again = [kept for kept in before if _part_ids(kept) <= _part_ids(entry)] if entry is not None else []
+        if entry is not None:   # where it was sent before stays known: its row is there, and it may not have begun
+            entry = {**entry, **{"to": kept["to"] for kept in again if kept["owner"] == entry["owner"] and "to" in kept}}
         if entry is not None and again:
             _rewrite(path, [entry if kept is again[0] else kept for kept in before if kept is again[0] or kept not in again])
         elif entry is not None:
@@ -173,6 +175,18 @@ def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
         return waiting(home, session_id)
 
 
+def _note_sent(home: Path, session_id: str, held: list[dict], host: str) -> None:
+    """The entries *held* were sent to *host*: each says so on disk (``to``), whichever computer it was queued for or
+    sent to before. Called before their rows are written: a row with another computer's name beside it would read as
+    sent there (``_not_sent_elsewhere``). Blocking."""
+    owners = {entry["owner"] for entry in held}
+    with _waiting_lock:
+        before = waiting(home, session_id)
+        after = [{**entry, "to": host} if entry["owner"] in owners else entry for entry in before]
+        if after != before:
+            _rewrite(_waiting_file(home, session_id), after)
+
+
 def release(home: Path, session_id: str, owners: Any) -> None:
     """The entries *owners* wait no more: sent, or refused to the user."""
     with _waiting_lock:
@@ -187,7 +201,9 @@ def release(home: Path, session_id: str, owners: Any) -> None:
 class _LetGo:
     """When the messages of a turn that was sent wait no more: their rows are written and the computer said that they
     began there, whichever comes last. A gateway killed between the two sends them again, and the computer leaves out
-    what it began. Both are told from threads of their own."""
+    what it began. Both are told from threads of their own. A turn that came back with any result lets its messages go
+    too, on purpose also when the computer never said that they began (it failed, or the lease stopped it, before its
+    first model call): the chat is told so, as it is of a turn that fails here, and nothing is sent again unasked."""
 
     def __init__(self, home: Path, session_id: str) -> None:
         self._home, self._session_id, self._lock = home, session_id, threading.Lock()
@@ -758,7 +774,7 @@ def _end_writes_row(home: Path, session_id: str, own: Optional[dict], recorded: 
 
 def _not_sent_elsewhere(store: Any, home: Any, session_id: str, held: list, own: Optional[str], host: str) -> list:
     """*held* without the messages that were sent (the gateway's record holds their mark) to another computer than
-    *host*; those wait no more. Whether one ran is known on the computer it was sent to (``began``) and nowhere else,
+    *host* (``to``, by ``_note_sent``; an entry without it is of older code, and not known to be *host*'s); those wait no more. Whether one ran is known on the computer it was sent to (``began``) and nowhere else,
     so *host* could run it a second time. One that was sent to *host* stays: it may not have begun there, and is left
     out if it did. So does the turn's own message (mark *own*): it is delivered now. Blocking."""
     from gateway.session_transcript import TranscriptReadError
@@ -842,6 +858,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         if not held:
             return
         try:
+            _note_sent(home, session_id, held, pinned)
             wrote[:] = _write_held(store, session_id, held, let_go.written)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
             # It waits on: a stop may have ended the turn, and then no end of it writes the row.
@@ -855,6 +872,11 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         """This turn's message was not sent and the chat is told so: it waits no more."""
         if own is not None:
             await asyncio.to_thread(release, home, session_id, {own["owner"]})
+
+    async def stopped_own() -> None:
+        """The user stopped this turn: what was sent was stopped there too, and its message waits no more."""
+        await asyncio.to_thread(let_go.began)
+        await refused_own()
     try:
         pinned = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
         media = await asyncio.to_thread(_take_media, runner, session_key) if pinned and still_current() else []
@@ -873,7 +895,6 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # messages are joined for a turn that runs here.
             own = await asyncio.to_thread(_entry, session_id, message, inbound_message_id, persist, media)
             if own is not None:
-                own["to"] = pinned
                 message = own["message"] or own["row"]["content"]
             try:
                 held[:] = await asyncio.to_thread(hold, home, session_id, own)
@@ -908,7 +929,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             _put_back(runner, session_key, media if still_current() else [])
             # A message an earlier kill left unsent is a row of the record this chat now runs on.
             left = await asyncio.to_thread(waiting, home, session_id)
-            let_go.began()      # they run nowhere else: their row is all they wait for
+            await asyncio.to_thread(let_go.began)   # they run nowhere else: their row is all they wait for
             if left and await asyncio.to_thread(_write_held, store, session_id, left, let_go.written):
                 # The turn that runs here now read its history before these rows were there: it reads again.
                 if isinstance(history, list):
@@ -925,8 +946,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         # The user's /stop or /new ends the wait this way (the run is no longer current): the message they
         # stopped is not kept for a later turn. A gateway that stops keeps it: its restart sends it.
         if own is not None and not still_current() and not getattr(runner, "_draining", False):
-            let_go.began()      # one that was sent, and what was sent with it, was stopped there too
-            await asyncio.shield(refused_own())     # a second stop does not end it
+            await asyncio.shield(stopped_own())     # a second stop does not end it
         raise
     reply = result["final_response"]
     if reply:

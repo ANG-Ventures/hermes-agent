@@ -51,8 +51,8 @@ def chat(tmp_path, monkeypatch, steps):
     asyncio.run(run())
 
 
-async def sent_to(rig, waiting, count=1):
-    there = rig.conns["host-b"]
+async def sent_to(rig, waiting, count=1, host="host-b"):
+    there = rig.conns[host]
     await async_wait_until(lambda: waiting.done() or sum(m["op"] == "turn" for m in there.sent) >= count)
     assert not waiting.done(), waiting.result()
     return [m for m in there.sent if m["op"] == "turn"][-1]

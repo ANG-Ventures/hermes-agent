@@ -10,10 +10,10 @@ import threading
 import pytest
 
 from fabric.session import host as session_host
-from gateway import fabric_turn
+from gateway import fabric_turn, host_pin
 from gateway.inbound_record import Sent
 from tests.fabric.handoff_rig import Computer, Stack
-from tests.fabric.test_placed_turn_record import answered, chat, sent_to, spoken_rows, users
+from tests.fabric.test_placed_turn_record import answered, chat, killed_while_it_waits, sent_to, spoken_rows, users
 from tests.fabric.test_session_host import SID
 from tests.fabric.test_session_placement_paths import persisted
 from tests.waiting import async_wait_until
@@ -79,14 +79,16 @@ async def killed_after_the_send(rig, monkeypatch, turn, text="buy one ticket"):
     return sent["deliveries"]
 
 
-async def killed_before_it_began(rig, store, session_id, turn, text="buy one ticket"):
-    """The gateway is killed after it wrote the sent message's row, and the computer never began it. What was sent."""
-    first = turn(text, [])
-    sent = await sent_to(rig, first)
-    await async_wait_until(lambda: users(store.load_transcript(session_id)) == [text], what="the message's row")
+async def killed_before_it_began(rig, store, session_id, turn, text="buy one ticket", message_id="m1", host="host-b", rows=None):
+    """The gateway is killed after it wrote the sent message's row (*rows*: all it wrote), and the computer never began
+    it. What was sent."""
+    first = turn(text, [], message_id=message_id)
+    sent = await sent_to(rig, first, host=host)
+    await async_wait_until(lambda: users(store.load_transcript(session_id, repair_alternation=False)) == (rows or [text]),
+                           what="the message's row")
     first.cancel()
     await asyncio.gather(first, return_exceptions=True)
-    rig.conns["host-b"].sent.clear()
+    rig.conns[host].sent.clear()
     return sent["deliveries"]
 
 
@@ -117,6 +119,62 @@ def test_a_message_that_was_sent_to_another_computer_is_not_sent_to_this_one(tmp
         assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-b") == [waited]
         assert fabric_turn._not_sent_elsewhere(store, tmp_path, session_id, [waited], None, "host-c") == []
         assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_queued_for_one_computer_and_sent_to_another_is_sent_there_again(tmp_path, monkeypatch):
+    """Prism 09553fac99db: it kept the name of the computer it was queued for, and after a second kill it was taken for
+    one that was sent there: it ran nowhere and nobody was told."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_while_it_waits(rig, store, session_id, turn, text="buy one ticket")
+        rig.computer("host-c")
+        host_pin.set_session_pin(store, key, "host-c")
+        rig.now[0] += 1000      # host-b's grant ran out
+        both = ["buy one ticket", "and a coffee"]
+        before = await killed_before_it_began(rig, store, session_id, turn, both[1], "m2", "host-c", rows=both)
+        assert [entry["to"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["host-c", "host-c"]
+        resumed = turn("", store.load_transcript(session_id), message_id=None)
+        sent = await sent_to(rig, resumed, host="host-c")
+        assert sent["deliveries"] == before and [d["message"] for d in before] == both
+        resumed.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_delivered_again_still_says_where_it_was_sent(tmp_path, monkeypatch):
+    """Its second delivery takes the place of the first in the waiting file. A kill before that one is sent leaves the
+    row of the first send, and without the computer's name the message would be taken for one sent elsewhere."""
+    async def steps(rig, store, key, session_id, turn):
+        before = await killed_before_it_began(rig, store, session_id, turn)
+        start, asked = rig.hosts._process, asyncio.Event()
+
+        async def slow(*_where):
+            asked.set()
+            await asyncio.Event().wait()
+        rig.hosts._process = slow
+        again = turn("buy one ticket", store.load_transcript(session_id))
+        await asyncio.wait_for(asked.wait(), 30)
+        again.cancel()
+        await asyncio.gather(again, return_exceptions=True)
+        rig.hosts._process = start
+        resumed = turn("", store.load_transcript(session_id), message_id=None)
+        assert (await sent_to(rig, resumed))["deliveries"] == before
+        resumed.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_only_the_process_a_turn_was_sent_to_says_that_it_began(tmp_path, monkeypatch, caplog):
+    """Prism 183b358effdc: the word of any session process let the message go."""
+    async def steps(rig, store, key, session_id, turn):
+        running = turn("buy one ticket", [])
+        sent = await sent_to(rig, running)
+        await async_wait_until(lambda: users(store.load_transcript(session_id)))
+        began = {"op": "began", "turn": sent["turn"]}
+        rig.hosts._answer(rig.computer("host-c"), began)
+        assert len(fabric_turn.waiting(tmp_path, session_id)) == 1
+        assert caplog.text.count("says that a turn of another one began") == 1
+        rig.hosts._answer(rig.conns["host-b"], began)
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+        await answered(rig, running)
     chat(tmp_path, monkeypatch, steps)
 
 
@@ -173,6 +231,35 @@ def test_a_message_began_with_its_turns_first_model_call(tmp_path, monkeypatch):
             told.clear()
             assert (await stack.say("host-b", A["message"], deliveries=[A], on_began=told.set))["already_ran"] is True
             assert len(seen) == 2 and not told.is_set()
+        finally:
+            stack.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("live", ["codex_app_server", "chat_completions"], ids=["on it", "a fallback moved it off"])
+def test_a_runtime_that_asks_no_hook_began_before_it_was_asked(tmp_path, monkeypatch, live):
+    """Prism 8ecd4344064e: the codex app-server runs the turn and its tools with no hook before a model call, so a
+    process killed in it had noted nothing, and the tools ran again. An agent on its fallback goes back to its
+    primary runtime at the start of the turn."""
+    async def run():
+        stack = Stack(tmp_path, monkeypatch)
+        try:
+            there = Computer(stack, "host-b")
+            far, tools = there.process(connect=True), []
+            agent = far.far._agent
+
+            def killed(**_turn):
+                tools.append("bought")
+                raise RuntimeError("the process is killed while the turn runs")
+
+            def codex(*args):
+                one = agent(*args)
+                one.api_mode, one._primary_runtime, one.run_conversation = live, {"api_mode": "codex_app_server"}, killed
+                return one
+            far.far._agent = codex
+            assert (await stack.say("host-b", A["message"], has_history=False, deliveries=[A]))["failed"]
+            assert (await stack.say("host-b", A["message"], has_history=False, deliveries=[A])).get("already_ran") is True
+            assert tools == ["bought"]
         finally:
             stack.close()
     asyncio.run(run())

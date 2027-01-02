@@ -49,7 +49,8 @@ derive_config``). ``register_gate`` registers it before the first turn; a proces
 **A message runs here once.** The gateway names each message of a turn and what is in it (``fabric.session.
 deliveries``: ids it gives again after its own restart). The ids whose turn began here are kept in the profile home
 (``RAN_DIR``), written before the turn's first model call: until then it spent nothing, and a kill leaves the message to
-run. A gateway that was killed after its send cannot tell whether the message
+run (a runtime that does not ask the hook there is noted before the agent is asked: ``_asks_before_model_calls``).
+A gateway that was killed after its send cannot tell whether the message
 arrived, and sends it again: a message of which every id is kept is left out of the turn, and a turn with no other message
 runs nothing and answers ``already_ran``; every answer names the ids it left out (``left_out``). A session process that was killed leaves the file: the next one here
 refuses the same id. An id is kept on the computer that began its turn, and does not move with the conversation.
@@ -119,6 +120,14 @@ def note_ran(home: Path, session_id: str, ids: list[str]) -> None:
         out.flush()
         os.fsync(out.fileno())
     os.replace(fresh, path)
+
+
+def _asks_before_model_calls(agent: Any) -> bool:
+    """Whether the turn *agent* runs next asks ``Fence.before_model_call`` before it spends. The codex app-server
+    runtime runs the whole turn in its own process and fires no such hook. The primary's runtime counts beside the
+    live one: an agent a fallback moved off it goes back at the start of a turn."""
+    primary = getattr(agent, "_primary_runtime", None) or {}
+    return "codex_app_server" not in (getattr(agent, "api_mode", None), primary.get("api_mode"))
 
 
 class SessionLink(Link):
@@ -585,6 +594,8 @@ class SessionHost:
                         history.append(self._close_unanswered(session_id, after_calls))
                     if new:     # a turn that fails or is killed before its first model call began nothing
                         self.fence.begins[session_id] = lambda: self._began(session_id, names, message["turn"])
+                        if not _asks_before_model_calls(agent):     # its tools can run before this process hears of it
+                            self.fence.begin(session_id)
                     ran = agent.run_conversation(
                         user_message=asked if new else message["message"],
                         conversation_history=history)

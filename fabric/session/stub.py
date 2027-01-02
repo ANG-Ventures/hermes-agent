@@ -765,6 +765,11 @@ class SessionHosts:
             return self._on_loop(lambda: self.offer(process.host, str(message.get("platform") or ""), message["action"]))
         if op == "began":
             turn = self._turns.get(message.get("turn") or "")
+            if turn is not None and turn["process"] is not process:
+                # Only the process a turn was sent to knows whether it began: on another's word its message is not let go.
+                logger.warning("fabric session %s: a session process on %s says that a turn of another one began; ignored",
+                               turn["session_id"], process.host)
+                return None
             return turn["began"]() if turn is not None else None
         if op == "done":
             return self._on_loop(lambda: self._done(message))
