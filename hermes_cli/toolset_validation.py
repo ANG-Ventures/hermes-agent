@@ -7,6 +7,9 @@ from typing import Callable, List, Optional
 from hermes_cli.platforms import PLATFORMS
 from hermes_cli.toolset_scope import toolset_allowed_for_platform
 
+#: The ``platform_toolsets`` key whose list serves every platform that has no usable row of its own. Not a platform.
+DEFAULT_PLATFORM_ROW = "*"
+
 _NO_TOOLS = "the agent will have no tools on this platform. Run `hermes tools` to reconfigure."
 
 
@@ -117,6 +120,26 @@ def saved_toolset_resolver(config: dict) -> Callable[[str], bool]:
                          or registered_platform_bundle(name))
 
 
+def _unusable_row_warnings(platform: object, raw: object, default: str, default_valid: bool, has_default_row: bool) -> list[str]:
+    """Warnings for a row whose value is not a toolset list, naming what the runtime uses instead."""
+    if raw is None:
+        value_detail = "a null toolset value"
+    elif isinstance(raw, str):
+        value_detail = f"invalid toolset value '{raw}'"
+    else:
+        value_detail = f"invalid {type(raw).__name__} toolset value"
+    if platform == DEFAULT_PLATFORM_ROW:
+        fallback_detail = "each platform without its own row falls back to its built-in default"
+    elif has_default_row:
+        fallback_detail = f"falling back to the '{DEFAULT_PLATFORM_ROW}' row"
+    else:
+        fallback_detail = f"falling back to '{default}'" if default_valid else f"falling back to unknown default '{default}'"
+    warnings = [f"platform '{platform}' has {value_detail} — {fallback_detail}. Run `hermes tools` to configure explicitly."]
+    if not (default_valid or has_default_row or platform == DEFAULT_PLATFORM_ROW):
+        warnings.append(f"platform '{platform}' has no valid toolsets configured — {_NO_TOOLS}")
+    return warnings
+
+
 def validate_platform_toolsets(
     platform_toolsets: object, is_valid_toolset: Callable[[str], bool],
     is_allowed_for_platform: Callable[[str, str], bool] = toolset_allowed_for_platform,
@@ -126,33 +149,24 @@ def validate_platform_toolsets(
     would have been valid); a non-empty mapping resolving to zero valid toolsets (agent would start with
     no tools); a platform with no valid toolsets, checked per-platform because the global net is
     suppressed once any platform is valid; and non-list platform values, which fall back to the platform
-    default. ``is_valid_toolset`` is injected so this does no registry imports or I/O."""
+    default. ``is_valid_toolset`` is injected so this does no registry imports or I/O.
+    The ``"*"`` row's names are checked like any row's, except for platform scope: it serves many platforms,
+    and the resolver drops a restricted name where it does not apply."""
     warnings: list[str] = []
     if not isinstance(platform_toolsets, dict) or not platform_toolsets:
         return warnings
 
     valid_count = 0
+    has_default_row = parse_platform_toolsets_value(platform_toolsets.get(DEFAULT_PLATFORM_ROW)) is not None
     for platform, raw in platform_toolsets.items():
         default = _platform_default_toolset(platform)
         default_valid = _platform_default_is_valid(platform, default, is_valid_toolset, is_allowed_for_platform)
         platform_valid_count = 0
         toolsets = parse_platform_toolsets_value(raw)
         if toolsets is None:
-            if default_valid:
+            if default_valid or platform == DEFAULT_PLATFORM_ROW:
                 valid_count += 1
-                platform_valid_count += 1
-            fallback_detail = f"falling back to '{default}'" if default_valid else f"falling back to unknown default '{default}'"
-            if raw is None:
-                value_detail = "a null toolset value"
-            elif isinstance(raw, str):
-                value_detail = f"invalid toolset value '{raw}'"
-            else:
-                value_detail = f"invalid {type(raw).__name__} toolset value"
-            warnings.append(
-                f"platform '{platform}' has {value_detail} — "
-                f"{fallback_detail}. Run `hermes tools` to configure explicitly.")
-            if platform_valid_count == 0:
-                warnings.append(f"platform '{platform}' has no valid toolsets configured — {_NO_TOOLS}")
+            warnings += _unusable_row_warnings(platform, raw, default, default_valid, has_default_row)
             continue
 
         for name in toolsets:
@@ -161,7 +175,7 @@ def validate_platform_toolsets(
             if not is_valid_toolset(name) and not is_known_platform_bundle(platform, name):
                 hint = f" — did you mean '{default}'?" if default_valid else ""
                 warnings.append(f"platform '{platform}' references unknown toolset '{name}'{hint}")
-            elif is_allowed_for_platform(name, str(platform)):
+            elif platform == DEFAULT_PLATFORM_ROW or is_allowed_for_platform(name, str(platform)):
                 valid_count += 1
                 platform_valid_count += 1
             else:
