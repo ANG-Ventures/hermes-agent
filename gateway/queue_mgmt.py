@@ -289,16 +289,16 @@ def _to_store(runner: Any, key: str, event: Any, reason: str) -> Optional[dict[s
     return call
 
 
-def _takes_over(runner: Any, event: Any, path: str) -> bool:
-    """*path* is written and the files it replaces go. False, and it goes itself, when *event* was dropped, joined into
-    another or stored by the stop during the write."""
+def _takes_over(runner: Any, event: Any, path: str, call: dict[str, Any]) -> bool:
+    """*path* is written, with what *call* says, and the files it replaces go. False, and it goes itself, when *event*
+    was dropped, joined into another or stored by the stop during the write."""
     if path not in event._followup_files:
         kept(runner).queued.discard(path)
         Path(path).unlink(missing_ok=True)
         return False
     # One that a release has named and not written yet is not there.
     event._followup_files = tuple(p for p in event._followup_files if p != path and Path(p).exists())
-    stored_again(runner, event, path)
+    stored_again(runner, event, path, call)
     return True
 
 
@@ -311,12 +311,12 @@ async def _save(runner: Any, key: str, event: Any, reason: str, call: Optional[d
         if written is not None:
             kept(runner).queued.add(path)
     event._queue_saved, event._queue_edited = (reason, text, since), event.text != text  # also if it failed: no retry
-    if written is None:
+    if call is None or written is None:
         event._followup_files = tuple(p for p in event._followup_files if p != path)
         logger.error("queue_mgmt op=save_failed session=%s reason=%s: a hard kill would run the prompt as first typed",
                      key, reason)
         return
-    if not _takes_over(runner, event, path):
+    if not _takes_over(runner, event, path, call):
         return
     if any(e is event for e in held_list(runner, key) or ()):
         return

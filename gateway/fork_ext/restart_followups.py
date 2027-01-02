@@ -276,7 +276,8 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             json.dumps(value)
         except (TypeError, ValueError):
             return None, f.name
-        out[f.name] = value
+        # A copy: it is written later, and a photo that joins the event meanwhile has a file of its own.
+        out[f.name] = list(value) if isinstance(value, list) else value
     if joined := getattr(event, JOINED_IDS, ()):  # not a dataclass field
         out[JOINED_IDS] = list(joined)
     return out, None

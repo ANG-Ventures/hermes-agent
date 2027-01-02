@@ -615,18 +615,23 @@ def _cut_before_an_answer(runner: Any, path: str, work: _InWork) -> bool:
     return marked and not _model_got(runner, path, work)
 
 
-def stored_again(runner: Any, event: Any, path: Any) -> None:
-    """*event* is on disk as *path* now: the files it came from are done."""
+def stored_again(runner: Any, event: Any, path: Any, call: Optional[dict[str, Any]] = None) -> None:
+    """*event* is on disk as *path* now: the files it came from are done. With *call*, what was written: only those it
+    holds. One of a message that joined *event* during the write (a photo) stays, nothing else has that message."""
     from gateway.fork_ext.restart_followups import acknowledge_followup
     if event is None:
         return
+    files, updates = getattr(event, "_followup_files", ()), getattr(event, "_update_files", ())
+    written = {*map(followup_id, call["replaces"]), *call["updates"]} if call else {*map(followup_id, (*files, *updates))}
+    joined, joined_updates = (tuple(p for p in those if followup_id(p) not in written) for those in (files, updates))
+    event._update_files = tuple(p for p in updates if p not in joined_updates)
     state, event._spooled_updates = kept(runner), update_ids(event)
-    for old in getattr(event, "_followup_files", ()):
+    for old in (p for p in files if p not in joined):
         state.in_work.pop(old, None)
         state.queued.discard(old)
         acknowledge_followup(old)
     _drop_update_files(runner, event)
-    event._followup_files, event._update_files = (str(path),), ()
+    event._followup_files, event._update_files = (str(path), *joined), joined_updates
 
 
 async def tell_missed(runner: Any, adapter: Any, event: Any) -> None:

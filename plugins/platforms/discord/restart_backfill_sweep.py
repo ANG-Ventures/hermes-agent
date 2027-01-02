@@ -138,8 +138,10 @@ async def _recover(sweep: _Sweep, msg: Any) -> str:
             logger.warning("[%s] backfill: a command typed while away was not run: the restart-recovery state "
                            "could not be written", adapter.name)
             return _SETTLED
-    else:
-        state.take(msg.channel.id, msg.id)  # unfinished from here: a kill before its row has the next start run it
+    elif state.take(msg.channel.id, msg.id):  # unfinished from here: a kill before its row has the next start run it
+        if not await asyncio.to_thread(state.flush):
+            logger.warning("[%s] backfill: the restart-recovery state could not be written; a kill soon after this can "
+                           "lose a message that was queued with message %s", adapter.name, msg_id)
     # The FULL normal handler (INV-4): the same dedup / self / system / bot / allowlist / mention gates as a live
     # message. ``reinject_attempts`` counts attempts: a gate can refuse without raising.
     try:

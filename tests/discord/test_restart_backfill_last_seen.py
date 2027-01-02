@@ -1153,6 +1153,40 @@ async def test_a_joined_message_is_run_again_when_the_first_one_ran_without_it(h
 
 
 @pytest.mark.asyncio
+async def test_a_second_kill_does_not_bring_back_what_the_first_message_was_joined_to(home):
+    """Two unread steers and a prompt joined as one turn, killed before its row. The start ran the first steer alone and
+    was killed right after its row, before the state was written: the next one still had the others in that turn."""
+    adapter, store, db = _build_adapter_with_store(home)
+    adapter._reactions_enabled = lambda: False
+    chat = _Chat(987182)
+    session_id = _seed_session_for_channel(adapter, store, db, chat, PERSON)
+    _admits(adapter)
+    messages, turn = _joined_behind_a_steer(adapter, chat)
+    for message in messages:
+        await adapter._heard_message(message)
+    await adapter.on_processing_start(turn)
+    _restarted(adapter)
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=3600.0)
+    adapter._restart_recovery.flush()  # the next write by itself is an hour away
+    _client(adapter, [chat])
+    admits = adapter._dispatch_incoming_message
+
+    async def killed_after_the_row(msg):
+        append_row(db, session_id, role="user", content=msg.content, platform_message_id=str(msg.id))
+        raise asyncio.CancelledError
+    adapter._dispatch_incoming_message = killed_after_the_row
+    with pytest.raises(asyncio.CancelledError):
+        await adapter._backfill_missed_messages()
+    adapter._dispatch_incoming_message = admits
+    adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=0.0)  # as the disk has it
+    adapter._dispatched.clear()
+
+    await adapter._backfill_missed_messages()
+
+    assert _texts(adapter) == ["steer two", "queued behind them"]
+
+
+@pytest.mark.asyncio
 async def test_running_an_older_waiting_command_again_leaves_no_hole_over_a_finished_one(home):
     """Recorded as read by itself, the older command left what lies between it and the newest message unread, and
     the start after that ran a finished command a second time (1 of 171 in a kill run)."""

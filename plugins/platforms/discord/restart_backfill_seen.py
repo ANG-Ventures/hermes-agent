@@ -315,11 +315,16 @@ class SeenChatsState:
             self.read(message.channel.id, after or mid, mid, dm_user=dm_user, guild_id=guild_id)
         self.take(message.channel.id, mid)
 
-    def take(self, channel_id: Any, message_id: Any) -> None:
-        """A sweep is about to run this message: this process holds it from now on."""
+    def take(self, channel_id: Any, message_id: Any) -> bool:
+        """A sweep is about to run this message: this process holds it from now on. True when others were joined to it:
+        the caller writes to disk that they no longer are before its row can exist, or a later start takes that row
+        for theirs."""
+        mid = _as_id(message_id)
         with self._lock:
-            self._take_locked(str(channel_id), _as_id(message_id), hold=True, swept=True)
+            had_joined = mid in self._joined.values()
+            self._take_locked(str(channel_id), mid, hold=True, swept=True)
         self._writer.schedule()
+        return had_joined
 
     def swept(self, message_ids: Iterable[Any]) -> dict[int, str]:
         """Those of ``message_ids`` that a sweep of this process gave and that are not finished, each with its chat."""
