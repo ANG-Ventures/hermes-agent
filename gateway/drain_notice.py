@@ -345,9 +345,11 @@ async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict
         records = [r for r in records if not any(r is d for d in done)]
         for record in done:
             acknowledge_followup(record["_spool_path"])
-        again = [r for r in records if r.get("_offered")]
+        # One of /queue can have been answered before it was marked as in work: its turn began while it was written.
+        again = [r for r in records if r.get("_offered") or r.get("reason") in (HELD, EDITED)]
         done = [r for r in again if _taken_up(runner, r["session_key"], followup_id(r["_spool_path"]),
-                                               _own_message_id(r.get("event")))]
+                                               _own_message_id(r.get("event")) if r.get("_offered") else None)]
+        again = [r for r in again if r.get("_offered") or any(r is d for d in done)]
         for record in done:
             acknowledge_followup(record["_spool_path"])
         if again:

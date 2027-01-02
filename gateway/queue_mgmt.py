@@ -286,7 +286,37 @@ def _to_store(runner: Any, key: str, event: Any, reason: str) -> Optional[dict[s
         event._hermes_kept_ts = call["now"] = since or call["now"]
         call["path"] = followup_path(call["now"])
         event._followup_files = (*event._followup_files, str(call["path"]))
+        call["holds"] = _holds(event)
     return call
+
+
+def _holds(event: Any) -> tuple[Any, int]:
+    """Changes when a message joins *event*."""
+    return getattr(event, "merged_message_ids", ()), len(event.media_urls or ())
+
+
+def _joined_since(runner: Any, key: str, event: Any, holds: Any, call: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """What to write over the file of *call* when a message joined *event* during the write; None when none did. Its turn
+    may have begun, so no later save would, and on Discord that message has no file of its own."""
+    path = str(call["path"])
+    if path not in event._followup_files or holds == _holds(event):
+        return None
+    again = runner._followup_to_spool(key, event, None, reason=call["reason"])
+    if again is not None:  # not a file that is only named so far
+        again.update(now=call["now"], path=call["path"], holds=_holds(event),
+                     replaces=tuple(p for p in again["replaces"] if p != path and Path(p).exists()))
+    return again
+
+
+async def _write(runner: Any, key: str, event: Any, call: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """Write what ``_to_store`` gave. Returns what the file says; None when there is none."""
+    written = None
+    while call is not None:
+        holds = call.pop("holds")
+        if await asyncio.to_thread(spool_followup, **call) is None:
+            break  # one written before is still whole
+        written, call = call, _joined_since(runner, key, event, holds, call)
+    return written
 
 
 def _takes_over(runner: Any, event: Any, path: str, call: dict[str, Any]) -> bool:
@@ -303,20 +333,21 @@ def _takes_over(runner: Any, event: Any, path: str, call: dict[str, Any]) -> boo
 
 
 async def _save(runner: Any, key: str, event: Any, reason: str, call: Optional[dict[str, Any]]) -> None:
-    text, since = (call["text"], call["now"]) if call else (event.text, getattr(event, "_hermes_kept_ts", None))
     path = str(call["path"]) if call else ""
     await note_joined(runner._delivery_adapter_for(event.source), event)
     async with kept(runner).lock:  # a load in between would take the new file for one of a dead process
-        written = await asyncio.to_thread(spool_followup, **call) if call is not None else None
+        written = await _write(runner, key, event, call)
         if written is not None:
             kept(runner).queued.add(path)
+    last = written or call
+    text, since = (last["text"], last["now"]) if last else (event.text, getattr(event, "_hermes_kept_ts", None))
     event._queue_saved, event._queue_edited = (reason, text, since), event.text != text  # also if it failed: no retry
-    if call is None or written is None:
+    if written is None:
         event._followup_files = tuple(p for p in event._followup_files if p != path)
         logger.error("queue_mgmt op=save_failed session=%s reason=%s: a hard kill would run the prompt as first typed",
                      key, reason)
         return
-    if not _takes_over(runner, event, path, call):
+    if not _takes_over(runner, event, path, written):
         return
     if any(e is event for e in held_list(runner, key) or ()):
         return

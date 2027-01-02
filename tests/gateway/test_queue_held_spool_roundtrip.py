@@ -58,6 +58,7 @@ def _runner():
     runner._restore_queue = []
     runner._queue_startup_restore_event = lambda ev: runner._restore_queue.append(ev)
     runner._status_action_label = lambda: "restart"
+    runner.session_store = SimpleNamespace(lookup_by_session_key=lambda key: None)  # no transcript row of anything
     return runner, adapter
 
 
@@ -131,7 +132,6 @@ async def test_held_items_spool_before_drain_survive_forced_exit(tmp_path, monke
 async def _next_process():
     """What a start after a hard kill makes of the spool: ``(runner, held texts, texts that run)``."""
     runner, _ = _runner()
-    runner.session_store = SimpleNamespace(lookup_by_session_key=lambda key: None)  # no transcript row of it
     await runner._load_restart_followups()
     [key] = {k for k, held in runner._held_queues.items() if held} or {None}
     held = [e.text for e in runner._held_queues[key]] if key else []
@@ -328,6 +328,8 @@ def _begins_during_the_write(monkeypatch, adapter, joins=lambda: None, *, late=F
     row, write = [], queue_mgmt.spool_followup
 
     def begins_meanwhile(**call):
+        if row:  # written once more, with what joined it
+            return write(**call)
         written = write(**call) if late else None
         joins()
         row.extend(drain_notice.followup_metadata(adapter._pending_messages.pop(KEY)).get(drain_notice.FOLLOWUPS_KEY, ()))
@@ -337,11 +339,11 @@ def _begins_during_the_write(monkeypatch, adapter, joins=lambda: None, *, late=F
     return row
 
 
-async def _runs_once_answered(row):
-    """What the next start runs when the turn with that row was answered before the kill."""
+async def _runs_once_answered(row, *, answered=True):
+    """What the next start runs when the turn with that row was answered before the kill, or cut before its answer."""
     runner, _ = _runner()
     rows = [{"role": "user", "content": "-", "display_metadata": {drain_notice.FOLLOWUPS_KEY: row}},
-            {"role": "assistant", "content": "done"}]
+            {"role": "assistant", "content": "done"}][:2 if answered else 1]
     runner.session_store = SimpleNamespace(
         lookup_by_session_key=lambda key: SimpleNamespace(session_id="s"), load_transcript_rows=lambda session_id: rows)
     await runner._load_restart_followups()
@@ -408,8 +410,8 @@ async def test_a_turn_that_begins_while_its_edit_is_written_runs_as_edited(tmp_p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("photo_is_in, late", [("its update", True), ("its update", False), ("the spool", True)])
-async def test_a_photo_that_joins_while_the_edit_is_written_keeps_its_file(tmp_path, monkeypatch, photo_is_in, late):
-    """The edit's file holds the prompt as it was before the photo came. Every file the event had by the end of the
+async def test_a_photo_that_joins_while_the_edit_is_written_comes_back_with_it(tmp_path, monkeypatch, photo_is_in, late):
+    """The edit's file held the prompt as it was before the photo came, and every file the event had by the end of the
     write was deleted, the photo's too: a kill before the turn's row lost the photo."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     before, adapter = _runner()
@@ -437,14 +439,83 @@ async def test_a_photo_that_joins_while_the_edit_is_written_keeps_its_file(tmp_p
     assert event.media_urls == ["/p.jpg"], "the turn has the photo"
 
     runs = (await _next_process())[0]._restore_queue
+    assert [(e.text, e.media_urls) for e in runs] == [("one again", ["/p.jpg"])], "killed before the turn's row"
     after, _ = _runner()
     left = await UpdateFiles(after, adapter, tmp_path / "updates", 7, lambda: (set(), False)).leftovers()
-    photos = [e.media_urls for e in runs if e.media_urls] + [u["photo"] for _work, u, _late in left if "photo" in u]
-    assert [e.text for e in runs if e.text] == ["one again"]
-    assert len(photos) == 1, "killed before the turn is in the transcript: once, neither lost nor twice"
-    assert len(left) == (photo_is_in == "its update"), "the first prompt's update went: the edit's file has it"
+    assert left == [], "the edit's file has both: not twice"
     assert await _runs_once_answered(row) == [], "killed after its answer"
-    assert {drain_notice.followup_id(work.path) for work, _update, _late in left} <= set(row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [True, False])
+async def test_a_discord_message_that_joins_while_the_edit_is_written_is_in_its_file(tmp_path, monkeypatch, late):
+    """It has no file of its own, and the sweep takes it for part of the stored prompt (``_recover_unfinished``)."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = event = _ev("one")
+    event.message_id = "1"
+    photo = MessageEvent(text="", message_type=MessageType.PHOTO, source=_source(), message_id="2",
+                         media_urls=["/p.jpg"], media_types=["image/jpeg"])
+    _begins_during_the_write(
+        monkeypatch, adapter, lambda: merge_pending_message_event(adapter._pending_messages, KEY, photo), late=late)
+    queue_mgmt._retype(event, "one again", None)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+
+    [again] = (await _next_process())[0]._restore_queue
+    assert (again.text, again.media_urls, again.merged_message_ids) == ("one again", ["/p.jpg"], ("1", "2"))
+
+
+@pytest.mark.asyncio
+async def test_what_joins_during_the_write_keeps_its_file_when_it_cannot_be_written_again(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = event = _ev("one")
+    photo = MessageEvent(text="", message_type=MessageType.PHOTO, source=_source(), media_urls=["/p.jpg"],
+                         media_types=["image/jpeg"])
+    photo._followup_files = (str(rf.spool_followup(**before._followup_to_spool(KEY, photo, None))),)
+    write, written = rf.spool_followup, []
+
+    def only_once(**call):
+        if written:
+            return None
+        written.append(write(**call))
+        merge_pending_message_event(adapter._pending_messages, KEY, photo)
+        return written[0]
+
+    monkeypatch.setattr(queue_mgmt, "spool_followup", only_once)
+    queue_mgmt._retype(event, "one again", None)
+    await queue_mgmt.save_queue(before, KEY, adapter)
+    runs = (await _next_process())[0]._restore_queue
+    assert sorted((e.text, tuple(e.media_urls)) for e in runs) == [("", ("/p.jpg",)), ("one again", ())]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [True, False])
+async def test_a_kill_before_the_new_file_is_marked_in_work_does_not_run_an_answered_prompt_again(
+        tmp_path, monkeypatch, answered):
+    """The turn began and ended during the write; the kill came before the written file was renamed as in work."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    before, adapter = _runner()
+    before._session_key_for_source = lambda source: KEY
+    before._is_session_running = lambda key: True
+    adapter._pending_messages[KEY] = event = _ev("one")
+    row = _begins_during_the_write(monkeypatch, adapter)
+
+    async def killed(*_args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(queue_mgmt, "waits_in_queue", killed)
+    queue_mgmt._retype(event, "one again", None)
+    try:
+        await queue_mgmt.save_queue(before, KEY, adapter)
+    except KeyboardInterrupt:
+        pass
+    [left] = rf.spool_dir().glob("*.json")
+    assert ".work-" not in left.name
+    assert await _runs_once_answered(row, answered=answered) == ([] if answered else ["one again"])
 
 
 @pytest.mark.asyncio
