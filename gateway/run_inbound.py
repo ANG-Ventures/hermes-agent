@@ -327,9 +327,9 @@ class GatewayInboundMixin(
         self, event: MessageEvent, source: SessionSource, is_internal: bool
     ) -> Optional[str]:
         """Global emergency-stop (`hermes pause`) notice when this turn must be blocked, else None.
-        Placed after auth so unauthorized senders can't probe pause state. A synthetic heartbeat that
-        slipped past the poller's pause check gets "" (blocked, nothing sent): nobody typed it, and
-        settle_heartbeat_attempt leaves its tick due for after resume."""
+        Placed after auth so unauthorized senders can't probe pause state. An internal event passes, but a
+        goal's own turn never gets here as one (``_pause_gate`` holds it). A synthetic heartbeat that
+        slipped past the poller's pause check gets "" (nothing sent): its tick stays due for after resume."""
         if is_internal:
             return None
         try:
@@ -1686,7 +1686,7 @@ class GatewayInboundMixin(
         # lane shares — Discord interaction passthrough builds its own MessageEvent and calls handle_message directly, so
         # a teardown on the relay's inbound handler left those turns muted.
 
-        _paused_notice = self._hm_estop_gate(event, source, is_internal)
+        _paused_notice = await self._pause_gate(event, source, is_internal)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if _paused_notice is not None:
             return _paused_notice
 
