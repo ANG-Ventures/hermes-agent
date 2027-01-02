@@ -43,6 +43,23 @@ def relay_fronted_platforms(adapter):
     return platforms
 
 
+def deliverable_targets(runner) -> set[tuple[str, str | None]]:
+    """``(platform, adapter_profile)`` of every connected bot. A claim names the exact transport owner: platform-only
+    filtering would spend a disconnected bot's retry budget because another bot on that platform is online."""
+    adapters = getattr(runner, "adapters", None) or {}
+    profile_adapters = getattr(runner, "_profile_adapters", None) or {}
+    primary = {getattr(p, "value", str(p)) for p in adapters}
+    primary |= {str(p.value) for p in relay_fronted_platforms(adapters.get(Platform.RELAY))
+                if relay_obligation_adapter(runner, p) is not None}
+    targets: set[tuple[str, str | None]] = {(p, "default") for p in primary}
+    # Legacy rows (no adapter_profile) are unambiguous only without multiplexing; else fail closed.
+    if not profile_adapters:
+        targets |= {(p, None) for p in primary}
+    for profile, connected in profile_adapters.items():
+        targets |= {(getattr(p, "value", str(p)), profile) for p in connected}
+    return targets
+
+
 def relay_refused_before_sending(adapter, row, result) -> bool:
     """The transport's own guard refused this send and wrote no frame while it ran, so the
     claim's attempt bought nothing and is refunded. The words alone prove nothing: a connector

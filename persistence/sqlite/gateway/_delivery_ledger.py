@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional, TypeVar
 from persistence.authority.coordination import (
     OBLIGATION_FLOOD_MARKER, OBLIGATION_MAX_ATTEMPTS, OBLIGATION_MAX_ROWS, OBLIGATION_RECONNECTED_MARKER,
     OBLIGATION_RETENTION_SECONDS, OBLIGATION_STALE_AFTER_SECONDS, ClaimedObligation, FailedObligationRow, OwnerStamp,
-    RecordedOwner, RetryCandidate, RetryDue, flood_not_before, is_flood_error,
+    RecordedOwner, RetryCandidate, RetryDue, SessionObligation, flood_not_before, is_flood_error,
 )
 from persistence.authority.undelivered import OBLIGATION_MAX_UNDELIVERED_ROWS, UndeliveredChat, is_unresendable
 from sqlite_support import add_column_if_missing
@@ -442,6 +442,18 @@ class DeliveryObligationVerbs:
                      for (oid, _session_key, _platform, _chat_id, _thread_id, _content, attempts, _created_at,
                           owner_pid, owner_started_at, last_error, adapter_profile, updated_at, error_kind, retry_after) in rows
                      if adapter_profile == expected_profile and owner_pid == pid and owner_started_at == started)
+
+    # Every obligation of one conversation, oldest first.
+    def list_session_obligations(self, *, session_key: str) -> tuple[SessionObligation, ...]:
+        def _read(conn):
+            return conn.execute(
+                """SELECT obligation_id, platform, state, owner_pid, owner_started_at, attempts, created_at, updated_at,
+                          last_error, error_kind, retry_after
+                   FROM delivery_obligations WHERE session_key=? ORDER BY created_at, rowid""", (session_key,)).fetchall()
+        with translated():
+            rows = self._obligation_read(_read)
+        return tuple(SessionObligation(oid, platform, state, RecordedOwner(pid=pid, started_at=started), *rest)
+                     for oid, platform, state, pid, started, *rest in rows)
 
     # Non-creating probe read: sessions with an undelivered obligation and the newest one's ``created_at``, keeping
     # the handle's own lock wait.

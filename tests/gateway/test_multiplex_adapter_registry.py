@@ -388,6 +388,13 @@ class TestSecondaryProfileFatalRecovery:
             redelivery_homes.append(Path(get_hermes_home()))
             return 0
 
+        # The chats boot could not bind without this bot start their saved queue now, once the owed replies are claimed.
+        recovered = []
+
+        async def recover(of):
+            recovered.append((of, len(redelivery_homes)))
+
+        monkeypatch.setattr("gateway.session_native_recovery_routes.recover_after_late_connection", recover)
         runner._redeliver_failed_obligations_for_platform.side_effect = redeliver
         await runner._handle_profile_adapter_fatal_error(
             "reviewer", Platform.DISCORD, stale
@@ -402,6 +409,7 @@ class TestSecondaryProfileFatalRecovery:
         runner._redeliver_failed_obligations_for_platform.assert_awaited_once_with(
             Platform.DISCORD, profile="reviewer"
         )
+        assert recovered == [(runner, 1)]
         assert scoped_homes
         assert all(path == Path("/profiles/reviewer") for path in scoped_homes)
         assert redelivery_homes

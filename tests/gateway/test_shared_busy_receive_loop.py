@@ -16,8 +16,8 @@ pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # about upstream's d
 
 
 class Adapter(BasePlatformAdapter):
-    def __init__(self):
-        super().__init__(PlatformConfig(enabled=True, token='owned-fixture'), Platform.TELEGRAM)
+    def __init__(self, platform=Platform.TELEGRAM):
+        super().__init__(PlatformConfig(enabled=True, token='owned-fixture'), platform)
         self.sent = []
 
     async def connect(self, *, is_reconnect=False):

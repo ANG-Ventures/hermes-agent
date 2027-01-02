@@ -373,6 +373,9 @@ Semantics are honest at-least-once:
   still sending, is redelivered with a visible
   "♻️ Recovered reply — … may be a duplicate" prefix. Ambiguity is labeled,
   never silently resent.
+- If the chat's platform is **not connected at boot**, the response is redelivered when it connects.
+  With `gateway.chat_queue_in_process: false`, messages that `/stop` held in that chat wait until the
+  response is out. If it was given up (3 attempts, or a day old), the chat is told so before they run.
 - A **file attached to a response** is redelivered by the same two rules. If the file is gone or its
   content has changed since the response, the chat gets a notice with its name instead.
 - A final send refused by **flood control** (such as Telegram rate limits) is retried automatically

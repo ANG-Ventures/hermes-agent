@@ -24,7 +24,7 @@ from typing import Any, Optional
 from gateway.dead_targets import classify_dead_error
 from hermes_constants import get_process_hermes_home
 from persistence.authority.coordination import (
-    ClaimedObligation, OwnerStamp, RetryDue, flood_not_before as typed_flood_deadline,
+    ClaimedObligation, OwnerStamp, RecordedOwner, RetryDue, flood_not_before as typed_flood_deadline,
 )
 
 logger = logging.getLogger(__name__)
@@ -536,6 +536,30 @@ def pending_resume_sessions() -> dict[str, float]:
         return {}
     with open_persistence_reader(scope.profile_dir, patience_s=0.0) as reader:
         return reader.coordination.list_pending_obligation_sessions()
+
+
+def replies_of(session_key: str) -> dict[str, tuple[str, float]]:
+    """The conversation's replies, oldest first: obligation id -> (fate, when it was saved). The fate is ``delivered``,
+    ``owed`` (still to be sent, by this process or the next pass that claims it) or ``lost`` (given up, or refused
+    with no retry left before a restart). A reply's text and each of its attachments are rows of their own."""
+    pid, started = _owner_stamp()
+    me, now = RecordedOwner(pid=pid, started_at=started), time.time()
+    with _DB_LOCK, _store() as store:
+        rows = store.coordination.list_session_obligations(session_key=session_key)
+
+    def fate(row) -> str:
+        if row.state == "delivered":
+            return "delivered"
+        if row.state == "abandoned" or now - row.created_at > STALE_AFTER_SECONDS:
+            return "lost"
+        if row.state == "failed" and row.owner == me and (
+                row.attempts >= MAX_ATTEMPTS
+                or retry_not_before(row.updated_at, row.last_error, row.attempts, platform=row.platform,
+                                    obligation_id=row.obligation_id, error_kind=row.error_kind,
+                                    retry_after=row.retry_after) is None):
+            return "lost"
+        return "owed"
+    return {row.obligation_id: (fate(row), row.created_at) for row in rows}
 
 
 def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
