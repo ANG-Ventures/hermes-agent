@@ -402,6 +402,12 @@ it('only a bare /yolo toggles', async () => {
     expect(request.mock.calls.filter(([name]) => name.startsWith('config.'))).toEqual([[method, sent]])
   }
 
+  // Off now, but the gateway could not read the stored choice: its own words, never a plain "off".
+  request.mockImplementation(async () => ({ value: '0', warning: 'off, but it may be on again' }))
+  slash('/yolo status')
+  await flush()
+  expect(ctx.transcript.sys).toHaveBeenLastCalledWith('off, but it may be on again')
+
   request.mockClear()
   slash('/yolo of')
   await flush()
