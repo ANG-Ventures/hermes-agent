@@ -1152,7 +1152,7 @@ class CLISessionMixin:
             if connection is not None:
                 try:
                     on = connection.call("config.get", session_id=session_key, key="yolo").get("value") == "1"
-                except Exception as exc:
+                except Exception as exc:  # health: allow BLE001 -- the reply shows what the gateway said
                     _cprint(f"  /yolo status: {exc}")
                     return
             _cprint("  " + _plain_yolo("status_on" if on else "status_off"))
