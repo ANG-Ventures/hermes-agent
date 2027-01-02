@@ -78,10 +78,11 @@ _SCHEMA = (
 )
 # What a merge takes from the other tables, made by the first merge: a store without one has neither.
 _MERGES = (
-    # The address a merged row had: its own columns are wiped, so the survivor can take it.
+    # The address a merged row had: its own columns are wiped, so the survivor can take it. *survivor_id* follows the
+    # merges of this release only: where it is not the row's *merged_into*, an older one merged the survivor again.
     """CREATE TABLE IF NOT EXISTS merged_addresses (
   conversation_id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, chat_id TEXT NOT NULL, thread_id TEXT NOT NULL,
-  participant_id TEXT NOT NULL, participant_alt_id TEXT)""",
+  participant_id TEXT NOT NULL, participant_alt_id TEXT, survivor_id TEXT NOT NULL)""",
     # What each side of a merge ran itself. conversation_sessions gives the survivor the merged one's sessions too.
     """CREATE TABLE IF NOT EXISTS own_sessions (
   conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, PRIMARY KEY (conversation_id, session_id))""",
@@ -570,11 +571,13 @@ def _refuse(conn: sqlite3.Connection, wanted: dict, conversation_id: Optional[st
                                holder["conversation_id"]) from exc
 
 
-def _list_session(conn: sqlite3.Connection, profile: str, session_id: str, conversation_id: str) -> None:
+def _list_session(conn: sqlite3.Connection, profile: str, session_id: str, conversation_id: str, *,
+                  ran: bool = True) -> None:
+    """*ran* False: the session only led to the conversation, maybe by a merge, which does not say that it ran it."""
     conn.execute(
         "INSERT OR IGNORE INTO conversation_sessions (profile, session_id, conversation_id, started_at) "
         "VALUES (?, ?, ?, ?)", (profile, session_id, conversation_id, int(time.time())))
-    if _merges_kept(conn):
+    if ran and _merges_kept(conn):
         conn.execute("INSERT OR IGNORE INTO own_sessions SELECT ?1, ?2 WHERE EXISTS "
                      "(SELECT 1 FROM own_sessions WHERE conversation_id = ?1)", (conversation_id, session_id))
 
@@ -627,7 +630,7 @@ def upsert(source: SessionSource, *, profile: str, session_key: Optional[str], s
                     tuple(wanted.values()))
             except sqlite3.IntegrityError as exc:
                 _refuse(conn, wanted, None, exc)
-        _list_session(conn, profile, session_id, conversation_id)
+        _list_session(conn, profile, session_id, conversation_id, ran=session_key is not None)
         if current is not None and session_key is not None:
             _run_current(conn, conversation_id, current)
         return conversation_id
@@ -1007,7 +1010,8 @@ def _keep_merge(conn: sqlite3.Connection, loser: str, survivor: str) -> None:
     for statement in _MERGES:
         conn.execute(statement)
     conn.execute("INSERT OR REPLACE INTO merged_addresses SELECT conversation_id, scope_id, chat_id, thread_id, "
-                 "participant_id, participant_alt_id FROM conversations WHERE conversation_id = ?", (loser,))
+                 "participant_id, participant_alt_id, ? FROM conversations WHERE conversation_id = ?", (survivor, loser))
+    conn.execute("UPDATE merged_addresses SET survivor_id = ? WHERE survivor_id = ?", (survivor, loser))
     for side in (loser, survivor):
         if conn.execute("SELECT 1 FROM own_sessions WHERE conversation_id = ?", (side,)).fetchone():
             continue  # since an earlier merge, :func:`_list_session` keeps them
@@ -1067,18 +1071,18 @@ def _ran_itself(conn: sqlite3.Connection, conversation_id: str, session_id: str)
 
 def _merged_from(conn: sqlite3.Connection, session_id: str, asked: Address, member: set[str], profile: str) -> set[str]:
     """The conversations that took in one of *member* in the *asked* chat which ran *session_id* itself. An address
-    without a member (a DM, a shared group) is proven by a merged conversation that had none either."""
+    without a member (a DM, a shared group) is proven only by a merged conversation that had none either."""
     if not _merges_kept(conn):
         return set()
     rows = conn.execute(
         "SELECT m.conversation_id, m.merged_into, a.participant_id, a.participant_alt_id "
         "FROM merged_addresses a JOIN conversations m USING (conversation_id) "
-        "WHERE m.profile = ? AND m.platform = ? AND a.chat_id = ? AND a.chat_id <> '' AND a.thread_id = ? "
+        "WHERE a.survivor_id = m.merged_into AND m.profile = ? AND m.platform = ? AND a.chat_id = ? AND a.chat_id <> '' AND a.thread_id = ? "
         "AND (? = '' OR a.scope_id = ?)",
         (profile, asked.platform, asked.chat_id, asked.thread_id, asked.scope_id, asked.scope_id)).fetchall()
-    everyone = not asked.participant_id and bool(asked.scope_id or asked.platform != "slack")
+    everyone = bool(asked.scope_id or asked.platform != "slack")
     return {survivor for merged, survivor, *pair in rows
-            if (_is_of(_ids(*pair), asked, member) or everyone and not _ids(*pair))
+            if (_is_of(_ids(*pair), asked, member) if asked.participant_id else everyone and not _ids(*pair))
             and _ran_itself(conn, merged, session_id)}
 
 

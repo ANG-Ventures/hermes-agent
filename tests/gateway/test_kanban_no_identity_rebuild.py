@@ -627,6 +627,48 @@ def test_an_unreadable_file_and_copy_give_what_either_can_say(request):
     assert (state.cursors, state.pending) == ({"default": 42}, held)
 
 
+_ITEMS = {n: {"items": [{"event_id": n}]} for n in (20, 41, 50)}
+
+
+@pytest.mark.parametrize("file, saved, expected", [
+    # Prism c103ab8998de: the copy's position is past a wake (42) that only its unreadable part held.
+    ({"cursors": {"default": 30}, "pending": {"t_f": _ITEMS[20]}, "comment_floor": {"default": None}},
+     {"cursors": {"default": 60}, "pending": []}, ({"default": 30}, {"t_f": _ITEMS[20]})),
+    # The other way round: the file is the newer one, and the copy's held wakes do not replace its own.
+    ({"cursors": {"default": 42}, "pending": {"t_f": _ITEMS[41]}, "comment_floor": {"default": None}},
+     {"cursors": {"default": "x"}, "pending": {"t_c": _ITEMS[20]}},
+     ({"default": 42}, {"t_f": _ITEMS[41], "t_c": _ITEMS[20]})),
+    # Prism 56d7ddc71eae: ``reached`` is past a wake (50) that was queued and not delivered.
+    (None, {"cursors": {"default": 40}, "reached": {"default": 60}, "owed": {"default|41": 1}, "pending": []},
+     ({"default": 40}, {})),
+    # Prism 0eea5dcf42b8: a key of ``owed`` is read only when its board has a cursor.
+    (None, {"cursors": {"default": 50}, "owed": {"default|abc": 1}, "pending": {"t_c": _ITEMS[50]}},
+     ({"default": 50}, {"t_c": _ITEMS[50]})),
+    ({"cursors": {"default": 50}, "owed": {"default|abc": 1}, "pending": {"t_f": _ITEMS[50]}}, None,
+     ({"default": 50}, {"t_f": _ITEMS[50]})),
+    ({"cursors": {"default": 50}, "owed": {"default|41": float("inf")}, "pending": {"t_f": _ITEMS[50]}}, None,
+     ({"default": 50}, {"t_f": _ITEMS[50]})),
+    ({"cursors": {"default": 40}, "reached": {"default": 60}, "owed": {"default|41": 1}, "pending": []}, None,
+     ({"default": 40}, {})),
+], ids=["copy-lost-pending", "copy-lost-cursors", "reached-past-pending", "copy-owed-key", "file-owed-key",
+        "file-owed-infinity", "file-reached-past-pending"])
+def test_a_partly_unreadable_state_never_skips_a_held_wake(request, file, saved, expected):
+    import json
+    from gateway import kanban_owner_wake as owner
+    from hermes_cli import kanban_wakes
+
+    board = request.getfixturevalue("rig")
+    path = owner.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if file:
+        path.write_text(json.dumps(file))
+    if saved:
+        kanban_wakes.local_owner_checkpoint("default", json.dumps({"rows": True, **saved}))
+    state = owner.runner_state(board.runner())
+    state.prepare_checkpoint("default")
+    assert (state.cursors, state.pending) == expected
+
+
 def _named_board(slug):
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
 

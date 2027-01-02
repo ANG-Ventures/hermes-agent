@@ -259,11 +259,13 @@ def _readable(state: WakeState, saved: dict) -> tuple[dict, set[str]]:
     for part in saved.keys() - bad:
         try:
             copy.copy(state)._restore({part: saved[part]})
-        except (ValueError, TypeError, AttributeError):
+            if part == "owed":      # ``owed_ids`` reads the keys, and only of a board that has a cursor
+                [int(key.partition("|")[2]) for key in saved[part]]
+        except (ValueError, TypeError, AttributeError, OverflowError):
             bad.add(part)
     good = {part: value for part, value in saved.items() if part not in bad}
-    if bad and "owed" not in good:
-        good.pop("reached", None)   # it is past the rows in ``owed``, which would be lost without them
+    if bad and not {"owed", "pending"} <= good.keys():
+        good.pop("reached", None)   # it is past the rows in ``owed`` and ``pending``, which would be lost without them
     return good, bad
 
 
@@ -285,12 +287,21 @@ def restore_file(state: WakeState, saved: Any) -> None:
 def restore_checkpoint(state: WakeState, saved: dict) -> None:
     """Take over *saved*, the board's copy of the scan state. Raises, with *state* as it was, when a part cannot be read
     and there is a state file: the file's older position reads those events again. Without a file nothing else has the
-    other parts, so those are taken, and *state* keeps what it has of the unreadable ones."""
+    other parts, so those are taken, and *state* keeps what it has of the unreadable ones. The held wakes and the
+    position belong together: when *saved* lacks one of them, the older position of the two counts and what either
+    holds is kept. A wake can then come twice, and none is lost."""
     good, bad = _readable(state, saved)
     if bad and state._persisted is not None:
         raise ValueError(f"owner checkpoint: cannot read {sorted(bad)}")
     mine = json.loads(state._serialize())
-    state._restore({**{part: mine[part] for part in bad if part in mine}, **good})
+    if bad & {"cursors", "pending"}:
+        good.pop("reached", None)
+        places = (mine["cursors"], good.get("cursors", {}))
+        good["cursors"] = {slug: min(int(p[slug]) for p in places if slug in p) for slug in {**places[0], **places[1]}}
+        held = (good.get("pending", {}), mine["pending"])   # the last one counts for a card that both hold
+        good["pending"] = {**held[0], **held[1]} if mine["cursors"] else {**held[1], **held[0]}
+    # Not its ``owed`` and ``reached``: they belong to its own position.
+    state._restore({**{part: mine[part] for part in bad - {"owed", "reached"} if part in mine}, **good})
     if bad:
         logger.warning("owner checkpoint partly unreadable (%s), no usable state file: kept %d held cards",
                        sorted(bad), len(state.pending))

@@ -330,10 +330,17 @@ def own_session_run_after_it_took_another_one_in(c):
 
 
 def _merged_by_an_older_release(merged, survivor):
-    conversations.merge(merged, survivor)
+    """It leaves the two tables of this release as they are."""
     with sqlite3.connect(conversations.conversations_db_path()) as conn:
-        conn.execute("DROP TABLE merged_addresses")
-        conn.execute("DROP TABLE own_sessions")
+        kept = {name: conn.execute(f"SELECT * FROM {name}").fetchall() for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('merged_addresses', 'own_sessions')").fetchall()}
+    assert conversations.merge(merged, survivor)
+    with sqlite3.connect(conversations.conversations_db_path()) as conn:
+        for name in ("merged_addresses", "own_sessions"):
+            conn.execute(f"DELETE FROM {name}" if name in kept else f"DROP TABLE {name}")
+        for name, rows in kept.items():
+            for row in rows:
+                conn.execute(f"INSERT INTO {name} VALUES ({', '.join('?' * len(row))})", row)
 
 
 def merge_of_an_older_release(c):
@@ -349,6 +356,34 @@ def older_release_mixed_the_sessions_before_this_one_merged(c):
     _merged_by_an_older_release(c.conv(_c(c), asked.session_id), cid)
     assert conversations.merge(c.conv(_b(c)), cid)
     return dict(SIGNAL, user_id_alt="UUID-A"), None
+
+
+def survivor_merged_into_d_by_an_older_release(c):
+    """Prism 94623986a29d: nothing shows that the second merge was of the same person."""
+    asked, b, d = c.route(**SIGNAL), _b(c), c.route(**dict(SIGNAL, user_id="D"))
+    first = c.conv(b)
+    assert conversations.merge(c.conv(asked), first)
+    _merged_by_an_older_release(first, c.conv(d))
+    return SIGNAL, None
+
+
+def and_then_d_into_e_by_this_one(c):
+    survivor_merged_into_d_by_an_older_release(c)
+    d, e = (c.route(**dict(SIGNAL, user_id=who)) for who in "DE")
+    assert conversations.merge(c.conv(d), c.conv(e))
+    return SIGNAL, None
+
+
+def keyless_lookup_of_a_session_that_a_merge_brought(c):
+    """Prism 923ca5adda98: a CLI lookup of the session leads to B, which never ran it."""
+    both = dict(SIGNAL, user_id_alt="UUID-A")
+    asked, b, other = c.route(**both), c.route(**SIGNAL), _c(c)
+    cid = c.conv(b)
+    merged = c.conv(other, asked.session_id)
+    assert c.conv(other, "later") == merged and conversations.merge(merged, cid)
+    cli = replace(c.board.entry.origin, platform=P.LOCAL, chat_id="cli", chat_type="dm")
+    assert conversations.upsert(cli, profile="default", session_key=None, session_id=asked.session_id) == cid
+    return both, None
 
 
 def shared_conversation_merged(c):
@@ -384,7 +419,8 @@ CASES = [
     two_holders_of_the_number_merged_into_two_members, merged_after_it_had_moved_to_another_session,
     own_older_session_after_it_took_another_one_in, own_session_run_after_it_took_another_one_in,
     merge_of_an_older_release, older_release_mixed_the_sessions_before_this_one_merged, shared_conversation_merged,
-    member_merged_while_the_shared_address_is_asked,
+    member_merged_while_the_shared_address_is_asked, survivor_merged_into_d_by_an_older_release,
+    and_then_d_into_e_by_this_one, keyless_lookup_of_a_session_that_a_merge_brought,
 ]
 
 
@@ -401,3 +437,15 @@ def test_control_wake_receiver(request, case):
         return
     source, _ = board.runner()._control_source(plat, board.adapter, sub, None)
     assert board.store._generate_session_key(source) == right.session_key
+
+
+def test_a_shared_group_does_not_follow_the_merge_of_one_member(request):
+    """Prism 846a481aa06e: the wake still names its author, whose own conversation ran the session and was merged."""
+    board = request.getfixturevalue("rig")
+    c = Chats(board)
+    asked, b = c.route(**SIGNAL), _b(c)
+    assert conversations.merge(c.conv(asked), c.conv(b))
+    address = conversations.address_of(asked.origin, shared=True)
+    assert conversations.successor(asked.session_id, address, {NUMBER}, profile="default") is None
+    own = conversations.address_of(asked.origin, shared=False)
+    assert conversations.successor(asked.session_id, own, {NUMBER}, profile="default").session_key == b.session_key
