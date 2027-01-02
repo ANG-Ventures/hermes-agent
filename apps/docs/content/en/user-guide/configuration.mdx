@@ -1559,7 +1559,9 @@ gateway:
 Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Scripts send it with the
 internal verb `note` of the [local control socket](../developer-guide/gateway-internals.md#local-control-socket-public-client-contract),
 which takes the same address as `wake`. The reply is `{"written": true}`, or `{"written": false, "error": "<reason>"}`
-when nothing was kept: the switch is off, the gateway has no session for the chat, or the chat runs on another computer.
+when nothing was kept: the switch is off, the gateway has no session for the chat, another chat runs the same session
+after a `/resume`, or the chat runs on another computer. A line already kept when such a `/resume` happens waits until
+only one of the two chats is on that session.
 
 ## Gateway Restart Drain
 
