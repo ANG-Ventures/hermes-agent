@@ -173,13 +173,15 @@ def test_a_main_train_event_is_read_by_a_helper_and_its_comment_is_on_the_card(r
     assert len(rig.children) == 1 and rig.adapter.handled == []         # once
 
 
-def test_an_event_nobody_subscribed_to_is_taken_by_a_helper_too(rig):
-    """The owner-wake scan, which the home runs for the gateway: the other of the two wake paths. The helper's answer
-    changes the card: the executor unblocks it where the board is."""
+@pytest.mark.parametrize("path", ["notifier", "owner-wake"])
+def test_a_helpers_answer_changes_the_card_on_either_wake_path(rig, path):
+    """A card its chat subscribed to, by the notifier; one nobody did, by the owner-wake scan the home runs for the
+    gateway. The executor unblocks the card where the board is."""
     rig.verdict = {"action": "retry", "evidence": ["the host answers"], "summary": "the host is back",
                    "block_resolution": {"resolved": True, "authority": "existing", "check": "ssh host true: rc 0"}}
     rig.mp.setattr(ow, "resolve_settings", lambda: (True, ("default",)))
-    rig.board_on("b", "blocked", {"kind": "transient", "reason": "the host did not answer"}, subscribed=False)
+    rig.board_on("b", "blocked", {"kind": "transient", "reason": "the host did not answer"},
+                 subscribed=path == "notifier")
     rig.hosts("b")
     with kbc.connect_closing() as conn:
         conn.execute("UPDATE tasks SET status = 'blocked', block_kind = 'transient' WHERE id = ?", (rig.card,))
@@ -190,19 +192,21 @@ def test_an_event_nobody_subscribed_to_is_taken_by_a_helper_too(rig):
     rig.tick()
     claims = ah.BoomerangWakeState().claims()
     assert [(c["task_id"], c["row"], c["path"], c["outcome"]) for c in claims.values()] == [
-        (rig.card, "blocked_assess", "owner-wake", "retry")]
+        (rig.card, "blocked_assess", path, "retry")]
+    assert len(rig.children) == 1 and rig.adapter.handled == []
     rig.hosts("b")
     with kbc.connect_closing() as conn:
         assert kb.get_task(conn, rig.card).status in ("ready", "todo") and kb.get_task(conn, rig.other).status == "ready"
 
 
-def test_a_home_that_stops_answering_after_the_claim_costs_no_event(rig):
+@pytest.mark.parametrize("silent", ["every question of a helper", "the grant"])
+def test_a_home_that_stops_answering_costs_no_event(rig, silent):
     """What the home said before is delivered to the chat, as without helpers."""
     rig.board_on("b")
     at_home = kco.at_home
 
     def dead(reader, pointer=None, /, **kw):
-        if reader in ("notify-facts", "helper-board"):
+        if str(kw.get("op")).endswith(":_mint") if silent == "the grant" else reader in ("notify-facts", "helper-board"):
             raise kco.KanbanBoardAway("no answer")
         return at_home(reader, pointer, **kw)
     rig.mp.setattr(kco, "at_home", dead)
