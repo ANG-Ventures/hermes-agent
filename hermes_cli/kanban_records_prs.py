@@ -257,7 +257,8 @@ def write_authors(conn: sqlite3.Connection, run_id: int, task_id: str, profile: 
                   source: str, at: int) -> None:
     conn.executemany("INSERT OR IGNORE INTO pr_authors (run_id, repo, number, task_id, profile, own, source, created_at) "
                      "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                     [(run_id, *key, task_id, profile, own, source, at) for key, own in authors_of(metadata).items()])
+                     [(run_id, *key, task_id, profile, own, source, at) for key, own in authors_of(metadata).items()
+                      if key[1] < 2**63])   # no PR has a number SQLite cannot hold: a typing error refuses no hand-back
 
 
 def own_work(conn: sqlite3.Connection, task_id: str) -> list[str]:
