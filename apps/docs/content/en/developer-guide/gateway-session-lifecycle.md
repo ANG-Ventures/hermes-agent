@@ -482,7 +482,8 @@ chat while the database was locked, which is worse than the faults.
 5. **One failed look writes the message twice.** A look for the row that fails counts as "no row". The
    error reply of a turn likewise does not see a row that still waits in the retry queue, and a
    redelivery that runs in the gateway does not look for the placed row. The message runs once, but
-   the model reads it twice once the chat runs in the gateway.
+   the model reads it twice once the chat runs in the gateway. A queued follow-up that ends in an
+   error after its row was written is written twice as well when the look for it fails.
 6. **A refused text can stay in the record.** When the provider refuses a message, or the message or
    conversation is too long, its row is taken out again. If the row is not in the database yet, or
    cannot be looked up, it stays. It also stays when the gateway raises the refusal as an error after
@@ -490,6 +491,7 @@ chat while the database was locked, which is worse than the faults.
    can be refused again; `/undo` takes it out.
 7. **An error reply that cannot look writes nothing.** A turn that runs in the gateway ends in an
    error before its row is written, and the look for the row fails: the message is not in the record.
+   A queued follow-up that ends so is recorded: for it, a look that fails counts as "no row".
 
 The list comes from the two tables in `tests/fabric/test_accepted_input_rows.py`. Each case there
 that goes wrong is an expected failure with its number here, and the test fails when one is fixed, so
