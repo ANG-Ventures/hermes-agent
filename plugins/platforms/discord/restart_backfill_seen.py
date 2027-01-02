@@ -177,7 +177,7 @@ class SeenChatsState:
         if not isinstance(starting, dict) or not starting:
             return set()
         try:
-            begun = {_as_id(line) for line in self._begun_path.read_text(encoding="utf-8").split()}
+            begun = {_as_id(line) for line in self._begun_path.read_text(encoding="utf-8-sig").split()}
         except FileNotFoundError:
             begun = set()
         except OSError:
