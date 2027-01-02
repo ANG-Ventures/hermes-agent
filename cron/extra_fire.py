@@ -70,12 +70,13 @@ def edited_slot(job: dict[str, Any], updated: dict[str, Any], now: datetime) -> 
     slot can be one that ran, or one ``settle`` moved. Nor does one that cut the time to the minute: *updated* gets the
     seconds back."""
     due, own = own_time(updated) if updated.get("state") != "paused" else None, own_time(job)
+    passed = due is not None and due.timestamp() < now.timestamp()
     if due is not None and own is not None and job.get("next_run_at") and (
-            due.timestamp() == own.timestamp() or due < now and _same_time(due, own)):
+            due.timestamp() == own.timestamp() or passed and _same_time(due, own)):
         if due.timestamp() != own.timestamp():
             updated["schedule"] = {**updated["schedule"], "run_at": own.isoformat()}
         return job["next_run_at"]
-    return now.isoformat() if due is not None and due < now else updated.get("next_run_at")
+    return now.isoformat() if passed else updated.get("next_run_at")
 
 
 def _future_slot(value: Any, now: datetime) -> Optional[str]:

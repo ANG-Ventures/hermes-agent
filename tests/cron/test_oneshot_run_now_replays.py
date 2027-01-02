@@ -1,6 +1,7 @@
 """A one-shot and its run-nows around a lost run, replayed scan by scan on a fake clock (t_308dd63c): a slot that is still
 due runs once with the job's own prompt, and a queued run-now goes only with its own grace."""
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -912,15 +913,15 @@ def test_a_late_run_that_something_excuses_says_so(home, clock, at, monkeypatch,
 
 @MODES
 def test_a_reminder_moved_to_the_second_of_two_equal_wall_times_runs_again(home, clock, at, mode):  # health: allow F811 -- pytest fixtures
-    """Prism 7b37c9456795: 01:30 comes twice when the clocks go back."""
-    first, second = (datetime.fromisoformat(f"2027-11-07T01:30:00-0{h}:00") for h in (4, 5))
+    """Prism 7b37c9456795: 01:30 comes twice when the clocks go back. The profile is in the same zone."""
+    first, second = (datetime(2027, 11, 7, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=fold) for fold in (0, 1))
     jid = _reminder(home, mode, timezone="America/New_York")
     jobs.update_job(jid, {"schedule": first.isoformat()})
     clock["now"] = first + timedelta(seconds=10)
     run = _start(jid)
     jobs.update_job(jid, {"schedule": second.isoformat()})
     _finish(jid, run)
-    assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) - second == timedelta(0)
+    assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]).timestamp() == second.timestamp()
 
 
 @MODES
