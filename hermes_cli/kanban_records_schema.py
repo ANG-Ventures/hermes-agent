@@ -34,12 +34,21 @@ from hermes_cli import kanban_started_by as origin
 from hermes_cli.sqlite_util import write_txn
 
 
-# The events that move a card into or out of review, and the payload key that says so for those that can do both. The
-# text reader is ``kanban_db._event_cycle_scan``.
-REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
+# The text reader of both is ``kanban_db._event_cycle_scan``.
+# Event kinds that take a card OUT of review (or end the review cycle). An ``assigned`` event while the latest
+# review cycle is open (after its ``review_requested``, before an exit, or after a resume back INTO review) is a
+# reviewer swap.
+# ``descendant_invalidated``: a reopened parent demotes the card to todo (Prism f696ae12d330).
+# ``gave_up``: the failure breaker blocks the card, untyped path without a ``blocked`` event (f696ae12d330).
+# ``scheduled``: a deferred review waits outside review (8b9c9d5fc015).
 REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "blocked", "completed", "unblocked",
                      "reopened", "requeued", "archived", "triage_resolved", "descendant_invalidated", "gave_up", "scheduled",
                      "block_loop_detected")
+# Of those, the kinds that can also put the card BACK in review, and the payload key naming the destination:
+# ``unblocked`` / ``promoted`` with ``status: review`` (a parked or dependency-held review card resuming its review
+# phase; Prism 2a08733c4d2a); ``reopened`` with ``to_status: review`` (``reopen_task(to_status="review")``, no new
+# ``review_requested``; Prism 3ad3e981f866).
+REVIEW_RESUME_KINDS = {"unblocked": "status", "promoted": "status", "reopened": "to_status"}
 _STEP_KINDS = ", ".join(f"'{k}'" for k in dict.fromkeys(("review_requested", "assigned", *REVIEW_EXIT_KINDS, *REVIEW_RESUME_KINDS)))
 
 
@@ -61,12 +70,13 @@ def _step_sql(e: str, resumed: str, source: str) -> str:
 _WOKE = "kind IN ('unblocked', 'promoted', 'reopened')"
 
 # Triggers of ``task_events``: a migration that drops that table runs them again (``kanban_db_connect._REBUILD_SPECS``).
+# ``source``: an undo of the rebuild must not take a step that a live event has changed.
 # The second: ``_append_event`` turns the hand-off that a raw move made up into the verb's own.
 STEP_TRIGGERS = (f"""
 CREATE TRIGGER IF NOT EXISTS trg_events_review_step AFTER INSERT ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
 BEGIN
     INSERT OR IGNORE INTO review_steps {_step_sql("NEW", "0", "event")};
-    UPDATE review_steps SET resumed = 1 WHERE NEW.{_WOKE} AND kind = 'review_requested' AND event_id = (
+    UPDATE review_steps SET resumed = 1, source = 'event' WHERE NEW.{_WOKE} AND kind = 'review_requested' AND event_id = (
         SELECT max(id) FROM task_events WHERE task_id = NEW.task_id AND id < NEW.id AND kind <> 'commented');
 END;""", f"""
 CREATE TRIGGER IF NOT EXISTS trg_events_review_step_edit AFTER UPDATE OF payload ON task_events WHEN NEW.kind IN ({_STEP_KINDS})
@@ -593,6 +603,12 @@ def fill_review_steps(conn: sqlite3.Connection, task_id: str) -> None:
                "AND n.id > e.id AND n.kind <> 'commented' ORDER BY n.id LIMIT 1), 0)")
     conn.execute(f"INSERT OR IGNORE INTO review_steps {_step_sql('e', resumed, 'rebuilt')} FROM task_events e "
                  f"WHERE e.task_id = ? AND +e.kind IN ({_STEP_KINDS})", (task_id,))
+
+
+def step_now(conn: sqlite3.Connection, event_id: int) -> None:
+    """The step of an event whose insert still runs: a TEMP trigger runs before ``trg_events_review_step``, which then
+    finds the step there."""
+    conn.execute(f"INSERT OR IGNORE INTO review_steps {_step_sql('e', '0', 'event')} FROM task_events e WHERE e.id = ?", (event_id,))
 
 
 def ensure_identity(conn: sqlite3.Connection, slug: Optional[str]) -> None:

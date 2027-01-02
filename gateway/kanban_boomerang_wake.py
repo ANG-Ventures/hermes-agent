@@ -2181,21 +2181,13 @@ def _review_entry_id(kb: Any, conn: Any, task_id: str, trigger: int) -> Optional
 
     if record_switch.mode("reviews") == "on":
         return entered_review(conn, task_id, trigger)
-    found, resume = None, kb._REVIEW_RESUME_KINDS  # noqa: SLF001
+    resume = kb._REVIEW_RESUME_KINDS  # noqa: SLF001
     marks = ",".join("?" for _ in resume)
-    for r in conn.execute(
-            f"SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id <= ? "
-            f"AND kind IN ('review_requested', {marks}) ORDER BY id DESC", (task_id, trigger, *resume)):
-        if r["kind"] == "review_requested":
-            found = int(r["id"])
-            break
-        try:
-            payload = json.loads(r["payload"] or "{}")
-        except ValueError:
-            payload = {}
-        if isinstance(payload, dict) and payload.get(resume[r["kind"]]) == "review":
-            found = int(r["id"])
-            break
+    rows = conn.execute(
+        f"SELECT id, kind, payload FROM task_events WHERE task_id = ? AND id <= ? "
+        f"AND kind IN ('review_requested', {marks}) ORDER BY id DESC", (task_id, trigger, *resume))
+    found = next((int(r["id"]) for r in rows if r["kind"] == "review_requested"
+                  or kb._json_dict(r["payload"]).get(resume[r["kind"]]) == "review"), None)  # noqa: SLF001
     return kb._review_answer(task_id, "entered", lambda: found, lambda: entered_review(conn, task_id, trigger))  # noqa: SLF001
 
 

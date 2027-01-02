@@ -27,6 +27,7 @@ from typing import Any, Iterable, NamedTuple, Optional
 
 from hermes_cli import kanban_records as rec
 from hermes_cli.kanban_records_prs import IMPLEMENTS, _key, prs_for_card
+from hermes_cli.kanban_records_schema import step_now
 from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN
 
 
@@ -502,6 +503,7 @@ def record_entry(conn: sqlite3.Connection, task_id: str, event_id: int, reviewer
     seen = _seen(conn, task_id)._replace(event=event_id + (not rec.in_verb()))
 
     def rows() -> None:
+        step_now(conn, event_id)   # the scan in ``_current`` reads the steps
         if _current(conn, task_id, seen) is None:
             conn.execute("INSERT INTO review_cycles (task_id, reviewer, opened_at, open_event) VALUES (?, ?, ?, ?)",
                          (task_id, reviewer, at, event_id))

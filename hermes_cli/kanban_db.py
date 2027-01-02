@@ -12473,18 +12473,7 @@ class ExternalCloseError(ValueError):
         )
 
 
-# Event kinds that take a card OUT of review (or end the review cycle). An ``assigned`` event while the latest
-# review cycle is open (after its ``review_requested``, before an exit, or after a resume back INTO review) is a
-# reviewer swap.
-# ``descendant_invalidated``: a reopened parent demotes the card to todo (Prism f696ae12d330).
-# ``gave_up``: the failure breaker blocks the card, untyped path without a ``blocked`` event (f696ae12d330).
-# ``scheduled``: a deferred review waits outside review (8b9c9d5fc015).
-_REVIEW_EXIT_KINDS = _krs.REVIEW_EXIT_KINDS
-# Of those, the kinds that can also put the card BACK in review, and the payload key naming the destination:
-# ``unblocked`` / ``promoted`` with ``status: review`` (a parked or dependency-held review card resuming its review
-# phase; Prism 2a08733c4d2a); ``reopened`` with ``to_status: review`` (``reopen_task(to_status="review")``, no new
-# ``review_requested``; Prism 3ad3e981f866).
-_REVIEW_RESUME_KINDS = _krs.REVIEW_RESUME_KINDS
+_REVIEW_EXIT_KINDS, _REVIEW_RESUME_KINDS = _krs.REVIEW_EXIT_KINDS, _krs.REVIEW_RESUME_KINDS
 
 
 def _review_cycle_scan(conn: sqlite3.Connection, task_id: str, before: int = sys.maxsize, stamp: Optional[tuple] = None):
