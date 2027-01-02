@@ -772,16 +772,16 @@ def _end_writes_row(home: Path, session_id: str, own: Optional[dict], recorded: 
         logger.exception("fabric session %s: its sent message still waits in %s", session_id, WAITING_DIR)
 
 
-def _not_sent_elsewhere(store: Any, home: Any, session_id: str, held: list, own: Optional[str], host: str) -> list:
+def _not_sent_elsewhere(store: Any, home: Any, session_id: str, held: list, own: Optional[dict], host: str) -> list:
     """*held* without the messages that were sent (the gateway's record holds their mark) to another computer than
     *host* (``to``, by ``_note_sent``; an entry without it is of older code, and not known to be *host*'s); those wait
     no more. Whether one ran is known on the computer it was sent to (``began``) and nowhere else, so *host* could run
     it a second time. One that was sent to *host* stays: it may not have begun there, and is left
-    out if it did. So does the turn's own message (mark *own*): it is delivered now. Blocking."""
+    out if it did. So does the turn's own message (*own*): it is delivered now. Blocking."""
     from gateway.session_transcript import TranscriptReadError
     try:
         sent = [entry for entry in held
-                if entry["owner"] != own and entry.get("to") != host
+                if (own is None or entry["owner"] != own["owner"]) and entry.get("to") != host
                 and store.has_input_owner(session_id, entry["owner"], taken_back=True)]
     except TranscriptReadError:     # not known: sent again rather than lost
         return held
@@ -859,7 +859,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         if not held:
             return
         try:
-            _note_sent(home, session_id, held, pinned)
+            _note_sent(home, session_id, held, str(pinned))
             wrote[:] = _write_held(store, session_id, held, let_go.written)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
             # It waits on: a stop may have ended the turn, and then no end of it writes the row.
@@ -902,9 +902,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             except (OSError, TypeError, ValueError):
                 logger.exception("fabric session %s: its message is not kept while it waits for %s", session_id, pinned)
                 held[:] = [own] if own is not None else []
-            if len(held) > (own is not None):
-                held[:] = await asyncio.to_thread(_not_sent_elsewhere, store, home, session_id, held,
-                                                  own["owner"] if own is not None else None, pinned)
+            held[:] = await asyncio.to_thread(_not_sent_elsewhere, store, home, session_id, held, own, pinned)
             has_history = has_history and await asyncio.to_thread(_has_earlier, store, session_id, held)
             recorded["user_row_written"] = not held
         result = await hosts.run(
@@ -921,11 +919,11 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             deliveries=await asyncio.to_thread(_loaded, held))
         if result is not None:
             await asyncio.to_thread(let_go.began)
-        await asyncio.to_thread(_end_writes_row, home, session_id, own, recorded)
-        if result is not None and result.get("left_out") and recorded.get("input_owners"):
-            recorded["input_owners"] = await asyncio.to_thread(
-                _ran_now, store, session_id, held, wrote, result["left_out"])
-        if result is None:      # it runs here: what the chat is owed goes out before its reply
+            if result.get("left_out") and recorded.get("input_owners"):
+                recorded["input_owners"] = await asyncio.to_thread(
+                    _ran_now, store, session_id, held, wrote, result["left_out"])
+            await asyncio.to_thread(_end_writes_row, home, session_id, own, recorded)
+        else:       # it runs here: what the chat is owed goes out before its reply
             await refused_own()
             _put_back(runner, session_key, media if still_current() else [])
             # A message an earlier kill left unsent is a row of the record this chat now runs on.
