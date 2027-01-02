@@ -93,6 +93,58 @@ def test_disabling_a_toolset_holds_when_the_default_row_names_a_preset(preset):
     assert config["agent"]["disabled_toolsets"] == ["file"]
 
 
+@pytest.mark.parametrize("star", [["all"], ["*", "no_mcp"], ["web", "all"]])
+def test_disabling_a_toolset_holds_when_the_default_row_selects_everything(star):
+    config = {"platform_toolsets": {"*": star}}
+    shown = _get_platform_tools(config, "telegram")
+    _apply_toolset_change(config, "telegram", ["web"], "disable")
+    assert _get_platform_tools(config, "telegram") == shown - {"web", "all", "*"}
+    assert config["platform_toolsets"]["*"] == star
+
+
+def test_first_save_opens_no_server_when_the_only_one_is_named_like_a_preset():
+    """``debugging`` is a server and a preset. Its name cannot be copied without the preset, so the platform ends
+    with no server, never with every other one; a later save must not open them either."""
+    config = {"platform_toolsets": {"*": ["debugging"]},
+              "mcp_servers": {"debugging": {"command": "a"}, "github": {"command": "b"}}}
+    assert "github" not in _get_platform_tools(config, "telegram")
+    _apply_toolset_change(config, "telegram", ["terminal"], "disable")
+    assert _get_platform_tools(config, "telegram") == {"web", "file"}
+    _apply_toolset_change(config, "telegram", ["vision"], "enable")
+    assert _get_platform_tools(config, "telegram") == {"web", "file", "vision"}
+
+
+@pytest.mark.parametrize("star", [["web", "no_mcp"], ["web", "github", "no_mcp"]])
+@pytest.mark.parametrize("servers", [{}, {"github": {"command": "b", "enabled": False}}])
+def test_saving_keeps_the_mcp_lock_for_a_server_added_later(star, servers):
+    config = {"platform_toolsets": {"*": star}, "mcp_servers": servers}
+    _save_platform_tools(config, "telegram", {"vision"})
+    config["mcp_servers"] = {"github": {"command": "b"}}
+    assert _get_platform_tools(config, "telegram") == {"vision"}
+
+
+def test_saving_keeps_the_default_rows_record_of_plugins_that_are_off():
+    """The left-core migration records a plugin toolset as off under ``"*"``, maybe before the plugin is installed."""
+    from tools.toolsets import _enabled_plugin_toolsets
+
+    config = {"platform_toolsets": {"*": ["web"]}, "known_plugin_toolsets": {"*": ["homeassistant"]}}
+    for enabled in ({"web", "vision"}, {"web"}):  # the first save and a later one
+        _save_platform_tools(config, "telegram", enabled)
+        row = config["platform_toolsets"]["telegram"]
+        assert _enabled_plugin_toolsets(config, "telegram", row, {"homeassistant"}, {}) == set()
+
+
+@pytest.mark.parametrize("own, saved", [
+    (None, ["vision"]), (["web", "no_mcp"], ["vision"]), (["debugging", "github"], ["debugging", "github", "vision"]),
+    (["all"], ["all", "vision"]), ([], ["vision"])])
+def test_without_a_default_row_a_save_writes_what_it_always_did(own, saved):
+    config = {"platform_toolsets": {} if own is None else {"telegram": own},
+              "mcp_servers": {"github": {"command": "b"}}, "known_plugin_toolsets": {"*": ["left_over"]}}
+    _save_platform_tools(config, "telegram", {"vision"})
+    assert config["platform_toolsets"] == {"telegram": saved}
+    assert "left_over" not in config["known_plugin_toolsets"].get("telegram", [])
+
+
 def test_enabling_a_plugin_keeps_the_default_rows_mcp_lock(monkeypatch):
     from hermes_cli import plugins_cmd
     from hermes_cli.config import read_raw_config, save_config

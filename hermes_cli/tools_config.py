@@ -15,7 +15,7 @@ from hermes_cli.nous_subscription import (
 from hermes_cli.platforms import PLATFORMS as _PLATFORMS_REGISTRY
 from hermes_cli.toolset_scope import (
     _TOOLSET_PLATFORM_RESTRICTIONS, toolset_allowed_for_platform as _toolset_allowed_for_platform)
-from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value, row_shuts_off_mcp
+from hermes_cli.toolset_validation import DEFAULT_PLATFORM_ROW, parse_platform_toolsets_value
 # Re-exports: keep ``hermes_cli.tools_config.X`` callers and test patch targets resolving.
 from hermes_cli.tools_config_cua import (
     _post_setup_no_window_flags, _cua_driver_cmd, _cua_version_summary, _resolved_cua_driver_cmd, _cua_driver_env,
@@ -35,7 +35,7 @@ from hermes_cli.tools_config_providers import (
 from hermes_cli.tools_config_mcp import (
     _configure_mcp_tools_interactive, _apply_toolset_change, _apply_mcp_change, tools_disable_enable_command)
 from tools.toolsets import (
-    CONFIGURABLE_TOOLSETS, PLATFORMS, TOOLSETS, UNLISTED_TOOLSETS, _DEFAULT_OFF_TOOLSETS, _configurable_keys,
+    CONFIGURABLE_TOOLSETS, PLATFORMS, UNLISTED_TOOLSETS, _DEFAULT_OFF_TOOLSETS, _configurable_keys,
     _configurable_subset_of, _get_platform_tools, _get_plugin_toolset_keys, _platform_default_keys,
     _projected_plugin_toolsets, _resolve_preset, _saved_platform_row)
 # A pinned catalog plugin imports the first name from this file; processes that started on a release up to
@@ -394,11 +394,11 @@ def toolsets_partially_stripped(config: dict, enabled_toolsets: set[str]) -> dic
     return report
 
 
-def _inherited_presets(row: list, platform: str) -> set[str]:
-    """Names in a ``"*"`` row that stand for several checklist toolsets (``debugging``, legacy ``hermes``). Copied
-    into a platform's own row, one would turn a toolset the user just unchecked back on."""
-    return {name for name in map(str, row) if name == "hermes" or (
-        name in TOOLSETS and _configurable_subset_of(set(_resolve_preset(name)), platform))} - _configurable_keys()
+def _mcp_servers_let_in(config: dict, platform: str) -> set[str]:
+    """MCP servers the resolver gives ``platform``, had every configured one been enabled and one more been added."""
+    servers = {**dict.fromkeys(config.get("mcp_servers") or {}, {}), "<any other server>": {}}
+    probe = {**config, "mcp_servers": servers}
+    return _get_platform_tools(probe, platform) & enabled_mcp_server_names(probe)
 
 
 def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[str]):
@@ -413,25 +413,32 @@ def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: set[
     # unchecked selections on the next read. Saving from the picker is consent to clear the "no_mcp" sentinel
     # (no checkbox for it; users who once set it by hand could otherwise never re-enable MCP via the UI).
     drop = _configurable_keys() | plugin_keys | _platform_default_keys() | {"no_mcp"}
-    # A platform's first save under a "*" row starts from that row: without its MCP server names the new list
-    # would name no server, which means every enabled one.
+    # A platform's first save under a "*" row writes out what that row gives it now. A name that stands for checklist
+    # toolsets (``debugging``, ``all``, legacy ``hermes``) is saved as the ones the caller resolved and kept: copied,
+    # it would turn a toolset the user just unchecked back on.
     row_key, existing_toolsets = _saved_platform_row(config, platform)
     if row_key != platform:
-        presets = _inherited_presets(existing_toolsets or [], platform)
+        presets = {name for name in map(str, existing_toolsets or []) if name == "hermes"
+                   or _configurable_subset_of(set(_resolve_preset(name)), platform)} - _configurable_keys()
         enabled_toolset_keys -= presets  # the resolver passes their names through next to what they expand to
         drop |= presets
     preserved_entries = {str(e) for e in existing_toolsets or [] if str(e) not in drop}
     new_row = enabled_toolset_keys | preserved_entries
-    # A "*" row that shuts MCP off is a lock, so ticking a toolset must not lift it: a non-empty list needs the
-    # sentinel for that. Only while this platform is shut off too; a row that already has servers keeps them.
-    _star_key, default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)
-    if new_row and row_shuts_off_mcp(default_row) and row_shuts_off_mcp(existing_toolsets):
-        new_row.add("no_mcp")
+    # Under a "*" row, a save must not let in an MCP server that neither this platform nor the "*" row had: a list
+    # that names no server gets every enabled one, and ``no_mcp`` was dropped above.
+    default_row = _saved_platform_row(config, DEFAULT_PLATFORM_ROW)[1]
+    had = set() if default_row is None else (
+        _mcp_servers_let_in(config, DEFAULT_PLATFORM_ROW) | _mcp_servers_let_in(config, platform))
     config["platform_toolsets"][platform] = sorted(new_row)
+    if default_row is not None and _mcp_servers_let_in(config, platform) - had - _configurable_keys() - plugin_keys:
+        config["platform_toolsets"][platform] = sorted(new_row | {"no_mcp"})
     # Record which plugin toolsets this platform "knows" (distinguishes "new plugin, default enabled" from
     # "user disabled it"). _cfg_section normalizes a present-but-null key that setdefault alone would not replace.
-    if plugin_keys:
-        _cfg_section(config, "known_plugin_toolsets")[platform] = sorted(plugin_keys)
+    # The "*" row's record stops applying once the platform has its own row, so it is copied along.
+    known = plugin_keys | set(((config.get("known_plugin_toolsets") or {}).get(DEFAULT_PLATFORM_ROW) or [])
+                              if default_row is not None else [])
+    if known:
+        _cfg_section(config, "known_plugin_toolsets")[platform] = sorted(known)
     # Same record for builtin toolsets the checklist offered; without it an unchecked toolset is
     # indistinguishable from one shipped after the save and _enable_recently_shipped_toolsets re-enables it.
     _cfg_section(config, "known_builtin_toolsets")[platform] = sorted(_configurable_keys())
