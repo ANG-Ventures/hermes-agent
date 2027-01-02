@@ -311,12 +311,15 @@ def check_merge_hold(task_id, author, body):
 def land_held_note(task_id, comment_id, author, body):
     """What to tell the operator whose comment says a PR lands (`<repo> <n> at <head>: LAND`) while a hold still stops that
     PR: such a comment releases nothing. '' when none does. hermes-home ``scripts/lib/land_held.py`` answers, as a process
-    of its own like the checker above. One that fails is said too: silence would read as released."""
+    of its own like the checker above. One that fails is said too: silence would read as released. A
+    ``HERMES_KANBAN_SANDBOX`` board below the fleet root is not asked about: that reader answers from the fleet's board."""
+    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_close_on_guard import _fleet_root, comment_can_hold
 
     reader = _fleet_root() / 'scripts' / 'lib' / 'land_held.py'
     if not re.search(r':\s*(?:Verdict:\s*)?\**LAND\b', body or '') or not comment_can_hold(author, body) \
-            or not reader.is_file():
+            or not reader.is_file() \
+            or (kb.kanban_sandbox_enabled() and kb.kanban_home().resolve() != _fleet_root().resolve()):
         return ''
     try:
         r = subprocess.run([sys.executable, str(reader), 'note', '--card', task_id, '--comment', str(comment_id)],

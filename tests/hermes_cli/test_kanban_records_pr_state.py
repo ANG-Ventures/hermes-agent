@@ -1693,6 +1693,7 @@ def land_reader(home):
 
 
 def test_the_comment_command_says_when_a_landed_pr_is_still_held(home, land_reader, monkeypatch, capsys):
+    from hermes_cli.kanban_records_pr_state import land_held_note
     monkeypatch.setattr(kb, '_operator_token_state', lambda *a, **k: 'ok')
     with kb.connect_closing() as c:
         tid = kb.create_task(c, title='held')
@@ -1704,6 +1705,9 @@ def test_the_comment_command_says_when_a_landed_pr_is_still_held(home, land_read
     assert len(said(LAND + ' free')) == len(said('I will LAND it')) == 1
     line, = said(LAND + ' crash')[1:]
     assert line.startswith('HOLD NOT CHECKED (rc 1 no board)')
+    # a sandbox board below the fleet root: the reader there would answer from the fleet's board
+    monkeypatch.setattr(kb, 'kanban_home', lambda: home / 'scratch')
+    assert land_held_note(tid, 1, 'apollo', LAND) == ''
 
 
 def test_the_comment_tool_says_it_too_and_a_worker_is_told_nothing(home, land_reader, monkeypatch):
