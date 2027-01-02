@@ -157,15 +157,16 @@ def _released_at_full_speed(lock, conn):
 
 
 @contextmanager
-def writer_mutex_until(lock, deadline, *, db=None, site=None):
+def writer_mutex_until(lock, deadline, *, db=None, site=None, log_refusal=True):
     """Do not let an observation or lease renewal queue forever behind another writer.
 
     With ``db``, the holder (thread name, write callback, acquire time) is recorded on
     ``db._writer_owner`` while held, so a refused waiter can name it. Only code locations are
-    recorded: no SQL, parameters or frame locals. Automatic garbage collection waits until the mutex is free."""
+    recorded: no SQL, parameters or frame locals. Automatic garbage collection waits until the mutex is free.
+    ``log_refusal=False``: the caller keeps what it could not write, so a refusal costs nothing and logs nothing."""
     if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
         holder = _describe_writer_owner(db) if db is not None else ""
-        if db is not None:
+        if db is not None and log_refusal:
             _log_writer_owner(db, site, holder)
         raise WriterMutexTimeout(
             "database is locked (in-process state.db writer mutex exceeded write patience)", holder

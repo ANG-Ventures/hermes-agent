@@ -17,6 +17,7 @@ import time
 
 import pytest
 
+from persistence.sqlite._state import write as write_module
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence.sqlite._state.write import WriterMutexTimeout
 from storage_errors import is_sqlite_lock_error
@@ -157,3 +158,27 @@ def test_queued_token_delta_survives_a_mutex_refusal(db, monkeypatch, caplog):
     assert db.flush_token_counts(timeout=10.0)
     row = get_session(db, "owned")
     assert (row["input_tokens"], row["output_tokens"]) == (7, 3), "queued token delta was lost"
+
+
+def test_a_refused_heartbeat_logs_nothing_and_does_not_use_up_the_warning_of_a_write_that_costs(db, caplog, monkeypatch):
+    """A refused activity stamp waits for the next one. It was 275 of the 300 warnings of 2027-01-01, and each took
+    the one line per 30 s from a refusal that delayed a turn."""
+    monkeypatch.setattr(write_module, "_owner_logged_at", {})
+    monkeypatch.setattr(db, "_ACTIVITY_WRITE_PATIENCE_S", 0.05)
+    at = time.time() + 10
+    holder, release = _hold_writer_mutex(db, hold_s=5)
+    try:
+        with caplog.at_level(logging.WARNING, logger="hermes_state"):
+            with pytest.raises(WriterMutexTimeout):
+                touch_session_activity(db, "owned", at, description="working")
+            after_heartbeat = [r.getMessage() for r in caplog.records if "writer mutex" in r.getMessage()]
+            with pytest.raises(WriterMutexTimeout):
+                _refresh_shaped_write(db)
+    finally:
+        release.set()
+        holder.join(5)
+    assert after_heartbeat == []
+    assert len([r for r in caplog.records if "writer mutex" in r.getMessage()]) == 1
+    create_session(db, "other", "test")
+    touch_session_activity(db, "other", at, description="next")
+    assert get_session(db, "owned")["last_activity_at"] == at  # kept, and written with the next stamp

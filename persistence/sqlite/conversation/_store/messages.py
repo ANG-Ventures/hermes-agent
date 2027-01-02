@@ -456,25 +456,28 @@ def _append_messages_in_transaction(holder: StoreHolder, conn, session_id, messa
         conn, session_id, messages, encode_content_fn=_encode_content, decode_content_fn=_decode_content,
         serialize_message_fn=lambda msg, timestamp: _serialized_message_row(holder, session_id, msg, timestamp),
         decode_row_fn=partial(_decoded_repair_row, holder))
-    inserted, tool_calls_total = (_insert_message_rows(holder, conn, session_id, inserted_rows)
-        if batch_index is None and seed_tail is None else _insert_message_rows(holder, conn, session_id, inserted_rows, batch_index=batch_index, seed_tail=seed_tail))
+    inserted, tool_calls_total = _insert_message_rows(holder, conn, session_id, inserted_rows,
+        batch_index=batch_index, seed_tail=seed_tail, bump_last_active=not recompute_last_active)
     for msg in inserted_rows:
         _new_occurrence_slot(conn, msg["_row_id"])
     _bump_session_counters(conn, session_id, inserted, tool_calls_total, unit=False)
-    if recompute_last_active:
-        _recompute_last_active_best_effort(conn, session_id)
+    if recompute_last_active and not _recompute_last_active_best_effort(conn, session_id) and inserted_rows:
+        _bump_effective_last_active_for_message(conn, session_id, max(m["timestamp"] for m in inserted_rows), inserted)
     return inserted
 
 
-def _recompute_last_active_best_effort(conn, session_id: str) -> None:
-    """Denorm recompute inside the caller's txn; a failure rolls back only itself (savepoint)."""
+def _recompute_last_active_best_effort(conn, session_id: str) -> bool:
+    """Denorm recompute inside the caller's txn; a failure rolls back only itself (savepoint) and returns False."""
+    done = True
     conn.execute("SAVEPOINT recompute_last_active")
     try:
         _recompute_effective_last_active_for_session(conn, session_id)
     except Exception as e:  # health: allow BLE001 -- the rows matter more than the list order
+        done = False
         conn.execute("ROLLBACK TO recompute_last_active")
         logger.warning("Session DB effective_last_active recompute failed: %s", e)
     conn.execute("RELEASE recompute_last_active")
+    return done
 
 
 _ROW_STATE_KEYS = ("_row_id", DB_ROW_SNAPSHOT, "timestamp")
@@ -643,11 +646,11 @@ def get_message_role(holder: StoreHolder, session_id: str, row_id: int) -> Optio
 def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
                          originals: Optional[dict] = None, prune_checkpoints: bool = True,
                          batch_index: Optional[MutableMapping[str, Any]] = None,
-                         seed_tail: Optional[bool] = None) -> tuple[int, int]:
+                         seed_tail: Optional[bool] = None, bump_last_active: bool = True) -> tuple[int, int]:
     """Insert *messages* as fresh active rows in the caller's txn -> ``(inserted, tool_call_count)``.
     Never touches sessions.* counters (callers reconcile differently); reasoning kept for assistant rows.
     A caller that re-archives some rows afterwards passes ``prune_checkpoints=False`` and prunes once they
-    are archived again (:meth:`_prune_shadowed_checkpoints`)."""
+    are archived again (:meth:`_prune_shadowed_checkpoints`). ``bump_last_active=False``: the caller sets the recency."""
     now_ts = time.time()
     inserted = tool_calls_total = 0
     batch_tool_index = {} if batch_index is None else batch_index
@@ -679,9 +682,10 @@ def _insert_message_rows(holder: StoreHolder, conn, session_id: str, messages: l
         if cur.lastrowid is not None:
             msg["_row_id"] = cur.lastrowid
         inserted += 1
-        _bump_effective_last_active_for_message(conn, session_id, message_timestamp)
         tool_calls_total += _tool_calls_count(tool_calls)
         now_ts = max(now_ts, message_timestamp) + _TIMESTAMP_EPS
+    if bump_last_active and inserted:
+        _bump_effective_last_active_for_message(conn, session_id, max(m["timestamp"] for m in messages), inserted)
     if prune_checkpoints:
         _prune_shadowed_checkpoints(holder, conn, session_id, messages)
     # Every inserter (flush, compaction clone, replace, rotation handoff, import) gets the new rows' own
